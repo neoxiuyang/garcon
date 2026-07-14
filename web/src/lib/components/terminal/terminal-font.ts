@@ -1,7 +1,13 @@
-import cascadiaMonoNfUrl from '$lib/assets/fonts/cascadia-mono-nf/CascadiaMonoNF.woff2?url';
-
-const TERMINAL_FONT_NAME = 'Cascadia Mono NF';
+const TERMINAL_FONT_NAME = 'Monaspace Neon NF';
 const TERMINAL_FONT_LOAD_TIMEOUT_MS = 4_000;
+const MONASPACE_RELEASE_COMMIT = 'f31794b6e9e65698a062262e2f826f679dcb7070';
+const MONASPACE_CDN_DIRECTORY =
+	`https://cdn.jsdelivr.net/gh/githubnext/monaspace@${MONASPACE_RELEASE_COMMIT}` +
+	'/fonts/Web%20Fonts/NerdFonts%20Web%20Fonts/Monaspace%20Neon';
+const TERMINAL_FONT_SOURCES = [
+	{ url: `${MONASPACE_CDN_DIRECTORY}/MonaspaceNeonNF-Regular.woff2`, weight: '400' },
+	{ url: `${MONASPACE_CDN_DIRECTORY}/MonaspaceNeonNF-Bold.woff2`, weight: '700' },
+] as const;
 
 export const TERMINAL_FALLBACK_FONT_FAMILY =
 	'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
@@ -9,7 +15,7 @@ export const TERMINAL_FONT_FAMILY = `"${TERMINAL_FONT_NAME}", ${TERMINAL_FALLBAC
 
 export type TerminalFontFamily = typeof TERMINAL_FONT_FAMILY | typeof TERMINAL_FALLBACK_FONT_FAMILY;
 
-type FontFaceFactory = () => FontFace;
+type TerminalFontFaceFactory = () => readonly FontFace[];
 type FontFaceRegistrar = (fontFace: FontFace) => void;
 
 export interface TerminalFontResolver {
@@ -17,22 +23,24 @@ export interface TerminalFontResolver {
 }
 
 export class TerminalFontLoader implements TerminalFontResolver {
-	readonly #createFontFace: FontFaceFactory;
+	readonly #createFontFaces: TerminalFontFaceFactory;
 	readonly #registerFontFace: FontFaceRegistrar;
 	readonly #timeoutMs: number;
 	#loadPromise: Promise<TerminalFontFamily> | null = null;
 
 	constructor(
-		createFontFace: FontFaceFactory = () =>
-			new FontFace(
-				TERMINAL_FONT_NAME,
-				`url(${JSON.stringify(cascadiaMonoNfUrl)}) format("woff2")`,
-				{ style: 'normal', weight: '200 700' },
+		createFontFaces: TerminalFontFaceFactory = () =>
+			TERMINAL_FONT_SOURCES.map(
+				({ url, weight }) =>
+					new FontFace(TERMINAL_FONT_NAME, `url(${JSON.stringify(url)}) format("woff2")`, {
+						style: 'normal',
+						weight,
+					}),
 			),
 		registerFontFace: FontFaceRegistrar = (fontFace) => document.fonts.add(fontFace),
 		timeoutMs = TERMINAL_FONT_LOAD_TIMEOUT_MS,
 	) {
-		this.#createFontFace = createFontFace;
+		this.#createFontFaces = createFontFaces;
 		this.#registerFontFace = registerFontFace;
 		this.#timeoutMs = timeoutMs;
 	}
@@ -46,9 +54,9 @@ export class TerminalFontLoader implements TerminalFontResolver {
 	async #loadOnce(): Promise<TerminalFontFamily> {
 		let timeout: ReturnType<typeof setTimeout> | undefined;
 		try {
-			const fontFace = this.#createFontFace();
-			const loadedFontFace = await Promise.race([
-				fontFace.load(),
+			const fontFaces = this.#createFontFaces();
+			const loadedFontFaces = await Promise.race([
+				Promise.all(fontFaces.map((fontFace) => fontFace.load())),
 				new Promise<never>((_resolve, reject) => {
 					timeout = setTimeout(
 						() => reject(new Error('Terminal font load timed out')),
@@ -56,7 +64,7 @@ export class TerminalFontLoader implements TerminalFontResolver {
 					);
 				}),
 			]);
-			this.#registerFontFace(loadedFontFace);
+			for (const fontFace of loadedFontFaces) this.#registerFontFace(fontFace);
 			return TERMINAL_FONT_FAMILY;
 		} catch {
 			return TERMINAL_FALLBACK_FONT_FAMILY;
