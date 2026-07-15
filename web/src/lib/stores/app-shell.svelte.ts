@@ -20,6 +20,7 @@ export interface NewChatDialogSeed {
 
 export class AppShellStore {
 	showSettings = $state(false);
+	showScheduledPrompts = $state(false);
 	settingsTab = $state<SettingsTab>('providers');
 	sidebarOpen = $state(false);
 	isMobile = $state(false);
@@ -36,19 +37,28 @@ export class AppShellStore {
 
 	#newChat = createActionSignal();
 	#recenter = createActionSignal();
-	#composerFocus = createActionSignal();
 	#renameSelected = createActionSignal();
 	#deleteSelected = createActionSignal();
 	#newChatDialogSeed = createActionSignal();
 	#sidebarSearch = createActionSignal();
 
 	openSettings(section: string = 'providers'): void {
+		this.showScheduledPrompts = false;
 		this.showSettings = true;
 		this.settingsTab = normalizeSettingsTab(section);
 	}
 
 	closeSettings(): void {
 		this.showSettings = false;
+	}
+
+	openScheduledPrompts(): void {
+		this.showSettings = false;
+		this.showScheduledPrompts = true;
+	}
+
+	closeScheduledPrompts(): void {
+		this.showScheduledPrompts = false;
 	}
 
 	setSettingsTab(tab: string): void {
@@ -67,10 +77,6 @@ export class AppShellStore {
 
 	onSidebarRecenterRequested(cb: () => void): () => void {
 		return this.#recenter.subscribe(cb);
-	}
-
-	onComposerFocusRequested(cb: () => void): () => void {
-		return this.#composerFocus.subscribe(cb);
 	}
 
 	onRenameSelectedChatRequested(cb: () => void): () => void {
@@ -108,7 +114,6 @@ export class AppShellStore {
 	/** Requests focus on the active chat composer input. */
 	requestComposerFocus(): void {
 		this.composerFocusRequestId = untrack(() => this.composerFocusRequestId) + 1;
-		this.#composerFocus.emit();
 	}
 
 	/** Opens the new-chat dialog, optionally seeding it with prefill data. */

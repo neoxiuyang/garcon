@@ -91,11 +91,6 @@ function makeSnapshot(overrides: SnapshotOverrides = {}): RemoteSettingsSnapshot
 	};
 }
 
-function waitForDialogTeardown(): Promise<void> {
-	// Bits UI restores body scroll styles on a delayed timer after dialog close.
-	return new Promise((resolve) => window.setTimeout(resolve, 30));
-}
-
 function stubMatchMedia(matches: boolean): void {
 	vi.stubGlobal(
 		'matchMedia',
@@ -197,6 +192,16 @@ describe('NewChatForm', () => {
 		);
 	});
 
+	it('does not add bottom padding outside the shared composer bar', () => {
+		const pending = deferred<Awaited<ReturnType<typeof settingsApi.getRemoteSettings>>>();
+		vi.mocked(settingsApi.getRemoteSettings).mockReturnValueOnce(pending.promise);
+
+		render(NewChatFormTestHost);
+
+		const messageInput = screen.getByPlaceholderText('How can I help you today?');
+		expect(messageInput.parentElement?.className).not.toContain('pb-1.5');
+	});
+
 	it('shows a spinner while pinned project path persistence is pending', async () => {
 		stubMatchMedia(false);
 		const chatsApi = await import('$lib/api/chats');
@@ -229,9 +234,9 @@ describe('NewChatForm', () => {
 		expect(toggleButton.getAttribute('aria-busy')).toBe('true');
 		expect(toggleButton.querySelector('.animate-spin')).toBeTruthy();
 		expect(projectPathInput.readOnly).toBe(true);
-		expect((screen.getByRole('button', { name: '/workspace/project' }) as HTMLButtonElement).disabled).toBe(
-			true,
-		);
+		expect(
+			(screen.getByRole('button', { name: '/workspace/project' }) as HTMLButtonElement).disabled,
+		).toBe(true);
 		expect(startButton.disabled).toBe(false);
 
 		await fireEvent.click(startButton);
@@ -289,7 +294,6 @@ describe('NewChatForm', () => {
 		await waitFor(() => {
 			expect(screen.queryByRole('dialog', { name: 'Select worktree' })).toBeNull();
 		});
-		await waitForDialogTeardown();
 	});
 
 	it('opens the model selector at recents when multiple recent targets exist', async () => {

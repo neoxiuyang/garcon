@@ -141,6 +141,45 @@ export interface ThreadStartResponse {
 
 export interface ThreadResumeResponse extends ThreadStartResponse {}
 export interface ThreadForkResponse extends ThreadStartResponse {}
+export type CodexThreadGoalStatus =
+  | 'active'
+  | 'paused'
+  | 'blocked'
+  | 'usageLimited'
+  | 'budgetLimited'
+  | 'complete';
+export interface CodexThreadGoal {
+  threadId: string;
+  objective: string;
+  status: CodexThreadGoalStatus;
+  tokenBudget: number | null;
+  tokensUsed: number;
+  timeUsedSeconds: number;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface ThreadGoalSetResponse {
+  goal: CodexThreadGoal;
+}
+export interface ThreadGoalGetResponse {
+  goal: CodexThreadGoal | null;
+}
+export interface ThreadGoalClearResponse {
+  cleared: boolean;
+}
+export interface ThreadInjectItemsParams {
+  threadId: string;
+  items: Array<Record<string, unknown>>;
+}
+export type ThreadInjectItemsResponse = Record<string, never>;
+export interface ThreadGoalUpdatedNotification {
+  threadId: string;
+  turnId: string | null;
+  goal: CodexThreadGoal;
+}
+export interface ThreadGoalClearedNotification {
+  threadId: string;
+}
 export interface ThreadListResponse {
   data: CodexThread[];
   nextCursor: string | null;
@@ -154,6 +193,7 @@ export interface ThreadUnsubscribeResponse {
   status: ThreadUnsubscribeStatus;
 }
 export interface TurnStartResponse { turn: CodexTurn }
+export interface TurnSteerResponse { turnId: string }
 
 export interface TurnStartedNotification {
   threadId: string;
@@ -169,6 +209,21 @@ export interface ItemCompletedNotification {
   threadId: string;
   turnId: string;
   item: CodexThreadItem;
+}
+
+export interface CodexRawResponseItem {
+  type: string;
+  call_id?: string;
+  name?: string;
+  arguments?: string;
+  input?: string;
+  output?: unknown;
+}
+
+export interface RawResponseItemCompletedNotification {
+  threadId: string;
+  turnId: string;
+  item: CodexRawResponseItem;
 }
 
 export interface ErrorNotification {

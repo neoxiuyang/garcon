@@ -3,6 +3,7 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { loadCodexChatMessages, loadCodexChatMessagePage } from '../history-loader.js';
+import { getNativeMessageSource } from '../../shared/native-message-source.js';
 
 async function withTempJsonl(lines, fn) {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-load-test-'));
@@ -16,6 +17,118 @@ async function withTempJsonl(lines, fn) {
 }
 
 describe('loadCodexChatMessages', () => {
+	it('loads Exec calls and paired outputs from native history', async () => {
+	  const code = '// @exec: {"yield_time_ms": 1000}\ntext("ok")';
+	  const lines = [
+	    JSON.stringify({
+	      type: 'response_item',
+	      timestamp: '2026-07-10T21:34:09.149Z',
+	      payload: {
+	        type: 'custom_tool_call',
+	        name: 'exec',
+	        call_id: 'call_exec',
+	        input: code,
+	      },
+	    }),
+	    JSON.stringify({
+	      type: 'response_item',
+	      timestamp: '2026-07-10T21:34:09.150Z',
+	      payload: {
+	        type: 'custom_tool_call_output',
+	        call_id: 'call_exec',
+	        output: 'Script completed',
+	      },
+	    }),
+	  ];
+
+	  const messages = await withTempJsonl(lines, (filePath) => loadCodexChatMessages(filePath));
+
+	  expect(messages.map((message) => message.type)).toEqual(['exec-tool-use', 'tool-result']);
+	  expect(messages[0]).toMatchObject({
+	    toolId: 'call_exec',
+	    code,
+	    language: 'javascript',
+	  });
+	  expect(messages[1]).toMatchObject({
+	    toolId: 'call_exec',
+	    content: { raw: 'Script completed' },
+	    isError: false,
+	  });
+	});
+
+	it('loads Wait calls and paired outputs from native history', async () => {
+	  const lines = [
+	    JSON.stringify({
+	      type: 'response_item',
+	      timestamp: '2026-07-11T00:27:03.417Z',
+	      payload: {
+	        type: 'function_call',
+	        name: 'wait',
+	        call_id: 'call_wait',
+	        arguments: '{"cell_id":"46","yield_time_ms":30000,"max_tokens":12000}',
+	      },
+	    }),
+	    JSON.stringify({
+	      type: 'response_item',
+	      timestamp: '2026-07-11T00:27:33.417Z',
+	      payload: {
+	        type: 'function_call_output',
+	        call_id: 'call_wait',
+	        output: 'Script completed',
+	      },
+	    }),
+	  ];
+
+	  const messages = await withTempJsonl(lines, (filePath) => loadCodexChatMessages(filePath));
+
+	  expect(messages.map((message) => message.type)).toEqual(['wait-tool-use', 'tool-result']);
+	  expect(messages[0]).toMatchObject({
+	    toolId: 'call_wait',
+	    executionId: '46',
+	    yieldTimeMs: 30000,
+	    maxTokens: 12000,
+	  });
+	  expect(messages[1]).toMatchObject({
+	    toolId: 'call_wait',
+	    content: { raw: 'Script completed' },
+	    isError: false,
+	  });
+	});
+
+  it('loads only the first value from a concatenated physical line', async () => {
+    const first = {
+      type: 'event_msg',
+      timestamp: '2026-02-21T09:00:00.000Z',
+      payload: { type: 'user_message', message: 'recovered prompt' },
+    };
+    const discarded = {
+      type: 'response_item',
+      timestamp: '2026-02-21T09:00:01.000Z',
+      payload: {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'discarded reply' }],
+      },
+    };
+    const later = {
+      type: 'response_item',
+      timestamp: '2026-02-21T09:00:02.000Z',
+      payload: {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'later reply' }],
+      },
+    };
+
+    const messages = await withTempJsonl([
+      `${JSON.stringify(first)}${JSON.stringify(discarded)}`,
+      JSON.stringify(later),
+    ], (filePath) => loadCodexChatMessages(filePath));
+
+    expect(messages.map((message) => message.content)).toEqual(['recovered prompt', 'later reply']);
+    expect(getNativeMessageSource(messages[0])).toEqual({ lineNumber: 1 });
+  });
+
   it('prefers response_item assistant content over duplicate event_msg wrappers', async () => {
     const tsUser = '2026-02-21T10:00:00.000Z';
     const tsAssistant = '2026-02-21T10:00:01.000Z';

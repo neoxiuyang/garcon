@@ -11,13 +11,11 @@
 		setChatSessions,
 		setSidebarSearch,
 		setSplitLayout,
-		setPullRequests,
 	} from '$lib/context';
-	import { createPullRequestsStore } from '$lib/stores/pull-requests.svelte';
 	import {
 		createSidebarSearchStore,
 		type SidebarSearchStore,
-	} from '$lib/stores/sidebar-search.svelte';
+	} from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
 
 	interface MobileSidebarLifecycleHostProps {
@@ -154,13 +152,11 @@
 		endDrag() {},
 	} as never);
 
-	// The PR sidebar section reads these contexts; a null project keeps it hidden.
 	setChatSessions({
 		get selectedChat() {
 			return null;
 		},
 	} as never);
-	setPullRequests(createPullRequestsStore());
 
 	$effect(() => {
 		if (!autoLoadSavedSearches) return;
@@ -190,6 +186,7 @@
 		onForkChat={() => {}}
 		onShareChat={() => {}}
 		onManageTags={() => {}}
+		onShowScheduledPrompts={() => {}}
 		onShowSettings={() => {}}
 	/>
 {/if}

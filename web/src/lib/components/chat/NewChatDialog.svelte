@@ -4,14 +4,14 @@
 	// and navigation on submit.
 
 	import * as Dialog from '$lib/components/ui/dialog';
-	import { getAppShell, getNavigation, getChatSessions } from '$lib/context';
-	import { createClientChatId } from '$lib/chat/client-id.js';
-	import { gotoChat } from '$lib/chat/chat-navigation';
+	import { getAppShell, getChatSessions, getWorkspaceCoordinator } from '$lib/context';
+	import { createClientChatId } from '$lib/chat/sessions/client-chat-id.js';
+	import { gotoChat } from '$lib/chat/actions/chat-navigation.js';
 	import type { NewChatConfig } from '$lib/types/app';
 	import NewChatForm from './NewChatForm.svelte';
 
 	const appShell = getAppShell();
-	const navigation = getNavigation();
+	const workspace = getWorkspaceCoordinator();
 	const sessions = getChatSessions();
 
 	const open = $derived(appShell.newChatDialogOpen);
@@ -44,7 +44,7 @@
 		});
 
 		appShell.closeNewChatDialog();
-		navigation.setActiveTab('chat');
+		void workspace.focusChat();
 		void gotoChat(chatId).finally(() => appShell.requestComposerFocus());
 	}
 </script>
@@ -52,7 +52,7 @@
 <Dialog.Root {open} onOpenChange={handleOpenChange}>
 	<Dialog.Content
 		class="top-[var(--app-viewport-center-y)] h-auto max-h-[calc(var(--app-height)-1rem)] w-[calc(100vw-1rem)] overflow-x-hidden overflow-y-auto p-0 sm:top-[50%] sm:w-full sm:max-h-[90dvh] sm:max-w-3xl"
-		showCloseButton={true}
+		showCloseButton={false}
 		onOpenAutoFocus={(e) => {
 			// Prevent default auto-focus on the first input (project path),
 			// which would immediately trigger the directory browser overlay.

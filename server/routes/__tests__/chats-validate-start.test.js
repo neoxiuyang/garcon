@@ -11,7 +11,7 @@ mock.module('../../config.js', () => ({
 }));
 
 import createChatRoutes from '../chats.js';
-import { createRouteCommandLedger, createRouteCommandService, createRoutePendingInputs } from './chat-routes-test-utils.js';
+import { createRouteChatListProjector, createRouteCommandLedger, createRouteCommandService, createRoutePathCache, createRoutePendingInputs } from './chat-routes-test-utils.js';
 
 const registry = {
   getChat: mock(() => undefined),
@@ -34,7 +34,7 @@ const settings = {
   reorderRelative: mock(() => Promise.resolve({ success: true })),
 };
 const queue = { deleteChatQueueFile: mock(() => Promise.resolve(undefined)) };
-const pathCache = { isProjectPathAvailable: mock(() => Promise.resolve(true)) };
+const pathCache = createRoutePathCache();
 const metadata = {
   addNewChatMetadata: mock(() => undefined),
   listAllChatMetadata: mock(() => new Map()),
@@ -50,6 +50,7 @@ const agents = {
 
 const commandLedger = createRouteCommandLedger('chats-validate-start');
 const pendingInputs = createRoutePendingInputs();
+const chatListProjector = createRouteChatListProjector({ registry, settings, metadata, agents, pathCache });
 
 const routes = createChatRoutes({
   registry,
@@ -59,7 +60,8 @@ const routes = createChatRoutes({
   metadata,
   chatViews,
   agents,
-  pendingInputs,
+	pendingInputs,
+	chatListProjector,
   commandService: createRouteCommandService({
     registry,
     queue,
@@ -67,7 +69,9 @@ const routes = createChatRoutes({
     metadata,
     agents,
     commandLedger,
-    pendingInputs,
+		pendingInputs,
+		pathCache,
+		chatListProjector,
   }),
 });
 const handler = routes['/api/v1/chats/validate-start'].GET;
@@ -143,5 +147,30 @@ describe('GET /api/v1/chats/validate-start', () => {
     const body = await response.json();
 
     expect(body).toEqual({ valid: true, isGitRepo: true });
+  });
+
+  it('disables optional Git locks for the repository probe', async () => {
+    const dirPath = path.join(testBasePath, 'repo-without-optional-locks');
+    await fs.mkdir(dirPath, { recursive: true });
+    await runGit(dirPath, ['init']);
+
+    const originalSpawn = Bun.spawn;
+    let probeEnvironment;
+    Bun.spawn = (command, options) => {
+      if (command[0] === 'git' && command[1] === 'rev-parse') {
+        probeEnvironment = options.env;
+      }
+      return originalSpawn(command, options);
+    };
+
+    try {
+      const request = new Request(`http://localhost/api/v1/chats/validate-start?path=${encodeURIComponent(dirPath)}`);
+      const response = await handler(request, new URL(request.url));
+
+      expect(response.status).toBe(200);
+      expect(probeEnvironment).toMatchObject({ GIT_OPTIONAL_LOCKS: '0' });
+    } finally {
+      Bun.spawn = originalSpawn;
+    }
   });
 });

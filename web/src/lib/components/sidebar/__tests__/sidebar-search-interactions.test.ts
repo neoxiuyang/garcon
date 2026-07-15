@@ -16,6 +16,9 @@ function createChat(id: string, title: string): ChatSessionRecord {
 	return {
 		id,
 		projectPath: '/tmp/project',
+		effectiveProjectKey: '/tmp/project',
+		projectIdentityState: 'available',
+		orderGroup: 'normal',
 		title,
 		agentId: 'claude',
 		model: 'sonnet',
@@ -51,10 +54,8 @@ function createSavedSearch(id: string, title: string, query: string): SavedChatS
 }
 
 describe('sidebar search interactions', () => {
-	afterEach(async () => {
+	afterEach(() => {
 		cleanup();
-		// Allows bits-ui's delayed body-scroll cleanup to run before happy-dom teardown.
-		await new Promise((resolve) => window.setTimeout(resolve, 30));
 	});
 
 	it('opens the highlighted chat from the query input and respects Ctrl-J selection', async () => {
@@ -320,6 +321,7 @@ describe('sidebar search interactions', () => {
 	});
 
 	it('renders sidebar menu searches ahead of the row actions and inserts a separator', async () => {
+		const onShowScheduledPrompts = vi.fn();
 		render(SidebarControlsRow, {
 			isLoading: false,
 			visibleUnreadCount: 0,
@@ -330,6 +332,7 @@ describe('sidebar search interactions', () => {
 			onOpenSearchDialog: vi.fn(),
 			onCreateChat: vi.fn(),
 			onApplySidebarMenuSearch: vi.fn(),
+			onShowScheduledPrompts,
 			onShowSettings: vi.fn(),
 		});
 
@@ -346,9 +349,7 @@ describe('sidebar search interactions', () => {
 		expect(items[0]?.textContent).toContain('Unread');
 		expect(items[1]?.textContent).toContain('Active');
 		expect(items[2]?.textContent).toContain('Mark all as read');
-		expect(
-			screen.getByRole('menuitemcheckbox', { name: 'Sort by recent activity' }),
-		).toBeTruthy();
+		expect(screen.getByRole('menuitemcheckbox', { name: 'Sort by recent activity' })).toBeTruthy();
 		expect(items[3]?.textContent).toContain('Sort by recent activity');
 		expect(screen.getByRole('menuitemcheckbox', { name: 'Group chats by project' })).toBeTruthy();
 		expect(items[4]?.textContent).toContain('Group chats by project');
@@ -358,8 +359,12 @@ describe('sidebar search interactions', () => {
 		expect(items[5]?.textContent).toContain('Group nested project paths');
 		expect(screen.getByRole('menuitemcheckbox', { name: 'Compact chat items' })).toBeTruthy();
 		expect(items[6]?.textContent).toContain('Compact chat items');
-		expect(items[7]?.textContent).toContain('Settings');
+		expect(items[7]?.textContent).toContain('Scheduled prompts');
+		expect(items[8]?.textContent).toContain('Settings');
 		expect(document.querySelectorAll('[data-slot="dropdown-menu-separator"]')).toHaveLength(3);
+
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Scheduled prompts' }));
+		expect(onShowScheduledPrompts).toHaveBeenCalledOnce();
 	});
 
 	it('shows sidebar display toggles below mark all as read even without quick search entries', async () => {
@@ -382,6 +387,7 @@ describe('sidebar search interactions', () => {
 			onToggleGroupNestedProjectPaths,
 			onToggleCompactChatItems,
 			onToggleSortByRecent,
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 
@@ -412,7 +418,8 @@ describe('sidebar search interactions', () => {
 		});
 		expect(compactChatItems.getAttribute('aria-checked')).toBe('true');
 		expect(items[4]?.textContent).toContain('Compact chat items');
-		expect(items[5]?.textContent).toContain('Settings');
+		expect(items[5]?.textContent).toContain('Scheduled prompts');
+		expect(items[6]?.textContent).toContain('Settings');
 		expect(sortByRecent.getAttribute('aria-checked')).toBe('false');
 		expect(document.querySelectorAll('[data-slot="dropdown-menu-separator"]')).toHaveLength(2);
 		expect(groupByProject.querySelector('span')?.className ?? '').toContain('end-2');
@@ -438,6 +445,7 @@ describe('sidebar search interactions', () => {
 			onCreateChat: vi.fn(),
 			onApplySidebarMenuSearch: vi.fn(),
 			onToggleSortByRecent,
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 
@@ -466,6 +474,7 @@ describe('sidebar search interactions', () => {
 			onCreateChat: vi.fn(),
 			onApplySidebarMenuSearch: vi.fn(),
 			onToggleGroupNestedProjectPaths,
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 
@@ -490,6 +499,7 @@ describe('sidebar search interactions', () => {
 			onOpenSearchDialog: vi.fn(),
 			onCreateChat: vi.fn(),
 			onApplySidebarMenuSearch: vi.fn(),
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 
@@ -506,6 +516,7 @@ describe('sidebar search interactions', () => {
 			onOpenSearchDialog: vi.fn(),
 			onCreateChat: vi.fn(),
 			onApplySidebarMenuSearch: vi.fn(),
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 
@@ -619,6 +630,7 @@ describe('sidebar search interactions', () => {
 			onApplySidebarMenuSearch: vi.fn(),
 			onApplyPillSearch: vi.fn(),
 			onClearActiveQuery: vi.fn(),
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 
@@ -643,6 +655,7 @@ describe('sidebar search interactions', () => {
 			onApplyPillSearch: vi.fn(),
 			onClearActiveQuery: vi.fn(),
 			onToggleSortByRecent: vi.fn(),
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 
@@ -668,6 +681,7 @@ describe('sidebar search interactions', () => {
 			onApplyPillSearch: vi.fn(),
 			onClearActiveQuery: vi.fn(),
 			onToggleSortByRecent: vi.fn(),
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 
@@ -689,6 +703,7 @@ describe('sidebar search interactions', () => {
 			onApplyPillSearch: vi.fn(),
 			onClearActiveQuery: vi.fn(),
 			onToggleSortByRecent,
+			onShowScheduledPrompts: vi.fn(),
 			onShowSettings: vi.fn(),
 		});
 

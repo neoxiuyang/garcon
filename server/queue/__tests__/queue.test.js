@@ -4,6 +4,10 @@ import os from 'os';
 import { promises as fs } from 'fs';
 import { randomUUID } from 'crypto';
 import { QueueManager } from '../../queue.js';
+import {
+  ACTIVE_INPUT_NOT_DELIVERED_MESSAGE,
+  ACTIVE_INPUT_OUTCOME_UNKNOWN_MESSAGE,
+} from '../../lib/domain-error.js';
 
 let workspaceDir = '';
 let queue;
@@ -20,6 +24,7 @@ function createPendingInputs() {
   return {
     register: mock(() => Promise.resolve()),
     discard: mock(() => true),
+    markFailed: mock(() => true),
   };
 }
 
@@ -224,9 +229,10 @@ describe('orchestration', () => {
       abortSession: mock(() => Promise.resolve(true)),
       isChatRunning: mock(() => false),
     };
-    mockPendingInputs = {
-      register: mock(() => Promise.resolve()),
-      discard: mock(() => true),
+      mockPendingInputs = {
+        register: mock(() => Promise.resolve()),
+        discard: mock(() => true),
+        markFailed: mock(() => true),
     };
     mockChatMessages = createChatMessages();
     mockDrainOptions = mock(() => ({
@@ -363,6 +369,220 @@ describe('orchestration', () => {
       });
 
       expect(mockChatMessages.appendMessages).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('active input delivery', () => {
+    it('persists input by default without offering it to a running agent', async () => {
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockAgents.submitActiveInput = mock(() => Promise.resolve(true));
+
+      const result = await orchQueue.enqueueChat('c1', 'scheduled input', {
+        clientRequestId: 'scheduled-request',
+      });
+
+      expect(mockAgents.submitActiveInput).not.toHaveBeenCalled();
+      expect(result.handledActive).toBeUndefined();
+      expect(result.queue.entries.map((entry) => entry.content)).toEqual(['scheduled input']);
+    });
+
+    it('registers the user row before bypassing persistence into a running agent', async () => {
+      const order = [];
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockPendingInputs.register.mockImplementation(async () => { order.push('registered'); });
+      mockAgents.submitActiveInput = mock(async (_chatId, _content, _options, beforeDelivery) => {
+        await beforeDelivery();
+        order.push('delivered');
+        return true;
+      });
+
+      const result = await orchQueue.enqueueChat('c1', '/goal pause', {
+        clientRequestId: 'request-active',
+        clientMessageId: 'message-active',
+        activeInputPolicy: 'allow-active-input',
+      });
+
+      expect(order).toEqual(['registered', 'delivered']);
+      expect(result.handledActive).toBe(true);
+      expect(result.entry.status).toBe('sending');
+      expect(result.queue.entries).toEqual([]);
+      expect(await orchQueue.readChatQueue('c1')).toEqual(expect.objectContaining({ entries: [] }));
+      expect(mockAgents.submitActiveInput).toHaveBeenCalledWith('c1', '/goal pause', expect.objectContaining({
+        clientRequestId: 'request-active',
+        clientMessageId: 'message-active',
+      }), expect.any(Function));
+    });
+
+    it('preserves the active-input runner receiver', async () => {
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockAgents.submitActiveInput = mock(async function (_chatId, _content, _options, beforeDelivery) {
+        expect(this).toBe(mockAgents);
+        await beforeDelivery();
+        return true;
+      });
+
+      await expect(orchQueue.enqueueChat('c1', 'receiver-safe', {
+        activeInputPolicy: 'allow-active-input',
+      })).resolves.toMatchObject({
+        handledActive: true,
+      });
+    });
+
+    it('persists input for running agents without active-input support', async () => {
+      mockAgents.isChatRunning.mockReturnValue(true);
+
+      const result = await orchQueue.enqueueChat('c1', 'wait for later');
+
+      expect(result.handledActive).toBeUndefined();
+      expect(result.queue.entries).toHaveLength(1);
+      expect(result.queue.entries[0].content).toBe('wait for later');
+      expect(mockPendingInputs.register).not.toHaveBeenCalled();
+    });
+
+    it('falls back to persistence when the live session ends before acceptance', async () => {
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockAgents.submitActiveInput = mock(async () => false);
+
+      const result = await orchQueue.enqueueChat('c1', 'race-safe input');
+
+      expect(result.handledActive).toBeUndefined();
+      expect(result.queue.entries.map((entry) => entry.content)).toEqual(['race-safe input']);
+      expect(mockPendingInputs.register).not.toHaveBeenCalled();
+      expect(mockPendingInputs.markFailed).not.toHaveBeenCalled();
+    });
+
+    it('persists behind an older queued entry instead of overtaking it live', async () => {
+      await orchQueue.enqueueChat('c1', 'older queued input');
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockAgents.submitActiveInput = mock(async () => true);
+
+      const result = await orchQueue.enqueueChat('c1', 'newer input');
+
+      expect(mockAgents.submitActiveInput).not.toHaveBeenCalled();
+      expect(result.handledActive).toBeUndefined();
+      expect(result.queue.entries).toHaveLength(1);
+      expect(result.queue.entries[0]).toMatchObject({
+        status: 'queued',
+        content: 'older queued input\nnewer input',
+      });
+    });
+
+    it('persists behind an older sending entry instead of overtaking it live', async () => {
+      const older = await orchQueue.enqueueChat('c1', 'older sending input');
+      await orchQueue.popNextChat('c1');
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockAgents.submitActiveInput = mock(async () => true);
+
+      const result = await orchQueue.enqueueChat('c1', 'newer input');
+
+      expect(mockAgents.submitActiveInput).not.toHaveBeenCalled();
+      expect(result.handledActive).toBeUndefined();
+      expect(result.queue.entries).toEqual([
+        expect.objectContaining({ id: older.entry.id, status: 'sending', content: 'older sending input' }),
+        expect.objectContaining({ status: 'queued', content: 'newer input' }),
+      ]);
+    });
+
+    it('serializes concurrent active-delivery fallback before later enqueue arbitration', async () => {
+      let enteredFirst;
+      let releaseFirst;
+      const firstEntered = new Promise((resolve) => { enteredFirst = resolve; });
+      const firstReleased = new Promise((resolve) => { releaseFirst = resolve; });
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockAgents.submitActiveInput = mock(async () => {
+        enteredFirst();
+        await firstReleased;
+        return false;
+      });
+
+      const older = orchQueue.enqueueChat('c1', 'older input', {
+        activeInputPolicy: 'allow-active-input',
+      });
+      await firstEntered;
+      const newer = orchQueue.enqueueChat('c1', 'newer input');
+      await Promise.resolve();
+
+      expect(mockAgents.submitActiveInput).toHaveBeenCalledTimes(1);
+      releaseFirst();
+      await Promise.all([older, newer]);
+
+      expect(mockAgents.submitActiveInput).toHaveBeenCalledTimes(1);
+      expect((await orchQueue.readChatQueue('c1')).entries).toEqual([
+        expect.objectContaining({ status: 'queued', content: 'older input\nnewer input' }),
+      ]);
+    });
+
+    it('marks accepted input failed when live delivery throws', async () => {
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockAgents.submitActiveInput = mock(async (_chatId, _content, _options, beforeDelivery) => {
+        await beforeDelivery();
+        throw new Error('steer failed');
+      });
+
+      await expect(orchQueue.enqueueChat('c1', 'accepted then failed', {
+        clientRequestId: 'request-failed',
+        activeInputPolicy: 'allow-active-input',
+      })).rejects.toMatchObject({
+        message: ACTIVE_INPUT_OUTCOME_UNKNOWN_MESSAGE,
+        cause: expect.objectContaining({ message: 'steer failed' }),
+        deliveryAccepted: true,
+        retryable: false,
+      });
+
+      expect(mockPendingInputs.register).toHaveBeenCalledTimes(1);
+      expect(mockPendingInputs.markFailed).toHaveBeenCalledWith('c1', 'request-failed');
+      expect((await orchQueue.readChatQueue('c1')).entries).toEqual([]);
+    });
+
+    it('rolls back pending registration when transcript append fails before active delivery', async () => {
+      let delivered = false;
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockPendingInputs.register.mockResolvedValue({ clientRequestId: 'request-append-failed' });
+      mockChatMessages.appendMessages.mockRejectedValue(new Error('chat append failed'));
+      mockAgents.submitActiveInput = mock(async (_chatId, _content, _options, beforeDelivery) => {
+        await beforeDelivery();
+        delivered = true;
+        return true;
+      });
+
+      await expect(orchQueue.enqueueChat('c1', 'must not deliver', {
+        clientRequestId: 'request-append-failed',
+        activeInputPolicy: 'allow-active-input',
+      })).rejects.toMatchObject({
+        message: ACTIVE_INPUT_NOT_DELIVERED_MESSAGE,
+        cause: expect.objectContaining({ message: 'chat append failed' }),
+        deliveryAccepted: false,
+        retryable: true,
+      });
+
+      expect(delivered).toBe(false);
+      expect(mockPendingInputs.discard).toHaveBeenCalledWith('c1', 'request-append-failed');
+      expect(mockPendingInputs.markFailed).not.toHaveBeenCalled();
+      expect((await orchQueue.readChatQueue('c1')).entries).toEqual([]);
+    });
+
+    it('continues active delivery once after a post-commit chat listener fails', async () => {
+      let deliveries = 0;
+      mockAgents.isChatRunning.mockReturnValue(true);
+      mockPendingInputs.register.mockResolvedValue({ clientRequestId: 'request-listener-failed' });
+      mockAgents.submitActiveInput = mock(async (_chatId, _content, _options, beforeDelivery) => {
+        await beforeDelivery();
+        deliveries += 1;
+        return true;
+      });
+      orchQueue.onChatMessages(() => { throw new Error('listener failed'); });
+
+      const result = await orchQueue.enqueueChat('c1', 'deliver despite listener', {
+        clientRequestId: 'request-listener-failed',
+        activeInputPolicy: 'allow-active-input',
+      });
+
+      expect(result.handledActive).toBe(true);
+      expect(deliveries).toBe(1);
+      expect(mockChatMessages.appendMessages).toHaveBeenCalledTimes(1);
+      expect(mockPendingInputs.discard).not.toHaveBeenCalled();
+      expect(mockPendingInputs.markFailed).not.toHaveBeenCalled();
+      expect(result.queue.entries).toEqual([]);
     });
   });
 

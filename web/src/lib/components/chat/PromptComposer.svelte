@@ -7,7 +7,7 @@
 	import GitQuickStatusTray from './GitQuickStatusTray.svelte';
 	import {
 		getComposerState,
-		getChatLifecycle,
+		getConversationLifecycle,
 		getLocalSettings,
 		getChatSessions,
 		getAppShell,
@@ -20,21 +20,25 @@
 		ImageAttachmentState,
 		isImageAttachment,
 		isSupportedChatAttachment,
-	} from '$lib/chat/image-attachment.svelte.js';
-	import { shouldSubmitOnEnter, canSubmitComposer } from '$lib/chat/composer-shortcuts';
-	import { isChatProcessing } from '$lib/chat/chat-processing';
+	} from '$lib/chat/composer/image-attachment.svelte.js';
+	import { shouldSubmitOnEnter, canSubmitComposer } from '$lib/chat/composer/composer-shortcuts.js';
+	import { isChatProcessing } from '$lib/chat/sessions/chat-processing.js';
 	import { PromptComposerUiState } from './prompt-composer-state.svelte';
-	import { buildPermissionOptions, buildThinkingOptions } from '$lib/chat/composer-controls';
 	import {
+		buildPermissionOptions,
+		buildThinkingOptions,
+	} from '$lib/chat/composer/composer-controls.js';
+	import {
+		CHAT_COMPOSER_SHELL_BASE_CLASS,
 		CHAT_MAX_WIDTH_COMPOSER_FRAME_CLASS,
 		CHAT_MAX_WIDTH_COMPOSER_SHELL_CLASS,
-	} from '$lib/chat/chat-max-width';
+	} from '$lib/chat/conversation/chat-max-width.js';
 	import {
 		CLAUDE_PERMISSION_MODES,
 		NON_CLAUDE_PERMISSION_MODES,
-	} from '$lib/chat/chat-ui-constants';
-	import { applyFileMention, findFileMentionTrigger } from '$lib/chat/file-mentions';
-	import { applySlashCommand, findSlashCommandTrigger } from '$lib/chat/slash-commands';
+	} from '$lib/chat/composer/chat-ui-constants.js';
+	import { applyFileMention, findFileMentionTrigger } from '$lib/chat/composer/file-mentions.js';
+	import { applySlashCommand, findSlashCommandTrigger } from '$lib/chat/composer/slash-commands.js';
 	import { cn } from '$lib/utils/cn';
 	import * as m from '$lib/paraglide/messages.js';
 	import {
@@ -88,7 +92,7 @@
 	}: Props = $props();
 
 	const composerState = getComposerState();
-	const lifecycle = getChatLifecycle();
+	const lifecycle = getConversationLifecycle();
 	const agentState = getAgentState();
 	const localSettings = getLocalSettings();
 	const sessions = getChatSessions();
@@ -113,6 +117,19 @@
 	// Auto-focus textarea when the composer mounts (new chat or chat switch).
 	onMount(() => {
 		tick().then(() => requestComposerFocusForChat(sessions.selectedChatId));
+	});
+
+	onMount(() => {
+		const flushDraft = () => composerState.flushDraftSave();
+		const flushHiddenDraft = () => {
+			if (document.visibilityState === 'hidden') flushDraft();
+		};
+		window.addEventListener('pagehide', flushDraft);
+		document.addEventListener('visibilitychange', flushHiddenDraft);
+		return () => {
+			window.removeEventListener('pagehide', flushDraft);
+			document.removeEventListener('visibilitychange', flushHiddenDraft);
+		};
 	});
 
 	// Ephemeral UI state extracted to companion class.
@@ -195,6 +212,11 @@
 		ui.setSlashCommandTrigger(fileTrigger ? null : findSlashCommandTrigger(value, caret));
 	}
 
+	function queueCurrentDraft(text: string): void {
+		const chatId = sessions.selectedChatId;
+		if (chatId) composerState.queueDraftSave(chatId, text);
+	}
+
 	async function insertSlashCommand(name: string) {
 		const trigger =
 			ui.slashCommandTrigger ??
@@ -208,6 +230,7 @@
 		}
 		const replacement = applySlashCommand(composerState.inputText, trigger, name);
 		composerState.inputText = replacement.text;
+		queueCurrentDraft(replacement.text);
 		ui.closeSlashMenu();
 		await tick();
 		textarea?.focus();
@@ -228,6 +251,7 @@
 		}
 		const replacement = applyFileMention(composerState.inputText, trigger, path);
 		composerState.inputText = replacement.text;
+		queueCurrentDraft(replacement.text);
 		ui.closeFileMenu();
 		await tick();
 		textarea?.focus();
@@ -274,15 +298,12 @@
 		onsubmit();
 	}
 
-	function handleInput() {
+	function handleInput(event: Event) {
+		const value = (event.currentTarget as HTMLTextAreaElement).value;
 		autoResize();
-		const caret = textarea?.selectionStart ?? composerState.inputText.length;
-		updateTriggers(composerState.inputText, caret);
-		// Auto-save draft on input.
-		const chatId = sessions.selectedChatId;
-		if (chatId) {
-			composerState.queueDraftSave(chatId);
-		}
+		const caret = textarea?.selectionStart ?? value.length;
+		updateTriggers(value, caret);
+		queueCurrentDraft(value);
 	}
 
 	function handleImagePick() {
@@ -346,7 +367,7 @@
 			agentState.agentId === 'claude' ? CLAUDE_PERMISSION_MODES : NON_CLAUDE_PERMISSION_MODES,
 		),
 	);
-	const thinkingOptions = $derived(buildThinkingOptions());
+	const thinkingOptions = $derived(buildThinkingOptions(agentState.agentId, agentState.model));
 	const canAttachImages = $derived(
 		modelCatalog.supportsImages(agentState.agentId, agentState.model),
 	);
@@ -381,7 +402,7 @@
 		'bg-primary text-primary-foreground border-primary/30 hover:bg-primary/90';
 	const composerShellClass = $derived(
 		cn(
-			'flex-shrink-0 bg-background px-2 pb-2',
+			CHAT_COMPOSER_SHELL_BASE_CLASS,
 			CHAT_MAX_WIDTH_COMPOSER_SHELL_CLASS[localSettings.chatMaxWidth],
 		),
 	);
@@ -612,6 +633,7 @@
 			isVisible={ui.showSlashMenu}
 			query={ui.slashQuery}
 			supportsFork={modelCatalog.supportsFork(forkCapabilityAgentId)}
+			canScheduleIn={Boolean(sessions.selectedChat && sessions.selectedChat.status !== 'draft')}
 			onSelect={insertSlashCommand}
 			onClose={() => ui.closeSlashMenu()}
 		/>

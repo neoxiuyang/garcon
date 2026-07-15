@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { handleChatStatus } from '../handlers/chat';
-import { StartupCoordinator } from '$lib/chat/startup-coordinator';
+import { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
 import type { ChatEventContext } from '../handlers/chat';
 import { ChatProcessingUpdatedMessage } from '$shared/ws-events';
 
@@ -19,7 +19,6 @@ function makeCtx(overrides: Partial<ChatEventContext> = {}): ChatEventContext {
 		getCurrentChatId: () => null,
 		setCurrentChatId: vi.fn(),
 		appendLocalNotice: vi.fn(),
-		setIsSystemChatChange: vi.fn(),
 		conversationUi: makeConversationUi(),
 		markTurnRunning: vi.fn(),
 		clearTurnStatus: vi.fn(),
@@ -27,7 +26,6 @@ function makeCtx(overrides: Partial<ChatEventContext> = {}): ChatEventContext {
 		startupCoordinator: new StartupCoordinator(),
 		onChatProcessing: vi.fn(),
 		onChatNotProcessing: vi.fn(),
-		onLocalStartupConfirmed: vi.fn(),
 		onExternalChatCreated: vi.fn(),
 		getPendingChatId: vi.fn().mockReturnValue(null),
 		setPendingChatId: vi.fn(),
@@ -72,5 +70,4 @@ describe('handleChatStatus', () => {
 		handleChatStatus(makeMsg('chat-a', false), ctx);
 		expect(ctx.onChatNotProcessing).toHaveBeenCalledWith('chat-a');
 	});
-
 });

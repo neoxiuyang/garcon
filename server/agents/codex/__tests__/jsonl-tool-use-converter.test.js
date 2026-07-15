@@ -4,6 +4,8 @@ import {
   BashToolUseMessage,
   CodexSubagentToolUseMessage,
   EditToolUseMessage,
+  ExecToolUseMessage,
+  WaitToolUseMessage,
   WriteStdinToolUseMessage,
   UpdatePlanToolUseMessage,
   UnknownToolUseMessage,
@@ -78,6 +80,36 @@ describe('convertCodexFunctionCall', () => {
       call_id: 'call-5',
     });
     expect(msg).toBeInstanceOf(WriteStdinToolUseMessage);
+  });
+
+  it('maps wait to a provider-agnostic WaitToolUseMessage', () => {
+    const msg = convertCodexFunctionCall(TS, {
+      name: 'wait',
+      arguments: '{"cell_id":"46","yield_time_ms":30000,"max_tokens":12000,"terminate":true}',
+      call_id: 'call-wait',
+    });
+
+    expect(msg).toBeInstanceOf(WaitToolUseMessage);
+    expect(msg).toEqual({
+      type: 'wait-tool-use',
+      timestamp: TS,
+      toolId: 'call-wait',
+      executionId: '46',
+      yieldTimeMs: 30000,
+      maxTokens: 12000,
+      terminate: true,
+    });
+  });
+
+  it('preserves malformed wait arguments through the unknown fallback', () => {
+    const msg = convertCodexFunctionCall(TS, {
+      name: 'wait',
+      arguments: '{"yield_time_ms":30000}',
+      call_id: 'call-wait-invalid',
+    });
+
+    expect(msg).toBeInstanceOf(UnknownToolUseMessage);
+    expect(msg.rawName).toBe('wait');
   });
 
   it('maps update_plan to UpdatePlanToolUseMessage', () => {
@@ -178,6 +210,35 @@ describe('convertCodexCustomToolCall', () => {
     expect(msg.filePath).toBe('/project/file.js');
     expect(msg.oldString).toBe('old line');
     expect(msg.newString).toBe('new line');
+  });
+
+  it('maps exec source to provider-agnostic ExecToolUseMessage', () => {
+    const code = '// @exec: {"yield_time_ms": 1000}\nconst value = 1; text(value);';
+    const msg = convertCodexCustomToolCall(TS, {
+      name: 'exec',
+      input: code,
+      call_id: 'call-exec',
+    }, mockParseApplyPatch);
+
+    expect(msg).toBeInstanceOf(ExecToolUseMessage);
+    expect(msg).toEqual({
+      type: 'exec-tool-use',
+      timestamp: TS,
+      toolId: 'call-exec',
+      code,
+      language: 'javascript',
+    });
+  });
+
+  it('preserves malformed exec input through the unknown fallback', () => {
+    const msg = convertCodexCustomToolCall(TS, {
+      name: 'exec',
+      input: { code: 'text("ok")' },
+      call_id: 'call-exec-invalid',
+    }, mockParseApplyPatch);
+
+    expect(msg).toBeInstanceOf(UnknownToolUseMessage);
+    expect(msg.rawName).toBe('exec');
   });
 
   it('passes through non-apply_patch custom tools as Unknown', () => {

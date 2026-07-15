@@ -4,19 +4,27 @@
 
 	import { onDestroy, onMount } from 'svelte';
 	import type { NewChatConfig } from '$lib/types/app.js';
-	import { NewChatFormState } from '$lib/chat/new-chat-form-state.svelte.js';
+	import { NewChatFormState } from '$lib/chat/new-chat/new-chat-form-state.svelte.js';
 	import {
 		CHAT_ATTACHMENT_ACCEPT,
 		isImageAttachment,
-	} from '$lib/chat/image-attachment.svelte.js';
-	import { shouldSubmitOnEnter } from '$lib/chat/composer-shortcuts';
-	import { buildPermissionOptions, buildThinkingOptions } from '$lib/chat/composer-controls';
+	} from '$lib/chat/composer/image-attachment.svelte.js';
+	import { shouldSubmitOnEnter } from '$lib/chat/composer/composer-shortcuts.js';
+	import { buildPermissionOptions, buildThinkingOptions } from '$lib/chat/composer/composer-controls.js';
 	import {
 		CLAUDE_PERMISSION_MODES,
 		NON_CLAUDE_PERMISSION_MODES,
-	} from '$lib/chat/chat-ui-constants';
+	} from '$lib/chat/composer/chat-ui-constants.js';
 	import ComposerBottomBar from './ComposerBottomBar.svelte';
-	import { getLocalSettings, getAppShell, getModelCatalog, getRemoteSettings } from '$lib/context';
+	import ChatTagEditor from './ChatTagEditor.svelte';
+	import ChatTagToggleButton from './ChatTagToggleButton.svelte';
+	import {
+		getLocalSettings,
+		getAppShell,
+		getModelCatalog,
+		getRemoteSettings,
+		getChatSessions,
+	} from '$lib/context';
 	import * as m from '$lib/paraglide/messages.js';
 	import DirectoryBrowser from './DirectoryBrowser.svelte';
 	import ProjectPinnedPathList from './ProjectPinnedPathList.svelte';
@@ -26,9 +34,6 @@
 	import Check from '@lucide/svelte/icons/check';
 	import FileText from '@lucide/svelte/icons/file-text';
 	import X from '@lucide/svelte/icons/x';
-	import Tag from '@lucide/svelte/icons/tag';
-	import { getTagColorClasses } from '$lib/utils/tag-colors';
-	import { getChatSessions } from '$lib/context';
 	import ComposerModelSelector from '$lib/components/model-selector/ComposerModelSelector.svelte';
 	import type {
 		ModelSelectorChange,
@@ -53,40 +58,9 @@
 
 	let isMobile = $state(false);
 	let pendingTextareaFocus = $state(true);
-	let tagInputValue = $state('');
-	let tagInputRef = $state<HTMLInputElement | null>(null);
-
 	const allKnownTags = $derived(
 		Array.from(new Set(sessions.orderedChats.flatMap((c) => c.tags))).sort(),
 	);
-	const tagSuggestions = $derived.by(() => {
-		const q = tagInputValue.trim().toLowerCase();
-		if (!q) return [];
-		const currentSet = new Set(form.chatTags.map((t) => t.toLowerCase()));
-		return allKnownTags
-			.filter((t) => t.toLowerCase().startsWith(q) && !currentSet.has(t.toLowerCase()))
-			.slice(0, 5);
-	});
-
-	function handleTagAdd(raw: string): void {
-		if (form.addTag(raw)) {
-			tagInputValue = '';
-			tagInputRef?.focus();
-		}
-	}
-
-	function handleTagInputKeydown(e: KeyboardEvent): void {
-		if (e.key === 'Enter' || e.key === ',') {
-			e.preventDefault();
-			if (tagInputValue.trim()) handleTagAdd(tagInputValue);
-		} else if (e.key === 'Backspace' && !tagInputValue && form.chatTags.length > 0) {
-			form.removeTag(form.chatTags[form.chatTags.length - 1]);
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			e.stopPropagation();
-			form.showTagInput = false;
-		}
-	}
 
 	let textareaRef: HTMLTextAreaElement | undefined = $state();
 	let imageInputRef: HTMLInputElement | undefined = $state();
@@ -227,7 +201,7 @@
 			form.agentId === 'claude' ? CLAUDE_PERMISSION_MODES : NON_CLAUDE_PERMISSION_MODES,
 		),
 	);
-	const thinkingOptions = $derived(buildThinkingOptions());
+	const thinkingOptions = $derived(buildThinkingOptions(form.agentId, form.modelValue));
 	const modelSelectorMode: ModelSelectorMode = {
 		agent: 'select',
 		source: 'select',
@@ -250,7 +224,7 @@
 	}
 </script>
 
-<div class="p-4 sm:p-8">
+<div class="p-2 sm:p-4">
 	<div class="relative">
 		<div
 			class="space-y-6"
@@ -259,15 +233,13 @@
 			aria-hidden={!form.settingsLoaded}
 		>
 			<div class="space-y-2">
-				<label for="project-path-input" class="block text-sm font-medium text-muted-foreground">
-					{m.chat_new_chat_project_path()}
-				</label>
 				<div class="relative">
 					<div class="flex gap-2">
 						<div class="relative flex-1">
 							<input
 								id="project-path-input"
 								type="text"
+								aria-label={m.chat_new_chat_project_path()}
 								bind:value={form.projectPath}
 								readonly={form.isUpdatingPinnedPath}
 								onfocus={(e: FocusEvent & { currentTarget: HTMLInputElement }) => {
@@ -319,23 +291,21 @@
 							class="px-3 py-2 text-sm border border-border rounded-lg hover:bg-muted/50 disabled:opacity-40 transition-colors"
 							onToggle={() => form.togglePinnedPath()}
 						/>
-						<button
-							type="button"
-							onclick={() => {
-								form.toggleTagInput();
-								if (form.showTagInput) {
-									setTimeout(() => tagInputRef?.focus(), 50);
-								}
-							}}
-							class="px-3 py-2 text-sm border border-border rounded-lg hover:bg-muted/50 transition-colors"
-							title={m.chat_new_chat_tags_add()}
-						>
-							<Tag
-								class="w-4 h-4 {form.chatTags.length > 0
-									? 'text-primary'
-									: 'text-muted-foreground'}"
-							/>
-						</button>
+						<ChatTagToggleButton
+							active={form.chatTags.length > 0}
+							onToggle={() => form.toggleTagInput()}
+						/>
+						{#if onCancel}
+							<button
+								type="button"
+								onclick={onCancel}
+								class="px-3 py-2 text-sm border border-border rounded-lg hover:bg-muted/50 transition-colors"
+								title={m.editor_actions_close()}
+								aria-label={m.editor_actions_close()}
+							>
+								<X class="w-4 h-4 text-muted-foreground" aria-hidden="true" />
+							</button>
+						{/if}
 					</div>
 
 					{#if form.showBrowser && !form.isUpdatingPinnedPath}
@@ -383,58 +353,21 @@
 					}}
 				/>
 
-				{#if form.showTagInput || form.chatTags.length > 0}
-					<div class="space-y-2">
-						<div class="flex flex-wrap items-center gap-1.5">
-							{#each form.chatTags as tag (tag)}
-								<button
-									type="button"
-									class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium hover:opacity-80 transition-opacity {getTagColorClasses(
-										tag,
-									)}"
-									onclick={() => form.removeTag(tag)}
-								>
-									{tag}
-									<X class="w-3 h-3" />
-								</button>
-							{/each}
-							{#if form.showTagInput}
-								<div class="relative flex-1 min-w-[120px]">
-									<input
-										bind:this={tagInputRef}
-										type="text"
-										bind:value={tagInputValue}
-										onkeydown={handleTagInputKeydown}
-										placeholder={m.chat_new_chat_tags_placeholder()}
-										class="w-full px-2 py-1 text-xs bg-transparent border-none outline-none placeholder-muted-foreground/60 text-foreground"
-									/>
-									{#if tagSuggestions.length > 0}
-										<div
-											class="absolute z-10 mt-1 w-full rounded-md border border-border bg-popover shadow-md"
-										>
-											{#each tagSuggestions as suggestion (suggestion)}
-												<button
-													type="button"
-													class="w-full text-left px-3 py-1.5 text-xs hover:bg-accent transition-colors first:rounded-t-md last:rounded-b-md"
-													onclick={() => handleTagAdd(suggestion)}
-												>
-													{suggestion}
-												</button>
-											{/each}
-										</div>
-									{/if}
-								</div>
-							{/if}
-						</div>
-					</div>
-				{/if}
+				<ChatTagEditor
+					tags={form.chatTags}
+					knownTags={allKnownTags}
+					open={form.showTagInput}
+					onAdd={(raw) => form.addTag(raw)}
+					onRemove={(tag) => form.removeTag(tag)}
+					onClose={() => (form.showTagInput = false)}
+				/>
 
 				{#if form.error}
 					<p class="text-sm text-destructive">{form.error}</p>
 				{/if}
 			</div>
 
-			<div class="relative min-h-[120px] border border-border rounded-lg pb-1.5">
+			<div class="relative min-h-[120px] border border-border rounded-lg">
 					<input
 						bind:this={imageInputRef}
 						type="file"

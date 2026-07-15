@@ -98,18 +98,14 @@ describe('AppShellStore', () => {
 			expect(cb).toHaveBeenCalledTimes(1);
 		});
 
-		it('requestComposerFocus fires callbacks', () => {
+		it('requestComposerFocus increments the reactive request counter', () => {
 			const store = new AppShellStore();
-			const cb = vi.fn();
-			store.onComposerFocusRequested(cb);
 
 			expect(store.composerFocusRequestId).toBe(0);
 			store.requestComposerFocus();
-			expect(cb).toHaveBeenCalledTimes(1);
 			expect(store.composerFocusRequestId).toBe(1);
 
 			store.requestComposerFocus();
-			expect(cb).toHaveBeenCalledTimes(2);
 			expect(store.composerFocusRequestId).toBe(2);
 		});
 
@@ -157,6 +153,33 @@ describe('AppShellStore', () => {
 
 			store.setSettingsTab('other-agents');
 			expect(store.settingsTab).toBe('other-agents');
+		});
+	});
+
+	describe('scheduled prompts dialog', () => {
+		it('opens independently and closes settings', () => {
+			const store = new AppShellStore();
+			store.openSettings('remote');
+
+			store.openScheduledPrompts();
+
+			expect(store.showScheduledPrompts).toBe(true);
+			expect(store.showSettings).toBe(false);
+
+			store.openSettings();
+			expect(store.showScheduledPrompts).toBe(false);
+			expect(store.showSettings).toBe(true);
+		});
+
+		it('closes without changing settings tab state', () => {
+			const store = new AppShellStore();
+			store.setSettingsTab('remote');
+			store.openScheduledPrompts();
+
+			store.closeScheduledPrompts();
+
+			expect(store.showScheduledPrompts).toBe(false);
+			expect(store.settingsTab).toBe('remote');
 		});
 	});
 });

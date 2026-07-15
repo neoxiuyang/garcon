@@ -11,7 +11,6 @@ import {
 	AgentRunFinishedMessage,
 	AgentRunFailedMessage,
 	ChatSessionCreatedMessage,
-	ChatForkCreatedMessage,
 	ChatSessionStoppedMessage,
 	ChatProcessingUpdatedMessage,
 	QueueStateUpdatedMessage,
@@ -30,15 +29,15 @@ import type { ChatViewMessage } from '$shared/chat-view';
 import { AssistantMessage, UserMessage, ThinkingMessage } from '$shared/chat-types';
 import type { PendingUserInput } from '$shared/pending-user-input';
 import type { ChatMessage, PermissionMode } from '$lib/types/chat';
-import type { LocalNoticeType } from '$lib/chat/local-notice';
+import type { LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
 import type { ChatSessionRouterView } from '$lib/types/chat-session';
-import type { StartupCoordinator } from '$lib/chat/startup-coordinator';
+import type { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
 import {
 	clearPendingChatId,
 	getPendingChatId,
 	setPendingChatId,
-} from '$lib/chat/pending-chat-handoff';
-import type { ConversationUiStore } from '$lib/stores/conversation-ui.svelte';
+} from '$lib/chat/conversation/pending-chat-handoff.js';
+import type { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
 
 import { untrack } from 'svelte';
 import { normalizeEvent } from '$lib/ws/normalize';
@@ -81,7 +80,10 @@ export interface EventRouterSessionsStore {
 	navigateToChat: (chatId: string) => void;
 	removeChat: (chatId: string) => void;
 	patchChatTitle: (chatId: string, title: string) => void;
-	patchChatProjectPath: (chatId: string, projectPath: string) => void;
+	patchChatProjectPath: (
+		chatId: string,
+		patch: { projectPath: string; effectiveProjectKey: string },
+	) => void;
 	navigateAwayFromChat: (chatId: string) => void;
 	reconcileProcessing: (runningChatIds: Set<string>) => void;
 	setChatProcessing: (chatId: string, isProcessing: boolean) => void;
@@ -131,7 +133,7 @@ export interface EventRouterLifecycleStore {
 		status: { text: string; tokens: number; can_interrupt: boolean } | null,
 	) => void;
 	pushLoadingStatus: (
-		entry: import('$lib/stores/chat-lifecycle.svelte').LoadingStatusEntry,
+		entry: import('$lib/chat/conversation/conversation-lifecycle-state.svelte.js').LoadingStatusEntry,
 	) => void;
 	popLoadingStatus: (id: string) => void;
 	setIsSystemChatChange: (v: boolean) => void;
@@ -139,7 +141,6 @@ export interface EventRouterLifecycleStore {
 
 export interface EventRouterStartupStore {
 	startupCoordinator: StartupCoordinator;
-	onLocalStartupConfirmed: (chatId: string) => void;
 	onExternalChatCreated: (chatId: string) => void;
 }
 
@@ -153,7 +154,7 @@ export interface EventRouterStores {
 	sessions: EventRouterSessionsStore;
 	chatState: EventRouterChatStateStore;
 	lifecycle: EventRouterLifecycleStore;
-	conversationUi: ConversationUiStore;
+	conversationUi: ConversationUiState;
 	startup: EventRouterStartupStore;
 	readState: EventRouterReadStateStore;
 }
@@ -289,7 +290,6 @@ function buildDispatch(
 		getCurrentChatId: stores.lifecycle.currentChatId,
 		setCurrentChatId: stores.lifecycle.setCurrentChatId,
 		appendLocalNotice: stores.chatState.appendLocalNotice,
-		setIsSystemChatChange: stores.lifecycle.setIsSystemChatChange,
 		conversationUi: stores.conversationUi,
 		markTurnRunning,
 		clearTurnStatus,
@@ -297,7 +297,6 @@ function buildDispatch(
 		onChatProcessing,
 		onChatNotProcessing,
 		startupCoordinator: stores.startup.startupCoordinator,
-		onLocalStartupConfirmed: stores.startup.onLocalStartupConfirmed,
 		onExternalChatCreated: stores.startup.onExternalChatCreated,
 		getPendingChatId,
 		setPendingChatId,
@@ -386,14 +385,6 @@ function buildDispatch(
 
 		'chat-session-created': (msg) => {
 			if (msg instanceof ChatSessionCreatedMessage) handleChatCreated(msg, chatEventCtx);
-		},
-		'chat-fork-created': (msg) => {
-			if (!(msg instanceof ChatForkCreatedMessage)) return;
-			stores.lifecycle.setIsSystemChatChange(true);
-			stores.lifecycle.setCurrentChatId(msg.chatId);
-			stores.sessions.setSelectedChatId(msg.chatId);
-			stores.sessions.refreshChats();
-			stores.sessions.navigateToChat(msg.chatId);
 		},
 		'chat-session-stopped': (msg) => {
 			if (msg instanceof ChatSessionStoppedMessage) {

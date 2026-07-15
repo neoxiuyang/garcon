@@ -25,6 +25,7 @@
 		onApplySidebarMenuSearch?: (query: string) => void;
 		onApplyPillSearch: (search: SavedChatSearch) => void;
 		onClearActiveQuery: () => void;
+		onShowScheduledPrompts: () => void;
 		onShowSettings: () => void;
 	}
 
@@ -49,6 +50,7 @@
 		onApplySidebarMenuSearch,
 		onApplyPillSearch,
 		onClearActiveQuery,
+		onShowScheduledPrompts,
 		onShowSettings,
 	}: SidebarSearchDockProps = $props();
 
@@ -77,6 +79,7 @@
 		{onToggleCompactChatItems}
 		{onToggleSortByRecent}
 		{onApplySidebarMenuSearch}
+		{onShowScheduledPrompts}
 		{onShowSettings}
 	/>
 	<SidebarSortIndicator active={sortByRecent} onDisable={() => onToggleSortByRecent?.()} />

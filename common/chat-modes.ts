@@ -19,6 +19,7 @@ export const THINKING_MODE_VALUES = [
   'high',
   'xhigh',
   'max',
+  'ultra',
 ] as const;
 
 export type ThinkingMode = typeof THINKING_MODE_VALUES[number];
@@ -79,6 +80,15 @@ export function normalizeThinkingMode(
   fallback: ThinkingMode = DEFAULT_THINKING_MODE,
 ): ThinkingMode {
   return coerceThinkingMode(value) ?? fallback;
+}
+
+export function normalizeThinkingModeForAgent(
+  agentId: string,
+  value: unknown,
+  fallback: ThinkingMode = DEFAULT_THINKING_MODE,
+): ThinkingMode {
+  const normalized = normalizeThinkingMode(value, fallback);
+  return normalized === 'ultra' && agentId !== 'codex' ? DEFAULT_THINKING_MODE : normalized;
 }
 
 export function normalizeClaudeThinkingMode(

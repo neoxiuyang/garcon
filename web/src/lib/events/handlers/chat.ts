@@ -6,10 +6,10 @@ import type {
 	ChatProcessingUpdatedMessage,
 	WsFaultMessage,
 } from '$shared/ws-events';
-import type { LocalNoticeType } from '$lib/chat/local-notice';
+import type { LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
 import type { ChatSessionRouterView } from '$lib/types/chat-session';
-import type { StartupCoordinator } from '$lib/chat/startup-coordinator';
-import type { ConversationUiStore } from '$lib/stores/conversation-ui.svelte';
+import type { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
+import type { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
 import * as m from '$lib/paraglide/messages.js';
 
 export interface ChatEventContext {
@@ -17,9 +17,8 @@ export interface ChatEventContext {
 	getCurrentChatId: () => string | null;
 	setCurrentChatId: (id: string | null) => void;
 	appendLocalNotice: (noticeType: LocalNoticeType, content: string) => void;
-	setIsSystemChatChange: (v: boolean) => void;
 	conversationUi: Pick<
-		ConversationUiStore,
+		ConversationUiState,
 		| 'pendingViewChat'
 		| 'setPendingViewChat'
 		| 'setPendingPermissionRequests'
@@ -32,7 +31,6 @@ export interface ChatEventContext {
 	onChatNotProcessing: (chatId?: string | null) => void;
 	// Startup ownership callbacks.
 	startupCoordinator: StartupCoordinator;
-	onLocalStartupConfirmed: (chatId: string) => void;
 	onExternalChatCreated: (chatId: string) => void;
 	getPendingChatId: () => string | null;
 	setPendingChatId: (id: string) => void;
@@ -54,9 +52,6 @@ export function handleChatCreated(msg: ChatSessionCreatedMessage, ctx: ChatEvent
 		if (pendingViewChat && !pendingViewChat.chatId) {
 			ctx.conversationUi.setPendingViewChat({ ...pendingViewChat, chatId });
 		}
-
-		ctx.setIsSystemChatChange(true);
-		ctx.onLocalStartupConfirmed(chatId);
 
 		ctx.conversationUi.setPendingPermissionRequests((previous) =>
 			previous.map((request) => (request.chatId ? request : { ...request, chatId })),

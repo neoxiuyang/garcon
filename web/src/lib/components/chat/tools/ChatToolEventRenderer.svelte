@@ -3,13 +3,16 @@
 	// based on the config-driven registry in tool-display-registry.ts.
 
 	import type { ToolUseChatMessage, TodoItem } from '$shared/chat-types';
-	import { TOOL_DISPLAY_REGISTRY, getToolDisplayLabel } from '$lib/chat/tool-display-registry';
-	import { resolveDisplayRule } from '$lib/chat/tool-display-policy';
+	import {
+		TOOL_DISPLAY_REGISTRY,
+		getToolDisplayLabel,
+	} from '$lib/chat/tools/tool-display-registry.js';
+	import { resolveDisplayRule } from '$lib/chat/tools/tool-display-policy.js';
 	import type {
 		ToolInlineAction,
 		ToolInputDisplayRule,
 		ToolResultDisplayRule,
-	} from '$lib/chat/tool-display-contract';
+	} from '$lib/chat/tools/tool-display-contract.js';
 	import ChatToolInlineEvent from './ChatToolInlineEvent.svelte';
 	import ChatToolExpandableEvent from './ChatToolExpandableEvent.svelte';
 	import ChatToolDiffView from './content/ChatToolDiffView.svelte';
@@ -17,6 +20,7 @@
 	import ChatToolFileListView from './content/ChatToolFileListView.svelte';
 	import ChatToolPlainTextView from './content/ChatToolPlainTextView.svelte';
 	import ChatToolTodoListView from './content/ChatToolTodoListView.svelte';
+	import CodeBlock from '../CodeBlock.svelte';
 	import * as m from '$lib/paraglide/messages.js';
 
 	interface ToolRendererProps {
@@ -124,6 +128,18 @@
 		return cfg.getSecondary?.(parsedData);
 	});
 
+	let inlineLabel = $derived.by(() => {
+		if (!displayConfig || displayConfig.mode !== 'inline') return undefined;
+		const cfg = displayConfig as ToolInputDisplayRule;
+		return cfg.getLabel?.(parsedData) ?? cfg.label;
+	});
+
+	let inlineLanguage = $derived.by(() => {
+		if (!displayConfig || displayConfig.mode !== 'inline') return undefined;
+		const cfg = displayConfig as ToolInputDisplayRule;
+		return cfg.getLanguage?.(parsedData) ?? cfg.language;
+	});
+
 	// Success message helper
 	let successMessage = $derived.by(() => {
 		if (!displayConfig || displayConfig.mode !== 'collapsible') return '';
@@ -191,13 +207,14 @@
 				{toolName}
 				{toolResult}
 				{toolId}
-				label={cfg.label}
+				label={inlineLabel}
 				value={inlineValue}
 				secondary={inlineSecondary}
 				action={cfg.action}
 				onAction={handleAction}
 				style={cfg.style}
 				wrapText={cfg.wrapText}
+				language={inlineLanguage}
 				colorScheme={cfg.colorScheme}
 				resultId={mode === 'input' ? `tool-result-${toolId}` : undefined}
 			/>
@@ -223,7 +240,12 @@
 					onTitleClick={handleTitleClick}
 				>
 					{#snippet children()}
-						{#if displayConfig.contentKind === 'diff'}
+						{#if displayConfig.contentKind === 'code'}
+							<CodeBlock
+								text={(contentProps.content as string) || ''}
+								lang={(contentProps.language as string) || ''}
+							/>
+						{:else if displayConfig.contentKind === 'diff'}
 							{#if contentProps.diffUnavailable}
 								<ChatToolFileListView
 									files={(contentProps.files as string[]) || []}
@@ -260,6 +282,7 @@
 							<ChatToolPlainTextView
 								content={(contentProps.content as string) || ''}
 								format={(contentProps.format as 'plain' | 'json' | 'code') || 'plain'}
+								language={contentProps.language as string | undefined}
 							/>
 						{:else if displayConfig.contentKind === 'successMessage'}
 							<div class="flex items-center gap-1.5 text-xs text-status-success-foreground">
@@ -297,7 +320,12 @@
 			defaultOpen={resultDefaultOpen}
 		>
 				{#snippet children()}
-					{#if resultConfig.contentKind === 'markdown'}
+					{#if resultConfig.contentKind === 'code'}
+						<CodeBlock
+							text={(resultContentProps.content as string) || ''}
+							lang={(resultContentProps.language as string) || ''}
+						/>
+					{:else if resultConfig.contentKind === 'markdown'}
 						<ChatToolRichTextView
 							content={(resultContentProps.content as string) || ''}
 							{projectBasePath}
@@ -314,6 +342,7 @@
 					<ChatToolPlainTextView
 						content={(resultContentProps.content as string) || ''}
 						format={(resultContentProps.format as 'plain' | 'json' | 'code') || 'plain'}
+						language={resultContentProps.language as string | undefined}
 					/>
 				{:else if resultConfig.contentKind === 'successMessage'}
 					<div class="flex items-center gap-1.5 text-xs text-status-success-foreground">

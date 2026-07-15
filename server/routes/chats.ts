@@ -8,7 +8,7 @@ import {
   normalizeAmpAgentMode,
   normalizeClaudeThinkingMode,
   normalizePermissionMode,
-  normalizeThinkingMode,
+  normalizeThinkingModeForAgent,
 } from '../../common/chat-modes.js';
 import { ModelSelectionError } from "../api-providers/endpoint-resolver.js";
 import type { AgentSessionSettingsPatch } from "../agents/session-types.js";
@@ -19,14 +19,14 @@ import { normalizeTags } from '../../common/tags.ts';
 import type {
   ChatListEntry,
   ChatListResponse,
+  ChatOrderGroup,
   SetLastSelectedChatRequest,
   SetLastSelectedChatResponse,
 } from '../../common/chat-list.js';
 import { CHAT_MESSAGES_MAX_LIMIT, parsePagination } from '../lib/pagination.js';
 import { assertRealWithinProjectBase, isProjectBoundaryError } from '../lib/path-boundary.js';
-import { extractFirstLine } from '../lib/text.js';
 import { jsonError, jsonErrorFromUnknown } from '../lib/http-error.js';
-import { ValidationDomainError } from '../lib/domain-error.js';
+import { ActiveInputDeliveryError, ValidationDomainError } from '../lib/domain-error.js';
 import type { ReorderResult } from '../settings/types.js';
 import type { RouteMap } from '../lib/http-route-types.js';
 import {
@@ -40,6 +40,7 @@ import type { PendingUserInputServiceContract } from '../chats/pending-user-inpu
 import type { AgentRegistryServiceContract } from '../agents/registry.js';
 import { AgentSwitchError, type AgentSwitchService } from '../agents/agent-switch-service.js';
 import { createLogger } from '../lib/log.js';
+import { readOnlyGitOptions, runGit } from '../git/run.js';
 
 const logger = createLogger('routes:chats');
 import type {
@@ -83,7 +84,7 @@ interface SettingsDep {
 }
 
 interface PathCacheDep {
-  isProjectPathAvailable(projectPath: string): Promise<boolean>;
+  resolveProjectPaths(projectPaths: readonly string[]): Promise<Map<string, import('../chats/path-cache.js').ProjectPathStatus>>;
 }
 
 interface MetadataDep {
@@ -99,25 +100,15 @@ type PendingInputsDep = PendingUserInputServiceContract;
 
 async function isGitRepository(projectPath: string): Promise<boolean> {
   try {
-    const proc = Bun.spawn(['git', 'rev-parse', '--is-inside-work-tree'], {
-      cwd: projectPath,
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    return exitCode === 0 && stdout.trim() === 'true';
+    const { stdout } = await runGit(
+      projectPath,
+      ['rev-parse', '--is-inside-work-tree'],
+      readOnlyGitOptions(),
+    );
+    return stdout.trim() === 'true';
   } catch {
     return false;
   }
-}
-
-function createdAtFromId(id: string): string | null {
-  const raw = String(id || '').trim();
-  if (!/^\d+$/.test(raw)) return null;
-  const msString = raw.length > 13 ? raw.slice(0, -3) : raw;
-  const ts = parseInt(msString, 10);
-  if (!Number.isFinite(ts) || ts <= 0) return null;
-  return new Date(ts).toISOString();
 }
 
 function requireStringField(body: Record<string, unknown>, field: string): string {
@@ -201,6 +192,7 @@ interface ChatRouteDeps {
   agents: AgentRegistryDep;
   pendingInputs: PendingInputsDep;
   commandService: ChatCommandService;
+  chatListProjector: import('../chats/chat-list-projector.js').ChatListProjector;
   agentSwitch: AgentSwitchService;
   lastSelectedChat?: LastSelectedChatState;
 }
@@ -215,6 +207,7 @@ export default function createChatRoutes({
   agents,
   pendingInputs,
   commandService,
+  chatListProjector,
   agentSwitch,
   lastSelectedChat = new InMemoryLastSelectedChatState(),
 }: ChatRouteDeps): RouteMap {
@@ -265,81 +258,31 @@ export default function createChatRoutes({
   async function getChats(): Promise<Response> {
     try {
       const sessions = registry.listAllChats();
-      const metadataMap = metadata.listAllChatMetadata();
-
       const pinnedList = settings.getPinnedChatIds();
       const normalList = settings.getNormalChatIds();
       const archivedList = settings.getArchivedChatIds();
-
-      const pinnedIds = new Set(pinnedList);
-      const archivedIds = new Set(archivedList);
-
-      const availableSessions = await Promise.all(
-        Object.entries(sessions).map(async ([chatId, session]) => ({
-          chatId,
-          session,
-          isAvailable: await pathCache.isProjectPathAvailable(session.projectPath),
-        })),
+      const sessionEntries = Object.entries(sessions);
+      const statuses = await pathCache.resolveProjectPaths(
+        sessionEntries.map(([, session]) => session.projectPath),
       );
-
-      const entryMap = new Map<string, ChatListEntry>();
-      for (const { chatId, session, isAvailable } of availableSessions) {
-        if (!isAvailable) continue;
-        const meta = metadataMap.get(chatId) || null;
-        const inferredCreatedAt = createdAtFromId(chatId);
-        const overrideTitle = settings.getChatName(chatId);
-        const isPinned = pinnedIds.has(chatId);
-        const isArchived = !isPinned && archivedIds.has(chatId);
-        const lastReadAt = session.lastReadAt ?? null;
-        const lastActivityAt = meta?.lastActivity ?? null;
-        const isUnread = Boolean(lastActivityAt && (!lastReadAt || lastActivityAt > lastReadAt));
-        const title = extractFirstLine(overrideTitle || meta?.firstMessage || 'New Session');
-        const firstPreview = extractFirstLine(meta?.firstMessage || title);
-        const lastPreview = extractFirstLine(meta?.lastMessage || meta?.firstMessage || title);
-
-        entryMap.set(chatId, {
-          id: chatId,
-          agentId: session.agentId,
-          model: session.model || null,
-          apiProviderId: session.apiProviderId ?? null,
-          modelEndpointId: session.modelEndpointId ?? null,
-          modelProtocol: session.modelProtocol ?? null,
-          permissionMode: normalizePermissionMode(session.permissionMode),
-          thinkingMode: normalizeThinkingMode(session.thinkingMode),
-          claudeThinkingMode: normalizeClaudeThinkingMode(session.claudeThinkingMode),
-          ampAgentMode: normalizeAmpAgentMode(session.ampAgentMode),
-          title,
-          projectPath: session.projectPath,
-          tags: session.tags || [],
-          activity: { createdAt: meta?.createdAt || inferredCreatedAt, lastActivityAt, lastReadAt },
-          preview: {
-            lastMessage: lastPreview,
-            firstMessage: firstPreview,
-          },
-          isActive: agents.isAgentSessionRunning(session.agentId, session.agentSessionId),
-          isPinned,
-          isArchived,
-          isUnread,
+      const entryMap = await chatListProjector.buildMany(sessionEntries, statuses);
+      const orderedFrom = (ids: string[], group: ChatOrderGroup): ChatListEntry[] =>
+        ids.flatMap((id) => {
+          const entry = entryMap.get(id);
+          return entry?.orderGroup === group ? [entry] : [];
         });
-      }
-
-      const orderedFromList = (list: string[]): ChatListEntry[] =>
-        list.map((id: string) => entryMap.get(id)).filter((entry): entry is ChatListEntry => Boolean(entry));
-
-      const pinned = orderedFromList(pinnedList);
-      const normal = orderedFromList(normalList);
-      const archived = orderedFromList(archivedList);
-
-      const listed = new Set([...pinnedList, ...normalList, ...archivedList]);
-      const orphans: ChatListEntry[] = [];
-      for (const [id, entry] of entryMap) {
-        if (!listed.has(id)) orphans.push(entry);
-      }
-      if (orphans.length > 0) {
-        orphans.sort((a, b) => (b.activity.createdAt || '').localeCompare(a.activity.createdAt || ''));
-      }
-
-      const all = [...pinned, ...orphans, ...normal, ...archived];
+      const orphans = [...entryMap.values()]
+        .filter((entry) => entry.orderGroup === 'orphan')
+        .sort((a, b) =>
+          (b.activity.createdAt || '').localeCompare(a.activity.createdAt || '') ||
+          a.id.localeCompare(b.id),
+        );
+      const all = [
+        ...orderedFrom(pinnedList, 'pinned'),
+        ...orphans,
+        ...orderedFrom(normalList, 'normal'),
+        ...orderedFrom(archivedList, 'archived'),
+      ];
       const lastSelectedChatId = validatedLastSelectedChatId(
         lastSelectedChat.getLastSelectedChatId(),
         sessions,
@@ -348,17 +291,20 @@ export default function createChatRoutes({
       const body: ChatListResponse = { sessions: all, total: all.length, lastSelectedChatId };
       return Response.json(body);
     } catch (error: unknown) {
-      logger.error('sessions: error listing sessions:', (error as Error).message);
+      logger.error('sessions: error listing sessions:', (error as Error));
       return jsonErrorFromUnknown(error);
     }
   }
 
   async function postStartSession(body: Partial<StartChatCommandRequest> & Record<string, unknown>): Promise<Response> {
     try {
-      const requestOptions = body.options && typeof body.options === 'object' ? body.options : {};
-      const initialImages = (requestOptions as Record<string, unknown>).images ?? body.images;
+      if ('options' in body) {
+        return jsonError('options is not supported', 400, 'VALIDATION_FAILED', false);
+      }
       const result = await commands.submitStart({
         chatId: String(body.chatId || ''),
+        clientRequestId: requireStringField(body, 'clientRequestId'),
+        clientMessageId: requireStringField(body, 'clientMessageId'),
         agentId: typeof body.agentId === 'string' ? body.agentId : '',
         projectPath: String(body.projectPath || ''),
         command: String(body.command || ''),
@@ -371,10 +317,7 @@ export default function createChatRoutes({
         claudeThinkingMode: body.claudeThinkingMode,
         ampAgentMode: body.ampAgentMode,
         tags: Array.isArray(body.tags) ? body.tags : undefined,
-        requestOptions: requestOptions as Record<string, unknown>,
-        images: initialImages,
-        clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId : undefined,
-        clientMessageId: typeof body.clientMessageId === 'string' ? body.clientMessageId : undefined,
+        images: body.images,
       });
       return Response.json(result, { status: 202 });
     } catch (error: unknown) {
@@ -627,8 +570,8 @@ export default function createChatRoutes({
 
   async function postForkChat(body: Record<string, unknown>): Promise<Response> {
     try {
-      const sourceChatId = String(body.sourceChatId || '').trim();
-      const chatId = String(body.chatId || '').trim();
+      const sourceChatId = typeof body.sourceChatId === 'string' ? body.sourceChatId : '';
+      const chatId = typeof body.chatId === 'string' ? body.chatId : '';
 
       const result = await commands.forkChat({
         sourceChatId,
@@ -636,7 +579,7 @@ export default function createChatRoutes({
         ...(body.upToSeq == null ? {} : { upToSeq: body.upToSeq }),
       });
 
-      return Response.json({ success: true, ...result });
+      return Response.json(result);
     } catch (error: unknown) {
       if (error instanceof CommandValidationError) {
         return jsonError(error.message, error.status, error.code, error.retryable);
@@ -714,8 +657,8 @@ export default function createChatRoutes({
     try {
       const clientRequestId = requireStringField(body, 'clientRequestId');
       const clientMessageId = requireStringField(body, 'clientMessageId');
-      const sourceChatId = requireStringField(body, 'sourceChatId');
-      const chatId = requireStringField(body, 'chatId');
+      const sourceChatId = typeof body.sourceChatId === 'string' ? body.sourceChatId : '';
+      const chatId = typeof body.chatId === 'string' ? body.chatId : '';
       const command = requireStringField(body, 'command');
 
       const options = runOptionsFromCommandRequest(body as ForkRunCommandRequest);
@@ -729,10 +672,7 @@ export default function createChatRoutes({
         options,
       });
 
-      return Response.json({
-        ...result,
-        sourceChatId,
-      }, { status: 202 });
+      return Response.json(result, { status: 202 });
     } catch (error: unknown) {
       if (error instanceof CommandValidationError) {
         return jsonError(error.message, error.status, error.code, error.retryable);
@@ -758,11 +698,18 @@ export default function createChatRoutes({
       const clientRequestId = requireStringField(body, 'clientRequestId');
       const chatId = requireStringField(body, 'chatId');
       const content = requireStringField(body, 'content');
-      const result = await commands.submitQueueEnqueue({ chatId, content, clientRequestId });
+      const delivery = body.delivery ?? 'queue';
+      if (delivery !== 'queue' && delivery !== 'active') {
+        throw new CommandValidationError('VALIDATION_FAILED', 'delivery must be queue or active');
+      }
+      const result = await commands.submitQueueEnqueue({ chatId, content, clientRequestId, delivery });
       return Response.json(result, { status: 202 });
     } catch (error: unknown) {
       if (error instanceof CommandValidationError) {
         return jsonError(error.message, error.status, error.code, error.retryable);
+      }
+      if (error instanceof ActiveInputDeliveryError) {
+        logger.error('queue: active input delivery failed:', error.cause);
       }
       return jsonErrorFromUnknown(error);
     }
@@ -846,13 +793,14 @@ export default function createChatRoutes({
   async function patchExecutionSettings(body: ExecutionSettingsPatchRequest & Record<string, unknown>): Promise<Response> {
     try {
       const chatId = requireStringField(body, 'chatId');
-      if (!registry.getChat(chatId)) return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
+      const chat = registry.getChat(chatId);
+      if (!chat) return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
       const patch: AgentSessionSettingsPatch = {};
       if (body.permissionMode !== undefined) {
         patch.permissionMode = normalizePermissionMode(body.permissionMode);
       }
       if (body.thinkingMode !== undefined) {
-        patch.thinkingMode = normalizeThinkingMode(body.thinkingMode);
+        patch.thinkingMode = normalizeThinkingModeForAgent(chat.agentId, body.thinkingMode);
       }
       if (body.claudeThinkingMode !== undefined) {
         patch.claudeThinkingMode = normalizeClaudeThinkingMode(body.claudeThinkingMode);

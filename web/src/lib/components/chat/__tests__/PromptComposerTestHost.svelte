@@ -3,22 +3,25 @@
 	import {
 		setAgentState,
 		setAppShell,
-		setChatLifecycle,
+		setConversationLifecycle,
 		setChatSessions,
 		setComposerState,
 		setLocalSettings,
 		setModelCatalog,
 		setRemoteSettings,
+		setTransientLayers,
 	} from '$lib/context';
-	import { AgentState } from '$lib/chat/agent-state.svelte';
-	import { ComposerState } from '$lib/chat/composer.svelte';
+	import { AgentState } from '$lib/chat/conversation/agent-state.svelte.js';
+	import { ComposerState } from '$lib/chat/composer/composer.svelte.js';
 	import { AppShellStore } from '$lib/stores/app-shell.svelte';
-	import { ChatLifecycleStore } from '$lib/stores/chat-lifecycle.svelte';
+	import { ConversationLifecycleState } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
 	import type { ChatSessionRecord, ChatStatus } from '$lib/types/chat-session';
 	import type { SessionAgentId } from '$lib/types/app';
 	import type { ModelCatalogStore, ModelOption } from '$lib/stores/model-catalog.svelte';
 	import type { GitQuickSummaryReady } from '$lib/api/git.js';
 	import type { RecentAgentSetting, RemoteSettingsSnapshot } from '$shared/settings';
+	import { ChatInteractionGate } from '$lib/workspace/chat-interaction-gate.svelte';
+	import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte';
 
 	interface Props {
 		selectedChatId?: string;
@@ -58,7 +61,7 @@
 
 	const composer = new ComposerState();
 	const agent = new AgentState();
-	const lifecycle = new ChatLifecycleStore();
+	const lifecycle = new ConversationLifecycleState();
 	const appShell = new AppShellStore();
 	const modelOptionsByAgent: Record<string, ModelOption[]> = {
 		claude: [{ value: 'opus', label: 'Opus', supportsImages: true }],
@@ -119,6 +122,9 @@
 	const selectedChat = $derived<ChatSessionRecord>({
 		id: selectedChatId,
 		projectPath: '/workspace/project',
+		effectiveProjectKey: '/workspace/project',
+		projectIdentityState: 'available',
+		orderGroup: 'normal',
 		title: selectedChatId,
 		agentId: selectedAgentId,
 		model: selectedModel,
@@ -158,7 +164,7 @@
 
 	setComposerState(composer);
 	setAgentState(agent);
-	setChatLifecycle(lifecycle);
+	setConversationLifecycle(lifecycle);
 	setAppShell(appShell);
 	setLocalSettings({
 		sendByShiftEnter: false,
@@ -226,6 +232,7 @@
 		applySnapshot: () => remoteSettingsSnapshot,
 		applyOptimisticSnapshot: () => () => {},
 	} as never);
+	setTransientLayers(new TransientLayerRegistry(new ChatInteractionGate()));
 </script>
 
 <PromptComposer

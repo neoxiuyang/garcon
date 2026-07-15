@@ -12,16 +12,19 @@
 		AskUserQuestionDecisionResponse,
 		PermissionDecisionPayload,
 	} from '$shared/chat-command-contracts';
-	import type { ConversationMessageChatContext } from '$lib/chat/conversation-message-context';
-	import type { PermissionTerminalState } from '$lib/chat/conversation-feed-items';
-	import { getToolDisplayDetails, getToolDisplayLabel } from '$lib/chat/tool-display-registry';
+	import type { ConversationMessageChatContext } from '$lib/chat/transcript/conversation-message-context.js';
+	import type { PermissionTerminalState } from '$lib/chat/transcript/conversation-feed-items.js';
+	import {
+		getToolDisplayDetails,
+		getToolDisplayLabel,
+	} from '$lib/chat/tools/tool-display-registry.js';
 	import * as m from '$lib/paraglide/messages.js';
 	import { ShieldAlert, FileCode, ChevronDown, Check, X } from '@lucide/svelte';
 	import ChatEventCard from './rows/ChatEventCard.svelte';
 	import Markdown from './Markdown.svelte';
 	import type { MarkdownLinkNavigateEvent } from './Markdown.svelte';
-	import { resolveFileLinkTarget } from '$lib/chat/file-link-resolver';
-	import { getChatSessions, getFileViewer, getAppShell } from '$lib/context';
+	import { resolveFileLinkTarget } from '$lib/chat/file-links/file-link-resolver.js';
+	import { getChatSessions, getFileSessions, getAppShell } from '$lib/context';
 
 	type PlanExitChoice = 'bypass-new' | 'bypass' | 'approve-edits' | 'deny';
 
@@ -39,7 +42,7 @@
 	let { request, terminal, onDecision, onExitPlanMode, chatContext = null }: Props = $props();
 
 	const sessions = getChatSessions();
-	const fileViewer = getFileViewer();
+	const fileSessions = getFileSessions();
 	const appShell = getAppShell();
 
 	const projectBasePath = $derived(appShell.projectBasePath);
@@ -84,11 +87,11 @@
 			chatProjectPath: chat.projectPath,
 		});
 		if (!resolved) return;
-		fileViewer.openAuto({
-			chatId: chat.chatId,
+		void fileSessions.open({
 			fileRootPath: resolved.fileRootPath,
 			relativePath: resolved.relativePath,
-			source: 'markdown-link',
+			mode: 'auto',
+			reason: 'user-open',
 			line: resolved.line,
 			col: resolved.col,
 		});

@@ -5,8 +5,8 @@ import type { EventRouterStores } from '../router.svelte';
 import type { WsConnection } from '$lib/ws/connection.svelte';
 import type { DrainHandle } from '$lib/ws/drain';
 import type { PendingUserInput } from '$shared/pending-user-input';
-import type { LocalNoticeType } from '$lib/chat/local-notice';
-import { ConversationUiStore } from '$lib/stores/conversation-ui.svelte';
+import type { LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
+import { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
 
 const TS = '2026-05-14T00:00:01.000Z';
 
@@ -48,7 +48,7 @@ function createStores(overrides: Partial<EventRouterStores> = {}): EventRouterSt
 			popLoadingStatus: vi.fn(),
 			setIsSystemChatChange: vi.fn(),
 		},
-		conversationUi: new ConversationUiStore(),
+		conversationUi: new ConversationUiState(),
 		sessions: {
 			selectedChat: () => ({ id: 'chat-a', projectPath: '/repo' }) as never,
 			setSelectedChatId: vi.fn(),
@@ -65,7 +65,6 @@ function createStores(overrides: Partial<EventRouterStores> = {}): EventRouterSt
 		},
 		startup: {
 			startupCoordinator: {} as never,
-			onLocalStartupConfirmed: vi.fn(),
 			onExternalChatCreated: vi.fn(),
 		},
 		readState: {
@@ -130,29 +129,18 @@ describe('event router integration', () => {
 					type: 'chat-project-path-updated',
 					chatId: 'chat-b',
 					projectPath: '/workspace/worktree',
+					effectiveProjectKey: '/workspace/worktree',
 					previousProjectPath: '/workspace/repo',
+					previousEffectiveProjectKey: '/workspace/repo',
 				},
 			],
 			stores,
 		);
 
-		expect(stores.sessions.patchChatProjectPath).toHaveBeenCalledWith(
-			'chat-b',
-			'/workspace/worktree',
-		);
-	});
-
-	it('routes fork-created events to the fork chat', () => {
-		const stores = createStores();
-		renderRouterWithRawMessages(
-			[{ type: 'chat-fork-created', sourceChatId: 'chat-a', chatId: 'chat-b' }],
-			stores,
-		);
-
-		expect(stores.lifecycle.setCurrentChatId).toHaveBeenCalledWith('chat-b');
-		expect(stores.sessions.setSelectedChatId).toHaveBeenCalledWith('chat-b');
-		expect(stores.sessions.navigateToChat).toHaveBeenCalledWith('chat-b');
-		expect(stores.sessions.refreshChats).toHaveBeenCalledTimes(1);
+		expect(stores.sessions.patchChatProjectPath).toHaveBeenCalledWith('chat-b', {
+			projectPath: '/workspace/worktree',
+			effectiveProjectKey: '/workspace/worktree',
+		});
 	});
 
 	it('applies selected chat messages and patches the sidebar preview', () => {

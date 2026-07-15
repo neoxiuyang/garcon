@@ -5,17 +5,26 @@ import type {
   AgentStopResponse,
   CommandAcceptedResponse,
   CommandErrorCode,
+  ForkChatResponse,
+  ForkRunCommandResponse,
   PermissionDecisionPayload,
   ProjectPathPatchResponse,
   QueueEnqueueResponse,
   QueueMutationResponse,
+  StartChatCommandResponse,
 } from '../../common/chat-command-contracts.js';
 import type { ApiProtocol } from '../../common/api-providers.js';
+import {
+  InvalidChatIdError,
+  parseChatId,
+  type ChatId,
+} from '../../common/chat-id.js';
 import {
   normalizeAmpAgentMode,
   normalizeClaudeThinkingMode,
   normalizePermissionMode,
   normalizeThinkingMode,
+  normalizeThinkingModeForAgent,
 } from '../../common/chat-modes.js';
 import type { AgentRunCommandRequest, ForkRunCommandRequest } from '../../common/chat-command-contracts.js';
 import { normalizeQueueState, toClientQueueState } from '../../common/queue-state.js';
@@ -35,6 +44,10 @@ import type { ForkChatFileCopyResult } from '../chats/fork-chat.js';
 import { getNativeMessageSource } from '../agents/shared/native-message-source.js';
 import { createLogger } from '../lib/log.js';
 import { AttachmentValidationError, validateCommandAttachments } from '../attachments/validation.js';
+import type { ChatIdAllocator } from '../chats/chat-id-allocator.js';
+import { ActiveInputDeliveryError } from '../lib/domain-error.js';
+import type { ChatListProjector } from '../chats/chat-list-projector.js';
+import type { PathCache } from '../chats/path-cache.js';
 
 const logger = createLogger('commands:chat-command-service');
 
@@ -159,8 +172,10 @@ interface NormalizedSubmitForkRunInput extends NormalizedSubmitRunInput {
   sourceChatId: string;
 }
 
-interface SubmitStartInput {
+export interface ChatStartInput {
   chatId: string;
+  clientRequestId: string;
+  clientMessageId: string;
   agentId: string;
   projectPath: string;
   command: string;
@@ -173,17 +188,64 @@ interface SubmitStartInput {
   claudeThinkingMode?: unknown;
   ampAgentMode?: unknown;
   tags?: unknown[];
-  requestOptions?: Record<string, unknown>;
   images?: unknown;
-  clientRequestId?: string;
-  clientMessageId?: string;
+}
+
+export interface ScheduledChatStartInput {
+  clientRequestId: string;
+  clientMessageId: string;
+  agentId: string;
+  projectPath: string;
+  command: string;
+  model: string;
+  apiProviderId?: string | null;
+  modelEndpointId?: string | null;
+  modelProtocol?: ApiProtocol | null;
+  permissionMode?: unknown;
+  thinkingMode?: unknown;
+  claudeThinkingMode?: unknown;
+  ampAgentMode?: unknown;
+  tags?: unknown[];
+}
+
+interface NormalizedChatStart {
+  chatId: ChatId;
+  clientRequestId: string;
+  clientMessageId: string;
+  agentId: string;
+  projectPath: string;
+  command: string;
+  images: NonNullable<RunAgentTurnOptions['images']>;
+  model: string;
+  apiProviderId: string | null;
+  modelEndpointId: string | null;
+  modelProtocol: ApiProtocol | null;
+  permissionMode: ReturnType<typeof normalizePermissionMode>;
+  thinkingMode: ReturnType<typeof normalizeThinkingMode>;
+  claudeThinkingMode: ReturnType<typeof normalizeClaudeThinkingMode>;
+  ampAgentMode: ReturnType<typeof normalizeAmpAgentMode>;
+  tags: string[];
 }
 
 interface QueueEnqueueInput {
   chatId: string;
   content: string;
   clientRequestId: string;
+  delivery?: 'queue' | 'active';
 }
+
+export interface ScheduledExistingChatInput {
+  chatId: string;
+  command: string;
+  busyBehavior: 'queue' | 'skip';
+  clientRequestId: string;
+  clientMessageId: string;
+}
+
+export type ScheduledExistingChatOutcome =
+  | { type: 'sent'; chatId: string }
+  | { type: 'queued'; chatId: string; entryId: string }
+  | { type: 'skipped-busy'; chatId: string };
 
 interface QueueDirectEnqueueInput {
   chatId: string;
@@ -276,6 +338,9 @@ interface ChatCommandServiceDeps {
   nativeMessages?: NativeMessagesDep;
   forkChatFileCopy?: ForkChatFileCopyDep;
   carryOver?: CarryOverDep;
+  chatIds: Pick<ChatIdAllocator, 'allocate'>;
+  chatListProjector: Pick<ChatListProjector, 'buildOne'>;
+  pathCache: Pick<PathCache, 'resolveProjectPath'>;
   // Shared with AgentSwitchService so agent switches serialize against
   // send/fork/compaction/delete on the same chat. Defaults to a private lock
   // when omitted, which suffices for isolated unit tests.
@@ -293,58 +358,109 @@ export class ChatCommandService {
     return this.#chatMutationLocks.runExclusive(`chat:${chatId}`, fn);
   }
 
-  async submitStart(input: SubmitStartInput): Promise<CommandAcceptedResponse> {
-    const clientRequestId = input.clientRequestId?.trim() || crypto.randomUUID();
-    const clientMessageId = input.clientMessageId?.trim() || crypto.randomUUID();
-    const turnId = crypto.randomUUID();
-    const chatId = input.chatId.trim();
-    const agentId = input.agentId.trim();
-    const projectPath = input.projectPath.trim();
-    const command = input.command.trim();
-    const images = this.#validateAttachments(input.images ?? input.requestOptions?.images) ?? [];
+  async submitStart(input: ChatStartInput): Promise<StartChatCommandResponse> {
+    return this.#submitNormalizedStart(await this.#normalizeStart(input));
+  }
 
-    if (!chatId || !/^\d+$/.test(chatId)) {
-      throw new CommandValidationError('VALIDATION_FAILED', 'Valid numeric chatId is required');
-    }
+  async submitScheduledStart(input: ScheduledChatStartInput): Promise<StartChatCommandResponse> {
+    return this.#submitNormalizedStart(await this.#normalizeStart({
+      ...input,
+      chatId: this.deps.chatIds.allocate(),
+      images: [],
+    }));
+  }
+
+  async #normalizeStart(input: ChatStartInput): Promise<NormalizedChatStart> {
+    const chatId = this.#requireChatId(input.chatId);
+    const clientRequestId = this.#requireClientRequestId(input.clientRequestId);
+    const clientMessageId = this.#requireClientRequestId(input.clientMessageId, 'clientMessageId');
+    const agentId = input.agentId.trim();
+    const command = input.command.trim();
+    const model = input.model.trim();
+    const images = this.#validateAttachments(input.images) ?? [];
+
     if (!agentId) throw new CommandValidationError('VALIDATION_FAILED', 'agentId is required');
     if (!this.deps.agents.hasAgent(agentId)) {
       throw new CommandValidationError('UNSUPPORTED_AGENT', `Unsupported agent: ${agentId}`);
     }
-    if (images.length > 0) {
-      let imageSupport = false;
-      try {
-        imageSupport = await this.deps.agents.modelSupportsImages({
-          agentId,
-          model: input.model,
-          apiProviderId: input.apiProviderId,
-          modelEndpointId: input.modelEndpointId,
-        });
-      } catch {}
-      const hasBackendSelection = Boolean(input.apiProviderId && input.modelEndpointId);
-      const supportsImages = hasBackendSelection ? imageSupport : this.deps.agents.supportsImages(agentId);
-      if (!supportsImages) {
-        throw new CommandValidationError('UNSUPPORTED_AGENT', `Attachments unsupported for agent: ${agentId}`, 422);
-      }
-    }
-    const resolvedProjectPath = await this.#resolveProjectPathForStart(projectPath);
+    if (!model) throw new CommandValidationError('VALIDATION_FAILED', 'model is required');
     if (!command && images.length === 0) {
       throw new CommandValidationError('VALIDATION_FAILED', 'command or attachments are required');
     }
+    await this.#assertStartImagesSupported({
+      agentId,
+      model,
+      apiProviderId: input.apiProviderId,
+      modelEndpointId: input.modelEndpointId,
+      images,
+    });
 
-    const tags = normalizeTags(Array.isArray(input.tags) ? input.tags : [agentId]);
-    const ledger = await this.deps.ledger.accept({
-      commandType: 'chat-start',
+    return {
       chatId,
       clientRequestId,
+      clientMessageId,
+      agentId,
+      projectPath: await this.#resolveProjectPathForStart(input.projectPath.trim()),
+      command,
+      images,
+      model,
+      apiProviderId: input.apiProviderId ?? null,
+      modelEndpointId: input.modelEndpointId ?? null,
+      modelProtocol: input.modelProtocol ?? null,
+      permissionMode: normalizePermissionMode(input.permissionMode),
+      thinkingMode: normalizeThinkingModeForAgent(agentId, input.thinkingMode),
+      claudeThinkingMode: normalizeClaudeThinkingMode(input.claudeThinkingMode),
+      ampAgentMode: normalizeAmpAgentMode(input.ampAgentMode),
+      tags: normalizeTags(Array.isArray(input.tags) ? input.tags : []),
+    };
+  }
+
+  async #assertStartImagesSupported(input: {
+    agentId: string;
+    model: string;
+    apiProviderId?: string | null;
+    modelEndpointId?: string | null;
+    images: NonNullable<RunAgentTurnOptions['images']>;
+  }): Promise<void> {
+    if (input.images.length === 0) return;
+
+    let modelSupportsImages = false;
+    try {
+      modelSupportsImages = await this.deps.agents.modelSupportsImages({
+        agentId: input.agentId,
+        model: input.model,
+        apiProviderId: input.apiProviderId,
+        modelEndpointId: input.modelEndpointId,
+      });
+    } catch {}
+    const hasBackendSelection = Boolean(input.apiProviderId && input.modelEndpointId);
+    const supportsImages = hasBackendSelection
+      ? modelSupportsImages
+      : this.deps.agents.supportsImages(input.agentId);
+    if (!supportsImages) {
+      throw new CommandValidationError(
+        'UNSUPPORTED_AGENT',
+        `Attachments unsupported for agent: ${input.agentId}`,
+        422,
+      );
+    }
+  }
+
+  async #submitNormalizedStart(input: NormalizedChatStart): Promise<StartChatCommandResponse> {
+    const turnId = crypto.randomUUID();
+    const ledger = await this.deps.ledger.accept({
+      commandType: 'chat-start',
+      chatId: input.chatId,
+      clientRequestId: input.clientRequestId,
       turnId,
       payload: {
-        chatId,
-        clientMessageId,
-        agentId,
-        projectPath: resolvedProjectPath,
-        command,
+        chatId: input.chatId,
+        clientMessageId: input.clientMessageId,
+        agentId: input.agentId,
+        projectPath: input.projectPath,
+        command: input.command,
         model: input.model,
-        images,
+        images: input.images,
         apiProviderId: input.apiProviderId,
         modelEndpointId: input.modelEndpointId,
         modelProtocol: input.modelProtocol,
@@ -352,84 +468,93 @@ export class ChatCommandService {
         thinkingMode: input.thinkingMode,
         claudeThinkingMode: input.claudeThinkingMode,
         ampAgentMode: input.ampAgentMode,
-        tags,
+        tags: input.tags,
       },
     });
     this.#throwOnConflict(ledger, 'clientRequestId was reused with different payload');
-    if (ledger.kind === 'duplicate') return commandResultFromRecord(ledger.record, 'duplicate');
-
-    const existing = this.deps.chats.getChat(chatId);
-    if (existing) {
-      throw new CommandValidationError('IDEMPOTENCY_CONFLICT', `Session already exists: ${chatId}`, 409);
+    if (ledger.kind === 'duplicate') {
+      return {
+        ...commandResultFromRecord(ledger.record, 'duplicate'),
+        chat: await this.#projectCommandChat(ledger.record.chatId),
+      };
     }
 
-    const permissionMode = normalizePermissionMode(input.permissionMode);
-    const thinkingMode = normalizeThinkingMode(input.thinkingMode);
-    const claudeThinkingMode = normalizeClaudeThinkingMode(input.claudeThinkingMode);
-    const ampAgentMode = normalizeAmpAgentMode(input.ampAgentMode);
+    const existing = this.deps.chats.getChat(input.chatId);
+    if (existing) {
+      throw new CommandValidationError('IDEMPOTENCY_CONFLICT', `Session already exists: ${input.chatId}`, 409);
+    }
 
     this.deps.chats.addChat({
-      id: chatId,
-      agentId,
+      id: input.chatId,
+      agentId: input.agentId,
       nativePath: null,
-      projectPath: resolvedProjectPath,
-      tags,
+      projectPath: input.projectPath,
+      tags: input.tags,
       agentSessionId: null,
       model: input.model,
-      apiProviderId: input.apiProviderId ?? null,
-      modelEndpointId: input.modelEndpointId ?? null,
-      modelProtocol: input.modelProtocol ?? null,
-      permissionMode,
-      thinkingMode,
-      claudeThinkingMode,
-      ampAgentMode,
+      apiProviderId: input.apiProviderId,
+      modelEndpointId: input.modelEndpointId,
+      modelProtocol: input.modelProtocol,
+      permissionMode: input.permissionMode,
+      thinkingMode: input.thinkingMode,
+      claudeThinkingMode: input.claudeThinkingMode,
+      ampAgentMode: input.ampAgentMode,
     });
-    this.deps.metadata.addNewChatMetadata(chatId, command);
+    this.deps.metadata.addNewChatMetadata(input.chatId, input.command);
 
     await this.deps.settings.recordChatStartup({
-      agentId,
-      projectPath: resolvedProjectPath,
+      agentId: input.agentId,
+      projectPath: input.projectPath,
       model: input.model,
-      apiProviderId: input.apiProviderId ?? null,
-      modelEndpointId: input.modelEndpointId ?? null,
-      modelProtocol: input.modelProtocol ?? null,
-      permissionMode,
-      thinkingMode,
-      claudeThinkingMode,
-      ampAgentMode,
+      apiProviderId: input.apiProviderId,
+      modelEndpointId: input.modelEndpointId,
+      modelProtocol: input.modelProtocol,
+      permissionMode: input.permissionMode,
+      thinkingMode: input.thinkingMode,
+      claudeThinkingMode: input.claudeThinkingMode,
+      ampAgentMode: input.ampAgentMode,
     });
     try {
-      await this.deps.settings.ensureInNormal(chatId);
-      await this.deps.queue.registerPendingUserInput(chatId, command, {
-        clientRequestId,
-        clientMessageId,
+      await this.deps.settings.ensureInNormal(input.chatId);
+      await this.deps.queue.registerPendingUserInput(input.chatId, input.command, {
+        clientRequestId: input.clientRequestId,
+        clientMessageId: input.clientMessageId,
         turnId,
-        images: images.length > 0 ? images : undefined,
+        images: input.images.length > 0 ? input.images : undefined,
         deliveryStatus: 'accepted',
       });
       await this.deps.ledger.update(ledger.record.key, { status: 'scheduled', turnId });
-      await this.deps.agents.startSession(chatId, command, {
-        ...this.#requestOptionsWithoutAttachments(input.requestOptions),
-        projectPath: resolvedProjectPath,
-        images: images.length > 0 ? images : undefined,
-        clientRequestId,
+      await this.deps.agents.startSession(input.chatId, input.command, {
+        projectPath: input.projectPath,
+        images: input.images.length > 0 ? input.images : undefined,
+        clientRequestId: input.clientRequestId,
+        clientMessageId: input.clientMessageId,
         turnId,
       });
     } catch (error: unknown) {
       await this.deps.ledger.update(ledger.record.key, { status: 'failed', error: (error as Error).message });
-      this.deps.pendingInputs.clearChat(chatId, 'chat-removed');
-      this.deps.chats.removeChat(chatId);
+      this.deps.pendingInputs.clearChat(input.chatId, 'chat-removed');
+      this.deps.chats.removeChat(input.chatId);
       try {
-        await this.deps.settings.removeFromAllOrderLists(chatId);
+        await this.deps.settings.removeFromAllOrderLists(input.chatId);
       } catch (cleanupError: unknown) {
-        logger.warn(`sessions: failed to remove ${chatId} from order lists after startup failure:`, (cleanupError as Error).message);
+        logger.warn(`sessions: failed to remove ${input.chatId} from order lists after startup failure:`, (cleanupError as Error).message);
       }
       throw error;
     }
 
-    void maybeGenerateChatTitle({ chatId, projectPath: resolvedProjectPath, firstPrompt: command, agents: this.deps.agents, settings: this.deps.settings });
+    void maybeGenerateChatTitle({
+      chatId: input.chatId,
+      projectPath: input.projectPath,
+      firstPrompt: input.command,
+      agents: this.deps.agents,
+      settings: this.deps.settings,
+    });
     const accepted = await this.deps.ledger.updateUnlessStatus(ledger.record.key, ['failed'], { status: 'running', turnId });
-    return commandResultFromRecord(accepted ?? ledger.record);
+    return {
+      ...commandResultFromRecord(accepted ?? ledger.record),
+      chat: await this.#projectCommandChat(input.chatId),
+    };
   }
 
   async submitRun(input: SubmitRunInput): Promise<CommandAcceptedResponse> {
@@ -443,9 +568,10 @@ export class ChatCommandService {
     }));
   }
 
-  async forkChat(input: ForkChatInput): Promise<ForkChatFileCopyResult> {
+  async forkChat(input: ForkChatInput): Promise<ForkChatResponse> {
     const context = this.#validateFork(input);
-    return this.#forkChatFromContext(context);
+    await this.#forkChatFromContext(context);
+    return { success: true, chat: await this.#projectCommandChat(context.targetChatId) };
   }
 
   async deleteChat(input: DeleteChatInput): Promise<{ success: true; chatId: string }> {
@@ -484,7 +610,7 @@ export class ChatCommandService {
     return { success: true, chatId };
   }
 
-  async submitForkRun(input: SubmitForkRunInput): Promise<CommandAcceptedResponse> {
+  async submitForkRun(input: SubmitForkRunInput): Promise<ForkRunCommandResponse> {
     const images = this.#validateAttachments(input.images ?? input.options?.images);
     this.#assertContent(input.command, images);
     return this.#withChatMutationLock(input.chatId, () => this.#submitHttpForkRun({
@@ -496,15 +622,24 @@ export class ChatCommandService {
 
   async submitQueueEnqueue(input: QueueEnqueueInput): Promise<QueueEnqueueResponse> {
     this.#requireChat(input.chatId);
-    return this.#withChatMutationLock(input.chatId, () => this.#submitQueueEnqueueLocked(input));
+    return this.#withChatMutationLock(input.chatId, () => this.#submitQueueEnqueueLocked(
+      input,
+      input.delivery === 'active' ? 'allow-active-input' : 'queue-only',
+    ));
   }
 
-  async #submitQueueEnqueueLocked(input: QueueEnqueueInput): Promise<QueueEnqueueResponse> {
+  async #submitQueueEnqueueLocked(
+    input: QueueEnqueueInput,
+    activeInputPolicy: 'allow-active-input' | 'queue-only' = 'queue-only',
+  ): Promise<QueueEnqueueResponse> {
+    const payload = input.delivery === 'active'
+      ? { chatId: input.chatId, content: input.content, delivery: 'active' as const }
+      : { chatId: input.chatId, content: input.content };
     const ledger = await this.deps.ledger.accept({
       commandType: 'queue-enqueue',
       chatId: input.chatId,
       clientRequestId: this.#requireClientRequestId(input.clientRequestId),
-      payload: { chatId: input.chatId, content: input.content },
+      payload,
     });
     this.#throwOnConflict(ledger, 'clientRequestId was reused with different payload');
     if (ledger.kind === 'duplicate') {
@@ -518,22 +653,75 @@ export class ChatCommandService {
     }
 
     const before = normalizeQueueState(await this.deps.queue.readChatQueue(input.chatId));
-    const result = await this.deps.queue.enqueueChat(input.chatId, input.content);
+    let result: Awaited<ReturnType<QueueDep['enqueueChat']>>;
+    try {
+      result = await this.deps.queue.enqueueChat(input.chatId, input.content, {
+        clientRequestId: ledger.record.clientRequestId,
+        activeInputPolicy,
+      });
+    } catch (error) {
+      const deliveryAccepted = error instanceof ActiveInputDeliveryError && error.deliveryAccepted;
+      await this.deps.ledger.update(ledger.record.key, {
+        status: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+        errorCode: deliveryAccepted ? undefined : PRE_SCHEDULE_FAILURE_ERROR_CODE,
+      });
+      throw error;
+    }
     const state = normalizeQueueState(result.queue);
-    const merged = before.entries.some((entry) => entry.status === 'queued');
+    const merged = !result.handledActive && before.entries.some((entry) => entry.status === 'queued');
     const updated = await this.deps.ledger.update(ledger.record.key, {
-      status: 'scheduled',
+      status: result.handledActive ? 'finished' : 'scheduled',
       entryId: result.entry.id,
     });
-    this.deps.queue.triggerDrain(input.chatId).catch((err: Error) => {
-      logger.error('queue: enqueue drain error:', err.message);
-    });
+    if (!result.handledActive) {
+      this.deps.queue.triggerDrain(input.chatId).catch((err: Error) => {
+        logger.error('queue: enqueue drain error:', err.message);
+      });
+    }
     return {
       ...commandResultFromRecord(updated ?? ledger.record),
       entryId: result.entry.id,
       merged,
       queue: toClientQueueState(state),
     };
+  }
+
+  async submitScheduledExistingChat(
+    input: ScheduledExistingChatInput,
+  ): Promise<ScheduledExistingChatOutcome> {
+    const chatId = input.chatId.trim();
+    const command = input.command.trim();
+    this.#assertContent(command);
+    return this.#withChatMutationLock(chatId, async () => {
+      const session = this.deps.chats.getChat(chatId);
+      if (!session) {
+        throw new CommandValidationError('SESSION_NOT_FOUND', 'Session not found', 404);
+      }
+      const busy = this.deps.agents.isAgentSessionRunning(
+        session.agentId,
+        session.agentSessionId,
+      );
+      if (busy && input.busyBehavior === 'skip') {
+        return { type: 'skipped-busy', chatId };
+      }
+      if (busy) {
+        const result = await this.#submitQueueEnqueueLocked({
+          chatId,
+          content: command,
+          clientRequestId: input.clientRequestId,
+        }, 'queue-only');
+        return { type: 'queued', chatId, entryId: result.entryId };
+      }
+      await this.#submitHttpRun({
+        chatId,
+        command,
+        clientRequestId: input.clientRequestId,
+        clientMessageId: input.clientMessageId,
+        options: {},
+      });
+      return { type: 'sent', chatId };
+    });
   }
 
   async enqueueQueue(input: QueueDirectEnqueueInput): Promise<QueueMutationResponse & { entryId: string }> {
@@ -688,13 +876,17 @@ export class ChatCommandService {
       );
     }
 
+    const previousStatus = await this.deps.pathCache.resolveProjectPath(chat.projectPath);
     const nextProjectPath = await this.#resolveProjectPathForUpdate(input.projectPath);
+    const effectiveProjectKey = nextProjectPath;
     if (nextProjectPath === chat.projectPath) {
       return {
         success: true,
         chatId: input.chatId,
         projectPath: chat.projectPath,
+        effectiveProjectKey,
         previousProjectPath: chat.projectPath,
+        previousEffectiveProjectKey: previousStatus.effectiveProjectKey,
         nativePath: chat.nativePath ?? null,
       };
     }
@@ -719,12 +911,15 @@ export class ChatCommandService {
       );
     }
 
-    const previousProjectPath = chat.projectPath;
-    const patch: Partial<ChatRegistryEntry> = { projectPath: nextProjectPath };
-    if (nativePath && nativePath !== chat.nativePath) {
-      patch.nativePath = nativePath;
-    }
-    const updated = await this.deps.chats.updateChat(input.chatId, patch, { flush: true });
+    const event = {
+      chatId: input.chatId,
+      projectPath: nextProjectPath,
+      effectiveProjectKey,
+      previousProjectPath: chat.projectPath,
+      previousEffectiveProjectKey: previousStatus.effectiveProjectKey,
+      ...(nativePath && nativePath !== chat.nativePath ? { nativePath } : {}),
+    };
+    const updated = await this.deps.chats.updateProjectPath(input.chatId, event, { flush: true });
     if (!updated) {
       throw new CommandValidationError('SESSION_NOT_FOUND', 'Session not found', 404);
     }
@@ -733,7 +928,9 @@ export class ChatCommandService {
       success: true,
       chatId: input.chatId,
       projectPath: updated.projectPath,
-      previousProjectPath,
+      effectiveProjectKey,
+      previousProjectPath: event.previousProjectPath,
+      previousEffectiveProjectKey: event.previousEffectiveProjectKey,
       nativePath: updated.nativePath ?? null,
     };
   }
@@ -890,7 +1087,7 @@ export class ChatCommandService {
     return this.#scheduleAcceptedHttpRun(ledger, input, { clientRequestId, clientMessageId, turnId });
   }
 
-  async #submitHttpForkRun(input: NormalizedSubmitForkRunInput): Promise<CommandAcceptedResponse> {
+  async #submitHttpForkRun(input: NormalizedSubmitForkRunInput): Promise<ForkRunCommandResponse> {
     const clientRequestId = this.#requireClientRequestId(input.clientRequestId);
     const clientMessageId = this.#requireClientRequestId(input.clientMessageId, 'clientMessageId');
     const turnId = crypto.randomUUID();
@@ -905,7 +1102,12 @@ export class ChatCommandService {
     if (ledger.kind === 'conflict') {
       throw new CommandValidationError('IDEMPOTENCY_CONFLICT', 'clientRequestId was reused with different payload', 409);
     }
-    if (ledger.kind === 'duplicate') return commandResultFromRecord(ledger.record, 'duplicate');
+    if (ledger.kind === 'duplicate') {
+      return {
+        ...commandResultFromRecord(ledger.record, 'duplicate'),
+        chat: await this.#projectCommandChat(ledger.record.chatId),
+      };
+    }
 
     try {
       await this.#forkChatFromContext(this.#validateFork(input));
@@ -917,7 +1119,12 @@ export class ChatCommandService {
       throw error;
     }
 
-    return this.#scheduleAcceptedHttpRun(ledger, input, { clientRequestId, clientMessageId, turnId });
+    const result = await this.#scheduleAcceptedHttpRun(
+      ledger,
+      input,
+      { clientRequestId, clientMessageId, turnId },
+    );
+    return { ...result, chat: await this.#projectCommandChat(input.chatId) };
   }
 
   async #scheduleAcceptedHttpRun(
@@ -991,16 +1198,10 @@ export class ChatCommandService {
   }
 
   #validateFork(input: ForkChatInput): ForkContext {
-    const sourceChatId = String(input.sourceChatId || '').trim();
-    const targetChatId = String(input.chatId || '').trim();
+    const sourceChatId = this.#requireChatId(input.sourceChatId, 'sourceChatId');
+    const targetChatId = this.#requireChatId(input.chatId);
     const upToSeq = this.#normalizeForkSeq(input.upToSeq);
 
-    if (!sourceChatId || !/^\d+$/.test(sourceChatId)) {
-      throw new CommandValidationError('VALIDATION_FAILED', 'Valid numeric sourceChatId is required');
-    }
-    if (!targetChatId || !/^\d+$/.test(targetChatId)) {
-      throw new CommandValidationError('VALIDATION_FAILED', 'Valid numeric chatId is required');
-    }
     if (sourceChatId === targetChatId) {
       throw new CommandValidationError('VALIDATION_FAILED', 'sourceChatId and chatId must differ');
     }
@@ -1055,6 +1256,17 @@ export class ChatCommandService {
       forkAgentSession: this.deps.agents.forkAgentSession?.bind(this.deps.agents),
       supportsFork: this.deps.agents.supportsFork.bind(this.deps.agents),
     });
+  }
+
+  async #projectCommandChat(chatId: string): Promise<import('../../common/chat-list.js').ChatListEntry> {
+    const chat = await this.deps.chatListProjector.buildOne(chatId);
+    if (chat) return chat;
+    throw new CommandValidationError(
+      'INTERNAL_ERROR',
+      `Session could not be projected after a successful command: ${chatId}`,
+      500,
+      true,
+    );
   }
 
   #normalizeForkSeq(value: unknown): number | undefined {
@@ -1113,17 +1325,23 @@ export class ChatCommandService {
     return next;
   }
 
-  #requestOptionsWithoutAttachments(options: Record<string, unknown> | undefined): Record<string, unknown> {
-    const next = { ...(options ?? {}) };
-    delete next.images;
-    return next;
-  }
-
   #requireClientRequestId(value: string | undefined, field = 'clientRequestId'): string {
     if (!value?.trim()) {
       throw new CommandValidationError('VALIDATION_FAILED', `${field} is required`);
     }
     return value.trim();
+  }
+
+  #requireChatId(value: unknown, field = 'chatId'): ChatId {
+    try {
+      return parseChatId(value);
+    } catch (error) {
+      if (!(error instanceof InvalidChatIdError)) throw error;
+      throw new CommandValidationError(
+        'VALIDATION_FAILED',
+        `${field} must be a valid 16-digit Unix-microsecond timestamp`,
+      );
+    }
   }
 
   #throwOnConflict(

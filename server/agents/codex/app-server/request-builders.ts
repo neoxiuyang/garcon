@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import type { AgentCommandImage, CodexProviderConfig, PermissionMode, StartSessionRequest, ThinkingMode } from "../../session-types.js";
 import type { CodexSkillRef } from '../slash-command-discovery.js';
+import type { ThreadInjectItemsParams } from './protocol.js';
 import { attachmentMimeType, isImageAttachment, parseAttachmentDataUrl } from '../../shared/attachments.js';
 
 // Matches a leading "/<name>" skill token with optional trailing arguments,
@@ -49,7 +50,6 @@ export function codexSandboxSettings(permissionMode: PermissionMode): CodexSandb
 
 // Omits the field for Garcon's "Default" mode so Codex can use its own
 // model/config default instead of receiving an explicit low-effort override.
-// Codex's native model catalog currently exposes xhigh as its highest effort.
 export function mapThinkingModeToCodexEffort(thinkingMode: ThinkingMode | undefined): string | undefined {
   switch (thinkingMode) {
     case 'low': return 'low';
@@ -57,6 +57,7 @@ export function mapThinkingModeToCodexEffort(thinkingMode: ThinkingMode | undefi
     case 'high': return 'high';
     case 'xhigh': return 'xhigh';
     case 'max': return 'xhigh';
+    case 'ultra': return 'ultra';
     default: return undefined;
   }
 }
@@ -90,6 +91,14 @@ export function buildThreadStartParams(request: StartSessionRequest): Record<str
   return appendCommonThreadParams({
     ephemeral: false,
   }, request);
+}
+
+export function buildInjectedContextItems(context: string): ThreadInjectItemsParams['items'] {
+  return [{
+    type: 'message',
+    role: 'user',
+    content: [{ type: 'input_text', text: context }],
+  }];
 }
 
 export function buildThreadResumeParams(request: {
@@ -131,6 +140,7 @@ export function buildTurnStartParams(request: {
   projectPath: string;
   permissionMode: PermissionMode;
   thinkingMode?: ThinkingMode;
+  clientMessageId?: string;
   skills?: CodexSkillRef[];
 }): Record<string, unknown> {
   const { approvalPolicy } = codexSandboxSettings(request.permissionMode);
@@ -142,6 +152,7 @@ export function buildTurnStartParams(request: {
     approvalsReviewer: 'user',
     model: request.model,
   };
+  if (request.clientMessageId) params.clientUserMessageId = request.clientMessageId;
   const effort = mapThinkingModeToCodexEffort(request.thinkingMode);
   if (effort) params.effort = effort;
   return params;
@@ -155,6 +166,19 @@ function commandWithAttachmentPaths(command: string, filePaths?: string[]): stri
     'Attached files are available on disk:',
     attachmentList,
   ].filter((part) => part.trim()).join('\n\n');
+}
+
+export function goalObjectiveWithAttachmentPaths(
+  objective: string,
+  imagePaths: string[] = [],
+  filePaths: string[] = [],
+): string {
+  const references = [
+    ...imagePaths.map((filePath) => `- Image: ${filePath}`),
+    ...filePaths.map((filePath) => `- File: ${filePath}`),
+  ];
+  if (!references.length) return objective;
+  return [objective, 'Attached inputs are available on disk:', references.join('\n')].join('\n\n');
 }
 
 // Builds the Codex turn input. When the command opens with "/<name>" and that

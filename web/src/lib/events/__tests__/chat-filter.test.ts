@@ -71,15 +71,6 @@ describe('filterByChat', () => {
 		expect(result).toEqual({ action: 'process' });
 	});
 
-	it('processes chat-fork-created as a global event regardless of chat ID', () => {
-		const result = filterByChat(
-			'chat-fork-created',
-			{ type: 'chat-fork-created', sourceChatId: 'chat-a', chatId: 'chat-b' } as never,
-			ctx,
-		);
-		expect(result).toEqual({ action: 'process' });
-	});
-
 	it('skips scoped events for non-matching chats', () => {
 		const result = filterByChat(
 			'chat-messages',
@@ -108,11 +99,11 @@ describe('filterByChat', () => {
 	});
 
 	it('processes ws-fault as a global event without a chat ID', () => {
-		const result = filterByChat(
-			'ws-fault',
-			{ type: 'ws-fault', error: 'socket failed' } as never,
-			{ selectedChatId: null, currentChatId: null, pendingViewChatId: null },
-		);
+		const result = filterByChat('ws-fault', { type: 'ws-fault', error: 'socket failed' } as never, {
+			selectedChatId: null,
+			currentChatId: null,
+			pendingViewChatId: null,
+		});
 
 		expect(result).toEqual({ action: 'process' });
 	});

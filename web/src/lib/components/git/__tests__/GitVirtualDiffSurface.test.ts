@@ -1,8 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import type { ComponentProps } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
-import type { GitVirtualReviewRow } from '$lib/stores/git-workbench.svelte';
-import type { GitVirtualFileHeaderRow } from '$lib/stores/git/git-virtual-review-document.svelte';
+import type { GitVirtualReviewRow } from '$lib/git/review/git-virtual-review-document.svelte.js';
+import type { GitVirtualFileHeaderRow } from '$lib/git/review/git-virtual-review-document.svelte.js';
 import GitVirtualDiffSurface from '../GitVirtualDiffSurface.svelte';
 
 type GitVirtualDiffSurfaceProps = ComponentProps<typeof GitVirtualDiffSurface>;
@@ -93,6 +93,27 @@ describe('GitVirtualDiffSurface', () => {
 		expect(container.querySelectorAll('[data-git-virtual-row]').length).toBeLessThan(300);
 	});
 
+	it('reconciles a refreshed document against the virtualizer item snapshot', async () => {
+		const initialRows = [makeHeaderRow(0), makeHeaderRow(1), makeHeaderRow(2)];
+		const replacementRows = [makeHeaderRow(2)];
+		const { container, props, rerender } = renderSurface(initialRows);
+
+		await waitFor(() => {
+			expect(container.querySelectorAll('[data-git-virtual-row]')).toHaveLength(3);
+		});
+
+		await rerender({
+			...props,
+			rows: replacementRows,
+			fileRowIndex: new Map([['file-2.ts', 0]]),
+		});
+
+		await waitFor(() => {
+			expect(container.querySelectorAll('[data-git-virtual-row]')).toHaveLength(1);
+		});
+		expect(screen.getByText('file-2.ts')).toBeTruthy();
+	});
+
 	it('stages the current file from the virtual file header in the unstaged tab', async () => {
 		const onStageFile = vi.fn();
 		renderSurface([makeHeaderRow(0)], { onStageFile });
@@ -104,10 +125,10 @@ describe('GitVirtualDiffSurface', () => {
 
 	it('unstages the current file from the virtual file header in the staged tab', async () => {
 		const onUnstageFile = vi.fn();
-		renderSurface(
-			[makeHeaderRow(0, { indexStatus: 'M', workTreeStatus: ' ' })],
-			{ activeTab: 'staged', onUnstageFile },
-		);
+		renderSurface([makeHeaderRow(0, { indexStatus: 'M', workTreeStatus: ' ' })], {
+			activeTab: 'staged',
+			onUnstageFile,
+		});
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Unstage file' }));
 

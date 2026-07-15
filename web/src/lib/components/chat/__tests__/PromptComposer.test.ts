@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PromptComposerTestHost from './PromptComposerTestHost.svelte';
 import type { GitQuickSummaryReady } from '$lib/api/git.js';
+import { chatDraftStorageKey } from '$lib/utils/local-persistence.js';
 
 function nextAnimationFrame(): Promise<void> {
 	return new Promise((resolve) => {
@@ -354,5 +355,43 @@ describe('PromptComposer focus', () => {
 
 		expect(await screen.findByText('/compact')).toBeTruthy();
 		expect(screen.queryByText('/fork')).toBeNull();
+	});
+
+	it('offers /in only for an existing chat', async () => {
+		const { unmount } = render(PromptComposerTestHost, {
+			selectedChatId: 'chat-1',
+			selectedStatus: 'running',
+			isSubmitting: false,
+		});
+		let textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: '/in' } });
+		expect(await screen.findByText('/in')).toBeTruthy();
+		unmount();
+
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-draft',
+			selectedStatus: 'draft',
+			isSubmitting: false,
+		});
+		textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: '/in' } });
+		expect(screen.queryByText('/in')).toBeNull();
+	});
+
+	it('flushes the latest textarea value to its chat draft on pagehide', async () => {
+		localStorage.removeItem(chatDraftStorageKey('chat-draft-persist'));
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-draft-persist',
+			selectedStatus: 'running',
+			isSubmitting: false,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+
+		await fireEvent.input(textarea, { target: { value: 'survives refresh' } });
+		window.dispatchEvent(new Event('pagehide'));
+
+		expect(localStorage.getItem(chatDraftStorageKey('chat-draft-persist'))).toBe(
+			'survives refresh',
+		);
 	});
 });

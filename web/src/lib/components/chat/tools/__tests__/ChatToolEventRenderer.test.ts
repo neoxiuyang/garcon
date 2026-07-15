@@ -1,18 +1,27 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import ChatToolEventRenderer from '../ChatToolEventRenderer.svelte';
 import {
 	AmpFinderToolUseMessage,
 	AmpOracleToolUseMessage,
 	AmpTaskListToolUseMessage,
+	BashToolUseMessage,
 	CodexSubagentToolUseMessage,
 	EditToolUseMessage,
+	ExecToolUseMessage,
+	WaitToolUseMessage,
 	ExitPlanModeToolUseMessage,
 	GlobToolUseMessage,
 	GrepToolUseMessage,
+	UnknownToolUseMessage,
 	WebFetchToolUseMessage,
 	WriteStdinToolUseMessage,
 } from '$shared/chat-types';
+
+beforeAll(async () => {
+	const { highlightCodeFence } = await import('$lib/highlighting/code-fence-highlighter');
+	await highlightCodeFence('{"ready": true}', 'json');
+});
 
 describe('ChatToolEventRenderer', () => {
 	it('keeps Edit collapsed when autoExpandTools is disabled and defaultOpen is false', () => {
@@ -200,6 +209,106 @@ describe('ChatToolEventRenderer', () => {
 		expect(screen.queryByText('WriteStdin')).toBeNull();
 		expect(screen.queryByText('123')).toBeNull();
 		expect(container.childElementCount).toBe(0);
+	});
+
+	it('suppresses Wait rows and paired results entirely', () => {
+		const { container } = render(ChatToolEventRenderer, {
+			toolMessage: new WaitToolUseMessage('', 'tool-wait', '46', 30000, 12000),
+			toolResult: { content: { raw: 'Script completed' }, isError: false },
+			mode: 'input',
+		});
+
+		expect(screen.queryByText('Wait')).toBeNull();
+		expect(screen.queryByText('Script completed')).toBeNull();
+		expect(container.childElementCount).toBe(0);
+	});
+
+	it('highlights Bash in place without adding code-block layout', async () => {
+		const command = 'if true; then echo "ready"; fi';
+		const { container } = render(ChatToolEventRenderer, {
+			toolMessage: new BashToolUseMessage('', 'bash-1', command),
+			mode: 'input',
+		});
+
+		const code = container.querySelector('code.code-highlight');
+		expect(code?.textContent).toBe(command);
+		expect(code?.classList.contains('text-xs')).toBe(true);
+		expect(code?.classList.contains('font-mono')).toBe(true);
+		expect(code?.classList.contains('block')).toBe(true);
+		expect(code?.classList.contains('whitespace-pre-wrap')).toBe(true);
+		expect(code?.classList.contains('break-all')).toBe(true);
+		expect(container.querySelector('.markdown-code-block')).toBeNull();
+		expect(container.querySelector('pre')).toBeNull();
+
+		await waitFor(
+			() => {
+				expect(code?.querySelector('.cm-code-keyword')).toBeTruthy();
+				expect(code?.querySelector('.cm-code-string')).toBeTruthy();
+			},
+			{ timeout: 5_000 },
+		);
+		expect(code?.textContent).toBe(command);
+	});
+
+	it('highlights unknown tool inputs as JSON within the existing details view', async () => {
+		const { container } = render(ChatToolEventRenderer, {
+			toolMessage: new UnknownToolUseMessage('', 'unknown-1', 'custom_tool', {
+				path: '/tmp/example',
+				recursive: true,
+			}),
+			mode: 'input',
+			autoExpandTools: true,
+		});
+
+		const code = container.querySelector('pre.code-highlight');
+		expect(code?.textContent).toContain('"path": "/tmp/example"');
+		expect(code?.classList.contains('p-2')).toBe(true);
+		expect(code?.classList.contains('whitespace-pre-wrap')).toBe(true);
+
+		await waitFor(
+			() => {
+				expect(code?.querySelector('.cm-code-string')).toBeTruthy();
+			},
+			{ timeout: 5_000 },
+		);
+	});
+
+	it('always renders wrapped Exec source inline with its language label', async () => {
+		const code = 'const value = 1 < 2;';
+		const { container } = render(ChatToolEventRenderer, {
+			toolMessage: new ExecToolUseMessage('', 'exec-1', code, 'javascript'),
+			mode: 'input',
+			autoExpandTools: false,
+		});
+
+		expect(screen.getByText('Exec javascript')).toBeTruthy();
+		expect(screen.queryByText('Code')).toBeNull();
+		expect(container.querySelector('.markdown-code-block')).toBeNull();
+		expect(container.querySelector('pre')).toBeNull();
+
+		const codeElement = container.querySelector('code.code-highlight');
+		expect(codeElement?.textContent).toBe(code);
+		expect(container.querySelector('#tool-body-exec-1')).toBeNull();
+		expect(codeElement?.classList.contains('whitespace-pre-wrap')).toBe(true);
+		expect(codeElement?.classList.contains('break-all')).toBe(true);
+		await waitFor(
+			() => {
+				expect(codeElement?.querySelector('.cm-code-keyword')).toBeTruthy();
+			},
+			{ timeout: 5_000 },
+		);
+	});
+
+	it('does not render a generic result card for Exec special results', () => {
+		const { container } = render(ChatToolEventRenderer, {
+			toolMessage: new ExecToolUseMessage('', 'exec-2', 'text("ok")', 'javascript'),
+			toolResult: { content: { raw: 'ok' }, isError: false },
+			mode: 'input',
+			autoExpandTools: false,
+		});
+
+		expect(container.querySelector('#tool-result-exec-2')).toBeNull();
+		expect(screen.queryByText('ok')).toBeNull();
 	});
 });
 

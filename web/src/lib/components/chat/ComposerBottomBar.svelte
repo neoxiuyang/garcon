@@ -7,7 +7,7 @@
 	} from '$lib/components/ui/dropdown-menu';
 	import type { Snippet } from 'svelte';
 	import type { PermissionMode, ThinkingMode } from '$lib/types/chat';
-	import type { ComposerModeOption } from '$lib/chat/composer-controls';
+	import type { ComposerModeOption } from '$lib/chat/composer/composer-controls.js';
 	import ComposerModeIcon from './ComposerModeIcon.svelte';
 	import { ImagePlus, Plus, Send } from '@lucide/svelte';
 	import * as m from '$lib/paraglide/messages.js';
@@ -29,6 +29,8 @@
 		sendButtonClass: string;
 		selectorsSide?: 'left' | 'right';
 		mobileRightGroupFullRow?: boolean;
+		showAttachmentControl?: boolean;
+		showSendButton?: boolean;
 	}
 
 	let {
@@ -48,6 +50,8 @@
 		sendButtonClass,
 		selectorsSide = 'right',
 		mobileRightGroupFullRow = false,
+		showAttachmentControl = true,
+		showSendButton = true,
 	}: Props = $props();
 
 	const activePermission = $derived(
@@ -61,7 +65,8 @@
 <div class="mt-1 px-2 py-1.5">
 	<div class="flex min-w-0 flex-wrap items-center gap-2">
 		<div class="flex min-w-0 grow flex-wrap items-center gap-2">
-			<DropdownMenu>
+			{#if showAttachmentControl}
+				<DropdownMenu>
 				<DropdownMenuTrigger
 					disabled={!canAttachImages}
 					class="inline-flex size-9 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
@@ -80,7 +85,8 @@
 						</div>
 					</DropdownMenuItem>
 				</DropdownMenuContent>
-			</DropdownMenu>
+				</DropdownMenu>
+			{/if}
 
 			<DropdownMenu>
 				<DropdownMenuTrigger
@@ -106,20 +112,39 @@
 
 			<DropdownMenu>
 				<DropdownMenuTrigger
+					data-slot="thinking-mode-trigger"
+					data-rainbow={activeThinking?.rainbow ? 'true' : undefined}
 					class="inline-flex size-9 items-center justify-center rounded-lg border transition-colors {activeThinking?.toneClass}"
 					title={activeThinking?.label ?? m.chat_composer_thinking_effort()}
 				>
 					{#if activeThinking}
-						<ComposerModeIcon iconId={activeThinking.iconId} class="size-4" />
+						<ComposerModeIcon
+							iconId={activeThinking.iconId}
+							rainbow={activeThinking.rainbow}
+							class="size-4"
+						/>
 					{/if}
 				</DropdownMenuTrigger>
 				<DropdownMenuContent align="start">
 					{#each thinkingOptions as option (option.value)}
-						<DropdownMenuItem onclick={() => onThinkingSelect(option.value)} class="items-start">
-							<ComposerModeIcon iconId={option.iconId} class="mt-0.5 size-4" />
+						<DropdownMenuItem
+							onclick={() => onThinkingSelect(option.value)}
+							class={option.rainbow ? 'rainbow-ultra-surface items-start' : 'items-start'}
+							data-thinking-mode={option.value}
+							data-rainbow={option.rainbow ? 'true' : undefined}
+						>
+							<ComposerModeIcon
+								iconId={option.iconId}
+								rainbow={option.rainbow}
+								class="mt-0.5 size-4"
+							/>
 							<div class="min-w-0">
 								<div class="font-medium">{option.label}</div>
-								<div class="text-xs text-muted-foreground">{option.description}</div>
+								<div
+									class={option.rainbow ? 'text-xs text-white' : 'text-xs text-muted-foreground'}
+								>
+									{option.description}
+								</div>
 							</div>
 						</DropdownMenuItem>
 					{/each}
@@ -147,7 +172,8 @@
 				{@render modelSelector()}
 			{/if}
 
-			<button
+			{#if showSendButton}
+				<button
 				type="button"
 				onclick={onSend}
 				disabled={!canSend}
@@ -155,7 +181,8 @@
 				title={sendTitle}
 			>
 				<Send class="size-4" />
-			</button>
+				</button>
+			{/if}
 		</div>
 	</div>
 </div>

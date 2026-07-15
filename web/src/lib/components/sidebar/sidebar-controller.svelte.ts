@@ -7,14 +7,16 @@ import {
 	toggleArchive,
 	deleteChat,
 	reorderChatsQuick,
-		getChatDetails,
-		forkChat,
-		setChatTags,
-		updateChatProjectPath,
-		type ReorderQuickTarget,
-	} from '$lib/api/chats.js';
+	getChatDetails,
+	forkChat,
+	setChatTags,
+	updateChatProjectPath,
+	type ReorderQuickTarget,
+} from '$lib/api/chats.js';
+import { createClientChatId } from '$lib/chat/sessions/client-chat-id.js';
 import type { ProjectPathPatchResponse } from '$shared/chat-command-contracts';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
+import type { ChatListEntry } from '$shared/chat-list';
 
 export interface SidebarControllerDeps {
 	get onQuietRefresh(): () => Promise<void> | void;
@@ -66,16 +68,13 @@ export class SidebarController {
 	}
 
 	async updateProjectPath(chatId: string, projectPath: string): Promise<ProjectPathPatchResponse> {
-		const result = await updateChatProjectPath({ chatId, projectPath });
-		await this.deps.onQuietRefresh();
-		return result;
+		return updateChatProjectPath({ chatId, projectPath });
 	}
 
-	async forkChat(sourceChatId: string): Promise<string> {
-		const candidateId = `${Date.now()}`;
+	async forkChat(sourceChatId: string): Promise<ChatListEntry> {
+		const candidateId = createClientChatId();
 		const result = await forkChat({ sourceChatId, chatId: candidateId });
-		await this.deps.onQuietRefresh();
-		return result.chatId;
+		return result.chat;
 	}
 
 	// Bulk operations. Calls individual toggle APIs in parallel then
