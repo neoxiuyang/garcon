@@ -64,13 +64,6 @@
 		hadDeviceAuth = hasDeviceAuth;
 	});
 
-	// Expands the card once login yields device auth details, which render
-	// inside the collapsible content and would otherwise stay hidden.
-	async function handleLoginClick() {
-		await onLogin();
-		if (deviceAuth) onOpenChange?.(true);
-	}
-
 	async function copyDeviceCode() {
 		if (!deviceAuth?.code) return;
 		await navigator.clipboard.writeText(deviceAuth.code);
@@ -152,7 +145,7 @@
 			</Collapsible.Trigger>
 
 			{#if !cliOnly && !noLogin && !auth.loading && !auth.authenticated && !open && auth.canReauth && !deviceAuth}
-				<Button variant="outline" size="sm" onclick={handleLoginClick} disabled={pending}>
+				<Button variant="outline" size="sm" onclick={onLogin} disabled={pending}>
 					{#if pending}
 						<LoaderIcon class="size-3.5 mr-1.5 animate-spin" />
 					{:else}
@@ -273,7 +266,7 @@
 						<Button
 							variant={auth.authenticated ? 'outline' : 'default'}
 							size="sm"
-							onclick={handleLoginClick}
+							onclick={onLogin}
 							disabled={pending}
 						>
 							{#if pending}

@@ -30,11 +30,6 @@ export type DeviceAuthInfo = AgentDeviceAuthInfo;
 export type AgentAuthLoginResult = AgentAuthLoginLaunchResult;
 export type { AgentAuthLoginStatus };
 
-export interface AgentAuthLoginStatus {
-	running: boolean;
-	deviceAuth?: DeviceAuthInfo;
-}
-
 export async function getAgentAuthStatus(agent: AgentName): Promise<AgentAuthStatus> {
 	const result = await apiGet<Record<string, AgentAuthStatus>>(
 		`/api/v1/agents/auth?agent=${encodeURIComponent(agent)}`,
@@ -74,8 +69,4 @@ export async function getAgentAuthLoginStatus(
 	return apiGet<AgentAuthLoginStatus>(
 		`/api/v1/agents/auth/login?agent=${encodeURIComponent(agent)}${sessionQuery}`,
 	);
-}
-
-export async function getAgentAuthLoginStatus(agent: AgentName): Promise<AgentAuthLoginStatus> {
-	return apiGet<AgentAuthLoginStatus>(`/api/v1/agents/auth/login?agent=${encodeURIComponent(agent)}`);
 }
