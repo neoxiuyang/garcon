@@ -1,10 +1,11 @@
 // WebSocket chat handler. Thin request dispatcher that delegates
-// orchestration to QueueManager and state queries to other services.
+// orchestration to ChatExecutionCoordinator and state queries to other services.
 // All dependencies are injected via the constructor.
 
 import { sendWebSocketJson } from './utils.js';
+import { publishWebSocketPayload } from './transport.js';
 import {
-  ChatSessionsRunningMessage,
+  ReconnectStateMessage,
   WsFaultMessage,
   ClientRequestErrorMessage,
   ChatSubscribedMessage,
@@ -12,33 +13,37 @@ import {
   ChatReloadedMessage,
   WsPongMessage,
 } from '../../common/ws-events.ts';
-import type { ClientRequestErrorCode } from '../../common/ws-events.ts';
+import type {
+  ChatProcessingSnapshotResult,
+  ClientRequestErrorCode,
+} from '../../common/ws-events.ts';
 import {
   parseClientWsMessage,
   ChatSubscribeRequest,
   ChatReloadRequest,
-  ChatRunningQueryRequest,
+  ReconnectStateQueryRequest,
   WsPingRequest,
 } from '../../common/ws-requests.ts';
 import type { ClientWsMessage } from '../../common/ws-requests.ts';
 import type { IChatRegistry } from '../chats/store.js';
 import type { ChatNativeReloader } from '../chats/chat-native-reload.js';
 import { isDomainError } from '../lib/domain-error.js';
-import type { AgentRegistryServiceContract } from '../agents/registry.js';
+import type { ChatProcessingActivity } from '../chats/chat-processing-activity.js';
 import type { ChatReplayResult } from '../../common/chat-view.js';
 import { createLogger } from '../lib/log.js';
+import type { ChatExecutionQueries } from '../chat-execution/chat-execution-coordinator.js';
+import type { PendingUserInputServiceContract } from '../chats/pending-user-input-service.js';
+import { toClientChatExecutionControlState } from '../chat-execution/control-state.js';
+import { mapWithConcurrencyResult } from '../lib/concurrency.js';
 
 const logger = createLogger('ws:chat');
 
 // Bun's ServerWebSocket parameterized over the per-socket data bag.
 type WS = import('bun').ServerWebSocket<unknown>;
 
-type AgentRegistryDep = Pick<
-  AgentRegistryServiceContract,
-  'getRunningSessions'
->;
-
 type NativeReloaderDep = Pick<ChatNativeReloader, 'reloadFromNative'>;
+type QueueDep = Pick<ChatExecutionQueries, 'readChatExecutionControl'>;
+type PendingInputsDep = Pick<PendingUserInputServiceContract, 'listForTransport'>;
 type ChatViewsDep = {
   readReplay(chatId: string, generationId: string, afterSeq: number): ChatReplayResult | null;
 };
@@ -47,10 +52,32 @@ type WsRequestHandler = (data: ClientWsMessage, writer: WebSocketWriter) => Prom
 type ChatIdRequest = { type: string; chatId?: string | null };
 
 interface ChatHandlerDeps {
-  agents: AgentRegistryDep;
+  serverInstanceId: string;
+  processing: Pick<ChatProcessingActivity, 'snapshot'>;
   chatViews: ChatViewsDep;
   nativeReloader: NativeReloaderDep;
+  queue: QueueDep;
+  pendingInputs: PendingInputsDep;
   registry: IChatRegistry;
+}
+
+const RECONNECT_CONTROL_READ_CONCURRENCY = 8;
+
+function readProcessingSnapshot(
+  processing: Pick<ChatProcessingActivity, 'snapshot'>,
+): ChatProcessingSnapshotResult {
+  try {
+    return {
+      outcome: 'snapshot',
+      chats: processing.snapshot(),
+    };
+  } catch (error: unknown) {
+    logger.warn(
+      'processing snapshot unavailable:',
+      error instanceof Error ? error.message : String(error),
+    );
+    return { outcome: 'unavailable' };
+  }
 }
 
 class WebSocketWriter {
@@ -62,7 +89,7 @@ class WebSocketWriter {
     sendWebSocketJson(this.#ws, data);
   }
   publish(data: unknown): void {
-    this.#ws.publish('chat', JSON.stringify(data));
+    publishWebSocketPayload(this.#ws, 'chat', JSON.stringify(data));
   }
 }
 
@@ -83,21 +110,30 @@ function reloadErrorCode(error: unknown): ClientRequestErrorCode {
 }
 
 export class ChatHandler {
-  #agents: AgentRegistryDep;
+  #serverInstanceId: string;
+  #processing: Pick<ChatProcessingActivity, 'snapshot'>;
   #chatViews: ChatViewsDep;
   #nativeReloader: NativeReloaderDep;
+  #queue: QueueDep;
+  #pendingInputs: PendingInputsDep;
   #registry: IChatRegistry;
   #requestHandlers: Record<ClientWsMessage['type'], WsRequestHandler>;
 
   constructor({
-    agents,
+    serverInstanceId,
+    processing,
     chatViews,
     nativeReloader,
+    queue,
+    pendingInputs,
     registry,
   }: ChatHandlerDeps) {
-    this.#agents = agents;
+    this.#serverInstanceId = serverInstanceId;
+    this.#processing = processing;
     this.#chatViews = chatViews;
     this.#nativeReloader = nativeReloader;
+    this.#queue = queue;
+    this.#pendingInputs = pendingInputs;
     this.#registry = registry;
     this.#requestHandlers = this.#createRequestHandlers();
   }
@@ -121,11 +157,60 @@ export class ChatHandler {
     ));
   }
 
-  #handleGetRunningSessions(data: ChatRunningQueryRequest, writer: WebSocketWriter): void {
-    writer.send(new ChatSessionsRunningMessage(
-      this.#agents.getRunningSessions(),
-      data.clientRequestId ?? undefined,
-    ));
+  async #handleReconnectState(
+    data: ReconnectStateQueryRequest,
+    writer: WebSocketWriter,
+  ): Promise<void> {
+    try {
+      const controlResults = await mapWithConcurrencyResult(
+        data.controlChatIds,
+        RECONNECT_CONTROL_READ_CONCURRENCY,
+        async (chatId) => {
+          if (!this.#registry.getChat(chatId)) {
+            return { chatId, outcome: 'not-found' as const };
+          }
+          try {
+            return {
+              chatId,
+              outcome: 'snapshot' as const,
+              control: toClientChatExecutionControlState(
+                await this.#queue.readChatExecutionControl(chatId),
+              ),
+            };
+          } catch (error: unknown) {
+            logger.warn(
+              'queue reconnect snapshot unavailable:',
+              chatId,
+              error instanceof Error ? error.message : String(error),
+            );
+            return { chatId, outcome: 'unavailable' as const };
+          }
+        },
+      );
+      const processing = readProcessingSnapshot(this.#processing);
+      writer.send(new ReconnectStateMessage(
+        processing,
+        controlResults,
+        this.#serverInstanceId,
+        data.clientRequestId ?? undefined,
+      ));
+    } catch (error: unknown) {
+      logger.error(
+        'reconnect state query failed:',
+        error instanceof Error ? error.message : String(error),
+      );
+      if (typeof data.clientRequestId === 'string') {
+        this.#sendRequestError(writer, {
+          clientRequestId: data.clientRequestId,
+          requestType: 'reconnect-state-query',
+          code: 'INTERNAL_ERROR',
+          message: 'Failed to reconcile reconnect state',
+          retryable: true,
+        });
+        return;
+      }
+      writer.send(new WsFaultMessage('Failed to reconcile reconnect state'));
+    }
   }
 
   #handleWsPing(data: WsPingRequest, writer: WebSocketWriter): void {
@@ -134,6 +219,8 @@ export class ChatHandler {
       data.clientRequestId,
       data.sentAt,
       new Date().toISOString(),
+      readProcessingSnapshot(this.#processing),
+      this.#serverInstanceId,
     ));
   }
 
@@ -161,6 +248,7 @@ export class ChatHandler {
           'snapshot-required',
           [],
           0,
+          this.#pendingInputs.listForTransport(chatId),
         ));
         return;
       }
@@ -171,6 +259,7 @@ export class ChatHandler {
         replay.mode,
         replay.messages,
         replay.lastSeq,
+        this.#pendingInputs.listForTransport(chatId),
       ));
     } catch (error: unknown) {
       this.#sendRequestError(writer, {
@@ -232,7 +321,7 @@ export class ChatHandler {
       'chat-reload': (data, writer) => this.#withChatId(data as ChatReloadRequest, writer, (chatId) => {
         return this.#handleChatReload(data as ChatReloadRequest, chatId, writer);
       }),
-      'chats-running-query': (data, writer) => this.#handleGetRunningSessions(data as ChatRunningQueryRequest, writer),
+      'reconnect-state-query': (data, writer) => this.#handleReconnectState(data as ReconnectStateQueryRequest, writer),
       'ws-ping': (data, writer) => this.#handleWsPing(data as WsPingRequest, writer),
     };
   }

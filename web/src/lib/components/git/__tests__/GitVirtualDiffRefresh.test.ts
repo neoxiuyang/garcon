@@ -1,6 +1,26 @@
-import { render, screen } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
-import type { GitVirtualFileHeaderRow } from '$lib/git/review/git-virtual-review-document.svelte.js';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import type { PartialKeys, VirtualizerOptions } from '@tanstack/svelte-virtual';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+	GitVirtualFileHeaderRow,
+	GitVirtualFileLimitRow,
+	GitVirtualFilePlaceholderRow,
+	GitVirtualReviewRow,
+	GitVirtualUnifiedRow,
+} from '$lib/git/review/git-virtual-review-document.svelte.js';
+import { arrayGitVirtualReviewRowSource } from '$lib/git/review/git-virtual-review-row-source.js';
+import { measureVirtualRow } from '../git-virtual-row-measurement.js';
+
+type TestInitialVirtualizerOptions = PartialKeys<
+	VirtualizerOptions<HTMLElement, HTMLDivElement>,
+	'observeElementRect' | 'observeElementOffset' | 'scrollToFn'
+>;
+type TestRefreshedVirtualizerOptions = Partial<VirtualizerOptions<HTMLElement, HTMLDivElement>>;
+
+let initialVirtualizerOptions: TestInitialVirtualizerOptions | null;
+let refreshedVirtualizerOptions: TestRefreshedVirtualizerOptions | null;
+let measureCalls: number;
+let scrollToIndexCalls: number[];
 
 vi.mock('@tanstack/svelte-virtual', async () => {
 	const { readable } = await import('svelte/store');
@@ -14,20 +34,30 @@ vi.mock('@tanstack/svelte-virtual', async () => {
 	const virtualizer = {
 		getVirtualItems: () => virtualItems,
 		getTotalSize: () => 126,
-		setOptions: () => undefined,
+		setOptions: (options: TestRefreshedVirtualizerOptions) => {
+			refreshedVirtualizerOptions = options;
+		},
 		measureElement: () => undefined,
-		scrollToIndex: () => undefined,
+		scrollToIndex: (index: number) => scrollToIndexCalls.push(index),
+		measure: () => {
+			measureCalls += 1;
+		},
 	};
-	return { createVirtualizer: () => readable(virtualizer) };
+	return {
+		createVirtualizer: (options: TestInitialVirtualizerOptions) => {
+			initialVirtualizerOptions = options;
+			return readable(virtualizer);
+		},
+	};
 });
 
 import GitVirtualDiffSurface from '../GitVirtualDiffSurface.svelte';
 
-function makeHeaderRow(index: number): GitVirtualFileHeaderRow {
+function makeHeaderRow(index: number, documentId = 'doc-a'): GitVirtualFileHeaderRow {
 	const path = `file-${index}.ts`;
 	return {
 		kind: 'file-header',
-		id: `file:${index}:header`,
+		id: `${documentId}:file:${index}:header`,
 		filePath: path,
 		estimatedHeight: 42,
 		isFocused: false,
@@ -48,13 +78,95 @@ function makeHeaderRow(index: number): GitVirtualFileHeaderRow {
 	};
 }
 
+function makePlaceholderRow(index: number, documentId = 'doc-a'): GitVirtualFilePlaceholderRow {
+	const header = makeHeaderRow(index, documentId);
+	return {
+		kind: 'file-placeholder',
+		id: `${documentId}:file:${index}:placeholder`,
+		filePath: header.filePath,
+		estimatedHeight: 96,
+		file: header.file,
+		loadState: 'unloaded',
+	};
+}
+
+function makeUnifiedRow(index: number, documentId = 'doc-a'): GitVirtualUnifiedRow {
+	const header = makeHeaderRow(index, documentId);
+	return {
+		kind: 'unified-row',
+		id: `${documentId}:file:${index}:row`,
+		filePath: header.filePath,
+		estimatedHeight: 22,
+		file: header.file,
+		view: {
+			key: `${documentId}:file:${index}:view`,
+			row: {
+				key: `${documentId}:file:${index}:rendered`,
+				kind: 'add',
+				beforeLine: null,
+				afterLine: 1,
+				beforeText: '',
+				afterText: 'added line',
+				hunkIndex: 0,
+				diffLineIndex: 0,
+			},
+			isHunkHeader: false,
+			isSelectable: false,
+			selectionKey: null,
+			bgClass: '',
+			lineNumClass: '',
+			textClass: '',
+			textPrefix: '+',
+			text: 'added line',
+			showComposer: false,
+			beforeContextTarget: null,
+			afterContextTarget: null,
+			rowContextTarget: null,
+		},
+		actionTarget: null,
+		selectableLineKeys: () => [],
+	};
+}
+
+function makeLimitRow(index: number, documentId = 'doc-a'): GitVirtualFileLimitRow {
+	const header = makeHeaderRow(index, documentId);
+	return {
+		kind: 'file-limit',
+		id: `${documentId}:file:${index}:limit:stale-document`,
+		filePath: header.filePath,
+		estimatedHeight: 112,
+		file: header.file,
+		title: 'Diff unavailable',
+		message: 'Refresh the comparison.',
+		reason: 'stale-document',
+	};
+}
+
+function makeUnloadedRows(): GitVirtualReviewRow[] {
+	return [0, 1, 2].flatMap((index) => [makeHeaderRow(index), makePlaceholderRow(index)]);
+}
+
+function fileIndexes(rows: GitVirtualReviewRow[]): Map<string, number> {
+	return new Map(
+		rows.flatMap((row, index) => (row.kind === 'file-header' ? [[row.filePath, index]] : [])),
+	);
+}
+
 describe('Git virtual diff refresh', () => {
-	it('keeps the virtualizer snapshot keys while the refreshed rows reconcile', async () => {
+	beforeEach(() => {
+		initialVirtualizerOptions = null;
+		refreshedVirtualizerOptions = null;
+		measureCalls = 0;
+		scrollToIndexCalls = [];
+	});
+
+	it('keeps shared measurement options while refreshed rows reconcile', async () => {
 		const initialRows = [makeHeaderRow(0), makeHeaderRow(1), makeHeaderRow(2)];
 		const replacementRows = [makeHeaderRow(2)];
 		const props = {
-			rows: initialRows,
-			fileRowIndex: new Map(initialRows.map((row, index) => [row.filePath, index])),
+			layoutIdentity: 'layout-a',
+			reviewDocumentId: 'doc-a',
+			source: arrayGitVirtualReviewRowSource(initialRows),
 			activeTab: 'unstaged' as const,
 			fontSize: 12,
 			selectedLineKeys: new Set<string>(),
@@ -62,13 +174,15 @@ describe('Git virtual diff refresh', () => {
 			scrollToRequest: null,
 			composerState: {
 				open: false,
+				focusPending: false,
 				filePath: '',
 				side: 'after' as const,
 				line: 0,
 				body: '',
 				severity: 'note' as const,
 			},
-			onVisibleRowsChange: vi.fn(),
+			showInlineCommentComposer: true,
+			onBodyDemand: vi.fn(),
 			onSelectFile: vi.fn(),
 			onToggleLineSelection: vi.fn(),
 			onSelectLineRange: vi.fn(),
@@ -79,16 +193,440 @@ describe('Git virtual diff refresh', () => {
 			onStageFile: vi.fn(),
 			onUnstageFile: vi.fn(),
 			onAddCommentForFile: vi.fn(),
-			onEditComment: vi.fn(),
+			commentFeedback: null,
+			commentError: null,
+			commentCopyText: null,
+			onOpenChat: vi.fn(),
 		};
-		const { rerender } = render(GitVirtualDiffSurface, { props });
+		const { container, rerender } = render(GitVirtualDiffSurface, { props });
+		const viewport = container.querySelector<HTMLElement>('[data-git-virtual-diff-root]')!;
+		viewport.scrollTop = 300;
+		expect(initialVirtualizerOptions?.measureElement).toBe(measureVirtualRow);
+		await waitFor(() => {
+			expect(refreshedVirtualizerOptions?.measureElement).toBe(measureVirtualRow);
+		});
+		await waitFor(() => expect(measureCalls).toBe(1));
 
 		await rerender({
 			...props,
-			rows: replacementRows,
-			fileRowIndex: new Map([['file-2.ts', 0]]),
+			source: arrayGitVirtualReviewRowSource(replacementRows),
 		});
 
 		expect(screen.getByText('file-2.ts')).toBeTruthy();
+		expect(viewport.scrollTop).toBe(300);
+		expect(measureCalls).toBe(1);
+		const rowWindow = container.querySelector<HTMLElement>('[data-git-virtual-row-window]');
+		expect(rowWindow).toBeTruthy();
+		if (!rowWindow) return;
+		const mountedRows = Array.from(rowWindow.children);
+		expect(mountedRows).toHaveLength(1);
+		expect(mountedRows[0]?.parentElement).toBe(rowWindow);
+	});
+
+	it('repositions a requested file when preceding rows move its index', async () => {
+		const initialRows = makeUnloadedRows();
+		const props = {
+			layoutIdentity: 'layout-a',
+			reviewDocumentId: 'doc-a',
+			source: arrayGitVirtualReviewRowSource(initialRows, fileIndexes(initialRows)),
+			activeTab: 'unstaged' as const,
+			fontSize: 12,
+			selectedLineKeys: new Set<string>(),
+			operationPending: false,
+			scrollToRequest: { filePath: 'file-2.ts', token: 1 },
+			composerState: {
+				open: false,
+				focusPending: false,
+				filePath: '',
+				side: 'after' as const,
+				line: 0,
+				body: '',
+				severity: 'note' as const,
+			},
+			showInlineCommentComposer: true,
+			onBodyDemand: vi.fn(),
+			onSelectFile: vi.fn(),
+			onToggleLineSelection: vi.fn(),
+			onSelectLineRange: vi.fn(),
+			onStageHunk: vi.fn(),
+			onUnstageHunk: vi.fn(),
+			onStageLine: vi.fn(),
+			onUnstageLine: vi.fn(),
+			onStageFile: vi.fn(),
+			onUnstageFile: vi.fn(),
+			onAddCommentForFile: vi.fn(),
+			commentFeedback: null,
+			commentError: null,
+			commentCopyText: null,
+			onOpenChat: vi.fn(),
+		};
+		const { rerender } = render(GitVirtualDiffSurface, { props });
+
+		await waitFor(() => expect(scrollToIndexCalls).toEqual([4]));
+
+		const movedRows = [
+			makeHeaderRow(0),
+			makeUnifiedRow(0),
+			makeUnifiedRow(0, 'doc-a-expanded'),
+			makeHeaderRow(1),
+			makePlaceholderRow(1),
+			makeHeaderRow(2),
+			makePlaceholderRow(2),
+		];
+		await rerender({
+			...props,
+			source: arrayGitVirtualReviewRowSource(movedRows, fileIndexes(movedRows)),
+		});
+
+		await waitFor(() => expect(scrollToIndexCalls).toEqual([4, 5]));
+	});
+
+	it('repositions a requested file after its lazy body expands in place', async () => {
+		const initialRows = makeUnloadedRows();
+		const props = {
+			layoutIdentity: 'layout-a',
+			reviewDocumentId: 'doc-a',
+			source: arrayGitVirtualReviewRowSource(initialRows, fileIndexes(initialRows)),
+			activeTab: 'unstaged' as const,
+			fontSize: 12,
+			selectedLineKeys: new Set<string>(),
+			operationPending: false,
+			scrollToRequest: { filePath: 'file-2.ts', token: 1 },
+			composerState: {
+				open: false,
+				focusPending: false,
+				filePath: '',
+				side: 'after' as const,
+				line: 0,
+				body: '',
+				severity: 'note' as const,
+			},
+			showInlineCommentComposer: true,
+			onBodyDemand: vi.fn(),
+			onSelectFile: vi.fn(),
+			onToggleLineSelection: vi.fn(),
+			onSelectLineRange: vi.fn(),
+			onStageHunk: vi.fn(),
+			onUnstageHunk: vi.fn(),
+			onStageLine: vi.fn(),
+			onUnstageLine: vi.fn(),
+			onStageFile: vi.fn(),
+			onUnstageFile: vi.fn(),
+			onAddCommentForFile: vi.fn(),
+			commentFeedback: null,
+			commentError: null,
+			commentCopyText: null,
+			onOpenChat: vi.fn(),
+		};
+		const { container, rerender } = render(GitVirtualDiffSurface, { props });
+
+		await waitFor(() => expect(scrollToIndexCalls).toEqual([4]));
+
+		const expandedRows = [...initialRows.slice(0, -1), makeUnifiedRow(2)];
+		await rerender({
+			...props,
+			source: arrayGitVirtualReviewRowSource(expandedRows, fileIndexes(expandedRows)),
+		});
+
+		await waitFor(() => expect(scrollToIndexCalls).toEqual([4, 4]));
+
+		const shiftedRows = [
+			...expandedRows.slice(0, 2),
+			makeUnifiedRow(0, 'preceding-file-expanded'),
+			...expandedRows.slice(2),
+		];
+		await rerender({
+			...props,
+			source: arrayGitVirtualReviewRowSource(shiftedRows, fileIndexes(shiftedRows)),
+		});
+
+		await waitFor(() => expect(scrollToIndexCalls).toEqual([4, 4, 5]));
+
+		const viewport = container.querySelector<HTMLElement>('[data-git-virtual-diff-root]');
+		expect(viewport).toBeTruthy();
+		if (!viewport) return;
+		await fireEvent.wheel(viewport);
+
+		const shiftedAgainRows = [
+			...shiftedRows.slice(0, 3),
+			makeUnifiedRow(0, 'preceding-file-expanded-again'),
+			...shiftedRows.slice(3),
+		];
+		await rerender({
+			...props,
+			source: arrayGitVirtualReviewRowSource(shiftedAgainRows, fileIndexes(shiftedAgainRows)),
+		});
+
+		expect(scrollToIndexCalls).toEqual([4, 4, 5]);
+	});
+
+	it('does not replay a serviced scroll when a pending file becomes stale', async () => {
+		const initialRows = makeUnloadedRows();
+		const props = {
+			layoutIdentity: 'layout-a',
+			reviewDocumentId: 'doc-a',
+			source: arrayGitVirtualReviewRowSource(initialRows, fileIndexes(initialRows)),
+			activeTab: 'unstaged' as const,
+			fontSize: 12,
+			selectedLineKeys: new Set<string>(),
+			operationPending: false,
+			scrollToRequest: { filePath: 'file-2.ts', token: 1 },
+			composerState: {
+				open: false,
+				focusPending: false,
+				filePath: '',
+				side: 'after' as const,
+				line: 0,
+				body: '',
+				severity: 'note' as const,
+			},
+			showInlineCommentComposer: true,
+			onBodyDemand: vi.fn(),
+			onSelectFile: vi.fn(),
+			onToggleLineSelection: vi.fn(),
+			onSelectLineRange: vi.fn(),
+			onStageHunk: vi.fn(),
+			onUnstageHunk: vi.fn(),
+			onStageLine: vi.fn(),
+			onUnstageLine: vi.fn(),
+			onStageFile: vi.fn(),
+			onUnstageFile: vi.fn(),
+			onAddCommentForFile: vi.fn(),
+			commentFeedback: null,
+			commentError: null,
+			commentCopyText: null,
+			onOpenChat: vi.fn(),
+		};
+		const { rerender } = render(GitVirtualDiffSurface, { props });
+
+		await waitFor(() => expect(scrollToIndexCalls).toEqual([4]));
+		await rerender({
+			...props,
+			source: arrayGitVirtualReviewRowSource([...initialRows.slice(0, -1), makeLimitRow(2)]),
+		});
+
+		expect(scrollToIndexCalls).toEqual([4]);
+	});
+
+	it('defers an inactive navigation request until the viewport becomes active', async () => {
+		const rows = makeUnloadedRows();
+		const props = {
+			layoutIdentity: 'layout-a',
+			reviewDocumentId: 'doc-a',
+			active: false,
+			source: arrayGitVirtualReviewRowSource(rows, fileIndexes(rows)),
+			activeTab: 'unstaged' as const,
+			fontSize: 12,
+			selectedLineKeys: new Set<string>(),
+			operationPending: false,
+			scrollToRequest: { filePath: 'file-2.ts', token: 1 },
+			composerState: {
+				open: false,
+				focusPending: false,
+				filePath: '',
+				side: 'after' as const,
+				line: 0,
+				body: '',
+				severity: 'note' as const,
+			},
+			showInlineCommentComposer: true,
+			onBodyDemand: vi.fn(),
+			onSelectFile: vi.fn(),
+			onToggleLineSelection: vi.fn(),
+			onSelectLineRange: vi.fn(),
+			onStageHunk: vi.fn(),
+			onUnstageHunk: vi.fn(),
+			onStageLine: vi.fn(),
+			onUnstageLine: vi.fn(),
+			onStageFile: vi.fn(),
+			onUnstageFile: vi.fn(),
+			onAddCommentForFile: vi.fn(),
+			commentFeedback: null,
+			commentError: null,
+			commentCopyText: null,
+			onOpenChat: vi.fn(),
+		};
+		const { rerender } = render(GitVirtualDiffSurface, { props });
+
+		await waitFor(() => expect(measureCalls).toBe(1));
+		expect(scrollToIndexCalls).toEqual([]);
+		expect(props.onBodyDemand).not.toHaveBeenCalled();
+
+		await rerender({ ...props, active: true });
+
+		await waitFor(() => expect(scrollToIndexCalls).toEqual([4]));
+		expect(props.onBodyDemand).toHaveBeenCalledWith(
+			expect.objectContaining({ kind: 'navigation', documentId: 'doc-a' }),
+		);
+	});
+
+	it('keeps measurement callbacks stable for presentation-only source rebuilds', async () => {
+		const rows = [makeHeaderRow(0), makeHeaderRow(1), makeHeaderRow(2)];
+		const props = {
+			layoutIdentity: 'layout-a',
+			reviewDocumentId: 'doc-a',
+			source: arrayGitVirtualReviewRowSource(rows),
+			activeTab: 'unstaged' as const,
+			fontSize: 12,
+			selectedLineKeys: new Set<string>(),
+			operationPending: false,
+			scrollToRequest: null,
+			composerState: {
+				open: false,
+				focusPending: false,
+				filePath: '',
+				side: 'after' as const,
+				line: 0,
+				body: '',
+				severity: 'note' as const,
+			},
+			showInlineCommentComposer: true,
+			onBodyDemand: vi.fn(),
+			onSelectFile: vi.fn(),
+			onToggleLineSelection: vi.fn(),
+			onSelectLineRange: vi.fn(),
+			onStageHunk: vi.fn(),
+			onUnstageHunk: vi.fn(),
+			onStageLine: vi.fn(),
+			onUnstageLine: vi.fn(),
+			onStageFile: vi.fn(),
+			onUnstageFile: vi.fn(),
+			onAddCommentForFile: vi.fn(),
+			commentFeedback: null,
+			commentError: null,
+			commentCopyText: null,
+			onOpenChat: vi.fn(),
+		};
+		const { rerender } = render(GitVirtualDiffSurface, { props });
+		await waitFor(() => expect(refreshedVirtualizerOptions?.estimateSize).toBeTruthy());
+		const estimateSize = refreshedVirtualizerOptions?.estimateSize;
+		const getItemKey = refreshedVirtualizerOptions?.getItemKey;
+
+		await rerender({
+			...props,
+			source: arrayGitVirtualReviewRowSource(
+				rows.map((row, index) => ({ ...row, isFocused: index === 0 })),
+			),
+		});
+
+		expect(refreshedVirtualizerOptions?.estimateSize).toBe(estimateSize);
+		expect(refreshedVirtualizerOptions?.getItemKey).toBe(getItemKey);
+		expect(measureCalls).toBe(1);
+	});
+
+	it('republishes a new review document without resetting the layout scroll', async () => {
+		const rows = [makeHeaderRow(0), makeHeaderRow(1), makeHeaderRow(2)];
+		const onBodyDemand = vi.fn();
+		const props = {
+			layoutIdentity: 'layout-a',
+			reviewDocumentId: 'doc-a',
+			source: arrayGitVirtualReviewRowSource(rows),
+			activeTab: 'unstaged' as const,
+			fontSize: 12,
+			selectedLineKeys: new Set<string>(),
+			operationPending: false,
+			scrollToRequest: null,
+			composerState: {
+				open: false,
+				focusPending: false,
+				filePath: '',
+				side: 'after' as const,
+				line: 0,
+				body: '',
+				severity: 'note' as const,
+			},
+			showInlineCommentComposer: true,
+			onBodyDemand,
+			onSelectFile: vi.fn(),
+			onToggleLineSelection: vi.fn(),
+			onSelectLineRange: vi.fn(),
+			onStageHunk: vi.fn(),
+			onUnstageHunk: vi.fn(),
+			onStageLine: vi.fn(),
+			onUnstageLine: vi.fn(),
+			onStageFile: vi.fn(),
+			onUnstageFile: vi.fn(),
+			onAddCommentForFile: vi.fn(),
+			commentFeedback: null,
+			commentError: null,
+			commentCopyText: null,
+			onOpenChat: vi.fn(),
+		};
+		const { container, rerender } = render(GitVirtualDiffSurface, { props });
+		const viewport = container.querySelector<HTMLElement>('[data-git-virtual-diff-root]')!;
+		viewport.scrollTop = 300;
+		await waitFor(() => expect(onBodyDemand).toHaveBeenCalled());
+		onBodyDemand.mockClear();
+
+		await rerender({ ...props, reviewDocumentId: 'doc-b' });
+
+		await waitFor(() =>
+			expect(onBodyDemand).toHaveBeenCalledWith(
+				expect.objectContaining({ kind: 'viewport', documentId: 'doc-b' }),
+			),
+		);
+		expect(viewport.scrollTop).toBe(300);
+		expect(measureCalls).toBe(1);
+	});
+
+	it('resets scroll and measurements when the layout identity changes', async () => {
+		const initialRows = [makeHeaderRow(0), makeHeaderRow(1), makeHeaderRow(2)];
+		const onBodyDemand = vi.fn();
+		const props = {
+			layoutIdentity: 'layout-a',
+			reviewDocumentId: 'doc-a',
+			source: arrayGitVirtualReviewRowSource(initialRows),
+			activeTab: 'unstaged' as const,
+			fontSize: 12,
+			selectedLineKeys: new Set<string>(),
+			operationPending: false,
+			scrollToRequest: null,
+			composerState: {
+				open: false,
+				focusPending: false,
+				filePath: '',
+				side: 'after' as const,
+				line: 0,
+				body: '',
+				severity: 'note' as const,
+			},
+			showInlineCommentComposer: true,
+			onBodyDemand,
+			onSelectFile: vi.fn(),
+			onToggleLineSelection: vi.fn(),
+			onSelectLineRange: vi.fn(),
+			onStageHunk: vi.fn(),
+			onUnstageHunk: vi.fn(),
+			onStageLine: vi.fn(),
+			onUnstageLine: vi.fn(),
+			onStageFile: vi.fn(),
+			onUnstageFile: vi.fn(),
+			onAddCommentForFile: vi.fn(),
+			commentFeedback: null,
+			commentError: null,
+			commentCopyText: null,
+			onOpenChat: vi.fn(),
+		};
+		const { container, rerender } = render(GitVirtualDiffSurface, { props });
+		const viewport = container.querySelector<HTMLElement>('[data-git-virtual-diff-root]')!;
+		viewport.scrollTop = 300;
+		await waitFor(() => expect(onBodyDemand).toHaveBeenCalled());
+		onBodyDemand.mockClear();
+
+		const replacementRows = [
+			makeHeaderRow(0, 'doc-b'),
+			makeHeaderRow(1, 'doc-b'),
+			makeHeaderRow(2, 'doc-b'),
+		];
+		await rerender({
+			...props,
+			layoutIdentity: 'layout-b',
+			reviewDocumentId: 'doc-b',
+			source: arrayGitVirtualReviewRowSource(replacementRows),
+		});
+
+		expect(viewport.scrollTop).toBe(0);
+		expect(measureCalls).toBeGreaterThanOrEqual(2);
+		await waitFor(() => expect(onBodyDemand).toHaveBeenCalled());
 	});
 });

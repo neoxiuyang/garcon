@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import ComposerBottomBar from '$lib/components/chat/ComposerBottomBar.svelte';
+	import AgentSettingsControls from '$lib/components/chat/AgentSettingsControls.svelte';
 	import ChatTagEditor from '$lib/components/chat/ChatTagEditor.svelte';
 	import ChatTagToggleButton from '$lib/components/chat/ChatTagToggleButton.svelte';
 	import DirectoryBrowser from '$lib/components/chat/DirectoryBrowser.svelte';
@@ -13,16 +14,13 @@
 		buildPermissionOptions,
 		buildThinkingOptions,
 	} from '$lib/chat/composer/composer-controls.js';
-	import {
-		CLAUDE_PERMISSION_MODES,
-		NON_CLAUDE_PERMISSION_MODES,
-	} from '$lib/chat/composer/chat-ui-constants.js';
 	import { buildModelSelectorRecents } from '$lib/components/model-selector/model-selector-recents';
 	import type {
 		ModelSelectorChange,
 		ModelSelectorMode,
 	} from '$lib/components/model-selector/model-selector-types';
-	import type { ModelCatalogStore } from '$lib/stores/model-catalog.svelte';
+	import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
+	import type { SessionAgentId } from '$lib/types/app';
 	import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 	import Check from '@lucide/svelte/icons/check';
 	import Loader2 from '@lucide/svelte/icons/loader-2';
@@ -33,6 +31,7 @@
 		startup: NewChatFormState;
 		modelCatalog: ModelCatalogStore;
 		remoteSettings: RemoteSettingsStore;
+		selectableAgentIds: readonly SessionAgentId[];
 		prompt: string;
 		promptError: string | null;
 		knownTags: string[];
@@ -45,6 +44,7 @@
 		startup,
 		modelCatalog,
 		remoteSettings,
+		selectableAgentIds,
 		prompt,
 		promptError,
 		knownTags,
@@ -55,12 +55,8 @@
 	let textarea: HTMLTextAreaElement | undefined = $state();
 	let resizeFrame: number | null = null;
 
-	const permissionOptions = $derived(
-		buildPermissionOptions(
-			startup.agentId === 'claude' ? CLAUDE_PERMISSION_MODES : NON_CLAUDE_PERMISSION_MODES,
-		),
-	);
-	const thinkingOptions = $derived(buildThinkingOptions(startup.agentId, startup.modelValue));
+	const permissionOptions = $derived(buildPermissionOptions(startup.permissionModes));
+	const thinkingOptions = $derived(buildThinkingOptions(startup.thinkingModes, startup.modelValue));
 	const modelSelectorMode: ModelSelectorMode = {
 		agent: 'select',
 		source: 'select',
@@ -249,10 +245,17 @@
 					onSend={() => {}}
 					sendTitle=""
 					sendButtonClass=""
-					showAttachmentControl={false}
+					showAddMenu={false}
 					showSendButton={false}
 					mobileRightGroupFullRow={true}
 				>
+					{#snippet agentSettings()}
+						<AgentSettingsControls
+							descriptors={startup.agentSettingDescriptors}
+							envelope={startup.agentSettings}
+							onChange={(descriptor, value) => startup.setAgentSetting(descriptor, value)}
+						/>
+					{/snippet}
 					{#snippet modelSelector()}
 						<ComposerModelSelector
 							value={modelSelectorValue}
@@ -260,6 +263,7 @@
 							onChange={handleModelChange}
 							recents={recentSelectorOptions}
 							{preferRecentsOnOpen}
+							{selectableAgentIds}
 							align="end"
 							side="bottom"
 						/>

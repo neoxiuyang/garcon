@@ -28,14 +28,14 @@ function chatRecord(overrides: Partial<ChatSessionRecord> = {}): ChatSessionReco
 		model: 'opus',
 		permissionMode: 'default',
 		thinkingMode: 'none',
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		createdAt: null,
 		lastActivityAt: null,
 		lastReadAt: null,
 		isPinned: false,
 		isArchived: false,
 		isProcessing: false,
+		processingPhase: null,
 		isUnread: false,
 		status: 'running',
 		tags: [],
@@ -48,7 +48,6 @@ function depsFor(selectedChat: ChatSessionRecord | null): ConversationRouterStor
 		sessions: {
 			selectedChat,
 			selectedChatId: selectedChat?.id ?? null,
-			byId: selectedChat ? { [selectedChat.id]: selectedChat } : {},
 			order: selectedChat ? [selectedChat.id] : [],
 			hasChat: (chatId) => chatId === selectedChat?.id,
 			patchPreview: vi.fn(),
@@ -56,7 +55,9 @@ function depsFor(selectedChat: ChatSessionRecord | null): ConversationRouterStor
 			patchLastReadAt: vi.fn(),
 			removeChat: vi.fn(),
 			setSelectedChatId: vi.fn(),
-			setChatProcessing: vi.fn(),
+			isChatProcessing: (chatId) =>
+				chatId === selectedChat?.id && selectedChat.isProcessing,
+			applyProcessingEvent: vi.fn(),
 			reconcileProcessing: vi.fn(),
 			quietRefreshChats: vi.fn(),
 		},
@@ -85,7 +86,7 @@ describe('buildRouterStores', () => {
 		const selectedChat = chatRecord();
 		const stores = buildRouterStores(depsFor(selectedChat));
 
-		expect(stores.sessions.selectedChat()).toBe(selectedChat);
+		expect(stores.sessions.selectedChat).toBe(selectedChat);
 	});
 
 	it('warms background transcripts through the shared transcript cache', () => {
@@ -151,7 +152,7 @@ describe('buildRouterStores', () => {
 		const deps = depsFor(chatRecord());
 		const stores = buildRouterStores(deps);
 
-		stores.sessions.patchChatPreview('chat-1', 'Preview', '2026-02-25T12:00:00.000Z');
+		stores.sessions.patchPreview('chat-1', 'Preview', '2026-02-25T12:00:00.000Z');
 
 		expect(deps.sessions.patchPreview).toHaveBeenCalledWith(
 			'chat-1',

@@ -34,6 +34,33 @@ describe('ChatNativeReloader', () => {
     expect(nativeSource.loadNativeMessages).toHaveBeenCalledWith('chat-1');
   });
 
+  it('logs the reload mode as the generation replacement reason', async () => {
+    const originalInfo = console.info;
+    const info = mock(() => undefined);
+    console.info = info;
+    try {
+      const views = new ChatViewStore(() => false);
+      const reloader = new ChatNativeReloader(
+        views,
+        { loadNativeMessages: async () => [assistant('native')] },
+        () => false,
+      );
+      const before = await views.appendToCurrentOrEmpty('chat-1', [assistant('live')]);
+
+      const replacement = await reloader.reloadFromNative('chat-1', 'manual-reload');
+
+      const messages = info.mock.calls.map((call) => call[1]);
+      expect(messages.some((message) => (
+        message.includes('generation replaced')
+        && message.includes(`generationId=${replacement.generationId}`)
+        && message.includes('reason=manual-reload')
+        && message.includes(`previousGenerationId=${before.generationId}`)
+      ))).toBe(true);
+    } finally {
+      console.info = originalInfo;
+    }
+  });
+
   it('process-error reload appends a normal in-memory error row', async () => {
     const views = new ChatViewStore(() => false);
     const nativeSource = {
@@ -77,6 +104,33 @@ describe('ChatNativeReloader', () => {
 
     await expect(reloader.reloadFromNative('chat-1', 'manual-reload')).rejects.toThrow(/running/i);
     expect(nativeSource.loadNativeMessages).not.toHaveBeenCalled();
+  });
+
+  it('rechecks execution ownership after a held native read before replacing', async () => {
+    let active = false;
+    let releaseNative;
+    const nativeGate = new Promise((resolve) => {
+      releaseNative = resolve;
+    });
+    const views = new ChatViewStore(() => active);
+    const original = await views.appendToCurrentOrEmpty('chat-1', [assistant('original')]);
+    const nativeSource = {
+      loadNativeMessages: mock(async () => {
+        await nativeGate;
+        return [assistant('native')];
+      }),
+    };
+    const reloader = new ChatNativeReloader(views, nativeSource, () => active);
+
+    const reloadPromise = reloader.reloadFromNative('chat-1', 'manual-reload');
+    active = true;
+    releaseNative();
+
+    await expect(reloadPromise).rejects.toThrow(/running/i);
+    expect(views.readPage('chat-1', 20)).toMatchObject({
+      generationId: original.generationId,
+      messages: [expect.objectContaining({ message: expect.objectContaining({ content: 'original' }) })],
+    });
   });
 
   it('allows process-error reload for running chats', async () => {

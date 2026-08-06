@@ -14,6 +14,8 @@ const baseProps = {
 	agent: 'claude',
 	projectPath: '',
 	supportsFork: true,
+	supportsSteering: false,
+	supportsGoals: false,
 	canScheduleIn: true,
 };
 const mockedGetSlashCommands = vi.mocked(getSlashCommands);
@@ -63,10 +65,103 @@ describe('SlashCommandMenu', () => {
 		expect(screen.getByText('Rename the current chat')).toBeTruthy();
 	});
 
-	it('lists the Codex goal command only for Codex', () => {
+	it('lists the Manual order move command', () => {
 		render(SlashCommandMenuTestHost, {
 			...baseProps,
+			isVisible: true,
+			query: 'move',
+			onSelect: vi.fn(),
+			onClose: vi.fn(),
+		});
+
+		expect(screen.getByText('/move')).toBeTruthy();
+		expect(
+			screen.getByText('Move this chat to the top or bottom of its section in Manual order'),
+		).toBeTruthy();
+	});
+
+	it('deduplicates discovered move and tag commands behind the built-ins', async () => {
+		mockedGetSlashCommands.mockResolvedValue([
+			{ name: 'move', source: 'command', description: 'Agent move' },
+			{ name: 'tag', source: 'command', description: 'Agent tag' },
+		]);
+		render(SlashCommandMenuTestHost, {
+			...baseProps,
+			projectPath: '/repo',
+			isVisible: true,
+			query: '',
+			onSelect: vi.fn(),
+			onClose: vi.fn(),
+		});
+
+		expect(await screen.findByText('/move')).toBeTruthy();
+		expect(screen.getAllByText('/move')).toHaveLength(1);
+		expect(screen.getAllByText('/tag')).toHaveLength(1);
+		expect(screen.queryByText('Agent move')).toBeNull();
+		expect(screen.queryByText('Agent tag')).toBeNull();
+	});
+
+	it('selects a boundary command', async () => {
+		const onSelect = vi.fn();
+		render(SlashCommandMenuTestHost, {
+			...baseProps,
+			isVisible: true,
+			query: 'move',
+			onSelect,
+			onClose: vi.fn(),
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /\/move/ }));
+
+		expect(onSelect).toHaveBeenCalledWith('move');
+	});
+
+	it('lists /snippet and its /s alias without advertising a plural command', () => {
+		const { unmount } = render(SlashCommandMenuTestHost, {
+			...baseProps,
+			isVisible: true,
+			query: 'snippet',
+			onSelect: vi.fn(),
+			onClose: vi.fn(),
+		});
+
+		expect(screen.getByText('/snippet')).toBeTruthy();
+		expect(screen.getByText('Expand a saved snippet into the composer')).toBeTruthy();
+		unmount();
+
+		render(SlashCommandMenuTestHost, {
+			...baseProps,
+			isVisible: true,
+			query: 's',
+			onSelect: vi.fn(),
+			onClose: vi.fn(),
+		});
+		expect(screen.getByText('/s')).toBeTruthy();
+		expect(screen.getByText('Short alias for /snippet')).toBeTruthy();
+		expect(screen.queryByText('/snippets')).toBeNull();
+	});
+
+	it('ranks the exact /s alias ahead of longer Codex commands', () => {
+		const onSelect = vi.fn();
+		const { component } = render(SlashCommandMenuTestHost, {
+			...baseProps,
 			agent: 'codex',
+			isVisible: true,
+			query: 's',
+			onSelect,
+			onClose: vi.fn(),
+		});
+
+		const handled = component.handleKeyDown(new KeyboardEvent('keydown', { key: 'Enter' }));
+
+		expect(handled).toBe(true);
+		expect(onSelect).toHaveBeenCalledWith('s');
+	});
+
+	it('lists the goal command when the agent supports goals', () => {
+		render(SlashCommandMenuTestHost, {
+			...baseProps,
+			supportsGoals: true,
 			isVisible: true,
 			query: 'goal',
 			onSelect: vi.fn(),
@@ -74,10 +169,10 @@ describe('SlashCommandMenu', () => {
 		});
 
 		expect(screen.getByText('/goal')).toBeTruthy();
-		expect(screen.getByText('Set a Codex goal and start working toward it')).toBeTruthy();
+		expect(screen.getByText('Set an agent goal and start working toward it')).toBeTruthy();
 	});
 
-	it('hides the Codex goal command for other agents', () => {
+	it('hides the goal command without the capability', () => {
 		render(SlashCommandMenuTestHost, {
 			...baseProps,
 			isVisible: true,
@@ -89,10 +184,10 @@ describe('SlashCommandMenu', () => {
 		expect(screen.queryByText('/goal')).toBeNull();
 	});
 
-	it('lists the steer command only for Codex', () => {
+	it('lists the steer command from capability data', () => {
 		const { unmount } = render(SlashCommandMenuTestHost, {
 			...baseProps,
-			agent: 'codex',
+			supportsSteering: true,
 			isVisible: true,
 			query: 'steer',
 			onSelect: vi.fn(),
@@ -100,7 +195,7 @@ describe('SlashCommandMenu', () => {
 		});
 
 		expect(screen.getByText('/steer')).toBeTruthy();
-		expect(screen.getByText('Send guidance to the active Codex turn immediately')).toBeTruthy();
+		expect(screen.getByText('Send guidance to the active turn')).toBeTruthy();
 		unmount();
 
 		render(SlashCommandMenuTestHost, {
@@ -167,6 +262,24 @@ describe('SlashCommandMenu', () => {
 		expect(screen.queryByText('Agent command')).toBeNull();
 	});
 
+	it('deduplicates an agent-discovered snippet command behind the built-in', async () => {
+		mockedGetSlashCommands.mockResolvedValue([
+			{ name: 'snippet', source: 'command', description: 'Agent command' },
+		]);
+		render(SlashCommandMenuTestHost, {
+			...baseProps,
+			projectPath: '/repo',
+			isVisible: true,
+			query: 'snippet',
+			onSelect: vi.fn(),
+			onClose: vi.fn(),
+		});
+
+		expect(await screen.findByText('/snippet')).toBeTruthy();
+		expect(screen.getAllByText('/snippet')).toHaveLength(1);
+		expect(screen.queryByText('Agent command')).toBeNull();
+	});
+
 	it('hides an agent-discovered in command for draft chats', async () => {
 		mockedGetSlashCommands.mockResolvedValue([
 			{ name: 'in', source: 'command', description: 'Agent command' },
@@ -198,6 +311,8 @@ describe('SlashCommandMenu', () => {
 			agent: 'codex',
 			projectPath: '/repo',
 			supportsFork: true,
+			supportsSteering: true,
+			supportsGoals: true,
 			canScheduleIn: true,
 			isVisible: true,
 			query: 'skill-11',
@@ -224,9 +339,11 @@ describe('SlashCommandMenu', () => {
 			agent: 'codex',
 			projectPath: '/repo',
 			supportsFork: true,
+			supportsSteering: true,
+			supportsGoals: true,
 			canScheduleIn: true,
 			isVisible: true,
-			query: '',
+			query: 'skill',
 			onSelect: vi.fn(),
 			onClose: vi.fn(),
 		});
@@ -236,7 +353,7 @@ describe('SlashCommandMenu', () => {
 		expect(screen.queryByText('/skill-100')).toBeNull();
 
 		const listbox = screen.getByRole('listbox');
-		listbox.scrollTop = 106 * 48;
+		listbox.scrollTop = 100 * 48;
 		await fireEvent.scroll(listbox);
 
 		expect(await screen.findByText('/skill-100')).toBeTruthy();

@@ -161,6 +161,25 @@ describe('WorkspaceCoordinator', () => {
 		expect(layout.snapshot.sidebar.order).toContain(fileSurfaceId('overlay-file'));
 	});
 
+	it('releases overlay modality when sidebar file publication fails', async () => {
+		const { coordinator, layout, transientLayers, chatInteractionGate } = createHarness({
+			failLayoutPublishAt: 1,
+		});
+		const publication = { publish: vi.fn(), rollback: vi.fn() };
+		coordinator.setSidebarOverlayMode(true);
+
+		await expect(
+			coordinator.placeFileSession('failed-overlay-file', 'sidebar', publication),
+		).rejects.toThrow('layout publication failed');
+
+		expect(publication.publish).toHaveBeenCalledOnce();
+		expect(publication.rollback).toHaveBeenCalledOnce();
+		expect(transientLayers.hasPendingMainInert).toBe(false);
+		expect(transientLayers.makesMainInert).toBe(false);
+		expect(chatInteractionGate.isChatDropEligible).toBe(true);
+		expect(layout.surface(fileSurfaceId('failed-overlay-file'))).toBeNull();
+	});
+
 	it('does not reopen overlay modality when placing a file in an open sidebar', async () => {
 		const { coordinator, layout, transientLayers } = createHarness();
 		coordinator.setSidebarOverlayMode(true);
@@ -171,6 +190,124 @@ describe('WorkspaceCoordinator', () => {
 
 		expect(open).not.toHaveBeenCalled();
 		expect(layout.snapshot.sidebar.activeId).toBe(fileSurfaceId('sidebar-file'));
+	});
+
+	it('opens overlay modality when queued fullscreen precedes a new sidebar file', async () => {
+		const { coordinator, layout, transientLayers } = createHarness();
+		await coordinator.openSidebar();
+		coordinator.setSidebarOverlayMode(true);
+		const open = vi
+			.spyOn(transientLayers, 'open')
+			.mockImplementation((_modality, commitOpen) => commitOpen());
+
+		const fullscreen = coordinator.toggleFullscreen('main');
+		const placement = coordinator.placeFileSession('fullscreen-file', 'sidebar');
+		await Promise.all([fullscreen, placement]);
+
+		expect(open).toHaveBeenCalledWith('main-inert', expect.any(Function));
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+		expect(layout.snapshot.sidebarOpen).toBe(true);
+		expect(layout.snapshot.sidebar.activeId).toBe(fileSurfaceId('fullscreen-file'));
+	});
+
+	it('opens overlay modality when queued fullscreen precedes an existing sidebar file', async () => {
+		const { coordinator, layout, transientLayers } = createHarness();
+		await coordinator.placeFileSession('existing-file', 'sidebar');
+		coordinator.setSidebarOverlayMode(true);
+		const open = vi
+			.spyOn(transientLayers, 'open')
+			.mockImplementation((_modality, commitOpen) => commitOpen());
+
+		const fullscreen = coordinator.toggleFullscreen('main');
+		const focus = coordinator.focusFileSession('existing-file');
+		await Promise.all([fullscreen, focus]);
+
+		expect(open).toHaveBeenCalledWith('main-inert', expect.any(Function));
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+		expect(layout.snapshot.sidebarOpen).toBe(true);
+		expect(layout.snapshot.sidebar.activeId).toBe(fileSurfaceId('existing-file'));
+		expect(
+			layout.snapshot.sidebar.order.filter(
+				(surfaceId) => surfaceId === fileSurfaceId('existing-file'),
+			),
+		).toHaveLength(1);
+	});
+
+	it('toggles fullscreen for either presented desktop host', async () => {
+		const { coordinator, layout } = createHarness();
+
+		await coordinator.toggleFullscreen('main');
+		expect(layout.snapshot.fullscreenHost).toBe('main');
+		await coordinator.toggleFullscreen('main');
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+
+		await coordinator.toggleFullscreen('sidebar');
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+		await coordinator.openSidebar();
+		await coordinator.toggleFullscreen('sidebar');
+		expect(layout.snapshot.fullscreenHost).toBe('sidebar');
+		await coordinator.toggleFullscreen('sidebar');
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+	});
+
+	it('preserves same-host fullscreen and exits when focus crosses hosts', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.openSidebar();
+		await coordinator.focusSurface('singleton:git');
+		await coordinator.toggleFullscreen('main');
+
+		await coordinator.focusSurface('singleton:pull-requests');
+		expect(layout.snapshot.fullscreenHost).toBe('main');
+		await coordinator.focusSurface('singleton:files');
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+
+		await coordinator.toggleFullscreen('sidebar');
+		await coordinator.focusSurface('singleton:commit');
+		expect(layout.snapshot.fullscreenHost).toBe('sidebar');
+		await coordinator.focusChat();
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+		expect(layout.snapshot.main.activeId).toBe(CHAT_SURFACE_ID);
+	});
+
+	it('exits sidebar fullscreen when the sidebar closes or its active surface moves', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.openSidebar();
+		await coordinator.toggleFullscreen('sidebar');
+		await coordinator.closeSidebar();
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+		expect(layout.snapshot.sidebarOpen).toBe(false);
+
+		await coordinator.openSidebar();
+		await coordinator.toggleFullscreen('sidebar');
+		await coordinator.moveSurface('singleton:files', 'main');
+		expect(layout.snapshot.fullscreenHost).toBeNull();
+		expect(layout.snapshot.main.activeId).toBe('singleton:files');
+	});
+
+	it('cancels Chat interaction before sidebar fullscreen and restores state on publish failure', async () => {
+		const successful = createHarness();
+		await successful.coordinator.openSidebar();
+		const cancel = vi.spyOn(successful.chatInteractionGate, 'cancelBeforeInertTransition');
+		await successful.coordinator.toggleFullscreen('sidebar');
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(successful.coordinator.isChatPresented).toBe(false);
+
+		const failed = createHarness({ failLayoutPublishAt: 2 });
+		await failed.coordinator.openSidebar();
+		await expect(failed.coordinator.toggleFullscreen('sidebar')).rejects.toThrow(
+			'layout publication failed',
+		);
+		expect(failed.layout.snapshot.fullscreenHost).toBeNull();
+		expect(failed.coordinator.isChatPresented).toBe(true);
+		expect(failed.chatInteractionGate.isChatDropEligible).toBe(true);
+	});
+
+	it('computes rapid fullscreen toggles from the latest committed snapshot', async () => {
+		const { coordinator, layout } = createHarness();
+
+		await Promise.all([coordinator.toggleFullscreen('main'), coordinator.toggleFullscreen('main')]);
+
+		expect(layout.snapshot.fullscreenHost).toBeNull();
 	});
 
 	it('places files in the mobile-only presentation regardless of a desktop target', async () => {
@@ -187,7 +324,39 @@ describe('WorkspaceCoordinator', () => {
 		expect(layout.snapshot.sidebar.order).not.toContain(surfaceId);
 	});
 
-	it('serializes dialog collisions and revalidates the occupant after each guard', async () => {
+	it('destroys a mobile file session and returns to Chat when it is closed', async () => {
+		const confirmDestructive = vi.fn(async () => true);
+		const { coordinator, files, layout } = createHarness({ confirmDestructive });
+		await coordinator.enterMobilePresentation();
+		await coordinator.placeFileSession('mobile-file');
+		const surfaceId = fileSurfaceId('mobile-file');
+
+		await expect(coordinator.closeSurface(surfaceId)).resolves.toBe(true);
+
+		expect(confirmDestructive).toHaveBeenCalledWith('mobile-file', 'close');
+		expect(files.destroy).toHaveBeenCalledWith('mobile-file');
+		expect(layout.surface(surfaceId)).toBeNull();
+		expect(layout.snapshot.mobileOnlySurfaceIds).not.toContain(surfaceId);
+		expect(layout.snapshot.mobileActiveSurfaceId).toBe(CHAT_SURFACE_ID);
+	});
+
+	it('keeps a dirty mobile file visible when destructive Close is cancelled', async () => {
+		const confirmDestructive = vi.fn(async () => false);
+		const { coordinator, files, layout } = createHarness({ confirmDestructive });
+		await coordinator.enterMobilePresentation();
+		await coordinator.placeFileSession('mobile-file');
+		const surfaceId = fileSurfaceId('mobile-file');
+
+		await expect(coordinator.closeSurface(surfaceId)).resolves.toBe(false);
+
+		expect(confirmDestructive).toHaveBeenCalledWith('mobile-file', 'close');
+		expect(files.destroy).not.toHaveBeenCalled();
+		expect(layout.surface(surfaceId)).not.toBeNull();
+		expect(layout.snapshot.mobileOnlySurfaceIds).toContain(surfaceId);
+		expect(layout.snapshot.mobileActiveSurfaceId).toBe(surfaceId);
+	});
+
+	it('serializes dialog replacements without stacking and revalidates each occupant', async () => {
 		const firstConfirmation = deferred<boolean>();
 		const secondConfirmation = deferred<boolean>();
 		const confirmations = [firstConfirmation, secondConfirmation];
@@ -346,11 +515,11 @@ describe('WorkspaceCoordinator', () => {
 		const { coordinator, layout } = createHarness();
 		await coordinator.focusSurface('singleton:git');
 
-		const enableFullscreen = coordinator.setManualFullscreen(true);
+		const enableFullscreen = coordinator.toggleFullscreen('main');
 		const moveToSidebar = coordinator.moveSurface('singleton:git', 'sidebar');
 		await Promise.all([enableFullscreen, moveToSidebar]);
 
-		expect(layout.snapshot.manualFullscreen).toBe(false);
+		expect(layout.snapshot.fullscreenHost).toBeNull();
 		expect(layout.snapshot.sidebar.order).toContain('singleton:git');
 		expect(layout.snapshot.sidebar.activeId).toBe('singleton:git');
 	});
@@ -491,6 +660,94 @@ describe('WorkspaceCoordinator', () => {
 		expect(appShell.isMobile).toBe(false);
 	});
 
+	it.each(['git-history', 'git-compare'] as const)(
+		'closes mobile-only %s and returns to Chat',
+		async (kind) => {
+			const { coordinator, layout, singletons } = createHarness();
+			await coordinator.enterMobilePresentation();
+			await coordinator.focusMobileSingleton(kind);
+			const surfaceId = `singleton:${kind}`;
+
+			expect(layout.snapshot.mobileActiveSurfaceId).toBe(surfaceId);
+			expect(layout.snapshot.mobileOnlySurfaceIds).toContain(surfaceId);
+			await expect(coordinator.closeSurface(surfaceId)).resolves.toBe(true);
+
+			expect(layout.surface(surfaceId)).toBeNull();
+			expect(layout.snapshot.mobileActiveSurfaceId).toBe(CHAT_SURFACE_ID);
+			expect(singletons.disposeSurface).toHaveBeenCalledWith(kind);
+		},
+	);
+
+	it('destroys every mobile-only Git view on responsive desktop return', async () => {
+		const { coordinator, layout, singletons } = createHarness();
+		await coordinator.enterMobilePresentation();
+		await coordinator.focusMobileSingleton('git-history');
+		await coordinator.focusMobileSingleton('git-compare');
+
+		await coordinator.exitMobilePresentation();
+
+		expect(coordinator.isMobile).toBe(false);
+		expect(layout.surface('singleton:git-history')).toBeNull();
+		expect(layout.surface('singleton:git-compare')).toBeNull();
+		expect(singletons.disposeSurface).toHaveBeenCalledWith('git-history');
+		expect(singletons.disposeSurface).toHaveBeenCalledWith('git-compare');
+	});
+
+	it('disposes a removed Git view when mobile re-entry supersedes desktop reconciliation', async () => {
+		const context: {
+			coordinator?: WorkspaceCoordinator;
+			layout?: ReturnType<typeof createWorkspaceLayoutStore>;
+		} = {};
+		let reentry: Promise<void> | null = null;
+		let triggerReentry = false;
+		const harness = createHarness({
+			onLayoutChanged: () => {
+				if (triggerReentry && !context.layout?.surface('singleton:git-compare') && !reentry) {
+					reentry = context.coordinator?.enterMobilePresentation() ?? null;
+				}
+			},
+		});
+		context.coordinator = harness.coordinator;
+		context.layout = harness.layout;
+		await harness.coordinator.enterMobilePresentation();
+		await harness.coordinator.focusMobileSingleton('git-compare');
+		triggerReentry = true;
+
+		await harness.coordinator.exitMobilePresentation();
+		await reentry;
+
+		expect(harness.coordinator.isMobile).toBe(true);
+		expect(harness.layout.surface('singleton:git-compare')).toBeNull();
+		expect(harness.singletons.disposeSurface).toHaveBeenCalledWith('git-compare');
+	});
+
+	it('preserves a desktop-owned Git view across a mobile presentation', async () => {
+		const { coordinator, layout, singletons } = createHarness();
+		await coordinator.openSingleton('git-history', 'main');
+		await coordinator.enterMobilePresentation();
+		await coordinator.focusMobileSingleton('git-history');
+
+		await coordinator.exitMobilePresentation();
+
+		expect(layout.snapshot.main.order).toContain('singleton:git-history');
+		expect(layout.surface('singleton:git-history')).not.toBeNull();
+		expect(singletons.disposeSurface).not.toHaveBeenCalledWith('git-history');
+	});
+
+	it('rolls back a failed desktop return and remains retryable', async () => {
+		const { coordinator, layout } = createHarness({ failLayoutPublishAt: 4 });
+		await coordinator.enterMobilePresentation();
+		await coordinator.focusMobileSingleton('git-history');
+
+		await expect(coordinator.exitMobilePresentation()).rejects.toThrow('layout publication failed');
+		expect(coordinator.isMobile).toBe(true);
+		expect(layout.surface('singleton:git-history')).not.toBeNull();
+
+		await expect(coordinator.exitMobilePresentation()).resolves.toBeUndefined();
+		expect(coordinator.isMobile).toBe(false);
+		expect(layout.surface('singleton:git-history')).toBeNull();
+	});
+
 	it('prepares a queued commit for the presentation mode active in its arbiter turn', async () => {
 		const { coordinator, singletons } = createHarness();
 
@@ -514,6 +771,7 @@ describe('WorkspaceCoordinator', () => {
 			appShell: appShell as never,
 			navigation: {} as never,
 			files: files as never,
+			localSettings: { globalShortcuts: {} },
 		});
 		const handler = vi.fn(() => true);
 		dispatcher.registerSurface('singleton:files', handler);

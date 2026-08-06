@@ -3,6 +3,8 @@
 	import FileMentionMenu from './FileMentionMenu.svelte';
 	import SlashCommandMenu from './SlashCommandMenu.svelte';
 	import ComposerBottomBar from './ComposerBottomBar.svelte';
+	import ComposerSnippetPalette from './ComposerSnippetPalette.svelte';
+	import AgentSettingsControls from './AgentSettingsControls.svelte';
 	import LoadingStatus from './LoadingStatus.svelte';
 	import GitQuickStatusTray from './GitQuickStatusTray.svelte';
 	import {
@@ -14,6 +16,9 @@
 		getModelCatalog,
 		getAgentState,
 		getRemoteSettings,
+		getNotifications,
+		getSnippets,
+		getTransientLayers,
 	} from '$lib/context';
 	import {
 		CHAT_ATTACHMENT_ACCEPT,
@@ -22,6 +27,8 @@
 		isSupportedChatAttachment,
 	} from '$lib/chat/composer/image-attachment.svelte.js';
 	import { shouldSubmitOnEnter, canSubmitComposer } from '$lib/chat/composer/composer-shortcuts.js';
+	import type { SnippetInsertionResult } from '$lib/chat/composer/snippet-insertion.js';
+	import { applySnippetTriggerReplacement } from '$lib/chat/composer/snippet-trigger.js';
 	import { isChatProcessing } from '$lib/chat/sessions/chat-processing.js';
 	import { PromptComposerUiState } from './prompt-composer-state.svelte';
 	import {
@@ -29,16 +36,21 @@
 		buildThinkingOptions,
 	} from '$lib/chat/composer/composer-controls.js';
 	import {
-		CHAT_COMPOSER_SHELL_BASE_CLASS,
-		CHAT_MAX_WIDTH_COMPOSER_FRAME_CLASS,
-		CHAT_MAX_WIDTH_COMPOSER_SHELL_CLASS,
+		CHAT_DOCK_SHELL_BASE_CLASS,
+		CHAT_DOCK_SURFACE_CLASS,
+		CHAT_MAX_WIDTH_COMPOSER_SPACING_CLASS,
+		CHAT_MAX_WIDTH_DOCK_FRAME_CLASS,
+		CHAT_MAX_WIDTH_DOCK_SHELL_CLASS,
 	} from '$lib/chat/conversation/chat-max-width.js';
-	import {
-		CLAUDE_PERMISSION_MODES,
-		NON_CLAUDE_PERMISSION_MODES,
-	} from '$lib/chat/composer/chat-ui-constants.js';
 	import { applyFileMention, findFileMentionTrigger } from '$lib/chat/composer/file-mentions.js';
-	import { applySlashCommand, findSlashCommandTrigger } from '$lib/chat/composer/slash-commands.js';
+	import {
+		applySlashCommand,
+		findSlashCommandTrigger,
+		parseSnippetCommand,
+		type SnippetCommandParseResult,
+	} from '$lib/chat/composer/slash-commands.js';
+	import { SnippetExpansionController } from '$lib/snippets/snippet-expansion-controller.svelte.js';
+	import { ApiError } from '$lib/api/client.js';
 	import { cn } from '$lib/utils/cn';
 	import * as m from '$lib/paraglide/messages.js';
 	import {
@@ -46,8 +58,12 @@
 		LOCAL_STORAGE_KEYS,
 		setLocalStorageItem,
 	} from '$lib/utils/local-persistence';
-	import { FileText, ImagePlus, X } from '@lucide/svelte';
+	import FileText from '@lucide/svelte/icons/file-text';
+	import ImagePlus from '@lucide/svelte/icons/image-plus';
+	import X from '@lucide/svelte/icons/x';
 	import type { PermissionMode, ThinkingMode } from '$lib/types/chat';
+	import type { AgentSettingDescriptor } from '$shared/agent-integration';
+	import type { JsonValue } from '$shared/json';
 	import type { GitQuickSummaryReady } from '$lib/api/git.js';
 	import type { GitQuickBranchSelectorControls } from './git-quick-status-tray-types.js';
 	import ComposerModelSelector from '$lib/components/model-selector/ComposerModelSelector.svelte';
@@ -57,12 +73,21 @@
 		ModelSelectorChange,
 		ModelSelectorMode,
 	} from '$lib/components/model-selector/model-selector-types';
+	import {
+		snippetTemplateUsesArguments,
+		type Snippet,
+		type SnippetExpansionContext,
+	} from '$shared/snippets';
+	import { transientLayerAttachment } from '$lib/workspace/transient-layer-action.js';
+	import { allocateTransientLayerId } from '$lib/workspace/transient-layer-id.js';
+	import { isDirectAgentId, nonDirectAgentIds } from '$lib/agents/direct-agents.js';
 
 	interface Props {
 		onsubmit: () => void;
 		onModelChange?: (selection: ModelSelectorChange) => void;
 		onPermissionModeChange?: (mode: PermissionMode) => void;
 		onThinkingModeChange?: (mode: ThinkingMode) => void;
+		onAgentSettingChange?: (descriptor: AgentSettingDescriptor, value: JsonValue) => void;
 		onAbort?: (() => void) | null;
 		quickCommitTrayVisible?: boolean;
 		quickCommitSummary?: GitQuickSummaryReady | null;
@@ -70,6 +95,7 @@
 		quickCommitError?: string | null;
 		quickCommitBranchSelector?: GitQuickBranchSelectorControls | null;
 		onQuickCommit?: (() => void) | null;
+		directAdmissionPending?: boolean;
 		// False when the composer is mounted but hidden (e.g. the Git tab is
 		// active). Focus requests must not be consumed while hidden, since
 		// focusing a display:none textarea is a silent no-op.
@@ -81,6 +107,7 @@
 		onModelChange,
 		onPermissionModeChange,
 		onThinkingModeChange,
+		onAgentSettingChange,
 		onAbort = null,
 		quickCommitTrayVisible = false,
 		quickCommitSummary = null,
@@ -88,6 +115,7 @@
 		quickCommitError = null,
 		quickCommitBranchSelector = null,
 		onQuickCommit = null,
+		directAdmissionPending = false,
 		isVisible = true,
 	}: Props = $props();
 
@@ -99,6 +127,21 @@
 	const appShell = getAppShell();
 	const modelCatalog = getModelCatalog();
 	const remoteSettings = getRemoteSettings();
+	const notifications = getNotifications();
+	const snippets = getSnippets();
+	const transientLayers = getTransientLayers();
+	const snippetExpansion = new SnippetExpansionController();
+	const snippetExpansionLayer = transientLayerAttachment({
+		registry: transientLayers,
+		id: allocateTransientLayerId('snippet-expansion'),
+		kind: 'prompt-transform',
+		modality: 'nonmodal',
+		onEscape: () => {
+			snippetExpansion.cancel();
+			return true;
+		},
+		restoreFocus: () => void restoreComposerFocus(),
+	});
 
 	let textarea: HTMLTextAreaElement | undefined = $state();
 	let fileInput: HTMLInputElement | undefined = $state();
@@ -106,7 +149,17 @@
 	let slashCommandMenu: { handleKeyDown: (event: KeyboardEvent) => boolean } | undefined = $state();
 	let nextFocusRequestId = 0;
 	let handledAppShellFocusRequestId = 0;
+	let handledDraftAppendRequestId = 0;
 	let pendingFocusRequest = $state<{ chatId: string; requestId: number } | null>(null);
+	const snippetInteractionKey = $derived.by(() => {
+		const chat = sessions.selectedChat;
+		return chat
+			? [chat.id, chat.status, chat.projectPath, chat.effectiveProjectKey].join('\u0000')
+			: '';
+	});
+	const snippetContextHint = $derived(
+		sessions.selectedChat?.projectPath.trim() ? null : m.snippets_palette_context_hint(),
+	);
 
 	function requestComposerFocusForChat(chatId: string | null): void {
 		if (!chatId) return;
@@ -135,14 +188,25 @@
 	// Ephemeral UI state extracted to companion class.
 	const ui = new PromptComposerUiState();
 	ui.previousChatId = sessions.selectedChatId;
+	let previousSnippetProjectPath = sessions.selectedChat?.projectPath ?? null;
 
 	// Resets ephemeral UI state when switching chats without remounting the composer.
 	$effect(() => {
 		const chatId = sessions.selectedChatId;
 		const changed = ui.resetOnChatSwitch(chatId);
 		if (!changed) return;
+		snippetExpansion.cancel();
 		composerState.isDragActive = false;
 		requestComposerFocusForChat(chatId);
+	});
+
+	// Cancels path-bound server expansion when the selected chat keeps its ID
+	// but moves to another project.
+	$effect(() => {
+		const projectPath = sessions.selectedChat?.projectPath ?? null;
+		if (projectPath === previousSnippetProjectPath) return;
+		previousSnippetProjectPath = projectPath;
+		snippetExpansion.cancel();
 	});
 
 	// Shell focus requests can happen while navigation is changing ownership.
@@ -188,6 +252,7 @@
 	});
 
 	onDestroy(() => {
+		snippetExpansion.cancel();
 		composerState.flushDraftSave();
 		imageAttachments.revokeAll();
 	});
@@ -204,13 +269,36 @@
 		textarea.style.height = `${Math.min(textarea.scrollHeight, cap)}px`;
 	}
 
-	// Updates the "@" file-mention and "/" slash-command triggers. The two are
-	// mutually exclusive; an active file mention suppresses the slash menu.
-	function updateTriggers(value: string, caret: number) {
-		const fileTrigger = findFileMentionTrigger(value, caret);
-		ui.setFileMentionTrigger(fileTrigger);
-		ui.setSlashCommandTrigger(fileTrigger ? null : findSlashCommandTrigger(value, caret));
-	}
+	// Reveals blocks appended from another surface without moving focus away from that surface.
+	$effect(() => {
+		const request = composerState.draftAppendRequest;
+		const selectedChatId = sessions.selectedChatId;
+		const target = textarea;
+		const visible = isVisible;
+		if (
+			!request ||
+			request.requestId === handledDraftAppendRequestId ||
+			request.chatId !== selectedChatId ||
+			!target ||
+			!visible
+		) {
+			return;
+		}
+		const frameId = requestAnimationFrame(() => {
+			if (
+				composerState.draftAppendRequest?.requestId !== request.requestId ||
+				sessions.selectedChatId !== request.chatId ||
+				!textarea ||
+				!isVisible
+			) {
+				return;
+			}
+			autoResize();
+			textarea.scrollTop = textarea.scrollHeight;
+			handledDraftAppendRequestId = request.requestId;
+		});
+		return () => cancelAnimationFrame(frameId);
+	});
 
 	function queueCurrentDraft(text: string): void {
 		const chatId = sessions.selectedChatId;
@@ -218,6 +306,7 @@
 	}
 
 	async function insertSlashCommand(name: string) {
+		if (snippetExpansion.pending) return;
 		const trigger =
 			ui.slashCommandTrigger ??
 			findSlashCommandTrigger(
@@ -239,6 +328,7 @@
 	}
 
 	async function insertFileMention(path: string) {
+		if (snippetExpansion.pending) return;
 		const trigger =
 			ui.fileMentionTrigger ??
 			findFileMentionTrigger(
@@ -259,9 +349,151 @@
 		autoResize();
 	}
 
+	function snippetContext(): SnippetExpansionContext | null {
+		const chat = sessions.selectedChat;
+		const projectPath = chat?.projectPath.trim();
+		if (!chat || !projectPath) return null;
+		return chat.status === 'draft'
+			? { type: 'project', projectPath }
+			: { type: 'chat', chatId: chat.id };
+	}
+
+	function snippetErrorDetail(error: unknown): string {
+		if (error instanceof ApiError) return error.details || error.message;
+		return error instanceof Error ? error.message : String(error);
+	}
+
+	async function restoreComposerFocus(caret?: number): Promise<void> {
+		await tick();
+		if (caret !== undefined) textarea?.setSelectionRange(caret, caret);
+		autoResize();
+		textarea?.focus();
+	}
+
+	async function focusPendingSnippetExpansion(): Promise<void> {
+		await tick();
+		if (snippetExpansion.pending) textarea?.focus();
+	}
+
+	async function insertSnippet(
+		snippet: Snippet,
+		argumentsText: string,
+		range: { start: number; end: number } | null = null,
+	): Promise<SnippetInsertionResult> {
+		if (snippetExpansion.pending || !textarea) return 'cancelled';
+		ui.closeSlashMenu();
+		ui.closeFileMenu();
+		composerState.isDragActive = false;
+		const context = snippetContext();
+		if (!context) {
+			notifications.error(m.chat_new_chat_errors_project_path_required());
+			await restoreComposerFocus();
+			return 'cancelled';
+		}
+		const chatId = sessions.selectedChatId;
+		const projectPath = sessions.selectedChat?.projectPath.trim() ?? null;
+		const sourceText = composerState.inputText;
+		const start = range?.start ?? textarea.selectionStart;
+		const end = range?.end ?? textarea.selectionEnd;
+		try {
+			const [result] = await Promise.all([
+				snippetExpansion.run({
+					shortName: snippet.shortName,
+					arguments: argumentsText,
+					context,
+				}),
+				focusPendingSnippetExpansion(),
+			]);
+			if (result.kind !== 'expanded') return 'cancelled';
+			if (
+				result.response.snippetId !== snippet.id ||
+				result.response.snippetUpdatedAt !== snippet.updatedAt
+			) {
+				void snippets.refreshIfLoaded();
+				notifications.error(m.snippets_changed_before_expansion());
+				await restoreComposerFocus();
+				return 'cancelled';
+			}
+			if (
+				sessions.selectedChatId !== chatId ||
+				sessions.selectedChat?.projectPath.trim() !== projectPath ||
+				result.response.contextProjectPath !== projectPath ||
+				composerState.inputText !== sourceText
+			)
+				return 'cancelled';
+			const replacement = range
+				? applySnippetTriggerReplacement(
+						sourceText,
+						range,
+						result.response.expandedText,
+					)
+				: {
+						text:
+							sourceText.slice(0, start) + result.response.expandedText + sourceText.slice(end),
+						caret: start + result.response.expandedText.length,
+					};
+			composerState.inputText = replacement.text;
+			queueCurrentDraft(replacement.text);
+			await restoreComposerFocus(replacement.caret);
+			return 'inserted';
+		} catch (error) {
+			if (error instanceof ApiError && error.status === 404) void snippets.refreshIfLoaded();
+			notifications.error(m.snippets_expand_error({ detail: snippetErrorDetail(error) }));
+			await restoreComposerFocus();
+			return 'failed';
+		}
+	}
+
+	async function expandSnippetInvocation(
+		command: Extract<SnippetCommandParseResult, { kind: 'valid' }>,
+	): Promise<void> {
+		const context = snippetContext();
+		if (!context) {
+			notifications.error(m.chat_new_chat_errors_project_path_required());
+			return;
+		}
+		const chatId = sessions.selectedChatId;
+		const projectPath = sessions.selectedChat?.projectPath.trim() ?? null;
+		const sourceText = composerState.inputText;
+		ui.closeSlashMenu();
+		ui.closeFileMenu();
+		composerState.isDragActive = false;
+		try {
+			const [result] = await Promise.all([
+				snippetExpansion.run({
+					shortName: command.shortName,
+					arguments: command.arguments,
+					context,
+				}),
+				focusPendingSnippetExpansion(),
+			]);
+			if (result.kind !== 'expanded') return;
+			if (
+				sessions.selectedChatId !== chatId ||
+				sessions.selectedChat?.projectPath.trim() !== projectPath ||
+				result.response.contextProjectPath !== projectPath ||
+				composerState.inputText !== sourceText
+			)
+				return;
+			composerState.inputText = result.response.expandedText;
+			queueCurrentDraft(result.response.expandedText);
+			ui.closeSlashMenu();
+			await restoreComposerFocus(result.response.expandedText.length);
+		} catch (error) {
+			if (error instanceof ApiError && error.status === 404) void snippets.refreshIfLoaded();
+			notifications.error(m.snippets_expand_error({ detail: snippetErrorDetail(error) }));
+			await restoreComposerFocus();
+		}
+	}
+
+	function editSnippets(): void {
+		appShell.openSnippets(() => appShell.requestComposerFocus());
+	}
+
 	// Handles Enter/Shift+Enter submission depending on preference.
 	// Defers to the file menu while it is open.
 	function handleKeyDown(event: KeyboardEvent) {
+		if (snippetExpansion.pending) return;
 		if (ui.showFileMenu) {
 			if (fileMentionMenu?.handleKeyDown(event)) return;
 			if (['ArrowDown', 'ArrowUp', 'Enter', 'Tab'].includes(event.key)) {
@@ -294,7 +526,20 @@
 	}
 
 	function handleFormSubmit() {
-		if (!canSubmit) return;
+		if (!canSubmit || snippetExpansion.pending) return;
+		const command = parseSnippetCommand(composerState.inputText);
+		if (command.kind === 'invalid') {
+			notifications.error(
+				command.error === 'short-name-required'
+					? m.snippets_command_name_required()
+					: m.snippets_command_name_invalid(),
+			);
+			return;
+		}
+		if (command.kind === 'valid') {
+			void expandSnippetInvocation(command);
+			return;
+		}
 		onsubmit();
 	}
 
@@ -302,11 +547,17 @@
 		const value = (event.currentTarget as HTMLTextAreaElement).value;
 		autoResize();
 		const caret = textarea?.selectionStart ?? value.length;
-		updateTriggers(value, caret);
+		ui.updateTriggers(
+			value,
+			caret,
+			localSettings.snippetTrigger,
+			(event as InputEvent).isComposing,
+		);
 		queueCurrentDraft(value);
 	}
 
 	function handleImagePick() {
+		if (snippetExpansion.pending) return;
 		fileInput?.click();
 	}
 
@@ -320,6 +571,7 @@
 	// Drag-and-drop handlers for file attachment.
 	function handleDragOver(event: DragEvent) {
 		event.preventDefault();
+		if (snippetExpansion.pending) return;
 		composerState.isDragActive = true;
 	}
 
@@ -329,6 +581,7 @@
 
 	function handleDrop(event: DragEvent) {
 		event.preventDefault();
+		if (snippetExpansion.pending) return;
 		composerState.isDragActive = false;
 		const files = event.dataTransfer?.files;
 		if (!files) return;
@@ -338,6 +591,7 @@
 
 	// Paste handler for images from clipboard.
 	function handlePaste(event: ClipboardEvent) {
+		if (snippetExpansion.pending) return;
 		const items = event.clipboardData?.items;
 		if (!items) return;
 		const imageFiles: File[] = [];
@@ -353,21 +607,26 @@
 	}
 
 	const selectedIsProcessing = $derived(isChatProcessing(sessions.selectedChat));
-	const forkCapabilityAgentId = $derived(sessions.selectedChat?.agentId ?? agentState.agentId);
+	const thinkingReducedMotion = $derived(selectedIsProcessing && localSettings.reduceMotion);
+	const capabilityAgentId = $derived(sessions.selectedChat?.agentId ?? agentState.agentId);
 	const isDraftStartupSubmitting = $derived(
 		composerState.isSubmitting && sessions.selectedChat?.status === 'draft',
 	);
 	const isQueueMode = $derived(selectedIsProcessing);
 	const isDisabled = $derived(isDraftStartupSubmitting);
 	const canSubmit = $derived(
-		canSubmitComposer(isDisabled, composerState.inputText, composerState.images.length),
-	);
-	const permissionOptions = $derived(
-		buildPermissionOptions(
-			agentState.agentId === 'claude' ? CLAUDE_PERMISSION_MODES : NON_CLAUDE_PERMISSION_MODES,
+		canSubmitComposer(
+			isDisabled || directAdmissionPending || snippetExpansion.pending,
+			composerState.inputText,
+			composerState.images.length,
 		),
 	);
-	const thinkingOptions = $derived(buildThinkingOptions(agentState.agentId, agentState.model));
+	const permissionOptions = $derived(
+		buildPermissionOptions(modelCatalog.getPermissionModes(agentState.agentId)),
+	);
+	const thinkingOptions = $derived(
+		buildThinkingOptions(modelCatalog.getThinkingModes(agentState.agentId), agentState.model),
+	);
 	const canAttachImages = $derived(
 		modelCatalog.supportsImages(agentState.agentId, agentState.model),
 	);
@@ -382,9 +641,17 @@
 	const isActiveModelSelection = $derived(
 		Boolean(sessions.selectedChat) && sessions.selectedChat?.status !== 'draft',
 	);
+	const modelSelectorAgentIds = $derived.by(() => {
+		const allAgentIds = modelCatalog.getSelectableAgents();
+		const selectedAgentId = sessions.selectedChat?.agentId;
+		if (localSettings.allowDirectChats || (selectedAgentId && isDirectAgentId(selectedAgentId))) {
+			return allAgentIds;
+		}
+		return nonDirectAgentIds(allAgentIds);
+	});
 	const modelSelectorMode: ModelSelectorMode = $derived(
 		isActiveModelSelection
-			? composerModelSelectorMode(modelCatalog, agentState.agentId)
+			? composerModelSelectorMode(modelCatalog, agentState.agentId, modelSelectorAgentIds)
 			: { agent: 'fixed', source: 'hidden', surface: 'composer' },
 	);
 	const modelSelectorValue = $derived({
@@ -402,16 +669,15 @@
 		'bg-primary text-primary-foreground border-primary/30 hover:bg-primary/90';
 	const composerShellClass = $derived(
 		cn(
-			CHAT_COMPOSER_SHELL_BASE_CLASS,
-			CHAT_MAX_WIDTH_COMPOSER_SHELL_CLASS[localSettings.chatMaxWidth],
+			CHAT_DOCK_SHELL_BASE_CLASS,
+			CHAT_MAX_WIDTH_DOCK_SHELL_CLASS[localSettings.chatMaxWidth],
+			CHAT_MAX_WIDTH_COMPOSER_SPACING_CLASS[localSettings.chatMaxWidth],
 		),
 	);
 	const composerFrameWrapperClass = $derived(
-		cn('w-full', CHAT_MAX_WIDTH_COMPOSER_FRAME_CLASS[localSettings.chatMaxWidth]),
+		cn('w-full', CHAT_MAX_WIDTH_DOCK_FRAME_CLASS[localSettings.chatMaxWidth]),
 	);
-	const composerSurfaceClass = cn(
-		'relative z-20 bg-card overflow-hidden rounded-2xl border border-border shadow-sm',
-	);
+	const composerSurfaceClass = cn('relative z-20', CHAT_DOCK_SURFACE_CLASS, 'shadow-none');
 	const imageListClass = $derived(cn('p-2 bg-muted/40 rounded-lg mx-2 mt-2'));
 	const textareaClass = $derived(
 		cn(
@@ -486,7 +752,12 @@
 </script>
 
 {#snippet composerSurface()}
-	<div data-composer class={composerSurfaceClass}>
+	<div
+		data-composer
+		class={composerSurfaceClass}
+		aria-busy={snippetExpansion.pending}
+		{@attach snippetExpansion.pending && snippetExpansionLayer}
+	>
 		<FileMentionMenu
 			bind:this={fileMentionMenu}
 			projectPath={sessions.selectedChat?.projectPath || ''}
@@ -494,6 +765,35 @@
 			query={ui.fileQuery}
 			onSelect={insertFileMention}
 			onClose={() => ui.closeFileMenu()}
+		/>
+
+		<ComposerSnippetPalette
+			open={ui.snippetPalette.isOpen}
+			onOpenChange={(nextOpen) => {
+				// The hidden trigger remains available to the chained insertion.
+				if (!nextOpen) ui.snippetPalette.hide();
+			}}
+			initialQuery={ui.snippetPalette.initialQuery}
+			interactionKey={snippetInteractionKey}
+			contextHint={snippetContextHint}
+			onInsert={async (snippet, argumentsText) => {
+				const trigger = ui.snippetPalette.trigger;
+				const result = await insertSnippet(snippet, argumentsText, trigger);
+				if (result === 'inserted') ui.snippetPalette.complete();
+				else if (result !== 'failed' || !snippetTemplateUsesArguments(snippet.template)) {
+					ui.snippetPalette.dismiss();
+				}
+				return result;
+			}}
+			onCancelled={() => {
+				const caret = ui.snippetPalette.trigger?.end;
+				ui.snippetPalette.dismiss();
+				void restoreComposerFocus(caret);
+			}}
+			onEditSnippets={() => {
+				ui.snippetPalette.dismiss();
+				editSnippets();
+			}}
 		/>
 
 		<form
@@ -542,6 +842,7 @@
 									title={m.chat_composer_remove_image({ name: file.name })}
 									class="absolute -top-1 -right-1 w-5 h-5 bg-destructive text-destructive-foreground rounded-full text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
 									onclick={() => composerState.removeImage(idx)}
+									disabled={snippetExpansion.pending}
 								>
 									<X class="w-3 h-3" aria-hidden="true" />
 								</button>
@@ -560,7 +861,7 @@
 				onchange={handleFileChange}
 			/>
 
-			<!-- svelte-ignore a11y_no_static_element_interactions -- drag-and-drop region with role=region and aria-label -->
+			<!-- svelte-ignore a11y_no_static_element_interactions -- labeled region accepts native file drops; follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register -->
 			<div
 				class="relative bg-transparent focus-within:ring-0 transition-all duration-200 overflow-hidden"
 				ondragover={handleDragOver}
@@ -579,6 +880,8 @@
 						onfocus={() => appShell.requestSidebarRecenterToSelected()}
 						placeholder={m.chat_composer_reply_placeholder()}
 						disabled={isDisabled}
+						readonly={snippetExpansion.pending}
+						aria-busy={snippetExpansion.pending}
 						class={textareaClass}
 						style:min-height={appShell.isMobile ? undefined : `${composerHeight}px`}></textarea>
 				</div>
@@ -588,6 +891,9 @@
 				{canAttachImages}
 				attachImagesTooltip={m.chat_composer_image_attachments_unavailable()}
 				onAddImage={handleImagePick}
+				onOpenSnippetPalette={() => ui.snippetPalette.openFromMenu()}
+				addMenuDisabled={isDisabled}
+				isPromptTransformPending={snippetExpansion.pending}
 				{permissionOptions}
 				selectedPermission={agentState.permissionMode}
 				onPermissionSelect={(mode) => {
@@ -605,6 +911,14 @@
 				sendTitle={isQueueMode ? m.chat_composer_queue_message() : m.chat_composer_send_message()}
 				{sendButtonClass}
 			>
+				{#snippet agentSettings()}
+					<AgentSettingsControls
+						descriptors={modelCatalog.getAgentSettingsDescriptors(agentState.agentId)}
+						envelope={agentState.agentSettings}
+						onChange={(descriptor, value) => onAgentSettingChange?.(descriptor, value)}
+						disabled={!onAgentSettingChange}
+					/>
+				{/snippet}
 				{#snippet modelSelector()}
 					<ComposerModelSelector
 						value={modelSelectorValue}
@@ -612,6 +926,7 @@
 						onChange={(next) => onModelChange?.(next)}
 						recents={recentSelectorOptions}
 						{preferRecentsOnOpen}
+						selectableAgentIds={modelSelectorAgentIds}
 						align="end"
 						side="top"
 					/>
@@ -622,7 +937,12 @@
 {/snippet}
 
 {#snippet composerFrame()}
-	<div class="relative">
+	<!-- The processing classes keep the composer and loading tray borders synchronized. -->
+	<div
+		class="relative"
+		class:composer-thinking-active={selectedIsProcessing}
+		class:composer-reduce-motion={thinkingReducedMotion}
+	>
 		<!-- Rendered outside the composer surface, which clips with overflow-hidden,
 		     so the upward-opening menu is not cut off. -->
 		<SlashCommandMenu
@@ -632,7 +952,9 @@
 			chatId={sessions.selectedChatId}
 			isVisible={ui.showSlashMenu}
 			query={ui.slashQuery}
-			supportsFork={modelCatalog.supportsFork(forkCapabilityAgentId)}
+			supportsFork={modelCatalog.supportsFork(capabilityAgentId)}
+			supportsSteering={modelCatalog.supportsSteering(capabilityAgentId)}
+			supportsGoals={modelCatalog.supportsGoals(capabilityAgentId)}
 			canScheduleIn={Boolean(sessions.selectedChat && sessions.selectedChat.status !== 'draft')}
 			onSelect={insertSlashCommand}
 			onClose={() => ui.closeSlashMenu()}
@@ -659,7 +981,7 @@
 		/>
 		{#if !appShell.isMobile}
 			<!-- Keeps the grab zone outside the clipped rounded surface. -->
-			<!-- svelte-ignore a11y_no_static_element_interactions -- pointer drag handle -->
+			<!-- svelte-ignore a11y_no_static_element_interactions -- pointer-only resize handle supplements composer sizing controls; follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register -->
 			<div
 				onpointerdown={handleResizeStart}
 				class="absolute left-0 right-0 -top-1 z-40 h-3 cursor-row-resize touch-none"

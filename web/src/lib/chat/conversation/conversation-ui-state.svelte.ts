@@ -2,29 +2,50 @@ import type {
 	PendingPermissionRequest,
 	PendingViewChat,
 	PermissionMode,
-	QueueState,
+	ChatExecutionControlState,
 } from '$lib/types/chat';
+import {
+	ExecutionControlInstanceAuthority,
+	type ExecutionControlInstanceDecision,
+} from './execution-control-instance-authority.js';
 
 export type PendingPermissionRequestUpdate =
 	| PendingPermissionRequest[]
 	| ((previous: PendingPermissionRequest[]) => PendingPermissionRequest[]);
 
-export interface QueuePruningOptions {
+export interface ExecutionControlPruningOptions {
 	getActiveChatIds: () => Set<string>;
 }
 
-function queueVersion(queue: QueueState | null): number {
-	return queue?.version ?? -1;
+export interface ConversationUiPort {
+	pendingPermissionRequests: PendingPermissionRequest[];
+	pendingViewChat: PendingViewChat | null;
+	previousPermissionMode: PermissionMode | null;
+	readonly executionControlChatIds: string[];
+	setPendingPermissionRequests(update: PendingPermissionRequestUpdate): void;
+	clearPendingPermissionRequests(): void;
+	clearTurnPermissionRequests(): void;
+	setPendingViewChat(chat: PendingViewChat | null): void;
+	setPreviousPermissionMode(mode: PermissionMode | null): void;
+	getExecutionControl(chatId: string | null | undefined): ChatExecutionControlState | null;
+	markExecutionControlSocketDisconnected(): void;
+	confirmExecutionControlSocketInstance(serverInstanceId: string): void;
+	isExecutionControlSocketInstanceConfirmed(serverInstanceId: string): boolean;
+	setExecutionControlFromLiveUpdate(chatId: string, control: ChatExecutionControlState): void;
+	setExecutionControlFromRefresh(chatId: string, control: ChatExecutionControlState): void;
+	removeExecutionControl(chatId: string): void;
+	pruneExecutionControls(activeChatIds: Set<string>): void;
 }
 
-export class ConversationUiState {
+export class ConversationUiState implements ConversationUiPort {
 	pendingPermissionRequests = $state<PendingPermissionRequest[]>([]);
 	pendingViewChat = $state<PendingViewChat | null>(null);
 	previousPermissionMode = $state<PermissionMode | null>(null);
-	private queueByChatId = $state<Record<string, QueueState | null>>({});
+	private executionControlByChatId = $state<Record<string, ChatExecutionControlState>>({});
+	private readonly executionControlAuthority = new ExecutionControlInstanceAuthority();
 
-	get queueChatIds(): string[] {
-		return Object.keys(this.queueByChatId);
+	get executionControlChatIds(): string[] {
+		return Object.keys(this.executionControlByChatId);
 	}
 
 	setPendingPermissionRequests(update: PendingPermissionRequestUpdate): void {
@@ -36,6 +57,12 @@ export class ConversationUiState {
 		this.pendingPermissionRequests = [];
 	}
 
+	clearTurnPermissionRequests(): void {
+		this.pendingPermissionRequests = this.pendingPermissionRequests.filter(
+			(request) => request.permissionRequestId.startsWith('plan-exit-'),
+		);
+	}
+
 	setPendingViewChat(chat: PendingViewChat | null): void {
 		this.pendingViewChat = chat;
 	}
@@ -44,37 +71,92 @@ export class ConversationUiState {
 		this.previousPermissionMode = mode;
 	}
 
-	getQueue(chatId: string | null | undefined): QueueState | null {
+	getExecutionControl(chatId: string | null | undefined): ChatExecutionControlState | null {
 		if (!chatId) return null;
-		return this.queueByChatId[chatId] ?? null;
+		return this.executionControlByChatId[chatId] ?? null;
 	}
 
-	setMessageQueue(chatId: string, queue: QueueState | null): void {
-		const current = this.queueByChatId[chatId] ?? null;
-		if (queueVersion(queue) < queueVersion(current)) return;
-		this.queueByChatId = { ...this.queueByChatId, [chatId]: queue };
+	markExecutionControlSocketDisconnected(): void {
+		this.executionControlAuthority.markSocketDisconnected();
 	}
 
-	setMessageQueueFromRefresh(chatId: string, queue: QueueState | null): void {
-		const current = this.queueByChatId[chatId] ?? null;
-		if (current && queueVersion(queue) <= queueVersion(current)) return;
-		this.queueByChatId = { ...this.queueByChatId, [chatId]: queue };
+	confirmExecutionControlSocketInstance(serverInstanceId: string): void {
+		const decision = this.executionControlAuthority.confirmSocketInstance(serverInstanceId);
+		if (decision.kind === 'replace') this.executionControlByChatId = {};
 	}
 
-	pruneQueues(activeChatIds: Set<string>): void {
-		const staleIds = Object.keys(this.queueByChatId).filter((chatId) => !activeChatIds.has(chatId));
+	isExecutionControlSocketInstanceConfirmed(serverInstanceId: string): boolean {
+		return this.executionControlAuthority.isSocketInstanceConfirmed(serverInstanceId);
+	}
+
+	setExecutionControlFromLiveUpdate(chatId: string, control: ChatExecutionControlState): void {
+		const decision = this.executionControlAuthority.classifyNonAuthoritativeInstance(
+			control.serverInstanceId,
+		);
+		if (this.#handleExecutionControlInstanceDecision(decision, chatId, control)) return;
+		const current = this.executionControlByChatId[chatId] ?? null;
+		if (current && control.version < current.version) return;
+		this.executionControlByChatId = { ...this.executionControlByChatId, [chatId]: control };
+	}
+
+	setExecutionControlFromRefresh(chatId: string, control: ChatExecutionControlState): void {
+		const decision = this.executionControlAuthority.classifyNonAuthoritativeInstance(
+			control.serverInstanceId,
+		);
+		if (this.#handleExecutionControlInstanceDecision(decision, chatId, control)) return;
+		const current = this.executionControlByChatId[chatId] ?? null;
+		if (current && control.version <= current.version) return;
+		this.executionControlByChatId = { ...this.executionControlByChatId, [chatId]: control };
+	}
+
+	#handleExecutionControlInstanceDecision(
+		decision: ExecutionControlInstanceDecision,
+		chatId: string,
+		control: ChatExecutionControlState,
+	): boolean {
+		if (decision.kind === 'reject') {
+			const cached = this.executionControlByChatId[chatId] ?? null;
+			console.warn('[ConversationUiState] Rejected execution control instance', {
+				reason: decision.reason,
+				chatId,
+				incomingInstanceId: control.serverInstanceId,
+				currentInstanceId: decision.currentInstanceId,
+				confirmedSocketInstanceId: decision.confirmedSocketInstanceId,
+				incomingVersion: control.version,
+				cachedVersion: cached?.version ?? null,
+			});
+			return true;
+		}
+		if (decision.kind === 'replace') {
+			this.executionControlByChatId = { [chatId]: control };
+			return true;
+		}
+		return false;
+	}
+
+	removeExecutionControl(chatId: string): void {
+		if (!(chatId in this.executionControlByChatId)) return;
+		const nextControlByChatId = { ...this.executionControlByChatId };
+		delete nextControlByChatId[chatId];
+		this.executionControlByChatId = nextControlByChatId;
+	}
+
+	pruneExecutionControls(activeChatIds: Set<string>): void {
+		const staleIds = Object.keys(this.executionControlByChatId).filter(
+			(chatId) => !activeChatIds.has(chatId),
+		);
 		if (staleIds.length === 0) return;
 
-		const nextQueueByChatId = { ...this.queueByChatId };
+		const nextControlByChatId = { ...this.executionControlByChatId };
 		for (const chatId of staleIds) {
-			delete nextQueueByChatId[chatId];
+			delete nextControlByChatId[chatId];
 		}
-		this.queueByChatId = nextQueueByChatId;
+		this.executionControlByChatId = nextControlByChatId;
 	}
 
-	mountQueuePruning(options: QueuePruningOptions): void {
+	mountExecutionControlPruning(options: ExecutionControlPruningOptions): void {
 		$effect(() => {
-			this.pruneQueues(options.getActiveChatIds());
+			this.pruneExecutionControls(options.getActiveChatIds());
 		});
 	}
 }

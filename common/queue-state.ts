@@ -1,63 +1,160 @@
 export interface QueueEntry {
   id: string;
   content: string;
-  status: 'queued' | 'sending';
+  revision: number;
   createdAt: string;
+  updatedAt: string;
 }
 
-export interface QueueState {
+export interface RecentlyDispatchedQueueEntry {
+  entryId: string;
+  revision: number;
+  dispatchedAt: string;
+}
+
+export type QueuePause =
+  | { id: string; kind: 'manual'; pausedAt: string }
+  | { id: string; kind: 'queued-turn-failed'; entryId: string; pausedAt: string }
+  | { id: string; kind: 'completion-uncertain'; entryId: string; pausedAt: string }
+  | { id: string; kind: 'unknown'; entryId?: string; pausedAt: string | null };
+
+export type AutomaticQueuePauseKind = Exclude<
+  Extract<QueuePause, { entryId: string }>['kind'],
+  'unknown'
+>;
+
+export interface ChatQueueState {
   entries: QueueEntry[];
-  paused: boolean;
-  version?: number;
-  updatedAt?: string;
+  dispatchingEntryId: string | null;
+  steeringEntryId: string | null;
+  recentlyDispatched: RecentlyDispatchedQueueEntry[];
+  pause: QueuePause | null;
+  reorderRevision: number;
 }
 
-function normalizeQueueEntry(value: unknown): QueueEntry | null {
+export const MAX_RECENTLY_DISPATCHED_QUEUE_ENTRIES = 32;
+
+export function emptyChatQueueState(): ChatQueueState {
+  return {
+    entries: [],
+    dispatchingEntryId: null,
+    steeringEntryId: null,
+    recentlyDispatched: [],
+    pause: null,
+    reorderRevision: 0,
+  };
+}
+
+function parseQueueEntry(value: unknown): QueueEntry | null {
   if (!value || typeof value !== 'object') return null;
   const item = value as Record<string, unknown>;
-  const id = typeof item.id === 'string' ? item.id : null;
+  const id = typeof item.id === 'string' ? item.id.trim() : '';
   const content = typeof item.content === 'string' ? item.content : null;
-  const createdAt = typeof item.createdAt === 'string' ? item.createdAt : null;
-  const status = item.status === 'queued' || item.status === 'sending'
-    ? item.status
+  const createdAt = typeof item.createdAt === 'string' ? item.createdAt : '';
+  const revision = typeof item.revision === 'number' && Number.isSafeInteger(item.revision) && item.revision > 0
+    ? item.revision
     : null;
-  if (!id || content === null || !createdAt || !status) return null;
-  return { id, content, status, createdAt };
+  const updatedAt = typeof item.updatedAt === 'string' ? item.updatedAt : '';
+  if (!id || content === null || !createdAt || revision === null || !updatedAt) return null;
+
+  return {
+    id,
+    content,
+    revision,
+    createdAt,
+    updatedAt,
+  };
 }
 
-// Projects a queue to its client-facing form. The 'sending' status is an
-// internal dispatch marker: the entry stays in the queue for the duration of
-// its turn so a failed turn can be re-queued and a crashed turn recovered, but
-// the message has already been written to the transcript as a pending user
-// input. Exposing the 'sending' entry to clients duplicates that transcript
-// message and desyncs the pending-count badge, so it is stripped at every
-// boundary that crosses to the client. A 'sending' entry only exists while its
-// turn is actively running (recoverStaleChatQueues resets any left by a crash
-// before the server accepts connections), so hiding it never conceals a stuck
-// chat. Returns the same reference when nothing is stripped to avoid needless
-// version churn; otherwise normalizeQueueState re-applies the shared invariants
-// (e.g. paused is false when no entries remain) so they live in one place.
-export function toClientQueueState(queue: QueueState): QueueState {
-  const entries = queue.entries.filter((entry) => entry.status === 'queued');
-  if (entries.length === queue.entries.length) return queue;
-  return normalizeQueueState({ ...queue, entries });
+function parseRecentlyDispatched(value: unknown): RecentlyDispatchedQueueEntry | null {
+  if (!value || typeof value !== 'object') return null;
+  const item = value as Record<string, unknown>;
+  const entryId = typeof item.entryId === 'string' ? item.entryId : '';
+  const revision = typeof item.revision === 'number'
+    && Number.isSafeInteger(item.revision)
+    && item.revision > 0
+    ? item.revision
+    : null;
+  const dispatchedAt = typeof item.dispatchedAt === 'string' ? item.dispatchedAt : '';
+  return entryId && revision !== null && dispatchedAt
+    ? { entryId, revision, dispatchedAt }
+    : null;
 }
 
-// Normalizes untrusted queue payloads from transport boundaries.
-// Invalid entries are dropped; paused is forced false when no entries remain.
-export function normalizeQueueState(value: unknown): QueueState {
-  if (!value || typeof value !== 'object') {
-    return { entries: [], paused: false };
-  }
+export function normalizeChatQueueState(value: unknown): ChatQueueState {
+  return parseChatQueueState(value) ?? emptyChatQueueState();
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.endsWith('Z')) return false;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
+}
+
+export function parseQueuePause(value: unknown): QueuePause | null | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object') return undefined;
   const raw = value as Record<string, unknown>;
-  const entries = Array.isArray(raw.entries)
-    ? raw.entries
-      .map(normalizeQueueEntry)
-      .filter((entry): entry is QueueEntry => Boolean(entry))
-    : [];
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!id) return undefined;
+  if (raw.kind === 'unknown') {
+    if (raw.pausedAt !== null && !isIsoTimestamp(raw.pausedAt)) return undefined;
+    const entryId = typeof raw.entryId === 'string' && raw.entryId ? raw.entryId : undefined;
+    return { id, kind: 'unknown', ...(entryId ? { entryId } : {}), pausedAt: raw.pausedAt };
+  }
+  if (!isIsoTimestamp(raw.pausedAt)) return undefined;
+  if (raw.kind === 'manual') return { id, kind: 'manual', pausedAt: raw.pausedAt };
+  if (
+    raw.kind === 'queued-turn-failed' ||
+    raw.kind === 'completion-uncertain'
+  ) {
+    const entryId = typeof raw.entryId === 'string' ? raw.entryId.trim() : '';
+    return entryId
+      ? { id, kind: raw.kind, entryId, pausedAt: raw.pausedAt }
+      : undefined;
+  }
+  return undefined;
+}
 
-  const paused = entries.length > 0 && raw.paused === true;
-  const version = typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : undefined;
-  const updatedAt = typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined;
-  return { entries, paused, version, updatedAt };
+export function parseChatQueueState(value: unknown): ChatQueueState | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+
+  const raw = value as Record<string, unknown>;
+  const pause = parseQueuePause(raw.pause);
+  if (pause === undefined) return null;
+  if (!Array.isArray(raw.entries) || !Array.isArray(raw.recentlyDispatched)) return null;
+  if (
+    typeof raw.reorderRevision !== 'number'
+    || !Number.isSafeInteger(raw.reorderRevision)
+    || raw.reorderRevision < 0
+  ) {
+    return null;
+  }
+  const entries = raw.entries.map(parseQueueEntry);
+  const recentlyDispatched = raw.recentlyDispatched.map(parseRecentlyDispatched);
+  if (entries.some((entry) => entry === null) || recentlyDispatched.some((entry) => entry === null)) {
+    return null;
+  }
+  const dispatchingEntryId = raw.dispatchingEntryId === null
+    ? null
+    : typeof raw.dispatchingEntryId === 'string' && raw.dispatchingEntryId.trim()
+      ? raw.dispatchingEntryId
+      : undefined;
+  if (dispatchingEntryId === undefined) return null;
+  const steeringEntryId = raw.steeringEntryId === null
+    ? null
+    : typeof raw.steeringEntryId === 'string' && raw.steeringEntryId.trim()
+      ? raw.steeringEntryId
+      : undefined;
+  if (steeringEntryId === undefined) return null;
+
+  return {
+    entries: entries as QueueEntry[],
+    dispatchingEntryId,
+    steeringEntryId,
+    recentlyDispatched: (recentlyDispatched as RecentlyDispatchedQueueEntry[])
+      .slice(-MAX_RECENTLY_DISPATCHED_QUEUE_ENTRIES),
+    pause,
+    reorderRevision: raw.reorderRevision,
+  };
 }

@@ -8,6 +8,8 @@
 		TransientLayerRegistry,
 		type TransientLayerKind,
 	} from '$lib/workspace/transient-layers.svelte';
+	import type { GlobalShortcutOverrides } from '$lib/workspace/global-shortcuts.js';
+	import type { LocalSettingsStore } from '$lib/stores/local-settings.svelte.js';
 
 	interface KeyboardShortcutsHostProps {
 		appShell: {
@@ -29,6 +31,9 @@
 		onFocusPreviousTab?: () => boolean;
 		onFocusNextTab?: () => boolean;
 		onToggleMainSidebarFocus?: () => void;
+		onTransientEscape?: () => void;
+		onSurfaceEscape?: () => void;
+		globalShortcuts?: GlobalShortcutOverrides;
 	}
 
 	let {
@@ -42,6 +47,9 @@
 		onFocusPreviousTab = () => true,
 		onFocusNextTab = () => true,
 		onToggleMainSidebarFocus = () => undefined,
+		onTransientEscape = () => undefined,
+		onSurfaceEscape = () => undefined,
+		globalShortcuts = {},
 	}: KeyboardShortcutsHostProps = $props();
 	let transientElement = $state<HTMLElement | null>(null);
 
@@ -114,19 +122,31 @@
 					? 'nonmodal'
 					: 'main-inert',
 			element: () => transientElement,
-			onEscape: () => true,
+			onEscape: () => {
+				onTransientEscape();
+				return true;
+			},
 			restoreFocus: () => undefined,
 		});
 	}
-	setWorkspaceShortcuts(
-		new WorkspaceShortcutDispatcher({
-			workspace,
-			transients,
-			appShell: appShellPort,
-			navigation: navigationPort,
-			files: { save: () => onFileSave() } as never,
-		}),
-	);
+	const shortcuts = new WorkspaceShortcutDispatcher({
+		workspace,
+		transients,
+		appShell: appShellPort,
+		navigation: navigationPort,
+		files: { save: () => onFileSave() } as never,
+		localSettings: {
+			get globalShortcuts() {
+				return globalShortcuts;
+			},
+		} satisfies Pick<LocalSettingsStore, 'globalShortcuts'>,
+	});
+	shortcuts.registerSurface('singleton:chat', (event) => {
+		if (event.key !== 'Escape') return false;
+		onSurfaceEscape();
+		return true;
+	});
+	setWorkspaceShortcuts(shortcuts);
 </script>
 
 <KeyboardShortcuts {onToggleCommandMenu} />

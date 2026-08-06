@@ -8,7 +8,9 @@
 		setComposerState,
 		setLocalSettings,
 		setModelCatalog,
+		setNotifications,
 		setRemoteSettings,
+		setSnippets,
 		setTransientLayers,
 	} from '$lib/context';
 	import { AgentState } from '$lib/chat/conversation/agent-state.svelte.js';
@@ -17,14 +19,23 @@
 	import { ConversationLifecycleState } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
 	import type { ChatSessionRecord, ChatStatus } from '$lib/types/chat-session';
 	import type { SessionAgentId } from '$lib/types/app';
-	import type { ModelCatalogStore, ModelOption } from '$lib/stores/model-catalog.svelte';
+	import type { ModelCatalogStore, ModelOption } from '$lib/agents/model-catalog-store.svelte';
 	import type { GitQuickSummaryReady } from '$lib/api/git.js';
 	import type { RecentAgentSetting, RemoteSettingsSnapshot } from '$shared/settings';
 	import { ChatInteractionGate } from '$lib/workspace/chat-interaction-gate.svelte';
 	import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte';
+	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
+	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
+	import { agentLabelFor } from '$lib/agents/agent-labels.js';
+	import {
+		DIRECT_ANTHROPIC_COMPATIBLE_AGENT_ID,
+		DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID,
+		DIRECT_OPENAI_RESPONSES_COMPATIBLE_AGENT_ID,
+	} from '$shared/agents';
 
 	interface Props {
 		selectedChatId?: string;
+		projectPath?: string;
 		selectedAgentId?: SessionAgentId;
 		selectedStatus?: ChatStatus;
 		selectedIsProcessing?: boolean;
@@ -33,9 +44,14 @@
 		focusRequestToken?: number;
 		selectableAgents?: SessionAgentId[];
 		recentAgentSettings?: RecentAgentSetting[];
+		allowDirectChats?: boolean;
+		reduceMotion?: boolean;
+		snippetTrigger?: string;
+		snippetTemplate?: string;
 		quickCommitTrayVisible?: boolean;
 		quickCommitRefreshing?: boolean;
 		quickCommitSummary?: GitQuickSummaryReady | null;
+		directAdmissionPending?: boolean;
 		onsubmit?: () => void;
 		onAbort?: () => void;
 		onQuickCommit?: () => void;
@@ -43,6 +59,7 @@
 
 	let {
 		selectedChatId = 'chat-1',
+		projectPath = '/workspace/project',
 		selectedAgentId = 'claude',
 		selectedStatus = 'running',
 		selectedIsProcessing = false,
@@ -51,9 +68,14 @@
 		focusRequestToken = 0,
 		selectableAgents = ['claude'],
 		recentAgentSettings = [],
+		allowDirectChats = false,
+		reduceMotion = false,
+		snippetTrigger = ';;',
+		snippetTemplate = 'Review {{arguments}} in {{project_path}}',
 		quickCommitTrayVisible = false,
 		quickCommitRefreshing = false,
 		quickCommitSummary = null,
+		directAdmissionPending = false,
 		onsubmit = () => {},
 		onAbort = () => {},
 		onQuickCommit = () => {},
@@ -63,10 +85,21 @@
 	const agent = new AgentState();
 	const lifecycle = new ConversationLifecycleState();
 	const appShell = new AppShellStore();
+	const notifications = createNotificationsStore();
+	let snippetLoadCount = $state(0);
 	const modelOptionsByAgent: Record<string, ModelOption[]> = {
 		claude: [{ value: 'opus', label: 'Opus', supportsImages: true }],
 		codex: [{ value: 'gpt-5', label: 'GPT-5', supportsImages: true }],
 		amp: [{ value: 'amp-smart', label: 'Amp Smart', supportsImages: true }],
+		[DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID]: [
+			{ value: 'chat-model', label: 'Chat Model', supportsImages: true },
+		],
+		[DIRECT_OPENAI_RESPONSES_COMPATIBLE_AGENT_ID]: [
+			{ value: 'responses-model', label: 'Responses Model', supportsImages: true },
+		],
+		[DIRECT_ANTHROPIC_COMPATIBLE_AGENT_ID]: [
+			{ value: 'anthropic-model', label: 'Anthropic Model', supportsImages: true },
+		],
 	};
 	const agentLabels: Record<string, string> = {
 		claude: 'Claude',
@@ -76,6 +109,7 @@
 	const selectedModel = $derived(modelOptionsFor(selectedAgentId)[0]?.value ?? 'opus');
 	const remoteSettingsSnapshot = $derived<RemoteSettingsSnapshot>({
 		version: 1,
+		features: { transcriptSearch: { enabled: false } },
 		ui: {},
 		uiEffective: {},
 		paths: {
@@ -89,8 +123,7 @@
 			global: {
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettingsById: {},
 			},
 			byAgent: {},
 		},
@@ -108,7 +141,7 @@
 	});
 
 	function labelForAgent(agentId: string): string {
-		return agentLabels[agentId] ?? agentId;
+		return agentLabelFor(agentId, agentLabels[agentId] ?? agentId);
 	}
 
 	function modelOptionsFor(agentId: string): ModelOption[] {
@@ -121,8 +154,8 @@
 
 	const selectedChat = $derived<ChatSessionRecord>({
 		id: selectedChatId,
-		projectPath: '/workspace/project',
-		effectiveProjectKey: '/workspace/project',
+		projectPath,
+		effectiveProjectKey: projectPath,
 		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: selectedChatId,
@@ -130,14 +163,14 @@
 		model: selectedModel,
 		permissionMode: 'default',
 		thinkingMode: 'none',
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		createdAt: '2026-01-01T00:00:00.000Z',
 		lastActivityAt: '2026-01-01T00:00:00.000Z',
 		lastReadAt: '2026-01-01T00:00:00.000Z',
 		isPinned: false,
 		isArchived: false,
 		isProcessing: selectedIsProcessing,
+		processingPhase: selectedIsProcessing ? 'running' : null,
 		isUnread: false,
 		status: selectedStatus,
 		tags: [],
@@ -167,8 +200,21 @@
 	setConversationLifecycle(lifecycle);
 	setAppShell(appShell);
 	setLocalSettings({
-		sendByShiftEnter: false,
-		showQuickCommitTray: true,
+		get sendByShiftEnter() {
+			return false;
+		},
+		get reduceMotion() {
+			return reduceMotion;
+		},
+		get snippetTrigger() {
+			return snippetTrigger;
+		},
+		get showQuickCommitTray() {
+			return true;
+		},
+		get allowDirectChats() {
+			return allowDirectChats;
+		},
 	} as never);
 	setChatSessions({
 		get selectedChatId() {
@@ -189,9 +235,11 @@
 			id: agentId,
 			label: labelForAgent(agentId),
 			description: '',
-			supportsFork: agentId !== 'amp',
-			supportsForkAtMessage: agentId !== 'amp',
-			supportsForkWhileRunning: agentId !== 'amp',
+				supportsFork: agentId !== 'amp',
+				supportsForkAtMessage: agentId !== 'amp',
+				supportsForkWhileRunning: agentId !== 'amp',
+				supportsSteering: agentId === 'codex',
+				supportsGoals: agentId === 'codex',
 			supportsUpdateProjectPath: true,
 			supportsImages: true,
 			acceptsApiProviderEndpoints: true,
@@ -202,11 +250,27 @@
 		getAgentLabel: labelForAgent,
 		getModels: modelOptionsFor,
 		getDefaultModel: (agentId: string) => modelOptionsFor(agentId)[0]?.value ?? '',
+		getPermissionModes: () => [
+			'default',
+			'acceptEdits',
+			'manualBypass',
+			'bypassPermissions',
+			'plan',
+		],
+		getThinkingModes: () => ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+		getAgentSettingsDescriptors: () => [],
+		getDefaultAgentSettings: (agentId: string) => ({
+			ownerId: agentId,
+			schemaVersion: 1,
+			values: {},
+		}),
 		getModelForSelection: modelForSelection,
 		supportsImages: (agentId: string, model: string) =>
 			modelForSelection(agentId, model)?.supportsImages ?? true,
-		supportsFork: (agentId: string) => agentId !== 'amp',
-		supportsForkWhileRunning: () => true,
+			supportsFork: (agentId: string) => agentId !== 'amp',
+			supportsForkWhileRunning: () => true,
+			supportsSteering: (agentId: string) => agentId === 'codex',
+			supportsGoals: (agentId: string) => agentId === 'codex',
 		selectionFor: (_agentId: string, model: string) => ({
 			model,
 			apiProviderId: null,
@@ -232,15 +296,50 @@
 		applySnapshot: () => remoteSettingsSnapshot,
 		applyOptimisticSnapshot: () => () => {},
 	} as never);
-	setTransientLayers(new TransientLayerRegistry(new ChatInteractionGate()));
+	setNotifications(notifications);
+	setSnippets(
+		createSnippetsStore({
+			get: async () => {
+				snippetLoadCount += 1;
+				return {
+					revision: 1,
+					snippets: [
+						{
+							id: 'snippet-review',
+							shortName: 'review',
+							template: snippetTemplate,
+							createdAt: '2026-01-01T00:00:00.000Z',
+							updatedAt: '2026-01-01T00:00:00.000Z',
+						},
+					],
+				};
+			},
+		}),
+	);
+	const transientLayers = new TransientLayerRegistry(new ChatInteractionGate());
+	setTransientLayers(transientLayers);
 </script>
 
+<svelte:window onkeydowncapture={(event) => transientLayers.handleEscape(event)} />
 <PromptComposer
 	{onsubmit}
 	{isVisible}
 	{quickCommitTrayVisible}
 	{quickCommitRefreshing}
 	{quickCommitSummary}
+	{directAdmissionPending}
 	{onAbort}
 	{onQuickCommit}
 />
+
+<button
+	type="button"
+	data-testid="append-draft"
+	onclick={() => composer.appendDraftBlock(selectedChatId, 'Appended review block')}
+	>Append draft</button
+>
+
+<div data-testid="snippet-load-count">{snippetLoadCount}</div>
+{#each notifications.items as notification (notification.id)}
+	<div data-testid="notification">{notification.message}</div>
+{/each}

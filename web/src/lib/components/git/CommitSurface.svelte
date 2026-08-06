@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import Sparkles from '@lucide/svelte/icons/sparkles';
 	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import FileIcon from '@lucide/svelte/icons/file';
@@ -13,12 +13,9 @@
 	import type { CommitController } from '$lib/git/commit/commit-controller.svelte.js';
 	import * as m from '$lib/paraglide/messages.js';
 	import { cn } from '$lib/utils/cn';
-	import { singletonSurfaceId } from '$lib/workspace/surface-types.js';
-	import GitBranchSelector from './GitBranchSelector.svelte';
-	import { getGitBranchActions } from '$lib/context';
-	import ResponsiveSurfaceActions, {
-		type ResponsiveSurfaceAction,
-	} from '$lib/components/shared/ResponsiveSurfaceActions.svelte';
+	import type { ResponsiveSurfaceAction } from '$lib/components/shared/ResponsiveSurfaceActions.svelte';
+	import GitSurfaceToolbar from './GitSurfaceToolbar.svelte';
+	import { gitProjectInvalidations } from '$lib/git/surface/git-project-invalidation.svelte.js';
 
 	interface Props {
 		controller: CommitController;
@@ -26,7 +23,6 @@
 	}
 
 	let { controller, presentation }: Props = $props();
-	const gitBranchActions = getGitBranchActions();
 	const isMobile = $derived(presentation === 'mobile');
 	let dialogBodyEl = $state<HTMLDivElement | null>(null);
 	let messagePanePercent = $state(28);
@@ -34,8 +30,8 @@
 
 	const dialogBodyGridStyle = $derived(
 		isMobile
-			? 'grid-template-rows: minmax(0, 1fr) auto;'
-			: `grid-template-rows: minmax(260px, ${100 - messagePanePercent}fr) auto minmax(150px, ${messagePanePercent}fr);`,
+			? 'grid-template-rows: minmax(0, 1fr) auto auto;'
+			: `grid-template-rows: minmax(260px, ${100 - messagePanePercent}fr) auto auto minmax(150px, ${messagePanePercent}fr);`,
 	);
 	const messagePaneStyle = $derived(
 		isMobile
@@ -72,6 +68,14 @@
 			priority: 0,
 		},
 	]);
+
+	$effect(() => {
+		if (!controller.isPresentationVisible) return;
+		const key = controller.target.effectiveProjectKey;
+		if (!key) return;
+		const version = gitProjectInvalidations.version(key);
+		untrack(() => void controller.target.refreshForInvalidation(key, version));
+	});
 
 	function fileBadge(node: GitTreeNode): string {
 		if (node.staged && node.hasUnstaged) return 'mixed';
@@ -119,16 +123,6 @@
 		resizeCleanup = null;
 	}
 
-	function toggleBranchSelector(): void {
-		const projectPath = controller.projectPath;
-		if (!projectPath) return;
-		if (gitBranchActions.showBranchDropdown) {
-			gitBranchActions.closeBranchDropdown();
-			return;
-		}
-		void gitBranchActions.openBranchDropdown(projectPath);
-	}
-
 	function indeterminate(
 		node: HTMLInputElement,
 		value: boolean,
@@ -148,72 +142,10 @@
 
 <div class="flex h-full min-h-0 min-w-0 overflow-hidden bg-background">
 	<div class="flex min-h-0 min-w-0 flex-1 flex-col">
-		<div
-			class="surface-toolbar flex min-w-0 items-center justify-between gap-2 border-b border-border px-4 py-2"
-			style="container-name: surface-toolbar; container-type: inline-size;"
-		>
-			<div class="flex min-w-0 items-center gap-2">
-				<GitCommitHorizontal class="h-4 w-4 shrink-0 text-muted-foreground" />
-				<h2 class="min-w-0 truncate text-sm font-medium text-foreground">
-					{controller.selectedFileCount === 0
-						? m.git_quick_commit_select_files()
-						: m.git_changes_commit_files({ count: controller.selectedFileCount })}
-				</h2>
-				<div class="flex shrink-0 gap-1.5 text-xs tabular-nums">
-					{#if controller.totalAdditions > 0}
-						<span class="text-git-added">+{controller.totalAdditions}</span>
-					{/if}
-					{#if controller.totalDeletions > 0}
-						<span class="text-git-deleted">-{controller.totalDeletions}</span>
-					{/if}
-				</div>
-			</div>
-			<ResponsiveSurfaceActions
-				actions={toolbarActions}
-				menuLabel={m.workspace_surface_actions()}
-				class="max-w-64"
-			>
-				{#snippet fixed()}
-					<GitBranchSelector
-						currentBranch={gitBranchActions.currentBranch || 'HEAD'}
-						refs={gitBranchActions.refs}
-						isOpen={gitBranchActions.showBranchDropdown}
-						isLoading={gitBranchActions.isLoadingBranches}
-						isMobile={presentation === 'mobile'}
-						triggerClass="h-8 max-w-40 px-2 text-xs"
-						labelClass="max-w-24 text-xs"
-						onToggle={toggleBranchSelector}
-						onClose={() => gitBranchActions.closeBranchDropdown()}
-						onCreateBranch={() => {
-							if (controller.projectPath && controller.effectiveProjectKey)
-								gitBranchActions.openNewBranchDialog(
-									controller.projectPath,
-									singletonSurfaceId('commit'),
-									controller.effectiveProjectKey,
-								);
-						}}
-						onSwitchBranch={(branch, refKind) => {
-							if (controller.projectPath && controller.effectiveProjectKey) {
-								void gitBranchActions.switchBranch(
-									controller.projectPath,
-									branch,
-									refKind,
-									singletonSurfaceId('commit'),
-									controller.effectiveProjectKey,
-								);
-							}
-						}}
-						onSearchRefs={(query) => {
-							if (controller.projectPath)
-								return gitBranchActions.fetchRefs(controller.projectPath, query);
-						}}
-					/>
-				{/snippet}
-			</ResponsiveSurfaceActions>
-		</div>
+		<GitSurfaceToolbar target={controller.target} {presentation} actions={toolbarActions} />
 
 		<div bind:this={dialogBodyEl} class="grid min-h-0 min-w-0 flex-1" style={dialogBodyGridStyle}>
-			<section class="min-h-0 min-w-0 overflow-hidden">
+			<section class="min-h-0 min-w-0 overflow-hidden" data-commit-file-tree>
 				<div class="relative flex h-full min-w-0 flex-col overflow-hidden">
 					<div
 						class="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden py-1 {controller.treeErrorMessage
@@ -263,11 +195,33 @@
 				</button>
 			{/if}
 
+			<div
+				class={cn(
+					'flex min-w-0 items-center gap-2 bg-background py-2',
+					isMobile ? 'border-y border-border px-3' : 'border-b border-border px-4',
+				)}
+				data-commit-selection-summary
+			>
+				<GitCommitHorizontal class="h-4 w-4 shrink-0 text-muted-foreground" />
+				<h2 class="min-w-0 truncate text-sm font-medium text-foreground">
+					{controller.selectedFileCount === 0
+						? m.git_quick_commit_select_files()
+						: m.git_changes_commit_files({ count: controller.selectedFileCount })}
+				</h2>
+				<div class="flex shrink-0 gap-1.5 text-xs tabular-nums">
+					{#if controller.totalAdditions > 0}
+						<span class="text-git-added">+{controller.totalAdditions}</span>
+					{/if}
+					{#if controller.totalDeletions > 0}
+						<span class="text-git-deleted">-{controller.totalDeletions}</span>
+					{/if}
+				</div>
+			</div>
+
 			<section
-				class="flex min-h-0 min-w-0 flex-col border-t border-border {isMobile
-					? 'gap-2'
-					: 'gap-3 p-4'}"
+				class="flex min-h-0 min-w-0 flex-col {isMobile ? 'gap-2' : 'gap-3 p-4'}"
 				style={messagePaneStyle}
+				data-commit-message-pane
 			>
 				<textarea
 					data-surface-primary
@@ -277,9 +231,9 @@
 					}}
 					placeholder={m.git_commit_message_placeholder()}
 					rows={isMobile ? 3 : 5}
-					class="resize-none rounded-md border border-border bg-muted/30 p-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring {isMobile
-						? 'h-20 min-h-20'
-						: 'min-h-20 flex-1'}"></textarea>
+					class="resize-none rounded-md border border-border bg-muted/30 p-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring {isMobile
+						? 'h-20 min-h-20 text-base leading-6'
+						: 'min-h-20 flex-1 text-sm'}"></textarea>
 
 				<div class={actionBarClass}>
 					<button

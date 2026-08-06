@@ -4,11 +4,19 @@ import type {
 	GitReviewFileBody,
 	GitReviewFileSummary,
 } from '$lib/api/git.js';
-import { buildVirtualRows } from '$lib/git/review/git-virtual-review-document.svelte.js';
+import { createGitPatchIndex } from '$lib/git/review/git-patch-index.js';
+import { buildGitVirtualReviewRowSource } from '$lib/git/review/git-virtual-review-row-source.js';
 
-function makeSummary(files: GitReviewFileSummary[]): GitReviewDocumentSummary {
+function buildVirtualRows(
+	options: Parameters<typeof buildGitVirtualReviewRowSource>[0],
+) {
+	const source = buildGitVirtualReviewRowSource(options);
+	return source.rowsInRange(0, source.rowCount);
+}
+
+function makeSummary(files: GitReviewFileSummary[], documentId = 'doc'): GitReviewDocumentSummary {
 	return {
-		documentId: 'doc',
+		documentId,
 		project: '/project',
 		mode: 'working',
 		context: 5,
@@ -46,6 +54,7 @@ function makeFile(path: string, patch: Partial<GitReviewFileSummary> = {}): GitR
 }
 
 function makeBody(path: string): GitReviewFileBody {
+	const patch = `diff --git a/${path} b/${path}\n@@ -0,0 +1 @@\n+new line\n`;
 	return {
 		path,
 		bodyFingerprint: `fingerprint:${path}`,
@@ -53,40 +62,10 @@ function makeBody(path: string): GitReviewFileBody {
 		category: 'normal',
 		isBinary: false,
 		isTooLarge: false,
-		rows: [
-			{
-				key: 'hunk:0',
-				kind: 'hunk',
-				hunkIndex: 0,
-				hunkId: 'hunk-0',
-				beforeLine: null,
-				afterLine: null,
-				text: '@@ -1 +1 @@',
-				diffLineIndex: -1,
-			},
-			{
-				key: 'line:0:add',
-				kind: 'add',
-				hunkIndex: 0,
-				hunkId: 'hunk-0',
-				beforeLine: null,
-				afterLine: 1,
-				text: 'new line',
-				diffLineIndex: 0,
-			},
-		],
-		hunks: [
-			{
-				id: 'hunk-0',
-				header: '@@ -1 +1 @@',
-				oldStart: 1,
-				oldLines: 0,
-				newStart: 1,
-				newLines: 1,
-				rowStartIndex: 0,
-				rowEndIndex: 1,
-			},
-		],
+		renderedRowCount: 2,
+		patchBytes: patch.length,
+		patch,
+		patchIndex: createGitPatchIndex(patch),
 	};
 }
 
@@ -98,22 +77,35 @@ function baseOptions(summary: GitReviewDocumentSummary) {
 		loadingBodies: new Set<string>(),
 		focusedFilePath: null,
 		diffMode: 'unified' as const,
-		activeTab: 'unstaged' as const,
 		contextLines: 5,
-		commentsByFile: {},
-		composerState: {
-			open: false,
-			filePath: '',
-			side: 'after' as const,
-			line: 0,
-			body: '',
-			severity: 'note' as const,
+		interaction: {
+			kind: 'workbench' as const,
+			activeTab: 'unstaged' as const,
+			composerState: {
+				open: false,
+				focusPending: false,
+				filePath: '',
+				side: 'after' as const,
+				line: 0,
+				body: '',
+				severity: 'note' as const,
+			},
+			selectedLineKeys: new Set<string>(),
 		},
-		selectedLineKeys: new Set<string>(),
 	};
 }
 
 describe('buildVirtualRows', () => {
+	it('scopes every virtual row identity to the document', () => {
+		const file = makeFile('a.ts');
+		const first = buildVirtualRows(baseOptions(makeSummary([file], 'doc-a')));
+		const second = buildVirtualRows(baseOptions(makeSummary([file], 'doc-b')));
+
+		expect(first.every((row) => row.id.startsWith('doc-a:'))).toBe(true);
+		expect(second.every((row) => row.id.startsWith('doc-b:'))).toBe(true);
+		expect(first.map((row) => row.id)).not.toEqual(second.map((row) => row.id));
+	});
+
 	it('flattens loaded file rows into one document row stream', () => {
 		const summary = makeSummary([makeFile('a.ts')]);
 		const rows = buildVirtualRows({
@@ -126,8 +118,26 @@ describe('buildVirtualRows', () => {
 		expect(rows[2]).toMatchObject({ kind: 'unified-row', filePath: 'a.ts' });
 		if (rows[2].kind === 'unified-row') {
 			expect(rows[2].view.text).toBe('new line');
-			expect(rows[2].selectableLineKeys).toHaveLength(1);
+			expect(rows[2].selectableLineKeys()).toHaveLength(1);
+			expect(rows[2].actionTarget).toMatchObject({ tab: 'unstaged', mode: 'stage' });
 		}
+	});
+
+	it('does not synthesize workbench actions for commentable documents', () => {
+		const summary = makeSummary([makeFile('a.ts')]);
+		const options = baseOptions(summary);
+		const rows = buildVirtualRows({
+			...options,
+			fileBodies: { 'a.ts': makeBody('a.ts') },
+			interaction: {
+				kind: 'commentable',
+				composerState: options.interaction.composerState,
+			},
+		});
+		const content = rows.filter((row) => row.kind === 'unified-row' || row.kind === 'split-row');
+
+		expect(content.every((row) => row.actionTarget === null)).toBe(true);
+		expect(content.every((row) => row.selectableLineKeys().length === 0)).toBe(true);
 	});
 
 	it('uses placeholders for unloaded files and limit rows for binary files', () => {
@@ -151,6 +161,27 @@ describe('buildVirtualRows', () => {
 			'file-limit',
 		]);
 		expect(rows[3]).toMatchObject({ kind: 'file-limit', filePath: 'image.png', reason: 'binary' });
+	});
+
+	it('describes unsupported conflict bodies instead of mislabeling them as binary', () => {
+		const summary = makeSummary([
+			makeFile('conflicted.dat', {
+				category: 'binary',
+				bodyState: 'too-large',
+				isBinary: true,
+				isTooLarge: true,
+				limitReason: 'unsupported-file-kind',
+				limitMessage: 'Resolve this conflict before reviewing its comparison diff.',
+			}),
+		]);
+
+		const rows = buildVirtualRows(baseOptions(summary));
+
+		expect(rows[1]).toMatchObject({
+			kind: 'file-limit',
+			title: 'Diff unavailable',
+			reason: 'unsupported-file-kind',
+		});
 	});
 
 	it('falls back to summary order when visible file paths are not ready', () => {

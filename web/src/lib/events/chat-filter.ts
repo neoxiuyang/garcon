@@ -13,12 +13,11 @@ export interface ChatFilterContext {
 export type ChatFilterResult = { action: 'process' } | { action: 'skip' };
 
 const GLOBAL_MESSAGE_TYPES = new Set<EventKey>([
-	'chat-sessions-running',
 	'chat-session-created',
 	'chat-session-deleted',
 	'chat-processing-updated',
 	'chat-generation-reset',
-	'queue-state-updated',
+	'chat-execution-control-updated',
 	'chat-title-updated',
 	'chat-project-path-updated',
 	'chat-read-updated-v1',

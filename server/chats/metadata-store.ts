@@ -7,6 +7,7 @@ import type { ChatMessage } from '../../common/chat-types.js';
 import type { ChatRegistryEntry, IChatRegistry } from './store.js';
 import { createLogger } from '../lib/log.js';
 import { errorMessage, hasNodeErrorCode } from '../lib/errors.js';
+import { isRecord } from '../../common/json.js';
 
 const logger = createLogger('chats:metadata-store');
 
@@ -39,11 +40,7 @@ interface MetadataIndexOptions {
 }
 
 interface MetadataAgentSource {
-  getPreview(session: ChatRegistryEntry): Promise<unknown>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  getPreview(session: ChatRegistryEntry, chatId: string): Promise<unknown>;
 }
 
 export class MetadataIndex {
@@ -168,7 +165,7 @@ export class MetadataIndex {
   }
 
   async #buildMetadataFromPreview(chatId: string, session: ChatRegistryEntry): Promise<ChatMetadata> {
-    const preview = await this.#agents.getPreview(session);
+    const preview = await this.#agents.getPreview(session, chatId);
     if (!isAgentPreviewMetadata(preview)) {
       throw new Error(`Failed to build preview for chat: ${chatId}`);
     }

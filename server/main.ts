@@ -30,14 +30,10 @@ Environment Variables:
   GARCON_MAX_REQUEST_BODY_SIZE     HTTP request body size limit (bytes). Default: 52428800
   GARCON_MAX_CONNECTIONS           Max concurrent HTTP connections. Default: 1024
   GARCON_MAX_WS_CLIENTS            Max pending websocket clients. Default: 128
-  GARCON_RESERVED_CHAT_WS_SLOTS    WebSocket slots reserved for Chat. Default: 25%, capped at 8
   GARCON_WS_IDLE_TIMEOUT_SECONDS   WebSocket idle timeout seconds. Default: 960
   GARCON_WS_BACKPRESSURE_LIMIT     WebSocket backpressure limit (bytes). Default: 2097152
   GARCON_WS_MAX_PAYLOAD_LENGTH     WebSocket max payload length (bytes). Default: 16777216
   GARCON_HTTP_IDLE_TIMEOUT_SECONDS HTTP idle timeout seconds. Default: 120
-  CLAUDE_BINARY                    Claude CLI binary path. Default: claude
-  GARCON_CURSOR_BINARY             Cursor Agent CLI binary path. Default: cursor-agent
-  CURSOR_API_KEY                   Cursor Agent API key for native Cursor sessions.
   GARCON_HTTP_COMPRESSION          Enable streamed HTTP response compression. Default: true
   SHELL                            Fallback shell path when GARCON_TERMINAL_SHELL is unset.
 

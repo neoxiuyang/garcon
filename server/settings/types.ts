@@ -1,16 +1,25 @@
 import type { ApiProtocol } from '../../common/api-providers.js';
 import type {
-  AmpAgentMode,
-  ClaudeThinkingMode,
   PermissionMode,
   ThinkingMode,
 } from '../../common/chat-modes.js';
+import type { AgentSettingsEnvelope } from '../../common/agent-integration.js';
+import type {
+  ReorderChatErrorCode,
+  ReorderChatResponse,
+} from '../../common/chat-order-contracts.js';
+import type {
+  AppIdentityUiSettings,
+  ChatTitleUiSettings,
+  CommitMessageUiSettings,
+  TranscriptSearchFeatureSettings,
+} from '../../common/settings.js';
 
 export interface UiSettings {
   pinnedInsertPosition?: 'top' | 'bottom';
-  chatTitle?: unknown;
-  commitMessage?: unknown;
-  appIdentity?: unknown;
+  chatTitle?: ChatTitleUiSettings;
+  commitMessage?: CommitMessageUiSettings;
+  appIdentity?: AppIdentityUiSettings;
   [key: string]: unknown;
 }
 
@@ -43,6 +52,7 @@ export interface SavedChatSearch {
 }
 
 export interface ProjectSettings {
+  features: FeatureSettings;
   ui: UiSettings;
   paths: PathSettings;
   chatNames: Record<string, string>;
@@ -56,6 +66,10 @@ export interface ProjectSettings {
   savedChatSearches: SavedChatSearch[];
 }
 
+export interface FeatureSettings {
+  transcriptSearch: TranscriptSearchFeatureSettings;
+}
+
 export interface RecentAgentSetting {
   agentId: string;
   model: string;
@@ -67,8 +81,7 @@ export interface RecentAgentSetting {
 export interface ExecutionDefaults {
   permissionMode: PermissionMode;
   thinkingMode: ThinkingMode;
-  claudeThinkingMode: ClaudeThinkingMode;
-  ampAgentMode: AmpAgentMode;
+  agentSettingsById: Record<string, AgentSettingsEnvelope>;
 }
 
 export interface ExecutionDefaultsSettings {
@@ -88,9 +101,6 @@ export interface SettingsStoreContext {
 }
 
 export type ReorderErrorCode =
-  | 'ORDER_ITEM_NOT_FOUND'
-  | 'ORDER_CROSS_GROUP'
-  | 'ORDER_POSITION_UNRESOLVED'
   | 'ORDER_INVALID_INPUT';
 
 export interface SuccessfulReorder {
@@ -117,3 +127,17 @@ export interface InvalidWindowReorder extends FailedReorder {
 }
 
 export type WindowReorderValidation = ValidatedWindowReorder | InvalidWindowReorder;
+
+export interface SuccessfulChatReorder {
+  success: true;
+  response: ReorderChatResponse;
+}
+
+export interface FailedChatReorder {
+  success: false;
+  error: string;
+  errorCode: ReorderChatErrorCode;
+  status: number;
+}
+
+export type ChatReorderResult = SuccessfulChatReorder | FailedChatReorder;

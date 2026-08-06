@@ -1,12 +1,13 @@
 import { render, screen, waitFor } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GitVirtualReviewRow } from '$lib/git/review/git-virtual-review-document.svelte.js';
+import { arrayGitVirtualReviewRowSource } from '$lib/git/review/git-virtual-review-row-source.js';
 import GitCommitVirtualDiffSurface from '../GitCommitVirtualDiffSurface.svelte';
 
 const file = {
 	path: 'a.ts',
-		indexStatus: 'M' as const,
-		workTreeStatus: ' ' as const,
+	indexStatus: 'M' as const,
+	workTreeStatus: ' ' as const,
 	category: 'normal' as const,
 	additions: 1,
 	deletions: 0,
@@ -33,13 +34,8 @@ const rows: GitVirtualReviewRow[] = [
 		filePath: 'a.ts',
 		estimatedHeight: 22,
 		file,
-		actionTarget: {
-			filePath: 'a.ts',
-			tab: 'staged',
-			mode: 'unstage',
-			contextLines: 5,
-		},
-		selectableLineKeys: ['line:a'],
+		actionTarget: null,
+		selectableLineKeys: () => [],
 		view: {
 			key: 'add',
 			row: {
@@ -61,25 +57,82 @@ const rows: GitVirtualReviewRow[] = [
 			textClass: 'text-diff-add-fg',
 			textPrefix: '+',
 			text: 'added line',
-			comments: [],
 			showComposer: false,
 			beforeContextTarget: null,
-			afterContextTarget: null,
-			rowContextTarget: null,
+			afterContextTarget: {
+				side: 'after',
+				line: 1,
+				hunkIndex: 0,
+				diffLineIndex: 0,
+				rowKind: 'add',
+			},
+			rowContextTarget: {
+				side: 'after',
+				line: 1,
+				hunkIndex: 0,
+				diffLineIndex: 0,
+				rowKind: 'add',
+			},
 		},
 	},
 ];
 
 describe('GitCommitVirtualDiffSurface', () => {
+	beforeEach(() => {
+		vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(1024);
+		vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(720);
+		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+			this: HTMLElement,
+		) {
+			const height = this.hasAttribute('data-git-virtual-diff-root') ? 720 : 42;
+			return {
+				width: 1024,
+				height,
+				top: 0,
+				right: 1024,
+				bottom: height,
+				left: 0,
+				x: 0,
+				y: 0,
+				toJSON: () => ({}),
+			};
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	it('renders commit diffs through one virtual root without worktree actions', async () => {
+		const onAddComment = vi.fn();
 		const { container } = render(GitCommitVirtualDiffSurface, {
 			props: {
-				rows,
-				fileRowIndex: new Map([['a.ts', 0]]),
+				documentId: 'doc',
+				source: arrayGitVirtualReviewRowSource(rows),
 				fontSize: 12,
 				scrollToRequest: null,
-				onVisibleRowsChange: vi.fn(),
+				composerState: {
+					open: false,
+					focusPending: false,
+					filePath: '',
+					side: 'after',
+					line: 0,
+					body: '',
+					severity: 'note',
+				},
+				commentFeedback: null,
+				commentError: null,
+				commentCopyText: null,
+				onBodyDemand: vi.fn(),
 				onSelectFile: vi.fn(),
+				onAddComment,
+				onComposerBodyChange: vi.fn(),
+				onComposerSeverityChange: vi.fn(),
+				onComposerSubmit: vi.fn(),
+				onComposerClose: vi.fn(),
+				onComposerFocusHandled: vi.fn(),
+				onOpenChat: vi.fn(),
+				emptyMessage: 'No changes in this commit.',
 			},
 		});
 
@@ -90,7 +143,8 @@ describe('GitCommitVirtualDiffSurface', () => {
 		expect(container.querySelectorAll('[data-git-virtual-diff-root]')).toHaveLength(1);
 		expect(screen.queryByRole('button', { name: /stage/i })).toBeNull();
 		expect(screen.queryByRole('button', { name: /unstage/i })).toBeNull();
-		expect(screen.queryByRole('button', { name: /comment/i })).toBeNull();
 		expect(screen.getByText('+added line')).toBeTruthy();
+		await screen.getByText('+added line').click();
+		expect(onAddComment).toHaveBeenCalledWith('a.ts', 'after', 1);
 	});
 });

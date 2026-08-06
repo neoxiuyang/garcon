@@ -12,6 +12,7 @@
 	import {
 		getAppShell,
 		getFileSessions,
+		getLocalSettings,
 		getWorkspaceCoordinator,
 		getSurfaceFrames,
 	} from '$lib/context';
@@ -22,9 +23,11 @@
 	} from '$lib/workspace/surface-frame-context.js';
 	import * as m from '$lib/paraglide/messages.js';
 	import { shouldWaitForFileRenderer } from './file-renderer-frame.js';
+	import { resolveDesktopLayout } from '$lib/layout/desktop-layout.js';
 
 	const files = getFileSessions();
 	const appShell = getAppShell();
+	const localSettings = getLocalSettings();
 	const workspace = getWorkspaceCoordinator();
 	const surfaceFrames = getSurfaceFrames();
 	const frameBridge = new SurfaceFrameBridge();
@@ -36,6 +39,9 @@
 		descriptor?.type === 'file' ? files.get(descriptor.fileSessionId) : null,
 	);
 	const fileRenderer = lazyRenderer(() => import('./FileSurface.svelte'));
+	const workspaceSidebarBeforeMain = $derived(
+		resolveDesktopLayout(localSettings.desktopLayoutOrder).workspaceSidebarBeforeMain,
+	);
 	let rendererRetryKey = $state(0);
 
 	function retryFileSurface(): void {
@@ -65,7 +71,11 @@
 					aria-label={m.file_session_move_main()}
 					title={m.file_session_move_main()}
 				>
-					<PanelLeft class="h-4 w-4" />
+					{#if workspaceSidebarBeforeMain}
+						<PanelRight class="h-4 w-4 rtl:-scale-x-100" />
+					{:else}
+						<PanelLeft class="h-4 w-4 rtl:-scale-x-100" />
+					{/if}
 				</Button>
 				<Button
 					variant="ghost"
@@ -74,7 +84,11 @@
 					aria-label={m.file_session_move_sidebar()}
 					title={m.file_session_move_sidebar()}
 				>
-					<PanelRight class="h-4 w-4" />
+					{#if workspaceSidebarBeforeMain}
+						<PanelLeft class="h-4 w-4 rtl:-scale-x-100" />
+					{:else}
+						<PanelRight class="h-4 w-4 rtl:-scale-x-100" />
+					{/if}
 				</Button>
 				<Button
 					variant="ghost"
@@ -150,9 +164,19 @@
 <Dialog.Root open={Boolean(files.guardRequest)} requestClose={() => files.resolveGuard('cancel')}>
 	<Dialog.Content class="sm:max-w-md" showCloseButton={false}>
 		<Dialog.Header>
-			<Dialog.Title>{m.file_session_unsaved_title()}</Dialog.Title>
+			<Dialog.Title>
+				{files.guardRequest?.reason === 'refresh'
+					? m.file_session_discard_refresh_title()
+					: m.file_session_unsaved_title()}
+			</Dialog.Title>
 			<Dialog.Description>
-				{m.file_session_unsaved_description({ fileName: files.guardRequest?.fileName ?? '' })}
+				{files.guardRequest?.reason === 'refresh'
+					? m.file_session_discard_refresh_description({
+							fileName: files.guardRequest?.fileName ?? '',
+						})
+					: m.file_session_unsaved_description({
+							fileName: files.guardRequest?.fileName ?? '',
+						})}
 			</Dialog.Description>
 		</Dialog.Header>
 		<Dialog.Footer>
@@ -160,15 +184,43 @@
 				>{m.file_session_cancel()}</Button
 			>
 			<Button variant="destructive" onclick={() => files.resolveGuard('discard')}
-				>{m.file_session_discard()}</Button
+				>{files.guardRequest?.reason === 'refresh'
+					? m.file_session_discard_and_refresh()
+					: m.file_session_discard()}</Button
 			>
-			<Button onclick={() => files.resolveGuard('save')}>{m.file_session_save()}</Button>
+			{#if files.guardRequest?.reason !== 'refresh'}
+				<Button onclick={() => files.resolveGuard('save')}>{m.file_session_save()}</Button>
+			{/if}
 		</Dialog.Footer>
 	</Dialog.Content>
 </Dialog.Root>
 
 <Dialog.Root
-	open={Boolean(files.thresholdRequest) && !files.openFilesVisible}
+	open={Boolean(files.overwriteRequest)}
+	requestClose={() => files.resolveOverwrite('cancel')}
+>
+	<Dialog.Content class="sm:max-w-md" showCloseButton={false}>
+		<Dialog.Header>
+			<Dialog.Title>{m.file_session_overwrite_title()}</Dialog.Title>
+			<Dialog.Description>
+				{m.file_session_overwrite_description({
+					fileName: files.overwriteRequest?.fileName ?? '',
+				})}
+			</Dialog.Description>
+		</Dialog.Header>
+		<Dialog.Footer>
+			<Button variant="ghost" onclick={() => files.resolveOverwrite('cancel')}
+				>{m.file_session_cancel()}</Button
+			>
+			<Button variant="destructive" onclick={() => files.resolveOverwrite('overwrite')}
+				>{m.file_session_save_anyway()}</Button
+			>
+		</Dialog.Footer>
+	</Dialog.Content>
+</Dialog.Root>
+
+<Dialog.Root
+	open={Boolean(files.thresholdRequest) && (!files.openFilesVisible || appShell.isMobile)}
 	requestClose={() => files.resolveThreshold('cancel')}
 >
 	<Dialog.Content class="sm:max-w-md" showCloseButton={false}>
@@ -182,12 +234,16 @@
 			<Button variant="ghost" onclick={() => files.resolveThreshold('cancel')}
 				>{m.file_session_cancel()}</Button
 			>
-			<Button variant="outline" onclick={() => files.resolveThreshold('review')}
-				>{m.file_session_review_open()}</Button
-			>
+			{#if !appShell.isMobile}
+				<Button variant="outline" onclick={() => files.resolveThreshold('review')}
+					>{m.file_session_review_open()}</Button
+				>
+			{/if}
 			<Button onclick={() => files.resolveThreshold('open')}>{m.file_session_open_anyway()}</Button>
 		</Dialog.Footer>
 	</Dialog.Content>
 </Dialog.Root>
 
-<OpenFilesDialog />
+{#if !appShell.isMobile}
+	<OpenFilesDialog />
+{/if}

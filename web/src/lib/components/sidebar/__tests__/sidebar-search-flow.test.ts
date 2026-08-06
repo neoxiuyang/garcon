@@ -33,14 +33,14 @@ function createChat(
 		model: 'sonnet',
 		permissionMode: 'default',
 		thinkingMode: 'low',
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		createdAt: '2025-01-01T00:00:00.000Z',
 		lastActivityAt: '2025-01-01T00:00:00.000Z',
 		lastReadAt: '2025-01-01T00:00:00.000Z',
 		isPinned: false,
 		isArchived: false,
 		isProcessing: false,
+		processingPhase: null,
 		isUnread: false,
 		status: 'draft',
 		lastMessage: `${title} preview`,
@@ -179,5 +179,21 @@ describe('sidebar search dialog flow', () => {
 		await waitFor(() => {
 			expect(screen.queryByText('First chat preview')).toBeNull();
 		});
+	});
+
+	it('marks the sidebar to suppress activity animation when motion is reduced', () => {
+		render(SidebarHost, {
+			chats: [createChat('chat-a', 'Chat A', { isProcessing: true })],
+			reduceMotion: true,
+		});
+
+		expect(document.querySelector('[data-slot="sidebar"]')?.className).toContain(
+			'sidebar-reduce-motion',
+		);
+		const processingIndicator = document.querySelector(
+			'[data-slot="sidebar-chat-processing-indicator"]',
+		);
+		expect(processingIndicator).toBeTruthy();
+		expect(processingIndicator?.closest('.sidebar-reduce-motion')).toBeTruthy();
 	});
 });

@@ -3,6 +3,7 @@
 	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
 	import type { GitPorcelainState } from '$lib/git/workbench/git-porcelain.svelte.js';
+	import * as m from '$lib/paraglide/messages.js';
 
 	interface GitPorcelainPanelProps {
 		projectPath: string;
@@ -296,38 +297,6 @@
 					</div>
 				{/if}
 			{:else if porcelain.inspectorView === 'graph'}
-				<div class="mb-3 flex flex-wrap items-center gap-2">
-					<input
-						type="text"
-						bind:value={porcelain.compareBase}
-						class="w-28 rounded border border-border bg-muted px-2 py-1 font-mono text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent"
-					/>
-					<span class="text-muted-foreground">...</span>
-					<input
-						type="text"
-						bind:value={porcelain.compareHead}
-						class="w-28 rounded border border-border bg-muted px-2 py-1 font-mono text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent"
-					/>
-					<button
-						type="button"
-						class="rounded bg-muted px-2 py-1 text-muted-foreground hover:text-foreground"
-						onclick={() => porcelain.compareRefs(projectPath)}
-					>
-						Compare
-					</button>
-				</div>
-				{#if porcelain.compareFiles.length > 0}
-					<div class="mb-3 space-y-1">
-						{#each porcelain.compareFiles as file}
-							<div class="flex items-center gap-2 rounded px-2 py-1 hover:bg-muted">
-								<span class="w-8 shrink-0 font-mono text-muted-foreground">{file.status}</span>
-								<span class="min-w-0 flex-1 truncate font-mono text-foreground">{file.path}</span>
-								<span class="text-git-added">+{file.additions}</span>
-								<span class="text-git-deleted">-{file.deletions}</span>
-							</div>
-						{/each}
-					</div>
-				{/if}
 				<div class="space-y-1">
 					{#each porcelain.graphCommits.slice(0, 30) as commit}
 						<div class="grid grid-cols-[4rem_minmax(0,1fr)] gap-2 rounded px-2 py-1 hover:bg-muted">

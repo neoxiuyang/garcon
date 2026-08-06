@@ -15,8 +15,10 @@ export function createRouteCommandLedger(label = 'chat-routes') {
 export function createRoutePendingInputs() {
   return {
     register: () => Promise.resolve(undefined),
-    reconcile: () => Promise.resolve(undefined),
+    reconcileRetainedHistory: () => Promise.resolve(undefined),
+    reconcileNativeHistory: () => Promise.resolve(undefined),
     listForChat: () => [],
+    hasInFlightForChat: () => false,
     clearChat: () => undefined,
     discardChat: () => 0,
     discard: () => false,
@@ -51,7 +53,15 @@ export function createRoutePathCache() {
 }
 
 export function createRouteChatListProjector({ registry, settings, metadata, agents, pathCache }) {
-  return new ChatListProjector({ registry, settings, metadata, agents, pathCache });
+  const processing = {
+    phase(chatId) {
+      const session = registry.getChat(chatId);
+      return session && agents.isAgentSessionRunning(session.agentId, session.agentSessionId)
+        ? 'running'
+        : null;
+    },
+  };
+  return new ChatListProjector({ registry, settings, metadata, processing, pathCache });
 }
 
 export function createRouteCommandService({
@@ -69,11 +79,27 @@ export function createRouteCommandService({
   return new ChatCommandService({
     chats: registry,
     queue,
+    chatViews: {
+      getNativeHistoryLastSeq: () => null,
+      getCursor: () => null,
+    },
+    idleReconciler: { ensureReconciled: async () => undefined },
     settings,
+    recentTitleIcons: {
+      getRecentIcons: () => [],
+    },
     metadata,
     agents,
     ledger: commandLedger,
     pendingInputs,
+    fileMentions: { resolve: async (command) => command },
+    ownership: {
+      delete: async (chatId) => {
+        if (!registry.getChat(chatId)) return false;
+        registry.removeChat(chatId);
+        return true;
+      },
+    },
     chatIds: new ChatIdAllocator(registry),
 	pathCache: pathCache ?? createRoutePathCache(),
 	chatListProjector: chatListProjector ?? {
@@ -86,8 +112,11 @@ export function createRouteCommandService({
 				model: session.model ?? null,
 				permissionMode: session.permissionMode ?? 'default',
 				thinkingMode: session.thinkingMode ?? 'none',
-				claudeThinkingMode: session.claudeThinkingMode ?? 'auto',
-				ampAgentMode: session.ampAgentMode ?? 'smart',
+				agentSettings: session.agentSettingsById?.[session.agentId] ?? {
+					ownerId: session.agentId,
+					schemaVersion: 1,
+					values: {},
+				},
 				title: 'Chat',
 				projectPath: session.projectPath,
 				effectiveProjectKey: session.projectPath,

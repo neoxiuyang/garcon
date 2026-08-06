@@ -1,137 +1,325 @@
 <script lang="ts">
-	import { untrack, type Snippet } from 'svelte';
+	import { tick, untrack, type Snippet } from 'svelte';
 	import { createVirtualizer } from '@tanstack/svelte-virtual';
 	import type { GitVirtualReviewRow } from '$lib/git/review/git-virtual-review-document.svelte.js';
+	import type { GitVirtualReviewRowSource } from '$lib/git/review/git-virtual-review-row-source.js';
+	import type { GitReviewBodyDemand } from '$lib/git/review/git-review-body-demand.js';
+	import {
+		isGitReviewDemandTraceEnabled,
+		traceGitReviewDemand,
+	} from '$lib/git/review/git-review-demand-trace.js';
+	import {
+		markGitReviewFirstRow,
+		markGitReviewViewportReady,
+	} from '$lib/git/review/git-review-performance.js';
+	import { measureVirtualRow } from './git-virtual-row-measurement.js';
 
 	interface GitVirtualDiffViewportProps {
-		rows: GitVirtualReviewRow[];
-		fileRowIndex: Map<string, number>;
+		layoutIdentity?: string | null;
+		reviewDocumentId?: string | null;
+		active?: boolean;
+		source: GitVirtualReviewRowSource;
 		fontSize: number;
 		scrollToRequest: { filePath: string; token: number } | null;
 		overscan?: number;
 		emptyMessage?: string;
-		onVisibleRowsChange: (rows: GitVirtualReviewRow[]) => void;
+		onBodyDemand: (demand: GitReviewBodyDemand) => void;
 		rowSnippet: Snippet<[GitVirtualReviewRow]>;
 	}
 
 	let {
-		rows,
-		fileRowIndex,
+		layoutIdentity = null,
+		reviewDocumentId = null,
+		active = true,
+		source,
 		fontSize,
 		scrollToRequest,
 		overscan = 18,
 		emptyMessage = 'No files match the current filters.',
-		onVisibleRowsChange,
+		onBodyDemand,
 		rowSnippet,
 	}: GitVirtualDiffViewportProps = $props();
 
 	let viewportRef = $state<HTMLDivElement | null>(null);
-	let lastVisibleRequestKey = '';
-	let lastScrollToken = 0;
+	let lastScrollRequestKey = '';
+	let pendingScrollRequestKey = '';
+	let scrollRequestSequence = 0;
+	let servicedScrollRequestId = '';
+	let servicedScrollRequestState: 'pending' | 'resolved' | 'terminal' | null = null;
+	let completedScrollRequestId = '';
+	let measuredLayoutIdentity: string | null = null;
+	let performanceFrame: number | null = null;
+	let configuredMeasurementKey = '';
+	let demandEffectRuns = 0;
+	let demandPublications = 0;
 	let rowLineHeight = $derived(Math.max(18, Math.round(fontSize * 1.5)));
+	const scrollKeys = new Set(['ArrowDown', 'ArrowUp', 'End', 'Home', 'PageDown', 'PageUp', ' ']);
 
-	interface VirtualRowItem {
-		index: number;
-		key: string | number | bigint;
-		start: number;
-		size: number;
-		end: number;
-	}
-
-	function estimateRowHeight(index: number): number {
-		const row = rows[index];
-		if (!row) return rowLineHeight;
-		if (row.kind === 'unified-row' || row.kind === 'split-row') {
-			return Math.max(row.estimatedHeight, rowLineHeight);
-		}
-		return row.estimatedHeight;
-	}
+	let estimateSizeForOptions = (index: number): number =>
+		source.estimateRowHeight(index, rowLineHeight);
+	let itemKeyForOptions = (index: number): string | number => source.rowKey(index);
 
 	const virtualizer = createVirtualizer<HTMLElement, HTMLDivElement>({
-		count: 0,
+		count: untrack(() => source.rowCount),
 		getScrollElement: () => viewportRef,
-		estimateSize: estimateRowHeight,
-		measureElement: (element) => element.getBoundingClientRect().height,
+		estimateSize: estimateSizeForOptions,
+		measureElement: measureVirtualRow,
 		initialRect: { width: 0, height: 720 },
 		overscan: 18,
-		getItemKey: (index) => rows[index]?.id ?? index,
+		getItemKey: itemKeyForOptions,
 	});
 
 	let virtualItems = $derived($virtualizer.getVirtualItems());
-	let renderedVirtualItems = $derived.by<VirtualRowItem[]>(() => {
-		if (virtualItems.length > 0 || rows.length === 0) return virtualItems;
-		const itemCount = Math.min(rows.length, Math.max(1, overscan * 2));
-		let start = 0;
-		return Array.from({ length: itemCount }, (_, index) => {
-			const size = estimateRowHeight(index);
-			const item = {
-				index,
-				key: rows[index]?.id ?? index,
-				start,
-				size,
-				end: start + size,
-			};
-			start += size;
-			return item;
-		});
-	});
 	let totalHeight = $derived($virtualizer.getTotalSize());
-	let visibleRows = $derived.by(() =>
-		renderedVirtualItems
-			.map((virtualItem) => rows[virtualItem.index])
-			.filter((row): row is GitVirtualReviewRow => Boolean(row)),
+	let windowStart = $derived(virtualItems[0]?.start ?? 0);
+	let renderedVirtualItems = $derived.by(() =>
+		virtualItems.flatMap((virtualItem) => {
+			const row = source.rowAt(virtualItem.index);
+			return row ? [{ virtualItem, row }] : [];
+		}),
 	);
+	let demandedFilePaths = $derived.by(() => {
+		const first = virtualItems[0]?.index;
+		const last = virtualItems.at(-1)?.index;
+		if (first === undefined || last === undefined) return [];
+		return source.filePathsInRange(first, last + 1);
+	});
 
 	$effect(() => {
-		const count = rows.length;
+		const nextLayoutIdentity = layoutIdentity;
+		const scrollElement = viewportRef;
+		if (!scrollElement || nextLayoutIdentity === measuredLayoutIdentity) return;
+		measuredLayoutIdentity = nextLayoutIdentity;
+		lastScrollRequestKey = '';
+		pendingScrollRequestKey = '';
+		scrollRequestSequence += 1;
+		servicedScrollRequestId = '';
+		servicedScrollRequestState = null;
+		completedScrollRequestId = '';
+		untrack(() => {
+			scrollElement.scrollTop = 0;
+			$virtualizer.measure();
+		});
+	});
+
+	$effect(() => {
+		const measurementRevision = source.measurementRevision;
+		const count = source.rowCount;
 		const scrollElement = viewportRef;
 		const rowOverscan = overscan;
 		const lineHeight = rowLineHeight;
 		untrack(() => {
+			const measurementKey = `${measurementRevision}\0${lineHeight}`;
+			if (measurementKey !== configuredMeasurementKey) {
+				configuredMeasurementKey = measurementKey;
+				const measurementSource = source;
+				estimateSizeForOptions = (index) => measurementSource.estimateRowHeight(index, lineHeight);
+				itemKeyForOptions = (index) => measurementSource.rowKey(index);
+			}
 			$virtualizer.setOptions({
 				count,
 				getScrollElement: () => scrollElement,
-				estimateSize: (index) => {
-					const row = rows[index];
-					if (!row) return lineHeight;
-					if (row.kind === 'unified-row' || row.kind === 'split-row') {
-						return Math.max(row.estimatedHeight, lineHeight);
-					}
-					return row.estimatedHeight;
-				},
-				measureElement: (element) => element.getBoundingClientRect().height,
+				estimateSize: estimateSizeForOptions,
+				measureElement: measureVirtualRow,
 				initialRect: { width: 0, height: 720 },
 				overscan: rowOverscan,
-				getItemKey: (index) => rows[index]?.id ?? index,
+				getItemKey: itemKeyForOptions,
 			});
 		});
 	});
 
 	$effect(() => {
-		const key = visibleRows.map((row) => row.id).join('\0');
-		if (key === lastVisibleRequestKey) return;
-		lastVisibleRequestKey = key;
-		const rowsForLoad = visibleRows;
-		untrack(() => onVisibleRowsChange(rowsForLoad));
+		const scrollElement = viewportRef;
+		if (!scrollElement) return;
+		const completeScrollRequest = () => {
+			if (servicedScrollRequestId) completedScrollRequestId = servicedScrollRequestId;
+		};
+		const handleKeydown = (event: KeyboardEvent) => {
+			if (scrollKeys.has(event.key)) completeScrollRequest();
+		};
+		scrollElement.addEventListener('wheel', completeScrollRequest, { passive: true });
+		scrollElement.addEventListener('touchstart', completeScrollRequest, { passive: true });
+		scrollElement.addEventListener('pointerdown', completeScrollRequest, { passive: true });
+		scrollElement.addEventListener('keydown', handleKeydown);
+		return () => {
+			scrollElement.removeEventListener('wheel', completeScrollRequest);
+			scrollElement.removeEventListener('touchstart', completeScrollRequest);
+			scrollElement.removeEventListener('pointerdown', completeScrollRequest);
+			scrollElement.removeEventListener('keydown', handleKeydown);
+		};
 	});
 
 	$effect(() => {
-		if (!scrollToRequest || scrollToRequest.token === lastScrollToken) return;
-		const targetIndex = fileRowIndex.get(scrollToRequest.filePath);
-		if (targetIndex === undefined) return;
-		lastScrollToken = scrollToRequest.token;
-		const start = Math.max(0, targetIndex - 6);
-		const end = Math.min(rows.length, targetIndex + 36);
-		const priorityRows = rows.slice(start, end);
+		demandEffectRuns += 1;
+		const isActive = active;
+		const documentId = reviewDocumentId;
+		const filePaths = demandedFilePaths;
+		if (!isActive || !documentId || filePaths.length === 0) return;
+		demandPublications += 1;
 		untrack(() => {
-			onVisibleRowsChange(priorityRows);
-			$virtualizer.scrollToIndex(targetIndex, { align: 'start' });
+			traceGitReviewDemand({
+				stage: 'viewport-demand',
+				documentId,
+				kind: 'viewport',
+				fileCount: filePaths.length,
+				firstFile: filePaths[0] ?? null,
+				lastFile: filePaths.at(-1) ?? null,
+			});
+			onBodyDemand({
+				kind: 'viewport',
+				documentId,
+				filePaths,
+			});
 		});
 	});
 
-	function measureRow(element: HTMLDivElement): { destroy: () => void } {
+	$effect(() => {
+		const activeDocumentId = reviewDocumentId;
+		const rows = renderedVirtualItems.map(({ row }) => row);
+		if (!activeDocumentId || rows.length === 0) return;
+		const hasPendingFile = rows.some(
+			(row) => row.filePath && source.fileState(row.filePath) === 'pending',
+		);
+		const hasRealDiffRow = rows.some(
+			(row) => row.kind === 'unified-row' || row.kind === 'split-row',
+		);
+		if (hasPendingFile || (!hasRealDiffRow && source.rowCount === 0)) return;
+		const readyDocumentId = activeDocumentId;
+		untrack(() => {
+			if (performanceFrame !== null) cancelAnimationFrame(performanceFrame);
+			performanceFrame = requestAnimationFrame(() => {
+				performanceFrame = null;
+				if (reviewDocumentId !== readyDocumentId) return;
+				if (hasRealDiffRow) markGitReviewFirstRow(readyDocumentId);
+				markGitReviewViewportReady(readyDocumentId);
+			});
+		});
+		return () => {
+			if (performanceFrame !== null) {
+				cancelAnimationFrame(performanceFrame);
+				performanceFrame = null;
+			}
+		};
+	});
+
+	$effect(() => {
+		if (!scrollToRequest) {
+			pendingScrollRequestKey = '';
+			scrollRequestSequence += 1;
+			return;
+		}
+		const isActive = active;
+		if (!isActive) return;
+		const requestId = `${scrollToRequest.token}\0${scrollToRequest.filePath}`;
+		if (requestId === completedScrollRequestId) return;
+		const targetIndex = source.fileStart(scrollToRequest.filePath);
+		if (targetIndex === undefined) return;
+		const targetState = source.fileState(scrollToRequest.filePath);
+		if (
+			targetState === 'terminal' &&
+			servicedScrollRequestId === requestId &&
+			servicedScrollRequestState === 'pending'
+		) {
+			completedScrollRequestId = requestId;
+			return;
+		}
+		const requestKey = `${requestId}\0${targetIndex}\0${targetState}`;
+		if (requestKey === lastScrollRequestKey || requestKey === pendingScrollRequestKey) return;
+		pendingScrollRequestKey = requestKey;
+		const requestSequence = ++scrollRequestSequence;
+		const start = Math.max(0, targetIndex - 6);
+		const end = Math.min(source.rowCount, targetIndex + 36);
+		const priorityFilePaths = source.filePathsInRange(start, end);
+		const documentId = reviewDocumentId;
+		untrack(() => {
+			if (documentId && priorityFilePaths.length > 0) {
+				traceGitReviewDemand({
+					stage: 'viewport-demand',
+					documentId,
+					kind: 'navigation',
+					fileCount: priorityFilePaths.length,
+					firstFile: priorityFilePaths[0] ?? null,
+					lastFile: priorityFilePaths.at(-1) ?? null,
+				});
+				onBodyDemand({
+					kind: 'navigation',
+					documentId,
+					filePaths: priorityFilePaths,
+				});
+			}
+			void tick().then(() => {
+				if (requestSequence !== scrollRequestSequence || pendingScrollRequestKey !== requestKey) {
+					return;
+				}
+				if (!active) {
+					pendingScrollRequestKey = '';
+					return;
+				}
+				if (
+					!scrollToRequest ||
+					`${scrollToRequest.token}\0${scrollToRequest.filePath}` !== requestId
+				) {
+					pendingScrollRequestKey = '';
+					return;
+				}
+				const scrollElement = viewportRef;
+				if (!scrollElement) {
+					pendingScrollRequestKey = '';
+					return;
+				}
+				pendingScrollRequestKey = '';
+				lastScrollRequestKey = requestKey;
+				$virtualizer.scrollToIndex(targetIndex, { align: 'start' });
+				servicedScrollRequestId = requestId;
+				servicedScrollRequestState = targetState;
+			});
+		});
+	});
+
+	$effect(() => {
+		const isActive = active;
+		const scrollElement = viewportRef;
+		if (!scrollElement || !isGitReviewDemandTraceEnabled()) return;
+		let rangeFrame: number | null = null;
+		const emitRange = () => {
+			const items = virtualItems;
+			traceGitReviewDemand({
+				stage: 'viewport-range',
+				layoutIdentity,
+				documentId: reviewDocumentId,
+				active: isActive,
+				startIndex: items[0]?.index ?? null,
+				endIndex: items.at(-1)?.index ?? null,
+				rowCount: source.rowCount,
+				scrollTop: scrollElement.scrollTop,
+				demandEffectRuns,
+				publications: demandPublications,
+			});
+		};
+		const handleScroll = () => {
+			if (rangeFrame !== null) return;
+			rangeFrame = requestAnimationFrame(() => {
+				rangeFrame = null;
+				emitRange();
+			});
+		};
+		if (isActive) untrack(emitRange);
+		scrollElement.addEventListener('scroll', handleScroll, { passive: true });
+		return () => {
+			scrollElement.removeEventListener('scroll', handleScroll);
+			if (rangeFrame !== null) cancelAnimationFrame(rangeFrame);
+		};
+	});
+
+	function measureRow(
+		element: HTMLDivElement,
+		_index: number,
+	): { update: (index: number) => void; destroy: () => void } {
 		$virtualizer.measureElement(element);
 		return {
+			update() {
+				$virtualizer.measureElement(element);
+			},
 			destroy() {
 				$virtualizer.measureElement(null);
 			},
@@ -144,24 +332,22 @@
 	class="min-h-0 flex-1 overflow-auto bg-muted/15"
 	data-git-virtual-diff-root
 >
-	{#if rows.length === 0}
+	{#if source.rowCount === 0}
 		<div class="flex h-full items-center justify-center px-4 text-sm text-muted-foreground">
 			{emptyMessage}
 		</div>
 	{:else}
 		<div class="relative w-full" style:height={`${totalHeight}px`}>
-			{#each renderedVirtualItems as virtualItem (virtualItem.key)}
-				{@const row = rows[virtualItem.index]}
-				{#if row}
+			<!-- Keeps adjacent diff backgrounds in one flow layout; per-row transforms create fractional-DPR paint seams. -->
+			<div class="absolute inset-x-0" style:top={`${windowStart}px`} data-git-virtual-row-window>
+				{#each renderedVirtualItems as rendered (rendered.virtualItem.key)}
 					<div
-						data-index={virtualItem.index}
+						data-index={rendered.virtualItem.index}
 						data-git-virtual-row
-						use:measureRow
-						class="absolute left-0 top-0 w-full"
-						style:transform={`translateY(${virtualItem.start}px)`}
+						use:measureRow={rendered.virtualItem.index}
 					>
 						<svelte:boundary>
-							{@render rowSnippet(row)}
+							{@render rowSnippet(rendered.row)}
 							{#snippet failed(error)}
 								<div
 									class="border border-status-error-border bg-status-error/10 px-3 py-2 text-xs text-status-error-foreground"
@@ -173,8 +359,8 @@
 							{/snippet}
 						</svelte:boundary>
 					</div>
-				{/if}
-			{/each}
+				{/each}
+			</div>
 		</div>
 	{/if}
 </div>

@@ -6,10 +6,12 @@
 
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import ConversationFeed from './ConversationFeed.svelte';
+	import MessageRenderFallback from './MessageRenderFallback.svelte';
 	import PromptComposer from './PromptComposer.svelte';
+	import QueuedInputsDialog from './QueuedInputsDialog.svelte';
+	import UserMessageNavigatorDialog from './UserMessageNavigatorDialog.svelte';
 	import type { GitQuickBranchSelectorControls } from './git-quick-status-tray-types.js';
 	import QueueControls from './QueueControls.svelte';
-	import SubagentManagementBar from './SubagentManagementBar.svelte';
 	import {
 		ActiveTranscriptState,
 		INITIAL_VISIBLE_MESSAGES,
@@ -19,8 +21,9 @@
 	import { BackgroundTranscriptLoader } from '$lib/chat/transcript/background-transcript-loader.js';
 	import type { SplitPanePreviewCursor } from '$lib/chat/split/split-pane-preview-store.svelte.js';
 	import { ComposerState } from '$lib/chat/composer/composer.svelte.js';
+	import type { ChatDraftAppend } from '$lib/chat/composer/chat-draft-append.js';
+	import type { SubagentToolbarState } from '$lib/chat/transcript/subagent-toolbar-state.svelte.js';
 	import { AgentState } from '$lib/chat/conversation/agent-state.svelte.js';
-	import { getChatQueue } from '$lib/api/chats.js';
 	import { reloadChatFromNative } from '$lib/chat/conversation/reload-chat.js';
 	import { gotoChat } from '$lib/chat/actions/chat-navigation.js';
 	import { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
@@ -30,8 +33,23 @@
 	import { selectPreviewFromBatch } from '$lib/events/router.svelte';
 	import { ConversationSessionController } from '$lib/chat/conversation/conversation-session-controller.svelte.js';
 	import { ConversationScrollController } from '$lib/chat/transcript/conversation-scroll-controller.svelte.js';
+	import { observeConversationViewportScrollGestures } from '$lib/chat/transcript/conversation-scroll-gesture.js';
+	import type { ConversationViewportPort } from '$lib/chat/transcript/conversation-viewport-port.js';
+	import {
+		UserMessageNavigatorController,
+		type UserMessageNavigatorRegistration,
+	} from '$lib/chat/transcript/user-message-navigator-controller.svelte.js';
 	import { ConversationLifecycleState } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
 	import { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
+	import { isAcceptedConversationSubmission } from '$lib/chat/conversation/conversation-submission-outcome.js';
+	import { QueuedInputEditorState } from '$lib/chat/conversation/queued-input-editor-state.svelte.js';
+	import type { QueueEntry } from '$lib/types/chat';
+	import type { SessionAgentId } from '$lib/types/app';
+	import {
+		CHAT_DOCK_SHELL_BASE_CLASS,
+		CHAT_MAX_WIDTH_DOCK_FRAME_CLASS,
+		CHAT_MAX_WIDTH_DOCK_SHELL_CLASS,
+	} from '$lib/chat/conversation/chat-max-width.js';
 	import { isChatProcessing } from '$lib/chat/sessions/chat-processing.js';
 	import { CHAT_SURFACE_ID } from '$lib/workspace/surface-types.js';
 	import {
@@ -55,15 +73,22 @@
 		getWorkspaceShortcuts,
 		getGitQuickSummary,
 		getGitBranchActions,
+		getChatProcessingReconciler,
 	} from '$lib/context';
-	import { ArrowDown, ArrowUp, Loader2 } from '@lucide/svelte';
+	import ArrowDown from '@lucide/svelte/icons/arrow-down';
+	import ArrowUp from '@lucide/svelte/icons/arrow-up';
+	import Loader2 from '@lucide/svelte/icons/loader-2';
 	import { Button } from '$lib/components/ui/button';
 	import { cn } from '$lib/utils/cn';
 	import * as m from '$lib/paraglide/messages.js';
 
 	interface ConversationWorkspaceProps {
 		onRegisterSubmit?: (fn: (message: string) => Promise<boolean>) => void;
+		onRegisterAppendToDraft?: (fn: ChatDraftAppend) => void;
 		onRegisterReload?: (fn: (chatId: string) => Promise<void>) => void;
+		onRegisterUserMessageNavigator?: (command: UserMessageNavigatorRegistration) => void;
+		onRegisterPrepareHide?: (prepare: (() => void) | null) => void;
+		subagentToolbar: SubagentToolbarState;
 		transcriptCache?: ChatTranscriptCache;
 		reserveTopFloatingToolbar?: boolean;
 		reserveFeedTopFloatingToolbar?: boolean;
@@ -86,7 +111,11 @@
 
 	let {
 		onRegisterSubmit,
+		onRegisterAppendToDraft,
 		onRegisterReload,
+		onRegisterUserMessageNavigator,
+		onRegisterPrepareHide,
+		subagentToolbar,
 		transcriptCache: providedTranscriptCache,
 		reserveTopFloatingToolbar = false,
 		reserveFeedTopFloatingToolbar = false,
@@ -121,6 +150,25 @@
 	const agentState = new AgentState();
 	const lifecycle = new ConversationLifecycleState();
 	const conversationUi = new ConversationUiState();
+	const processingReconciler = getChatProcessingReconciler();
+	const removeProcessingPresentation = processingReconciler.addPresentation({
+		get currentChatId() {
+			return lifecycle.currentChatId;
+		},
+		applyProcessingPhase: (chatId, phase) => lifecycle.applyProcessingPhase(chatId, phase),
+		applyProcessingSnapshotPhase: (chatId, phase, sentAt) =>
+			lifecycle.applyProcessingSnapshotPhase(chatId, phase, sentAt),
+		clearTurnPermissionRequests: () => conversationUi.clearTurnPermissionRequests(),
+	});
+	let queuedInputsDialogOpen = $state(false);
+	let queuedInputsDialogChatId = $state<string | null>(null);
+	const dialogControl = $derived(conversationUi.getExecutionControl(queuedInputsDialogChatId));
+	const dialogQueue = $derived(dialogControl?.queue ?? null);
+	const queuedInputEditor = new QueuedInputEditorState({
+		get queue() {
+			return dialogQueue;
+		},
+	});
 	const quickGit = getGitQuickSummary();
 	const quickGitBranches = getGitBranchActions();
 	const startupCoordinator = new StartupCoordinator();
@@ -128,11 +176,7 @@
 		ws,
 		chatState,
 		conversationUi,
-		getSelectedChat: () => sessions.selectedChat,
-		getSelectedChatId: () => sessions.selectedChatId,
-		getQueue: getChatQueue,
-		reconcileProcessing: (activeChatIds) => sessions.reconcileProcessing(activeChatIds),
-		quietRefreshChats: () => sessions.quietRefreshChats(),
+		sessions,
 		getBackgroundCursors: () => transcriptCache.listCursors(20),
 		getVisibleChatIds: () => getVisibleChatIds?.() ?? [],
 		getVisibleChatCursor: (chatId) => getVisiblePreviewCursor?.(chatId) ?? null,
@@ -160,10 +204,11 @@
 	setAgentState(agentState);
 	setConversationLifecycle(lifecycle);
 
-	const activeQueue = $derived.by(() => {
+	const activeControl = $derived.by(() => {
 		const chatId = sessions.selectedChatId;
-		return conversationUi.getQueue(chatId);
+		return conversationUi.getExecutionControl(chatId);
 	});
+	const activeQueue = $derived(activeControl?.queue ?? null);
 	const scrollToTopButtonClass = $derived(
 		cn(
 			'absolute right-5 sm:right-6 z-20 w-11 h-11 rounded-full shadow-md hover:shadow-lg',
@@ -199,6 +244,17 @@
 	// Reserve its space on the queue panel when inputs are queued, otherwise on
 	// the feed, so the queue's dispatch controls stay clickable behind the cap.
 	const composerCapSpace = $derived(composerCapReservation(reserveComposerTraySpace, queueVisible));
+	const queueShellClass = $derived.by(() => {
+		if (!queueVisible) return '';
+		return cn(
+			CHAT_DOCK_SHELL_BASE_CLASS,
+			CHAT_MAX_WIDTH_DOCK_SHELL_CLASS[localSettings.chatMaxWidth],
+			composerCapSpace.queue ? 'pb-14' : 'pb-2',
+		);
+	});
+	const queueFrameClass = $derived(
+		cn('w-full', CHAT_MAX_WIDTH_DOCK_FRAME_CLASS[localSettings.chatMaxWidth]),
+	);
 	const subagentModel = $derived(
 		buildSubagentManagementModel(chatState.displayMessages, {
 			rootTitle: sessions.selectedChat?.title || 'Root',
@@ -208,6 +264,12 @@
 	);
 	const canInterruptSelectedChat = $derived(
 		selectedIsProcessing && lifecycle.loadingStatus?.can_interrupt !== false,
+	);
+	const selectedAgentId = $derived(
+		(sessions.selectedChat?.agentId ?? agentState.agentId) as SessionAgentId,
+	);
+	const canSteerSelectedChat = $derived(
+		selectedIsProcessing && modelCatalog.supportsSteering(selectedAgentId),
 	);
 	const quickGitBranchSelectorControls = $derived.by<GitQuickBranchSelectorControls | null>(() => {
 		if (!projectPath || !quickGitSummaryForProject) return null;
@@ -232,12 +294,17 @@
 	});
 
 	let scrollContainer: HTMLDivElement | null = $state(null);
-	let scrollContentContainer: HTMLDivElement | null = $state(null);
+	let initializedScrollContainer = false;
+	let conversationViewport: ConversationViewportPort | null = $state(null);
 	let queueControlsContainer: HTMLDivElement | undefined = $state();
+	const conversationSurfaceIdentity = $derived(
+		`${chatState.activeChatId ?? 'none'}:${chatState.generationId}`,
+	);
 
 	// WS drain and event router.
 	const drainHandle = createDrainCursor(ws);
 	onDestroy(() => {
+		removeProcessingPresentation();
 		drainHandle.cleanup();
 		transcriptCache.flush();
 	});
@@ -264,22 +331,20 @@
 	});
 	reconnectCoordinator.mount();
 
-	conversationUi.mountQueuePruning({
+	conversationUi.mountExecutionControlPruning({
 		getActiveChatIds: () => new Set(Object.keys(sessions.byId)),
 	});
 
 	// Scroll controller.
 	const scroll = new ConversationScrollController({
 		getScrollContainer: () => scrollContainer,
-		getScrollContentContainer: () => scrollContentContainer,
+		getViewport: () => conversationViewport,
 		getQueueContainer: () => queueControlsContainer,
 		chatState,
 		sessions,
 	});
-
 	function scrollToBottomAndFill(): void {
-		scroll.scrollToBottom();
-		void scroll.fillUnderfilledViewport();
+		void scroll.scrollToLatest().then(() => scroll.fillUnderfilledViewport());
 	}
 
 	// Session controller.
@@ -301,17 +366,42 @@
 			},
 		},
 		reloadTranscript: (chatId) => reloadChatFromNative(ws, chatState, chatId),
+		requestProcessingSnapshot: (source) => ws.requestProcessingSnapshot(source),
 		setIsViewportPinnedToBottom: (v) => {
 			scroll.setPinnedToBottom(v);
 		},
 		setInitialBottomRestorePending: (chatId) => scroll.prepareInitialBottomRestore(chatId),
 		scrollToBottom: scrollToBottomAndFill,
 	});
+	const directAdmissionPending = $derived(
+		controller.isDirectAdmissionPending(sessions.selectedChatId),
+	);
+	const userMessageNavigator = new UserMessageNavigatorController({
+		transcript: chatState,
+		getSelectedChatId: () => sessions.selectedChatId,
+		reloadTranscript: (chatId) => controller.loadChat(chatId),
+		restoreLatestTranscript: (chatId) => scroll.restoreLatestWindow(chatId),
+		loadOlderMessages: (chatId) => scroll.loadEarlierPageForNavigator(chatId),
+		jumpToRow: (target) => scroll.jumpToMessageRow(target),
+	});
 
 	// Expose the submit function to sibling components (runs once on mount).
 	onMount(() => {
 		onRegisterSubmit?.(submitToActiveChat);
+		onRegisterAppendToDraft?.(appendToActiveDraft);
 		onRegisterReload?.(reloadSelectedChat);
+		onRegisterUserMessageNavigator?.(() => void userMessageNavigator.openForActiveChat());
+		const unregisterSubagentToolbar = subagentToolbar.register({
+			get model() {
+				return subagentModel;
+			},
+			jumpToTool: jumpToToolInput,
+		});
+
+		return () => {
+			unregisterSubagentToolbar();
+			onRegisterUserMessageNavigator?.(null);
+		};
 	});
 
 	// Chat switch effect (dedup handled inside the controller).
@@ -319,29 +409,30 @@
 		const chatId = sessions.selectedChatId;
 		// The selected record may hydrate after the route-selected ID.
 		const _selectedChat = sessions.selectedChat;
+		if (queuedInputsDialogOpen && queuedInputsDialogChatId !== chatId) {
+			closeQueuedInputsDialog();
+		}
 		controller.handleChatSwitchIfChanged(chatId);
+	});
+
+	$effect(() => {
+		const chatId = sessions.selectedChatId;
+		const generationId = chatState.generationId;
+		userMessageNavigator.reconcileActiveTranscript(chatId, generationId);
 	});
 
 	const isPreparingInitialScroll = $derived(
 		scroll.isPreparingInitialScroll && localSettings.autoScrollToBottom,
 	);
 
-	// Scrolls to bottom when the bottom row changes, including same-count replacements.
-	$effect(() => {
-		const _isVisible = isVisible;
-		const _bottomRowId = chatState.bottomVisibleRowId;
-		const _reserveComposerTraySpace = reserveComposerTraySpace;
-		if (_isVisible && !chatState.isUserScrolledUp && localSettings.autoScrollToBottom) {
-			scrollToBottomAndFill();
-			scroll.completeInitialBottomRestore();
-		}
-	});
-
 	$effect(() => {
 		const _chatId = sessions.selectedChatId;
 		const _loadStatus = chatState.loadStatus;
 		const _displayMessageCount = chatState.displayMessageCount;
+		const _feedDataRevision = chatState.feedMutationClock.dataRevision;
+		const _viewport = conversationViewport;
 		const _autoScroll = localSettings.autoScrollToBottom;
+		scroll.reconcilePinnedProjection();
 		scroll.reconcileInitialBottomRestore(_autoScroll);
 	});
 
@@ -350,36 +441,13 @@
 		scroll.setViewportVisible(isVisible);
 	});
 
-	// Marks real scroll gestures on the actual viewport element. This avoids
-	// depending on wrapper component event forwarding for wheel and touch input.
+	// Marks real scroll gestures on the actual viewport element without wrapper event forwarding.
 	$effect(() => {
 		const node = scrollContainer;
 		if (!node) return;
-
-		const noteIntent = () => scroll.noteUserScrollIntent();
-		const handleKeydown = (event: KeyboardEvent) => {
-			if (
-				event.key === 'ArrowUp' ||
-				event.key === 'ArrowDown' ||
-				event.key === 'PageUp' ||
-				event.key === 'PageDown' ||
-				event.key === 'Home' ||
-				event.key === 'End' ||
-				event.key === ' '
-			) {
-				scroll.noteUserScrollIntent();
-			}
-		};
-
-		node.addEventListener('wheel', noteIntent, { capture: true, passive: true });
-		node.addEventListener('touchstart', noteIntent, { capture: true, passive: true });
-		node.addEventListener('keydown', handleKeydown, { capture: true });
-
-		return () => {
-			node.removeEventListener('wheel', noteIntent, { capture: true });
-			node.removeEventListener('touchstart', noteIntent, { capture: true });
-			node.removeEventListener('keydown', handleKeydown, { capture: true });
-		};
+		return observeConversationViewportScrollGestures(node, (direction) =>
+			scroll.noteUserScrollIntent(direction),
+		);
 	});
 
 	// Scrolls to bottom when the scroll container becomes available.
@@ -387,14 +455,11 @@
 	// calls from loadChat fire against an undefined container.
 	$effect(() => {
 		const _container = scrollContainer;
-		const _isVisible = isVisible;
+		if (!_container) return;
 		untrack(() => {
-			if (
-				_isVisible &&
-				_container &&
-				chatState.displayMessageCount > 0 &&
-				localSettings.autoScrollToBottom
-			) {
+			if (initializedScrollContainer) return;
+			initializedScrollContainer = true;
+			if (isVisible && chatState.displayMessageCount > 0 && localSettings.autoScrollToBottom) {
 				scrollToBottomAndFill();
 			}
 		});
@@ -413,14 +478,6 @@
 		const _scroller = scrollContainer;
 		const _selected = sessions.selectedChatId;
 		return scroll.observeScrollContainerResize();
-	});
-
-	// Content height can settle after messages mount, especially code and
-	// markdown blocks. Keeps bottom-pinned chats pinned through that settling.
-	$effect(() => {
-		const _content = scrollContentContainer;
-		const _scroller = scrollContainer;
-		return scroll.observeScrollContentResize();
 	});
 
 	function handleWorkspaceShortcut(event: KeyboardEvent): boolean {
@@ -447,8 +504,30 @@
 		void controller.submitForChat(chatId, text, images);
 	}
 
+	function openQueuedInputsManager(): void {
+		const chatId = sessions.selectedChatId;
+		if (!chatId) return;
+		queuedInputEditor.close();
+		queuedInputsDialogChatId = chatId;
+		queuedInputsDialogOpen = true;
+	}
+
+	function editQueuedInput(entry: QueueEntry): void {
+		const chatId = sessions.selectedChatId;
+		if (!chatId) return;
+		queuedInputsDialogChatId = chatId;
+		queuedInputEditor.begin(entry);
+		queuedInputsDialogOpen = true;
+	}
+
+	function closeQueuedInputsDialog(): void {
+		queuedInputsDialogOpen = false;
+		queuedInputsDialogChatId = null;
+		queuedInputEditor.close();
+	}
+
 	function jumpToToolInput(anchorId: string): void {
-		document.getElementById(anchorId)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+		void scroll.jumpToDomAnchor(anchorId);
 	}
 
 	async function generateTitleFromMessage(message: string, messageSeq?: number): Promise<void> {
@@ -462,11 +541,14 @@
 		const chatId = sessions.selectedChatId;
 		if (!chatId) return false;
 		try {
-			await controller.submitForChat(chatId, message);
-			return true;
+			return isAcceptedConversationSubmission(await controller.submitForChat(chatId, message));
 		} catch {
 			return false;
 		}
+	}
+
+	function appendToActiveDraft(block: string) {
+		return composerState.appendDraftBlock(sessions.selectedChatId ?? '', block);
 	}
 
 	async function reloadSelectedChat(chatId: string): Promise<void> {
@@ -474,6 +556,9 @@
 			throw new Error(m.sidebar_chats_reload_failed());
 		}
 		await reloadChatFromNative(ws, chatState, chatId);
+		if (chatId === sessions.selectedChatId && scroll.isPinnedToBottom) {
+			scroll.prepareInitialBottomRestore(chatId);
+		}
 	}
 
 	function openCommit(): void {
@@ -507,32 +592,42 @@
 </script>
 
 <div class="h-full flex flex-col">
-	<SubagentManagementBar model={subagentModel} onJumpToTool={jumpToToolInput} />
-
 	<div class="relative flex-1 min-h-0">
-		<ConversationFeed
-			bind:scrollContainer
-			bind:scrollContentContainer
-			onscroll={() => scroll.handleScroll()}
-			onUserScrollIntent={() => scroll.noteUserScrollIntent()}
-			onPermissionDecision={(id, d) => controller.handlePermissionDecision(id, d)}
-			onExitPlanMode={(id, c, p) => controller.handleExitPlanMode(id, c, p)}
-			pendingPermissionRequests={conversationUi.pendingPermissionRequests}
-			onRetry={() => {
-				const chatId = sessions.selectedChatId;
-				if (chatId) controller.loadChat(chatId);
-			}}
-			onForkChat={(upToSeq) => {
-				const chatId = sessions.selectedChatId;
-				if (chatId) void controller.forkChat(chatId, upToSeq);
-			}}
-			onGenerateTitleFromMessage={generateTitleFromMessage}
-			reserveComposerTraySpace={composerCapSpace.feed}
-			reserveTopFloatingToolbar={reserveFeedTopFloatingToolbar}
-			{isPreparingInitialScroll}
-			isProcessing={selectedIsProcessing}
-			{textScale}
-		/>
+		<svelte:boundary>
+			<ConversationFeed
+				bind:scrollContainer
+				onscroll={() => scroll.handleScroll()}
+				onUserScrollIntent={(direction) => scroll.noteUserScrollIntent(direction)}
+				onLoadEarlier={() => void scroll.requestPage('earlier', 'button')}
+				onLoadLater={() => void scroll.requestPage('later', 'button')}
+				onPermissionDecision={(id, d) => controller.handlePermissionDecision(id, d)}
+				onExitPlanMode={(id, c, p) => controller.handleExitPlanMode(id, c, p)}
+				pendingPermissionRequests={conversationUi.pendingPermissionRequests}
+				onRetry={() => {
+					const chatId = sessions.selectedChatId;
+					if (chatId) controller.loadChat(chatId);
+				}}
+				onForkChat={(upToSeq) => {
+					const chatId = sessions.selectedChatId;
+					if (chatId) void controller.forkChat(chatId, upToSeq);
+				}}
+				onGenerateTitleFromMessage={generateTitleFromMessage}
+				reserveComposerTraySpace={composerCapSpace.feed}
+				reserveTopFloatingToolbar={reserveFeedTopFloatingToolbar}
+				{isPreparingInitialScroll}
+				{isVisible}
+				pinnedToBottom={scroll.isPinnedToBottom}
+				surfaceIdentity={conversationSurfaceIdentity}
+				onViewportPortChange={(port) => (conversationViewport = port)}
+				{onRegisterPrepareHide}
+				onInitialEndRestored={() => scroll.completeInitialBottomRestore()}
+				isProcessing={selectedIsProcessing}
+				{textScale}
+			/>
+			{#snippet failed(error)}
+				<MessageRenderFallback {error} />
+			{/snippet}
+		</svelte:boundary>
 
 		{#if chatState.isUserScrolledUp && chatState.displayMessageCount > 0}
 			<Button
@@ -553,7 +648,7 @@
 				variant="outline"
 				size="icon"
 				class="absolute bottom-14 right-5 sm:right-6 z-20 w-11 h-11 rounded-full shadow-md hover:shadow-lg"
-				onclick={() => scroll.scrollToBottom()}
+				onclick={scrollToBottomAndFill}
 				title={m.workspace_scroll_to_bottom()}
 			>
 				<ArrowDown class="w-5 h-5" />
@@ -561,22 +656,35 @@
 		{/if}
 	</div>
 
-	<div bind:this={queueControlsContainer} class={cn(composerCapSpace.queue && 'pb-14')}>
-		<QueueControls
-			queue={activeQueue}
-			canInterrupt={canInterruptSelectedChat}
-			onInterrupt={() => controller.handleAbort()}
-			onResume={() => controller.handleQueueResume()}
-			onDequeue={(id) => controller.handleDequeue(id)}
-		/>
+	<div bind:this={queueControlsContainer} class={queueShellClass}>
+		<div class={queueFrameClass}>
+			<QueueControls
+				chatId={sessions.selectedChatId}
+				queue={activeQueue}
+				canInterrupt={canInterruptSelectedChat}
+				canSteer={canSteerSelectedChat}
+				onInterrupt={() => controller.handleInterruptAndSend()}
+				onSteer={(entry, reorderRevision) =>
+					controller.handleSteerQueuedInput(entry, reorderRevision)}
+				onPause={() => controller.handleQueuePause()}
+				onResume={(pauseId) => controller.handleQueueResume(pauseId)}
+				onQueueControlError={(action, error) => controller.handleQueueControlError(action, error)}
+				onEdit={editQueuedInput}
+				onOpenManager={openQueuedInputsManager}
+				onDelete={(id) => controller.handleDeleteQueuedInput(id)}
+			/>
+		</div>
 	</div>
 
 	<PromptComposer
 		{isVisible}
+		{directAdmissionPending}
 		onsubmit={onSubmit}
 		onModelChange={(next) => controller.handleModelSelectionChange(next)}
 		onPermissionModeChange={(m) => controller.handlePermissionModeChange(m)}
 		onThinkingModeChange={(m) => controller.handleThinkingModeChange(m)}
+		onAgentSettingChange={(descriptor, value) =>
+			controller.handleAgentSettingChange(descriptor, value)}
 		onAbort={() => controller.handleAbort()}
 		quickCommitTrayVisible={quickGitTrayVisible}
 		quickCommitSummary={quickGitSummaryForProject}
@@ -585,4 +693,47 @@
 		quickCommitBranchSelector={quickGitBranchSelectorControls}
 		onQuickCommit={openCommit}
 	/>
+
+	{#if userMessageNavigator.open}
+		<UserMessageNavigatorDialog controller={userMessageNavigator} />
+	{/if}
+
+	{#if queuedInputsDialogOpen}
+		<QueuedInputsDialog
+			open={true}
+			queue={dialogQueue}
+			editor={queuedInputEditor}
+			onClose={closeQueuedInputsDialog}
+			onCreate={async (content) => {
+				if (!queuedInputsDialogChatId) return;
+				await controller.createQueueEntryForChat(queuedInputsDialogChatId, content);
+			}}
+			onReplace={async (entryId, content, expectedRevision) => {
+				if (!queuedInputsDialogChatId) return;
+				await controller.replaceQueueEntryForChat(
+					queuedInputsDialogChatId,
+					entryId,
+					content,
+					expectedRevision,
+				);
+			}}
+			onDelete={async (entryId) => {
+				if (!queuedInputsDialogChatId) return;
+				await controller.deleteQueueEntryForChat(queuedInputsDialogChatId, entryId);
+			}}
+			onMove={async (source, target, placement, reorderRevision) => {
+				const chatId = queuedInputsDialogChatId;
+				if (!chatId) return;
+				await controller.moveQueueEntryForChat(chatId, source, target, placement, reorderRevision);
+			}}
+			onPause={async () => {
+				if (!queuedInputsDialogChatId) return;
+				await controller.pauseQueueForChat(queuedInputsDialogChatId);
+			}}
+			onResume={async (pauseId) => {
+				if (!queuedInputsDialogChatId) return;
+				await controller.resumeQueueForChat(queuedInputsDialogChatId, pauseId);
+			}}
+		/>
+	{/if}
 </div>

@@ -5,7 +5,13 @@
 	import ScheduledChatPickerDialog from './ScheduledChatPickerDialog.svelte';
 	import ScheduledNewChatComposer from './ScheduledNewChatComposer.svelte';
 	import { ScheduledPromptFormState } from './scheduled-prompt-form-state.svelte';
-	import { getChatSessions, getModelCatalog, getRemoteSettings } from '$lib/context';
+	import {
+		getChatSessions,
+		getLocalSettings,
+		getModelCatalog,
+		getRemoteSettings,
+	} from '$lib/context';
+	import { nonDirectAgentIds } from '$lib/agents/direct-agents.js';
 	import { browserTimeZoneLabel, localDateValue } from '$lib/scheduling/local-schedule';
 	import {
 		SCHEDULED_PROMPT_INTERVAL_DAYS_MAX,
@@ -25,12 +31,26 @@
 
 	let { open, scheduledPrompt, onSave, onClose }: Props = $props();
 	const modelCatalog = getModelCatalog();
+	const localSettings = getLocalSettings();
 	const remoteSettings = getRemoteSettings();
 	const sessions = getChatSessions();
+	const selectableAgentIds = $derived.by(() => {
+		const allAgentIds = modelCatalog.getSelectableAgents();
+		return localSettings.allowDirectChats ? allAgentIds : nonDirectAgentIds(allAgentIds);
+	});
 	const knownTags = $derived(
 		Array.from(new Set(sessions.orderedChats.flatMap((chat) => chat.tags))).sort(),
 	);
-	let form = $state(new ScheduledPromptFormState(modelCatalog, remoteSettings, sessions));
+
+	function createForm(): ScheduledPromptFormState {
+		return new ScheduledPromptFormState(modelCatalog, remoteSettings, sessions, {
+			get selectableAgentIds() {
+				return selectableAgentIds;
+			},
+		});
+	}
+
+	let form = $state(createForm());
 	let pickerOpen = $state(false);
 	let isMobile = $state(false);
 	let initialization = 0;
@@ -45,7 +65,7 @@
 		if (!open) return;
 		const currentPrompt = scheduledPrompt;
 		const token = ++initialization;
-		const nextForm = new ScheduledPromptFormState(modelCatalog, remoteSettings, sessions);
+		const nextForm = createForm();
 		form = nextForm;
 		pickerOpen = false;
 		untrack(() => {
@@ -67,6 +87,13 @@
 		if (!open) return;
 		void modelCatalog.version;
 		form.startup.validateAllModelsAgainstLive();
+	});
+
+	$effect(() => {
+		if (!open) return;
+		const eligibleAgentIds = selectableAgentIds;
+		const activeForm = form;
+		untrack(() => activeForm.startup.reconcileAgentSelection(eligibleAgentIds));
 	});
 
 	onMount(() => {
@@ -166,7 +193,7 @@
 								type="date"
 								min={minimumDate}
 								bind:value={form.date}
-								class="h-10 w-full rounded-md border border-border bg-background px-3"
+								class="h-10 w-full rounded-md border border-border bg-background px-3 text-base sm:pointer-fine:text-sm"
 							/>
 						</label>
 						<label class="space-y-1 text-sm">
@@ -175,7 +202,7 @@
 								type="time"
 								step="60"
 								bind:value={form.time}
-								class="h-10 w-full rounded-md border border-border bg-background px-3"
+								class="h-10 w-full rounded-md border border-border bg-background px-3 text-base sm:pointer-fine:text-sm"
 							/>
 						</label>
 					</div>
@@ -189,7 +216,7 @@
 								max={SCHEDULED_PROMPT_INTERVAL_DAYS_MAX}
 								step="1"
 								bind:value={form.intervalDays}
-								class="h-10 w-full rounded-md border border-border bg-background px-3"
+								class="h-10 w-full rounded-md border border-border bg-background px-3 text-base sm:pointer-fine:text-sm"
 							/>
 						</label>
 						<label class="space-y-1 text-sm">
@@ -198,7 +225,7 @@
 								type="time"
 								step="60"
 								bind:value={form.time}
-								class="h-10 w-full rounded-md border border-border bg-background px-3"
+								class="h-10 w-full rounded-md border border-border bg-background px-3 text-base sm:pointer-fine:text-sm"
 							/>
 						</label>
 					</div>
@@ -231,7 +258,7 @@
 									type="date"
 									min={minimumDate}
 									bind:value={form.endDate}
-									class="h-10 w-full rounded-md border border-border bg-background px-3"
+									class="h-10 w-full rounded-md border border-border bg-background px-3 text-base sm:pointer-fine:text-sm"
 								/>
 							</label>
 						{/if}
@@ -277,6 +304,7 @@
 						startup={form.startup}
 						{modelCatalog}
 						{remoteSettings}
+						{selectableAgentIds}
 						prompt={form.prompt}
 						promptError={form.promptError}
 						{knownTags}
@@ -357,7 +385,7 @@
 						onkeydown={handlePromptKeydown}
 						rows="5"
 						placeholder={m.scheduled_prompts_prompt_placeholder()}
-						class="block min-h-32 w-full resize-y rounded-md border border-border bg-background px-3 py-2 text-base leading-6 outline-none focus-visible:ring-2 focus-visible:ring-ring sm:text-sm"
+						class="block min-h-32 w-full resize-y rounded-md border border-border bg-background px-3 py-2 text-base leading-6 outline-none focus-visible:ring-2 focus-visible:ring-ring sm:pointer-fine:text-sm"
 					></textarea>
 					{#if form.prompt.length > 0 && form.promptError}
 						<p class="text-xs text-destructive">{form.promptError}</p>

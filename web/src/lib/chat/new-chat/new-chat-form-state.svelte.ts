@@ -8,30 +8,27 @@ import { ImageAttachmentState } from '$lib/chat/composer/image-attachment.svelte
 import { getGitWorktrees, gitCreateWorktree } from '$lib/api/git.js';
 import type { GitWorktreeItem } from '$lib/api/git.js';
 import type { NewChatConfig, SessionAgentId } from '$lib/types/app.js';
+import type { PermissionMode, ThinkingMode } from '$lib/types/chat.js';
+import type { AgentSettingDescriptor, AgentSettingsEnvelope } from '$shared/agent-integration';
+import type { JsonValue } from '$shared/json';
+import { DEFAULT_AGENT_ID } from '$shared/agents';
 import type {
-	AmpAgentMode,
-	ClaudeThinkingMode,
-	PermissionMode,
-	ThinkingMode,
-} from '$lib/types/chat.js';
-import type {
-	ExecutionDefaults,
 	RecentAgentSetting,
 	RemoteExecutionDefaults,
 	RemoteSettingsSnapshot,
 } from '$shared/settings';
 import {
-	normalizeAmpAgentMode,
-	normalizeClaudeThinkingMode,
-	normalizePermissionMode,
-	normalizeThinkingModeForAgent,
-} from '$shared/chat-modes';
-import type { ModelCatalogStore } from '$lib/stores/model-catalog.svelte.js';
+	cloneAgentSettings,
+	normalizeAgentSettings,
+	withAgentSetting,
+} from '$shared/agent-settings';
+import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte.js';
 import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte.js';
 import {
-	CLAUDE_PERMISSION_MODES,
-	NON_CLAUDE_PERMISSION_MODES,
-} from '$lib/chat/composer/chat-ui-constants.js';
+	executionDefaultsForAgent,
+	normalizeSupportedPermissionMode,
+	normalizeSupportedThinkingMode,
+} from '$shared/execution-defaults';
 import { canSubmitNewChat, type PathValidationStatus } from '$lib/chat/new-chat/new-chat-submit.js';
 import {
 	isPinnedProjectPath,
@@ -39,11 +36,18 @@ import {
 } from '$lib/chat/project-paths/project-pinned-paths.js';
 import { savePinnedProjectPathsOptimistically } from '$lib/chat/project-paths/pinned-project-path-settings.js';
 import { normalizeTagSlug } from '$lib/utils/tags.js';
+import { isAbortError } from '$lib/utils/is-abort-error.js';
 import * as m from '$lib/paraglide/messages.js';
+
+export interface NewChatFormStateOptions {
+	modelCatalog: ModelCatalogStore;
+	remoteSettings: RemoteSettingsStore;
+	get selectableAgentIds(): readonly SessionAgentId[];
+}
 
 export class NewChatFormState {
 	// Agent and model
-	agentId = $state<SessionAgentId>('claude');
+	agentId = $state<SessionAgentId>(DEFAULT_AGENT_ID);
 	selectedModelsByAgent = $state<Record<string, string>>({});
 
 	// Path
@@ -57,14 +61,18 @@ export class NewChatFormState {
 	validationError = $state<string | null>(null);
 	#validationTimer: ReturnType<typeof setTimeout> | null = null;
 	#validationRequestVersion = 0;
+	#worktreeRequestVersion = 0;
+	#worktreeAbort: AbortController | null = null;
 
 	// Modes
 	permissionMode = $state<PermissionMode>('default');
 	thinkingMode = $state<ThinkingMode>('none');
-	claudeThinkingMode = $state<ClaudeThinkingMode>('auto');
-	ampAgentMode = $state<AmpAgentMode>('smart');
+	agentSettingsById = $state<Record<string, AgentSettingsEnvelope>>({});
+	readonly #configuredAgentSettings = new Set<string>();
 	#modesTouched = false;
 	#executionDefaults: RemoteExecutionDefaults | null = null;
+	#startupRecents: RecentAgentSetting[] = [];
+	#awaitingCatalogStartupSelection = false;
 
 	// Tags
 	chatTags = $state<string[]>([]);
@@ -91,15 +99,25 @@ export class NewChatFormState {
 	readonly #images = new ImageAttachmentState();
 
 	// Injected dependencies
-	readonly #modelCatalog: ModelCatalogStore;
-	readonly #remoteSettings: RemoteSettingsStore;
+	readonly #options: NewChatFormStateOptions;
 
-	constructor(modelCatalog: ModelCatalogStore, remoteSettings: RemoteSettingsStore) {
-		this.#modelCatalog = modelCatalog;
-		this.#remoteSettings = remoteSettings;
+	constructor(options: NewChatFormStateOptions) {
+		this.#options = options;
 	}
 
 	// Derived accessors
+
+	get #modelCatalog(): ModelCatalogStore {
+		return this.#options.modelCatalog;
+	}
+
+	get #remoteSettings(): RemoteSettingsStore {
+		return this.#options.remoteSettings;
+	}
+
+	get #selectableAgentIds(): readonly SessionAgentId[] {
+		return this.#options.selectableAgentIds;
+	}
 
 	get trimmedPath(): string {
 		return this.projectPath.trim();
@@ -110,12 +128,17 @@ export class NewChatFormState {
 	}
 
 	get permissionModes(): PermissionMode[] {
-		return this.agentId === 'claude' ? CLAUDE_PERMISSION_MODES : NON_CLAUDE_PERMISSION_MODES;
+		return [...this.#modelCatalog.getPermissionModes(this.agentId)];
+	}
+
+	get thinkingModes(): ThinkingMode[] {
+		return [...this.#modelCatalog.getThinkingModes(this.agentId)];
 	}
 
 	get canSubmit(): boolean {
 		return (
 			this.settingsLoaded &&
+			this.#selectableAgentIds.includes(this.agentId) &&
 			canSubmitNewChat(
 				this.trimmedPath,
 				this.validationStatus,
@@ -135,36 +158,74 @@ export class NewChatFormState {
 		);
 	}
 
+	get agentSettings(): AgentSettingsEnvelope {
+		return normalizeAgentSettings(
+			this.agentId,
+			this.agentSettingsById[this.agentId],
+			this.#modelCatalog.getDefaultAgentSettings(this.agentId),
+		);
+	}
+
+	get agentSettingDescriptors(): readonly AgentSettingDescriptor[] {
+		return this.#modelCatalog.getAgentSettingsDescriptors(this.agentId);
+	}
+
 	// Agent selection
 
 	selectAgent(next: SessionAgentId): void {
+		if (!this.#selectableAgentIds.includes(next)) return;
+		this.#awaitingCatalogStartupSelection = false;
 		const changed = this.agentId !== next;
 		this.agentId = next;
 		if (changed && !this.#modesTouched) {
 			this.#applyExecutionDefaultsForAgent(next);
 		} else if (changed) {
-			this.thinkingMode = normalizeThinkingModeForAgent(next, this.thinkingMode);
+			this.permissionMode = normalizeSupportedPermissionMode(
+				this.permissionMode,
+				this.#modelCatalog.getPermissionModes(next),
+			);
+			this.thinkingMode = normalizeSupportedThinkingMode(
+				this.thinkingMode,
+				this.#modelCatalog.getThinkingModes(next),
+			);
 		}
+		this.#ensureAgentSettings(next);
 	}
 
 	setPermissionMode(mode: PermissionMode): void {
-		this.permissionMode = normalizePermissionMode(mode);
+		this.permissionMode = normalizeSupportedPermissionMode(mode, this.permissionModes);
 		this.#modesTouched = true;
 	}
 
 	setThinkingMode(mode: ThinkingMode): void {
-		this.thinkingMode = normalizeThinkingModeForAgent(this.agentId, mode);
+		this.thinkingMode = normalizeSupportedThinkingMode(mode, this.thinkingModes);
 		this.#modesTouched = true;
 	}
 
-	setClaudeThinkingMode(mode: ClaudeThinkingMode): void {
-		this.claudeThinkingMode = normalizeClaudeThinkingMode(mode);
-		this.#modesTouched = true;
+	setAgentSetting(descriptor: AgentSettingDescriptor, value: JsonValue): void {
+		this.#configuredAgentSettings.add(this.agentId);
+		this.agentSettingsById = {
+			...this.agentSettingsById,
+			[this.agentId]: withAgentSetting(this.agentSettings, descriptor, value),
+		};
 	}
 
-	setAmpAgentMode(mode: AmpAgentMode): void {
-		this.ampAgentMode = normalizeAmpAgentMode(mode);
-		this.#modesTouched = true;
+	replaceAgentSettingsById(settingsById: Record<string, AgentSettingsEnvelope>): void {
+		const next: Record<string, AgentSettingsEnvelope> = {};
+		this.#configuredAgentSettings.clear();
+		for (const [agentId, settings] of Object.entries(settingsById)) {
+			if (settings.ownerId !== agentId) continue;
+			next[agentId] = cloneAgentSettings(settings);
+			this.#configuredAgentSettings.add(agentId);
+		}
+		for (const agentId of this.#selectableAgentIds) {
+			next[agentId] = normalizeAgentSettings(
+				agentId,
+				next[agentId],
+				this.#modelCatalog.getDefaultAgentSettings(agentId),
+			);
+		}
+		this.agentSettingsById = next;
 	}
 
 	// Model
@@ -190,16 +251,37 @@ export class NewChatFormState {
 	}
 
 	validateAllModelsAgainstLive(): void {
-		for (const agentId of this.#modelCatalog.getSelectableAgents()) {
+		for (const agentId of this.#selectableAgentIds) {
 			this.validateModelAgainstLive(agentId);
 		}
 	}
 
-	#resolveStartupAgent(agentId: string): SessionAgentId {
-		const agents = this.#modelCatalog.getSelectableAgents();
+	reconcileAgentSelection(
+		selectableAgentIds: readonly SessionAgentId[] = this.#selectableAgentIds,
+	): void {
+		if (selectableAgentIds.includes(this.agentId)) return;
+
+		const recent = this.#firstSelectableRecent(this.#startupRecents, selectableAgentIds);
+		const nextAgentId = recent
+			? (recent.agentId as SessionAgentId)
+			: this.#resolveStartupAgent(DEFAULT_AGENT_ID, selectableAgentIds);
+		if (!selectableAgentIds.includes(nextAgentId)) return;
+
+		this.selectAgent(nextAgentId);
+		if (recent) {
+			this.applyResolvedModel(nextAgentId, recent.model, recent.modelEndpointId);
+		} else {
+			this.applyResolvedModel(nextAgentId, this.#modelCatalog.getDefaultModel(nextAgentId));
+		}
+	}
+
+	#resolveStartupAgent(
+		agentId: string,
+		agents: readonly SessionAgentId[] = this.#selectableAgentIds,
+	): SessionAgentId {
 		if (agents.includes(agentId as SessionAgentId)) return agentId as SessionAgentId;
-		if (agents.includes('claude')) return 'claude';
-		return agents[0] ?? 'claude';
+		if (agents.includes(DEFAULT_AGENT_ID)) return DEFAULT_AGENT_ID;
+		return agents[0] ?? DEFAULT_AGENT_ID;
 	}
 
 	applyResolvedModel(
@@ -260,25 +342,51 @@ export class NewChatFormState {
 	closeWorktreeModal(): void {
 		this.worktreeModalOpen = false;
 		this.worktreeError = null;
+		this.#cancelWorktreeLoad();
 	}
 
 	async loadWorktrees(): Promise<void> {
-		if (!this.trimmedPath) return;
+		const projectPath = this.trimmedPath;
+		if (!projectPath) return;
+
+		this.#worktreeAbort?.abort();
+		const abort = new AbortController();
+		this.#worktreeAbort = abort;
+		const requestVersion = ++this.#worktreeRequestVersion;
 		this.isLoadingWorktrees = true;
 		this.worktreeError = null;
 
 		try {
-			const result = await getGitWorktrees(this.trimmedPath);
+			const result = await getGitWorktrees(projectPath, { signal: abort.signal });
+			if (!this.#isCurrentWorktreeLoad(requestVersion, abort.signal)) return;
 			this.worktreeItems = result.worktrees;
-		} catch {
+		} catch (error) {
+			if (isAbortError(error) || !this.#isCurrentWorktreeLoad(requestVersion, abort.signal)) {
+				return;
+			}
 			this.worktreeError = m.git_target_load_worktrees_failed();
 			this.worktreeItems = [];
 		} finally {
-			this.isLoadingWorktrees = false;
+			if (this.#isCurrentWorktreeLoad(requestVersion, abort.signal)) {
+				this.#worktreeAbort = null;
+				this.isLoadingWorktrees = false;
+			}
 		}
 	}
 
+	#cancelWorktreeLoad(): void {
+		this.#worktreeAbort?.abort();
+		this.#worktreeAbort = null;
+		this.#worktreeRequestVersion += 1;
+		this.isLoadingWorktrees = false;
+	}
+
+	#isCurrentWorktreeLoad(requestVersion: number, signal: AbortSignal): boolean {
+		return !signal.aborted && requestVersion === this.#worktreeRequestVersion;
+	}
+
 	selectWorktree(worktreePath: string): void {
+		this.#cancelWorktreeLoad();
 		this.projectPath = worktreePath;
 		this.worktreeModalOpen = false;
 		this.clearError();
@@ -419,6 +527,10 @@ export class NewChatFormState {
 			this.error = m.chat_new_chat_errors_defaults_loading();
 			return null;
 		}
+		if (!this.#selectableAgentIds.includes(this.agentId)) {
+			this.error = m.chat_new_chat_errors_agent_unavailable();
+			return null;
+		}
 		if (!this.trimmedPath) {
 			this.error = m.chat_new_chat_errors_project_path_required();
 			return null;
@@ -445,10 +557,9 @@ export class NewChatFormState {
 			apiProviderId: selection.apiProviderId,
 			modelEndpointId: selection.modelEndpointId,
 			modelProtocol: selection.modelProtocol,
-			permissionMode: normalizePermissionMode(this.permissionMode),
-			thinkingMode: normalizeThinkingModeForAgent(this.agentId, this.thinkingMode),
-			claudeThinkingMode: normalizeClaudeThinkingMode(this.claudeThinkingMode),
-			ampAgentMode: this.agentId === 'amp' ? normalizeAmpAgentMode(this.ampAgentMode) : undefined,
+			permissionMode: normalizeSupportedPermissionMode(this.permissionMode, this.permissionModes),
+			thinkingMode: normalizeSupportedThinkingMode(this.thinkingMode, this.thinkingModes),
+			agentSettings: this.agentSettings,
 			firstMessage: this.firstMessage.trim(),
 			initialImages: this.attachedImages,
 			tags: this.chatTags.length > 0 ? this.chatTags : undefined,
@@ -477,13 +588,14 @@ export class NewChatFormState {
 
 	/** Loads server settings without blocking the form on live model discovery. */
 	async loadSettingsAndModels(): Promise<void> {
+		this.#awaitingCatalogStartupSelection = this.#selectableAgentIds.length === 0;
 		try {
 			const settingsData = await this.#remoteSettings.ensureLoaded();
 			this.#applySettings(settingsData);
 			this.validateAllModelsAgainstLive();
 		} catch (err) {
 			console.warn('[NewChatFormState] Failed to load settings', err);
-			for (const agentId of this.#modelCatalog.getSelectableAgents()) {
+			for (const agentId of this.#selectableAgentIds) {
 				this.applyResolvedModel(agentId, this.#modelCatalog.getDefaultModel(agentId));
 			}
 			if (!this.projectPath) {
@@ -498,6 +610,18 @@ export class NewChatFormState {
 	async #refreshModelsInBackground(): Promise<void> {
 		try {
 			await this.#modelCatalog.refreshIfStale();
+			this.#reconcileAgentSettingsWithCatalog();
+			if (this.#awaitingCatalogStartupSelection) {
+				const recent = this.#firstSelectableRecent(this.#startupRecents);
+				this.agentId = recent
+					? (recent.agentId as SessionAgentId)
+					: this.#resolveStartupAgent(DEFAULT_AGENT_ID);
+				if (recent) {
+					this.applyResolvedModel(this.agentId, recent.model, recent.modelEndpointId);
+				}
+				this.#applyExecutionDefaultsForAgent(this.agentId);
+				this.#awaitingCatalogStartupSelection = false;
+			}
 			this.validateAllModelsAgainstLive();
 		} catch (err) {
 			console.warn('[NewChatFormState] Failed to refresh models', err);
@@ -507,6 +631,8 @@ export class NewChatFormState {
 	#applySettings(snap: RemoteSettingsSnapshot): void {
 		this.projectBasePath = snap.projectBasePath;
 		this.#executionDefaults = snap.executionDefaults;
+		this.#startupRecents = snap.recentAgentSettings;
+		this.#seedAgentSettings(snap.executionDefaults);
 
 		this.pinnedProjectPaths = snap.paths.pinnedProjectPaths ?? [];
 		this.browseStartPath = snap.paths.browseStartPath ?? '';
@@ -528,15 +654,18 @@ export class NewChatFormState {
 			return;
 		}
 
-		this.agentId = this.#resolveStartupAgent('claude');
-		for (const agentId of this.#modelCatalog.getSelectableAgents()) {
+		this.agentId = this.#resolveStartupAgent(DEFAULT_AGENT_ID);
+		for (const agentId of this.#selectableAgentIds) {
 			this.applyResolvedModel(agentId, this.#modelCatalog.getDefaultModel(agentId));
 		}
 		this.#applyExecutionDefaultsForAgent(this.agentId);
 	}
 
-	#firstSelectableRecent(recents: RecentAgentSetting[]): RecentAgentSetting | null {
-		const selectable = new Set(this.#modelCatalog.getSelectableAgents());
+	#firstSelectableRecent(
+		recents: RecentAgentSetting[],
+		selectableAgentIds: readonly SessionAgentId[] = this.#selectableAgentIds,
+	): RecentAgentSetting | null {
+		const selectable = new Set(selectableAgentIds);
 		for (const recent of recents) {
 			const agentId = recent.agentId as SessionAgentId;
 			if (!selectable.has(agentId)) continue;
@@ -556,28 +685,64 @@ export class NewChatFormState {
 		return null;
 	}
 
-	#executionDefaultsForAgent(agentId: SessionAgentId): ExecutionDefaults {
-		const defaults = this.#executionDefaults;
-		if (!defaults) {
-			return {
-				permissionMode: 'default',
-				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
-			};
+	#applyExecutionDefaultsForAgent(agentId: SessionAgentId): void {
+		const modes = executionDefaultsForAgent(this.#executionDefaults, agentId);
+		this.permissionMode = normalizeSupportedPermissionMode(
+			modes.permissionMode,
+			this.#modelCatalog.getPermissionModes(agentId),
+		);
+		this.thinkingMode = normalizeSupportedThinkingMode(
+			modes.thinkingMode,
+			this.#modelCatalog.getThinkingModes(agentId),
+		);
+		this.#ensureAgentSettings(agentId, modes.agentSettingsById[agentId]);
+	}
+
+	#seedAgentSettings(defaults: RemoteExecutionDefaults): void {
+		const next: Record<string, AgentSettingsEnvelope> = {};
+		for (const [agentId, settings] of Object.entries(defaults.global.agentSettingsById)) {
+			if (settings.ownerId !== agentId) continue;
+			next[agentId] = cloneAgentSettings(settings);
+			this.#configuredAgentSettings.add(agentId);
 		}
-		return {
-			...defaults.global,
-			...(defaults.byAgent[agentId] ?? {}),
+		for (const agentId of this.#selectableAgentIds) {
+			const agentDefaults = defaults.byAgent[agentId];
+			const configured =
+				agentDefaults?.agentSettingsById?.[agentId] ?? defaults.global.agentSettingsById[agentId];
+			if (configured) this.#configuredAgentSettings.add(agentId);
+			next[agentId] = normalizeAgentSettings(
+				agentId,
+				configured ?? next[agentId],
+				this.#modelCatalog.getDefaultAgentSettings(agentId),
+			);
+		}
+		this.agentSettingsById = next;
+	}
+
+	#ensureAgentSettings(agentId: SessionAgentId, configured?: AgentSettingsEnvelope): void {
+		if (configured) this.#configuredAgentSettings.add(agentId);
+		const current = configured ?? this.agentSettingsById[agentId];
+		this.agentSettingsById = {
+			...this.agentSettingsById,
+			[agentId]: normalizeAgentSettings(
+				agentId,
+				current,
+				this.#modelCatalog.getDefaultAgentSettings(agentId),
+			),
 		};
 	}
 
-	#applyExecutionDefaultsForAgent(agentId: SessionAgentId): void {
-		const modes = this.#executionDefaultsForAgent(agentId);
-		this.permissionMode = normalizePermissionMode(modes.permissionMode);
-		this.thinkingMode = normalizeThinkingModeForAgent(agentId, modes.thinkingMode);
-		this.claudeThinkingMode = normalizeClaudeThinkingMode(modes.claudeThinkingMode);
-		this.ampAgentMode = normalizeAmpAgentMode(modes.ampAgentMode);
+	#reconcileAgentSettingsWithCatalog(): void {
+		const next = { ...this.agentSettingsById };
+		for (const agentId of this.#selectableAgentIds) {
+			if (this.#configuredAgentSettings.has(agentId)) continue;
+			next[agentId] = normalizeAgentSettings(
+				agentId,
+				this.#modelCatalog.getDefaultAgentSettings(agentId),
+				this.#modelCatalog.getDefaultAgentSettings(agentId),
+			);
+		}
+		this.agentSettingsById = next;
 	}
 
 	// Auto-open browser on first path focus

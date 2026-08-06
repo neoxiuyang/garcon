@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShellBreakpointWorkspace } from './AppShellBreakpointWorkspace.svelte.js';
+import { reduceWorkspaceLayout } from '$lib/workspace/workspace-layout.svelte.js';
+import { portableSingletonDescriptor } from '$lib/workspace/surface-types.js';
 
 const testContext = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 const chatNavigation = vi.hoisted(() => ({
@@ -34,7 +36,7 @@ vi.mock('../ResizeHandle.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
 vi.mock('$lib/components/workspace/BottomTabBar.svelte', async () => ({
-	default: (await import('./AppShellGenericStub.svelte')).default,
+	default: (await import('./AppShellBottomTabBarStub.svelte')).default,
 }));
 vi.mock('$lib/components/shared/NotificationHost.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
@@ -133,7 +135,6 @@ function installContext(): AppShellBreakpointWorkspace {
 			rememberSelectedChat: vi.fn(),
 			refreshChats: vi.fn(async () => undefined),
 			quietRefreshChats: vi.fn(async () => undefined),
-			refreshChatsAndReconcileProcessing: vi.fn(async () => undefined),
 			upsertServerChat: vi.fn(),
 			hasChat: vi.fn(() => false),
 			removeChat: vi.fn(),
@@ -146,6 +147,7 @@ function installContext(): AppShellBreakpointWorkspace {
 			keyboardHeight: 0,
 			showSettings: false,
 			showScheduledPrompts: false,
+			showSnippets: false,
 			projectBasePath: '',
 			setSidebarOpen: vi.fn(),
 			openNewChatDialog: vi.fn(),
@@ -168,6 +170,7 @@ function installContext(): AppShellBreakpointWorkspace {
 		},
 		localSettings: {
 			hideChatListWhenGitInMain: false,
+			desktopLayoutOrder: ['chat-list', 'main', 'workspace-sidebar'],
 			sidebarWidth: 320,
 			sidebarGroupByProject: false,
 			sidebarGroupNestedProjectPaths: false,
@@ -222,6 +225,45 @@ describe('AppShell responsive workspace binding', () => {
 		expect(screen.getByTestId('workspace-root-stub').getAttribute('data-mobile')).toBe('false');
 	});
 
+	it('loads the initial chat list independently of WebSocket connection state', async () => {
+		installContext();
+		const sessions = testContext.current?.sessions as {
+			refreshChats: ReturnType<typeof vi.fn>;
+		};
+
+		render(AppShell);
+
+		await waitFor(() => expect(sessions.refreshChats).toHaveBeenCalledOnce());
+	});
+
+	it('uses the shared backdrop for the mobile drawer and preserves dismissal', async () => {
+		const workspace = installContext();
+		const appShell = testContext.current?.appShell as {
+			sidebarOpen: boolean;
+			setSidebarOpen: ReturnType<typeof vi.fn>;
+		};
+		appShell.sidebarOpen = true;
+		mediaQuery.matches = true;
+		render(AppShell);
+
+		await waitFor(() => expect(workspace.enterCalls).toBe(1));
+		const backdrop = screen.getByRole('button', { name: 'Hide sidebar' });
+		expect(backdrop.classList.contains('transient-backdrop')).toBe(true);
+
+		await fireEvent.click(backdrop);
+		expect(appShell.setSidebarOpen).toHaveBeenCalledWith(false);
+	});
+
+	it('does not render the mobile drawer backdrop on desktop', async () => {
+		const workspace = installContext();
+		const appShell = testContext.current?.appShell as { sidebarOpen: boolean };
+		appShell.sidebarOpen = true;
+		render(AppShell);
+
+		await waitFor(() => expect(workspace.exitCalls).toBe(1));
+		expect(screen.queryByRole('button', { name: 'Hide sidebar' })).toBeNull();
+	});
+
 	it('keeps chat selection, routing, Chat presentation, and composer focus in AppShell', async () => {
 		const workspace = installContext();
 		const sessions = testContext.current?.sessions as {
@@ -239,4 +281,117 @@ describe('AppShell responsive workspace binding', () => {
 		expect(workspace.focusChatCalls).toBe(1);
 		await waitFor(() => expect(appShell.requestComposerFocus).toHaveBeenCalledOnce());
 	});
+
+	it.each(['git', 'git-history', 'git-compare'] as const)(
+		'hides the desktop chat list when %s is active and the Git setting is enabled',
+		async (kind) => {
+			const workspace = installContext();
+			(
+				testContext.current?.localSettings as { hideChatListWhenGitInMain: boolean }
+			).hideChatListWhenGitInMain = true;
+			const surfaceId = `singleton:${kind}`;
+			if (!workspace.layout.surface(surfaceId)) {
+				const registered = reduceWorkspaceLayout(workspace.layout.snapshot, [
+					{
+						type: 'register-surface',
+						surface: portableSingletonDescriptor(kind),
+						host: 'main',
+					},
+				]);
+				workspace.layout.publish(workspace.layout.revision, registered);
+			}
+			const focused = reduceWorkspaceLayout(workspace.layout.snapshot, [
+				{ type: 'focus-host', host: 'main', surfaceId },
+			]);
+			workspace.layout.publish(workspace.layout.revision, focused);
+
+			render(AppShell);
+			await waitFor(() =>
+				expect(
+					document.querySelector('[data-workspace-chat-list]')?.getAttribute('aria-hidden'),
+				).toBe('true'),
+			);
+		},
+	);
+
+	it.each(['main', 'sidebar'] as const)(
+		'hides and restores the desktop chat list for %s fullscreen',
+		async (host) => {
+			const workspace = installContext();
+			if (host === 'sidebar') {
+				const open = reduceWorkspaceLayout(workspace.layout.snapshot, [
+					{ type: 'set-sidebar-open', open: true },
+				]);
+				workspace.layout.publish(workspace.layout.revision, open);
+			}
+			await workspace.toggleFullscreen(host);
+			render(AppShell);
+
+			await waitFor(() =>
+				expect(
+					screen.getByTestId('workspace-root-stub').getAttribute('data-desktop-chat-list-hidden'),
+				).toBe('true'),
+			);
+			expect(
+				document.querySelector('[data-workspace-chat-list]')?.getAttribute('aria-hidden'),
+			).toBe('true');
+
+			await workspace.toggleFullscreen(host);
+			await waitFor(() =>
+				expect(
+					screen.getByTestId('workspace-root-stub').getAttribute('data-desktop-chat-list-hidden'),
+				).toBe('false'),
+			);
+			expect(
+				document.querySelector('[data-workspace-chat-list]')?.getAttribute('aria-hidden'),
+			).toBe('false');
+		},
+	);
+
+	it.each(['commit', 'files', 'pull-requests'] as const)(
+		'keeps the desktop chat list visible when %s is active',
+		async (kind) => {
+			const workspace = installContext();
+			(
+				testContext.current?.localSettings as { hideChatListWhenGitInMain: boolean }
+			).hideChatListWhenGitInMain = true;
+			const surfaceId = `singleton:${kind}`;
+			const focused = reduceWorkspaceLayout(workspace.layout.snapshot, [
+				{ type: 'focus-host', host: kind === 'pull-requests' ? 'main' : 'sidebar', surfaceId },
+			]);
+			workspace.layout.publish(workspace.layout.revision, focused);
+
+			render(AppShell);
+			await waitFor(() =>
+				expect(
+					document.querySelector('[data-workspace-chat-list]')?.getAttribute('aria-hidden'),
+				).toBe('false'),
+			);
+		},
+	);
+
+	it.each(['git-history', 'git-compare'] as const)(
+		'hides the mobile bottom bar for transient %s',
+		async (kind) => {
+			const workspace = installContext();
+			const surfaceId = `singleton:${kind}`;
+			const mobile = reduceWorkspaceLayout(workspace.layout.snapshot, [
+				{
+					type: 'register-surface',
+					surface: portableSingletonDescriptor(kind),
+				},
+				{
+					type: 'set-mobile-presentation',
+					activeId: surfaceId,
+					returnStack: [],
+				},
+			]);
+			workspace.layout.publish(workspace.layout.revision, mobile);
+			workspace.isMobile = true;
+			mediaQuery.matches = true;
+
+			render(AppShell);
+			expect(screen.queryByTestId('bottom-tab-bar-stub')).toBeNull();
+		},
+	);
 });

@@ -1,26 +1,29 @@
 // Chat session API for listing, starting, messaging, and managing chats.
 
-import { apiGet, apiPost, apiPatch, apiDelete, apiPut, type ApiFetchOptions } from './client.js';
+import { ApiError, apiGet, apiPost, apiPatch, apiDelete, apiPut, type ApiFetchOptions } from './client.js';
 import type { SessionAgentId } from '$lib/types/app.js';
 import {
-	normalizeAmpAgentMode,
-	normalizeClaudeThinkingMode,
 	normalizePermissionMode,
 	normalizeThinkingMode,
-	type AmpAgentMode,
-	type ClaudeThinkingMode,
 	type PermissionMode,
 	type ThinkingMode,
 } from '$shared/chat-modes';
+import type { AgentSettingsEnvelope } from '$shared/agent-integration';
 import type { ApiProtocol } from '$shared/api-providers';
 import { parseChatViewMessages, type ChatViewMessage } from '$shared/chat-view';
 import type {
+	ChatListEntry,
 	ChatListResponse,
+	MarkChatsReadEntry,
+	MarkChatsReadRequest,
+	MarkChatsReadResponse,
 	SetLastSelectedChatRequest,
 	SetLastSelectedChatResponse,
 } from '$shared/chat-list';
 import { normalizePendingUserInput, type PendingUserInput } from '$shared/pending-user-input';
 import type {
+	AgentInterruptAndSendCommandRequest,
+	AgentInterruptAndSendResponse,
 	AgentRunCommandRequest,
 	AgentStopCommandRequest,
 	AgentStopResponse,
@@ -36,10 +39,21 @@ import type {
 	PermissionDecisionCommandRequest,
 	ProjectPathPatchRequest,
 	ProjectPathPatchResponse,
-	QueueEnqueueCommandRequest,
-	QueueEnqueueResponse,
+	GoalControlCommandRequest,
+	GoalControlCommandResponse,
+	SteerCommandRequest,
+	SteerCommandResponse,
+	QueueEntryCommandResponse,
+	QueueEntryCreateCommandRequest,
+	QueueEntryDeleteCommandRequest,
+	QueueEntryDeleteResponse,
+	QueueEntryMoveCommandRequest,
+	QueueEntryReplaceCommandRequest,
+	QueueEntrySteerCommandRequest,
+	QueueEntrySteerCommandResponse,
 	QueueMutationResponse,
-	RunningChatsResponse,
+	QueuePauseRequest,
+	QueueResumeRequest,
 	StartChatCommandResponse,
 } from '$shared/chat-command-contracts';
 import type {
@@ -50,10 +64,36 @@ import type {
 	AgentModelPatchRequest,
 	AgentModelPatchResponse,
 } from '$shared/chat-command-contracts';
-import type { QueueState } from '$shared/queue-state';
+import type { ChatSearchRequest, ChatSearchResponse } from '$shared/chat-search';
+import type { ChatDetailsResponse } from '$shared/chat-details';
+import {
+	parseChatExecutionControlState,
+	parseExecutionControlServerInstanceId,
+	type ChatExecutionControlState,
+} from '$shared/chat-execution-control';
+import { CHAT_STOP_OUTCOMES, type ChatStopOutcome } from '$shared/chat-types';
 import type { AgentCommandImage } from '$shared/ws-requests';
+import {
+	parseReorderChatResponse,
+	type ReorderChatRequest,
+	type ReorderChatResponse,
+} from '$shared/chat-order-contracts';
 
 const CHAT_TITLE_GENERATION_TIMEOUT_MS = 120_000;
+
+function withParsedControl<T extends { control: ChatExecutionControlState }>(response: T): T {
+	const control = parseChatExecutionControlState(response.control);
+	if (!control) throw new Error('Invalid chat execution control response');
+	return { ...response, control };
+}
+
+function withParsedStopOutcome<
+	T extends { control: ChatExecutionControlState; outcome: ChatStopOutcome },
+>(response: T): T {
+	const outcome = CHAT_STOP_OUTCOMES.find((entry) => entry === response.outcome);
+	if (!outcome) throw new Error('Invalid chat Stop outcome response');
+	return { ...withParsedControl(response), outcome };
+}
 
 export interface StartChatParams {
 	clientRequestId: string;
@@ -67,27 +107,44 @@ export interface StartChatParams {
 	modelProtocol?: ApiProtocol | null;
 	permissionMode: PermissionMode;
 	thinkingMode: ThinkingMode;
-	claudeThinkingMode: ClaudeThinkingMode;
-	ampAgentMode: AmpAgentMode;
+	agentSettings: AgentSettingsEnvelope;
 	command: string;
 	images?: AgentCommandImage[];
 	tags?: string[];
 }
 
-export interface ChatDetailsResponse {
-	chatId: string;
-	firstMessage: string;
-	createdAt: string | null;
-	lastActivityAt: string | null;
-	agentSessionId: string | null;
-	nativePath: string | null;
-}
+export type { ChatDetailsResponse } from '$shared/chat-details';
 
 export type ListChatsResponse = ChatListResponse;
 
+function hasConsistentProcessingPhase(
+	entry: Pick<ChatListEntry, 'isProcessing' | 'processingPhase'>,
+): boolean {
+	return (
+		(entry.processingPhase === null ||
+			entry.processingPhase === 'running' ||
+			entry.processingPhase === 'stopping') &&
+		entry.isProcessing === (entry.processingPhase !== null)
+	);
+}
+
 /** Lists all chat sessions. */
 export async function listChats(): Promise<ListChatsResponse> {
-	return apiGet<ListChatsResponse>('/api/v1/chats');
+	const response = await apiGet<ListChatsResponse>('/api/v1/chats');
+	if (
+		!response ||
+		!Array.isArray(response.sessions) ||
+		response.sessions.some(
+			(entry) =>
+				!entry ||
+				typeof entry !== 'object' ||
+				typeof entry.isProcessing !== 'boolean' ||
+				!hasConsistentProcessingPhase(entry),
+		)
+	) {
+		throw new Error('Invalid chat list processing response');
+	}
+	return response;
 }
 
 export async function setLastSelectedChat(
@@ -98,21 +155,23 @@ export async function setLastSelectedChat(
 }
 
 /** Starts a new chat session. */
-export async function startChat(params: StartChatParams): Promise<StartChatCommandResponse> {
-	const {
-		permissionMode,
-		thinkingMode,
-		claudeThinkingMode,
-		ampAgentMode,
-		...rest
-	} = params;
-	return apiPost<StartChatCommandResponse>('/api/v1/chats/start', {
+export async function startChat(
+	params: StartChatParams,
+): Promise<StartChatCommandResponse & { chat: ChatListEntry }> {
+	const { permissionMode, thinkingMode, ...rest } = params;
+	const response = await apiPost<StartChatCommandResponse>('/api/v1/chats/start', {
 		...rest,
 		permissionMode: normalizePermissionMode(permissionMode),
 		thinkingMode: normalizeThinkingMode(thinkingMode),
-		claudeThinkingMode: normalizeClaudeThinkingMode(claudeThinkingMode),
-		ampAgentMode: normalizeAmpAgentMode(ampAgentMode),
 	});
+	if (!response.chat) {
+		throw new ApiError(
+			410,
+			'The chat was deleted before the recovered start response was received',
+			'SESSION_NOT_FOUND',
+		);
+	}
+	return { ...response, chat: response.chat };
 }
 
 export async function runChat(params: AgentRunCommandRequest): Promise<CommandAcceptedResponse> {
@@ -127,14 +186,20 @@ export async function generateChatTitle(
 	});
 }
 
-export async function forkRunChat(
-	params: ForkRunCommandRequest,
-): Promise<ForkRunCommandResponse> {
+export async function forkRunChat(params: ForkRunCommandRequest): Promise<ForkRunCommandResponse> {
 	return apiPost<ForkRunCommandResponse>('/api/v1/chats/fork-run', params);
 }
 
 export async function stopChat(params: AgentStopCommandRequest): Promise<AgentStopResponse> {
-	return apiPost<AgentStopResponse>('/api/v1/chats/stop', params);
+	return withParsedStopOutcome(await apiPost<AgentStopResponse>('/api/v1/chats/stop', params));
+}
+
+export async function interruptAndSendChat(
+	params: AgentInterruptAndSendCommandRequest,
+): Promise<AgentInterruptAndSendResponse> {
+	return withParsedStopOutcome(
+		await apiPost<AgentInterruptAndSendResponse>('/api/v1/chats/interrupt-and-send', params),
+	);
 }
 
 export async function compactChat(params: CompactCommandRequest): Promise<CommandAcceptedResponse> {
@@ -147,37 +212,101 @@ export async function sendPermissionDecision(
 	return apiPost<CommandAcceptedResponse>('/api/v1/chats/permissions/decision', params);
 }
 
-export async function enqueueChatMessage(
-	params: QueueEnqueueCommandRequest,
-): Promise<QueueEnqueueResponse> {
-	return apiPost<QueueEnqueueResponse>('/api/v1/chats/queue/enqueue', params);
-}
-
-export async function getChatQueue(
-	chatId: string,
-): Promise<{ success: true; chatId: string; queue: QueueState }> {
-	return apiGet<{ success: true; chatId: string; queue: QueueState }>(
-		`/api/v1/chats/queue?chatId=${encodeURIComponent(chatId)}`,
+export async function createQueuedInput(
+	params: QueueEntryCreateCommandRequest,
+): Promise<QueueEntryCommandResponse> {
+	return withParsedControl(
+		await apiPost<QueueEntryCommandResponse>('/api/v1/chats/queue/entries', params),
 	);
 }
 
-export async function dequeueChatMessage(
+export async function replaceQueuedInput(
+	params: QueueEntryReplaceCommandRequest,
+): Promise<QueueEntryCommandResponse> {
+	return withParsedControl(
+		await apiPut<QueueEntryCommandResponse>('/api/v1/chats/queue/entries', params),
+	);
+}
+
+export async function deleteQueuedInput(
+	params: QueueEntryDeleteCommandRequest,
+): Promise<QueueEntryDeleteResponse> {
+	return withParsedControl(
+		await apiDelete<QueueEntryDeleteResponse>('/api/v1/chats/queue/entries', params),
+	);
+}
+
+export async function moveQueuedInput(
+	params: QueueEntryMoveCommandRequest,
+): Promise<QueueEntryCommandResponse> {
+	return withParsedControl(
+		await apiPut<QueueEntryCommandResponse>('/api/v1/chats/queue/entries/move', params),
+	);
+}
+
+export async function submitGoalControl(
+	params: GoalControlCommandRequest,
+): Promise<GoalControlCommandResponse> {
+	return withParsedControl(
+		await apiPost<GoalControlCommandResponse>('/api/v1/chats/goal-control', params),
+	);
+}
+
+export async function steerChat(params: SteerCommandRequest): Promise<SteerCommandResponse> {
+	return apiPost<SteerCommandResponse>('/api/v1/chats/steer', params);
+}
+
+export async function steerQueuedEntry(
+	params: QueueEntrySteerCommandRequest,
+): Promise<QueueEntrySteerCommandResponse> {
+	const response = await apiPost<QueueEntrySteerCommandResponse>(
+		'/api/v1/chats/queue/entries/steer',
+		params,
+	);
+	const serverInstanceId = parseExecutionControlServerInstanceId(response.serverInstanceId);
+	if (!serverInstanceId) throw new Error('Invalid queued steer server instance response');
+	if (!response.control) return { ...response, serverInstanceId };
+	const control = parseChatExecutionControlState(response.control);
+	if (!control) throw new Error('Invalid queued steer execution control response');
+	if (control.serverInstanceId !== serverInstanceId) {
+		throw new Error('Mismatched queued steer server instance response');
+	}
+	return { ...response, serverInstanceId, control };
+}
+
+export async function getChatExecutionControl(
 	chatId: string,
-	entryId: string,
-): Promise<QueueMutationResponse> {
-	return apiPost<QueueMutationResponse>('/api/v1/chats/queue/dequeue', { chatId, entryId });
+): Promise<{ success: true; chatId: string; control: ChatExecutionControlState }> {
+	return withParsedControl(
+		await apiGet<{
+			success: true;
+			chatId: string;
+			control: ChatExecutionControlState;
+		}>(`/api/v1/chats/queue?chatId=${encodeURIComponent(chatId)}`),
+	);
 }
 
 export async function clearChatQueue(chatId: string): Promise<QueueMutationResponse> {
-	return apiPost<QueueMutationResponse>('/api/v1/chats/queue/clear', { chatId });
+	return withParsedControl(
+		await apiPost<QueueMutationResponse>('/api/v1/chats/queue/clear', { chatId }),
+	);
 }
 
 export async function pauseChatQueue(chatId: string): Promise<QueueMutationResponse> {
-	return apiPost<QueueMutationResponse>('/api/v1/chats/queue/pause', { chatId });
+	const request: QueuePauseRequest = { chatId };
+	return withParsedControl(
+		await apiPost<QueueMutationResponse>('/api/v1/chats/queue/pause', request),
+	);
 }
 
-export async function resumeChatQueue(chatId: string): Promise<QueueMutationResponse> {
-	return apiPost<QueueMutationResponse>('/api/v1/chats/queue/resume', { chatId });
+export async function resumeChatQueue(
+	chatId: string,
+	pauseId: string,
+): Promise<QueueMutationResponse> {
+	const request: QueueResumeRequest = { chatId, pauseId };
+	return withParsedControl(
+		await apiPost<QueueMutationResponse>('/api/v1/chats/queue/resume', request),
+	);
 }
 
 export async function updateExecutionSettings(
@@ -204,10 +333,6 @@ export async function updateChatProjectPath(
 	params: ProjectPathPatchRequest,
 ): Promise<ProjectPathPatchResponse> {
 	return apiPatch<ProjectPathPatchResponse>('/api/v1/chats/project-path', params);
-}
-
-export async function getRunningChats(): Promise<RunningChatsResponse> {
-	return apiGet<RunningChatsResponse>('/api/v1/chats/running');
 }
 
 function requireNonEmptyString(value: unknown, fieldName: string): string {
@@ -292,6 +417,13 @@ export async function getChatMessages(params: {
 	};
 }
 
+export async function searchChatTranscripts(
+	request: ChatSearchRequest,
+	options?: ApiFetchOptions,
+): Promise<ChatSearchResponse> {
+	return apiPost<ChatSearchResponse>('/api/v1/chats/search', request, options);
+}
+
 export interface DeleteChatResponse {
 	success: boolean;
 }
@@ -323,16 +455,12 @@ export async function toggleArchive(chatId: string): Promise<ToggleArchiveRespon
 	return apiPost<ToggleArchiveResponse>('/api/v1/chats/archive', { chatId });
 }
 
-export interface MarkReadBatchResponse {
-	success: boolean;
-	results: Array<{ chatId: string; lastReadAt: string }>;
-}
-
 /** Marks chats as read in a single batched request. */
 export async function markChatsReadBatch(
-	entries: Array<{ chatId: string; lastReadAt: string }>,
-): Promise<MarkReadBatchResponse> {
-	return apiPost<MarkReadBatchResponse>('/api/v1/chats/read', { entries });
+	entries: MarkChatsReadEntry[],
+): Promise<MarkChatsReadResponse> {
+	const request: MarkChatsReadRequest = { entries };
+	return apiPost<MarkChatsReadResponse>('/api/v1/chats/read', request);
 }
 
 export type ValidateStartErrorCode =
@@ -365,6 +493,7 @@ export interface ForkChatParams {
 	sourceChatId: string;
 	chatId: string;
 	upToSeq?: number;
+	generationId?: string;
 }
 
 /** Forks (clones) an existing chat session into a new chat. */
@@ -372,28 +501,12 @@ export async function forkChat(params: ForkChatParams): Promise<ForkChatResponse
 	return apiPost<ForkChatResponse>('/api/v1/chats/fork', params);
 }
 
-export type ChatOrderList = 'pinned' | 'normal' | 'archived';
-
-export interface ReorderChatsRequest {
-	list: ChatOrderList;
-	oldOrder: string[];
-	newOrder: string[];
-}
-
-export type ReorderQuickTarget =
-	| { chatIdAbove: string; chatIdBelow?: never }
-	| { chatIdBelow: string; chatIdAbove?: never };
-
-export type ReorderQuickRequest = { chatId: string } & ReorderQuickTarget;
-
-/** Persists a window reorder within a group. */
-export async function reorderChats(body: ReorderChatsRequest): Promise<{ success: boolean }> {
-	return apiPost('/api/v1/chats/reorder', body);
-}
-
-/** Moves a single chat relative to a neighbor within the same group. */
-export async function reorderChatsQuick(body: ReorderQuickRequest): Promise<{ success: boolean }> {
-	return apiPost('/api/v1/chats/reorder-quick', body);
+/** Persists a chat placement within its server-resolved section. */
+export async function reorderChat(request: ReorderChatRequest): Promise<ReorderChatResponse> {
+	const response = await apiPost<unknown>('/api/v1/chats/reorder', request);
+	const parsed = parseReorderChatResponse(response);
+	if (!parsed) throw new Error('Invalid chat reorder response');
+	return parsed;
 }
 
 export interface SetChatTagsResponse {

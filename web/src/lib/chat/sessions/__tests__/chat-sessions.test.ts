@@ -1,8 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { ChatSessionsStore } from '../chat-sessions.svelte';
 import type { ChatSession } from '$lib/types/session';
 
 function makeServerSession(overrides: Partial<ChatSession> = {}): ChatSession {
+	const processingPhase =
+		overrides.processingPhase ?? (overrides.isProcessing || overrides.isActive ? 'running' : null);
 	return {
 		id: 'a',
 		agentId: 'claude',
@@ -18,10 +20,11 @@ function makeServerSession(overrides: Partial<ChatSession> = {}): ChatSession {
 		preview: { lastMessage: '' },
 		isPinned: false,
 		isArchived: false,
-		isActive: false,
+		isActive: processingPhase !== null,
+		isProcessing: processingPhase !== null,
+		processingPhase,
 		isUnread: false,
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: { thinkingMode: 'auto' } },
 		...overrides,
 	};
 }
@@ -65,8 +68,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -81,6 +83,29 @@ describe('ChatSessionsStore', () => {
 
 		expect(store.byId['draft-1']?.status).toBe('running');
 		expect(store.startupByChatId['draft-1']).toBeUndefined();
+	});
+
+	it('updates draft tags without calling the server', async () => {
+		const setChatTags = vi.fn();
+		const store = new ChatSessionsStore({ setChatTags });
+		store.createDraft({
+			id: 'draft-1',
+			projectPath: '/repo',
+			startup: {
+				agentId: 'claude',
+				model: 'opus',
+				permissionMode: 'default',
+				thinkingMode: 'none',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
+				firstMessage: '',
+			},
+		});
+
+		await expect(store.setChatTags('draft-1', ['urgent'])).resolves.toBe(true);
+
+		expect(store.byId['draft-1'].tags).toEqual(['urgent']);
+		expect(store.startupByChatId['draft-1'].tags).toEqual(['urgent']);
+		expect(setChatTags).not.toHaveBeenCalled();
 	});
 
 	it('selectedChat derives from selectedChatId and byId', () => {
@@ -133,8 +158,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Test',
 			},
 		});
@@ -160,8 +184,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Test',
 			},
 		});
@@ -186,8 +209,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Pending',
 			},
 		});
@@ -221,6 +243,26 @@ describe('ChatSessionsStore', () => {
 		expect(store.byId['a']?.lastActivityAt).toBe('2026-02-25T12:00:00.000Z');
 	});
 
+	it('patchPreview derives unread state when live activity advances past the read receipt', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([makeServerSession({
+			id: 'a',
+			activity: {
+				createdAt: null,
+				lastActivityAt: '2026-02-25T10:00:00.000Z',
+				lastReadAt: '2026-02-25T10:00:00.000Z',
+			},
+			isUnread: false,
+		})]);
+
+		store.patchPreview('a', 'Background reply', '2026-02-25T12:00:00.000Z');
+
+		expect(store.byId['a']?.lastActivityAt).toBe('2026-02-25T12:00:00.000Z');
+		expect(store.byId['a']?.isUnread).toBe(true);
+		store.patchLastReadAt('a', '2026-02-25T12:00:00.000Z');
+		expect(store.byId['a']?.isUnread).toBe(false);
+	});
+
 	it('upsertFromServer does not erase a non-empty preview with a blank payload', () => {
 		const store = new ChatSessionsStore();
 
@@ -235,6 +277,91 @@ describe('ChatSessionsStore', () => {
 		expect(store.byId['a']?.lastMessage).toBe('Persisted preview');
 	});
 
+	it('upsertFromServer does not let a stale list snapshot overwrite live activity', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([makeServerSession({
+			id: 'a',
+			activity: {
+				createdAt: null,
+				lastActivityAt: '2026-02-25T10:00:00.000Z',
+				lastReadAt: '2026-02-25T10:00:00.000Z',
+			},
+			preview: { lastMessage: 'Initial message' },
+		})]);
+		store.patchPreview('a', 'Live background reply', '2026-02-25T12:00:00.000Z');
+
+		store.upsertFromServer([makeServerSession({
+			id: 'a',
+			activity: {
+				createdAt: null,
+				lastActivityAt: '2026-02-25T11:00:00.000Z',
+				lastReadAt: '2026-02-25T10:00:00.000Z',
+			},
+			preview: { lastMessage: 'Stale server preview' },
+			isUnread: false,
+		})]);
+
+		expect(store.byId['a']).toMatchObject({
+			lastMessage: 'Live background reply',
+			lastActivityAt: '2026-02-25T12:00:00.000Z',
+			lastReadAt: '2026-02-25T10:00:00.000Z',
+			isUnread: true,
+		});
+	});
+
+	it('upsertFromServer preserves a newer local read receipt while accepting newer activity', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([makeServerSession({
+			id: 'a',
+			activity: {
+				createdAt: null,
+				lastActivityAt: '2026-02-25T10:00:00.000Z',
+				lastReadAt: '2026-02-25T10:00:00.000Z',
+			},
+		})]);
+		store.patchLastReadAt('a', '2026-02-25T12:00:00.000Z');
+
+		store.upsertFromServer([makeServerSession({
+			id: 'a',
+			activity: {
+				createdAt: null,
+				lastActivityAt: '2026-02-25T11:00:00.000Z',
+				lastReadAt: '2026-02-25T10:00:00.000Z',
+			},
+			isUnread: true,
+		})]);
+
+		expect(store.byId['a']).toMatchObject({
+			lastActivityAt: '2026-02-25T11:00:00.000Z',
+			lastReadAt: '2026-02-25T12:00:00.000Z',
+			isUnread: false,
+		});
+	});
+
+	it('ignores preview and read updates older than the current projection', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([makeServerSession({
+			id: 'a',
+			activity: {
+				createdAt: null,
+				lastActivityAt: '2026-02-25T12:00:00.000Z',
+				lastReadAt: '2026-02-25T11:00:00.000Z',
+			},
+			preview: { lastMessage: 'Current preview' },
+			isUnread: true,
+		})]);
+
+		store.patchPreview('a', 'Older preview', '2026-02-25T10:00:00.000Z');
+		store.patchLastReadAt('a', '2026-02-25T09:00:00.000Z');
+
+		expect(store.byId['a']).toMatchObject({
+			lastMessage: 'Current preview',
+			lastActivityAt: '2026-02-25T12:00:00.000Z',
+			lastReadAt: '2026-02-25T11:00:00.000Z',
+			isUnread: true,
+		});
+	});
+
 	it('upsertFromServer clears startup config for all chats now owned by the server', () => {
 		const store = new ChatSessionsStore();
 		store.createDraft({
@@ -245,8 +372,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'A',
 			},
 		});
@@ -258,8 +384,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'B',
 			},
 		});
@@ -302,8 +427,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: '   ',
 			},
 		});
@@ -331,8 +455,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -351,8 +474,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -374,8 +496,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -406,8 +527,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -415,26 +535,37 @@ describe('ChatSessionsStore', () => {
 		expect(store.byId['draft-1']?.isProcessing).toBe(false);
 	});
 
-	it('setChatProcessing updates a single chat', () => {
+	it('applyProcessingEvent updates a single chat', () => {
 		const store = new ChatSessionsStore();
 
 		store.upsertFromServer([makeServerSession({ id: 'a' })]);
 		expect(store.byId['a']?.isProcessing).toBe(false);
 
-		store.setChatProcessing('a', true);
+		store.applyProcessingEvent('a', 'running');
 		expect(store.byId['a']?.isProcessing).toBe(true);
+		expect(store.byId['a']?.processingPhase).toBe('running');
 
-		store.setChatProcessing('a', false);
+		store.applyProcessingEvent('a', null);
 		expect(store.byId['a']?.isProcessing).toBe(false);
+	});
+
+	it('upsertFromServer observes processing changes before a WS baseline exists', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([makeServerSession({ id: 'a', isActive: false })]);
+
+		store.upsertFromServer([makeServerSession({ id: 'a', isActive: true })]);
+
+		expect(store.byId['a']?.isProcessing).toBe(true);
 	});
 
 	it('applies an early processing event when an external chat enters the snapshot', () => {
 		const store = new ChatSessionsStore();
 
-		store.setChatProcessing('scheduled-chat', true);
+		store.applyProcessingEvent('scheduled-chat', 'running');
 		const ref = store.byId;
 
 		expect(store.byId).toBe(ref);
+		expect(store.isChatProcessing('scheduled-chat')).toBe(true);
 
 		store.upsertFromServer([
 			makeServerSession({ id: 'scheduled-chat', title: 'Scheduled chat', isActive: false }),
@@ -446,8 +577,8 @@ describe('ChatSessionsStore', () => {
 	it('cancels an early processing event when completion arrives before the snapshot', () => {
 		const store = new ChatSessionsStore();
 
-		store.setChatProcessing('scheduled-chat', true);
-		store.setChatProcessing('scheduled-chat', false);
+		store.applyProcessingEvent('scheduled-chat', 'running');
+		store.applyProcessingEvent('scheduled-chat', null);
 		store.upsertFromServer([makeServerSession({ id: 'scheduled-chat', isActive: false })]);
 
 		expect(store.byId['scheduled-chat']?.isProcessing).toBe(false);
@@ -456,20 +587,20 @@ describe('ChatSessionsStore', () => {
 	it('clears an early processing event when its chat is deleted', () => {
 		const store = new ChatSessionsStore();
 
-		store.setChatProcessing('scheduled-chat', true);
+		store.applyProcessingEvent('scheduled-chat', 'running');
 		store.removeChat('scheduled-chat');
 		store.upsertFromServer([makeServerSession({ id: 'scheduled-chat', isActive: false })]);
 
 		expect(store.byId['scheduled-chat']?.isProcessing).toBe(false);
 	});
 
-	it('setChatProcessing is a no-op when value unchanged', () => {
+	it('applyProcessingEvent is a no-op when value unchanged', () => {
 		const store = new ChatSessionsStore();
 
 		store.upsertFromServer([makeServerSession({ id: 'a' })]);
 		const ref = store.byId;
 
-		store.setChatProcessing('a', false);
+		store.applyProcessingEvent('a', null);
 
 		expect(store.byId).toBe(ref);
 	});
@@ -483,11 +614,15 @@ describe('ChatSessionsStore', () => {
 			makeServerSession({ id: 'c', title: 'C' }),
 		]);
 
-		store.reconcileProcessing(new Set(['a', 'c']));
+		store.reconcileProcessing([
+			{ chatId: 'a', phase: 'running' },
+			{ chatId: 'c', phase: 'stopping' },
+		]);
 
 		expect(store.byId['a']?.isProcessing).toBe(true);
 		expect(store.byId['b']?.isProcessing).toBe(false);
 		expect(store.byId['c']?.isProcessing).toBe(true);
+		expect(store.byId['c']?.processingPhase).toBe('stopping');
 	});
 
 	it('reconcileProcessing clears stale processing flags', () => {
@@ -497,10 +632,10 @@ describe('ChatSessionsStore', () => {
 			makeServerSession({ id: 'a' }),
 			makeServerSession({ id: 'b', title: 'B' }),
 		]);
-		store.setChatProcessing('a', true);
-		store.setChatProcessing('b', true);
+		store.applyProcessingEvent('a', 'running');
+		store.applyProcessingEvent('b', 'running');
 
-		store.reconcileProcessing(new Set(['b']));
+		store.reconcileProcessing([{ chatId: 'b', phase: 'stopping' }]);
 
 		expect(store.byId['a']?.isProcessing).toBe(false);
 		expect(store.byId['b']?.isProcessing).toBe(true);
@@ -509,8 +644,8 @@ describe('ChatSessionsStore', () => {
 	it('reconcileProcessing replaces early processing events with its authoritative snapshot', () => {
 		const store = new ChatSessionsStore();
 
-		store.setChatProcessing('stale-chat', true);
-		store.reconcileProcessing(new Set(['active-chat']));
+		store.applyProcessingEvent('stale-chat', 'running');
+		store.reconcileProcessing([{ chatId: 'active-chat', phase: 'running' }]);
 		store.upsertFromServer([
 			makeServerSession({ id: 'stale-chat', isActive: false }),
 			makeServerSession({ id: 'active-chat', title: 'Active', isActive: false }),
@@ -527,10 +662,10 @@ describe('ChatSessionsStore', () => {
 			makeServerSession({ id: 'a' }),
 			makeServerSession({ id: 'b', title: 'B' }),
 		]);
-		store.setChatProcessing('a', true);
+		store.applyProcessingEvent('a', 'running');
 
 		const ref = store.byId;
-		store.reconcileProcessing(new Set(['a']));
+		store.reconcileProcessing([{ chatId: 'a', phase: 'running' }]);
 
 		expect(store.byId).toBe(ref);
 	});
@@ -539,12 +674,47 @@ describe('ChatSessionsStore', () => {
 		const store = new ChatSessionsStore();
 
 		store.upsertFromServer([makeServerSession({ id: 'a' })]);
-		store.setChatProcessing('a', true);
+		store.applyProcessingEvent('a', 'running');
 
 		store.upsertFromServer([makeServerSession({ id: 'a', title: 'Updated' })]);
 
 		expect(store.byId['a']?.isProcessing).toBe(true);
 		expect(store.byId['a']?.title).toBe('Updated');
+	});
+
+	it('upsertFromServer preserves a terminal WS event over a stale active REST snapshot', () => {
+		const store = new ChatSessionsStore();
+
+		store.upsertFromServer([makeServerSession({ id: 'a', isActive: true })]);
+		store.applyProcessingEvent('a', null);
+		store.upsertFromServer([makeServerSession({ id: 'a', title: 'Updated', isActive: true })]);
+
+		expect(store.byId['a']?.isProcessing).toBe(false);
+		expect(store.byId['a']?.title).toBe('Updated');
+	});
+
+	it('prunes processing authority for a known chat removed from the server list', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([makeServerSession({ id: 'a' })]);
+		store.applyProcessingEvent('a', 'running');
+
+		store.upsertFromServer([]);
+		store.upsertFromServer([makeServerSession({ id: 'a', isActive: false })]);
+
+		expect(store.byId['a']?.isProcessing).toBe(false);
+	});
+
+	it('reconnect processing baseline governs chats arriving in later list responses', () => {
+		const store = new ChatSessionsStore();
+
+		store.reconcileProcessing([{ chatId: 'active-chat', phase: 'running' }]);
+		store.upsertFromServer([
+			makeServerSession({ id: 'active-chat', isActive: false }),
+			makeServerSession({ id: 'stale-chat', title: 'Stale', isActive: true }),
+		]);
+
+		expect(store.byId['active-chat']?.isProcessing).toBe(true);
+		expect(store.byId['stale-chat']?.isProcessing).toBe(false);
 	});
 
 	it('reconcileProcessing after upsertFromServer correctly sets processing state', () => {
@@ -557,7 +727,7 @@ describe('ChatSessionsStore', () => {
 		]);
 
 		// Active-chats snapshot arrives after.
-		store.reconcileProcessing(new Set(['a']));
+		store.reconcileProcessing([{ chatId: 'a', phase: 'running' }]);
 
 		expect(store.byId['a']?.isProcessing).toBe(true);
 		expect(store.byId['b']?.isProcessing).toBe(false);
@@ -689,8 +859,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -709,8 +878,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -719,7 +887,7 @@ describe('ChatSessionsStore', () => {
 		expect(store.byId['draft-1']?.isUnread).toBe(false);
 	});
 
-	it('toRecord maps permissionMode, thinkingMode, and claudeThinkingMode from server session', () => {
+	it('toRecord maps permission, thinking, and integration settings from the server session', () => {
 		const store = new ChatSessionsStore();
 
 		store.upsertFromServer([
@@ -727,30 +895,38 @@ describe('ChatSessionsStore', () => {
 				id: 'a',
 				permissionMode: 'acceptEdits',
 				thinkingMode: 'medium',
-				claudeThinkingMode: 'off',
+				agentSettings: {
+					ownerId: 'claude',
+					schemaVersion: 1,
+					values: { thinkingMode: 'off' },
+				},
 			} as any),
 		]);
 
 		expect(store.byId['a']?.permissionMode).toBe('acceptEdits');
 		expect(store.byId['a']?.thinkingMode).toBe('medium');
-		expect(store.byId['a']?.claudeThinkingMode).toBe('off');
+		expect(store.byId['a']?.agentSettings.values.thinkingMode).toBe('off');
 	});
 
-	it('toRecord defaults permissionMode, thinkingMode, and claudeThinkingMode for partial persisted sessions', () => {
+	it('toRecord defaults missing integration settings for partial persisted sessions', () => {
 		const store = new ChatSessionsStore();
 
 		const partial = makeServerSession({ id: 'a' }) as Partial<ChatSession> & {
-			claudeThinkingMode?: string;
+			agentSettings?: ChatSession['agentSettings'];
 		};
-		delete partial.claudeThinkingMode;
+		delete partial.agentSettings;
 		store.upsertFromServer([partial as ChatSession]);
 
 		expect(store.byId['a']?.permissionMode).toBe('default');
 		expect(store.byId['a']?.thinkingMode).toBe('none');
-		expect(store.byId['a']?.claudeThinkingMode).toBe('auto');
+		expect(store.byId['a']?.agentSettings).toEqual({
+			ownerId: 'claude',
+			schemaVersion: 1,
+			values: {},
+		});
 	});
 
-	it('toRecord normalizes invalid permissionMode, thinkingMode, and claudeThinkingMode values', () => {
+	it('toRecord normalizes invalid universal modes and mismatched integration settings', () => {
 		const store = new ChatSessionsStore();
 
 		store.upsertFromServer([
@@ -758,13 +934,13 @@ describe('ChatSessionsStore', () => {
 				id: 'a',
 				permissionMode: 'bogus' as any,
 				thinkingMode: 'very-hard' as any,
-				claudeThinkingMode: 'sometimes' as any,
+				agentSettings: { ownerId: 'codex', schemaVersion: 1, values: {} },
 			} as any),
 		]);
 
 		expect(store.byId['a']?.permissionMode).toBe('default');
 		expect(store.byId['a']?.thinkingMode).toBe('none');
-		expect(store.byId['a']?.claudeThinkingMode).toBe('auto');
+		expect(store.byId['a']?.agentSettings.ownerId).toBe('claude');
 	});
 
 	it('sameRecord detects permissionMode changes', () => {
@@ -794,8 +970,7 @@ describe('ChatSessionsStore', () => {
 			makeServerSession({
 				id: 'a',
 				thinkingMode: 'max',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 			} as any),
 		]);
 
@@ -803,20 +978,27 @@ describe('ChatSessionsStore', () => {
 		expect(store.byId['a']?.thinkingMode).toBe('max');
 	});
 
-	it('sameRecord detects ampAgentMode changes', () => {
+	it('sameRecord detects integration setting changes', () => {
 		const store = new ChatSessionsStore();
 
 		store.upsertFromServer([makeServerSession({ id: 'a' })]);
 		store.byId = {
 			...store.byId,
-			a: { ...store.byId['a']!, ampAgentMode: 'legacy' as never },
+			a: {
+				...store.byId['a']!,
+				agentSettings: {
+					ownerId: 'claude',
+					schemaVersion: 1,
+					values: { thinkingMode: 'legacy' },
+				},
+			},
 		};
 		const ref = store.byId['a'];
 
 		store.upsertFromServer([makeServerSession({ id: 'a' })]);
 
 		expect(store.byId['a']).not.toBe(ref);
-		expect(store.byId['a']?.ampAgentMode).toBe('smart');
+		expect(store.byId['a']?.agentSettings.values.thinkingMode).toBe('auto');
 	});
 
 	it('createDraft maps permissionMode and thinkingMode from startup config', () => {
@@ -830,8 +1012,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'acceptEdits',
 				thinkingMode: 'medium',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -847,12 +1028,12 @@ describe('ChatSessionsStore', () => {
 		store.patchChat('a', {
 			permissionMode: 'bypassPermissions',
 			thinkingMode: 'low',
-			claudeThinkingMode: 'on',
+			agentSettings: { ownerId: 'claude', schemaVersion: 1, values: { thinkingMode: 'on' } },
 		});
 
 		expect(store.byId['a']?.permissionMode).toBe('bypassPermissions');
 		expect(store.byId['a']?.thinkingMode).toBe('low');
-		expect(store.byId['a']?.claudeThinkingMode).toBe('on');
+		expect(store.byId['a']?.agentSettings.values.thinkingMode).toBe('on');
 	});
 
 	it('patchDraftStartup updates startup config for draft chats', () => {
@@ -866,8 +1047,7 @@ describe('ChatSessionsStore', () => {
 				model: 'opus',
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				firstMessage: 'Hello',
 			},
 		});
@@ -876,13 +1056,13 @@ describe('ChatSessionsStore', () => {
 			model: 'sonnet',
 			permissionMode: 'acceptEdits',
 			thinkingMode: 'medium',
-			claudeThinkingMode: 'off',
+			agentSettings: { ownerId: 'claude', schemaVersion: 1, values: { thinkingMode: 'off' } },
 		});
 
 		expect(store.startupByChatId['draft-1']?.model).toBe('sonnet');
 		expect(store.startupByChatId['draft-1']?.permissionMode).toBe('acceptEdits');
 		expect(store.startupByChatId['draft-1']?.thinkingMode).toBe('medium');
-		expect(store.startupByChatId['draft-1']?.claudeThinkingMode).toBe('off');
+		expect(store.startupByChatId['draft-1']?.agentSettings.values.thinkingMode).toBe('off');
 	});
 
 	it('patchDraftStartup is a no-op for non-draft chats', () => {

@@ -1,28 +1,33 @@
 import {
-  ErrorMessage,
+  isAbortAcknowledged,
   parseChatMessages,
+  type ChatStopIntent,
   type ChatMessage,
 } from '../common/chat-types.js';
 import { isChatListInvalidationReason } from '../common/ws-events.ts';
-import { toClientQueueState } from '../common/queue-state.ts';
+import { toClientChatExecutionControlState } from './chat-execution/control-state.ts';
 import type { TurnEventMetadata } from './agents/event-bus.js';
 import type { AgentRegistry } from './agents/registry.js';
 import type { ChatRegistry } from './chats/store.js';
 import type { MetadataIndex } from './chats/metadata-store.js';
 import type { ChatViewStore } from './chats/chat-view-store.js';
+import type { IdleNativeReconciler } from './chats/idle-native-reconciler.js';
 import type { ChatNativeReloader } from './chats/chat-native-reload.js';
 import type { PendingUserInputService } from './chats/pending-user-input-service.js';
 import type { ShareStore } from './chats/share-store.js';
 import type { SettingsStore } from './settings/store.js';
-import type { QueueManager } from './queue.js';
-import type { CommandLedger } from './commands/command-ledger.js';
+import type { ChatExecutionCoordinator } from './chat-execution/chat-execution-coordinator.js';
+import type { ChatProcessingActivity } from './chats/chat-processing-activity.js';
+import { commandLedgerKey, type CommandLedger } from './commands/command-ledger.js';
 import type { TelegramNotifier } from './notifications/telegram.js';
 import type { TelegramSettingsStore } from './notifications/telegram-settings-store.js';
 import type { ScheduledPromptScheduler } from './scheduled-prompts/scheduler.js';
-import { ExpectedUserAbortTracker } from './lib/expected-user-aborts.js';
+import type { SnippetService } from './snippets/service.js';
 import { createLogger } from './lib/log.js';
 import { errorMessage } from './lib/errors.js';
 import { buildRemoteSettingsSnapshot } from './routes/workspace.js';
+import { ChatProcessErrorRecovery } from './chats/chat-process-error-recovery.js';
+import { UserAbortLifecycleCoordinator } from './chats/user-abort-lifecycle-coordinator.js';
 import {
   AgentRunFinishedMessage,
   AgentRunFailedMessage,
@@ -36,38 +41,53 @@ import {
   ChatReadUpdatedV1Message,
   ChatListRefreshRequestedMessage,
   ChatSessionStoppedMessage,
-  QueueStateUpdatedMessage,
+  ChatExecutionControlUpdatedMessage,
   QueueDispatchingMessage,
   PendingUserInputUpdatedMessage,
+  PendingUserInputStatusUpdatedMessage,
   PendingUserInputClearedMessage,
   SettingsChangedMessage,
   ScheduledPromptsInvalidatedMessage,
+  SnippetsInvalidatedMessage,
 } from '../common/ws-events.ts';
 
 const logger = createLogger('server-events');
-const PROCESS_ERROR_RELOAD_FAILED_NOTICE =
-  'The process died. Reloading chat history failed.';
-
 interface WebSocketPublisher {
   publish(topic: string, payload: string): unknown;
 }
+
+interface ChatSearchEventIndex {
+  sourceMayHaveChanged(chatId: string): void;
+  catalogMayHaveChanged(chatId?: string): void;
+  deleteChat(chatId: string): void;
+}
+
+type NativeReloaderDep = Pick<ChatNativeReloader, 'reloadFromNative'>;
 
 export interface ServerEventWiringDeps {
   server: WebSocketPublisher;
   agentRegistry: AgentRegistry;
   chatRegistry: ChatRegistry;
   settings: SettingsStore;
-  queue: QueueManager;
+  queue: ChatExecutionCoordinator;
+  processing: ChatProcessingActivity;
   metadata: MetadataIndex;
   chatViews: ChatViewStore;
-  chatNativeReloader: ChatNativeReloader;
+  idleReconciler: IdleNativeReconciler;
+  chatNativeReloader: NativeReloaderDep;
   pendingInputs: PendingUserInputService;
   commandLedger: CommandLedger;
   shareStore: ShareStore;
   telegramNotifier: TelegramNotifier;
   telegramSettings: TelegramSettingsStore;
   scheduledPrompts: ScheduledPromptScheduler;
+  snippets: SnippetService;
   loadNativeMessages(chatId: string): Promise<ChatMessage[]>;
+  searchIndex?: ChatSearchEventIndex;
+}
+
+export interface ServerEventWiring {
+  waitForIdle(): Promise<void>;
 }
 
 export function wireServerEvents({
@@ -76,8 +96,10 @@ export function wireServerEvents({
   chatRegistry,
   settings,
   queue,
+  processing,
   metadata,
   chatViews,
+  idleReconciler,
   chatNativeReloader,
   pendingInputs,
   commandLedger,
@@ -85,16 +107,112 @@ export function wireServerEvents({
   telegramNotifier,
   telegramSettings,
   scheduledPrompts,
+  snippets,
   loadNativeMessages,
-}: ServerEventWiringDeps): void {
+  searchIndex,
+}: ServerEventWiringDeps): ServerEventWiring {
   const broadcast = (payload: unknown) =>
     server.publish('chat', JSON.stringify(payload));
   const recentProcessFailures = new Map<string, number>();
+  const chatTaskTails = new Map<string, Promise<void>>();
+  const activeChatTasks = new Set<Promise<void>>();
+  let firstChatTaskError: unknown;
+  let hasChatTaskError = false;
+  type DeferredTerminalFailure =
+    | {
+        source: 'agent';
+        chatId: string;
+        message: string;
+        turnMetadata?: TurnEventMetadata;
+      }
+    | {
+        source: 'queue';
+        chatId: string;
+        message: string;
+        turnMetadata: TurnEventMetadata;
+      };
+  const deferredTerminalFailures = new Map<string, DeferredTerminalFailure>();
   const processFailureDedupeMs = 30_000;
-  const expectedUserAborts = new ExpectedUserAbortTracker();
+  const processErrorRecovery = new ChatProcessErrorRecovery(
+    chatViews,
+    chatNativeReloader,
+    pendingInputs,
+  );
+  const userAbortLifecycle = new UserAbortLifecycleCoordinator(pendingInputs, {
+    onSettlementError: (err) => {
+      logger.warn('pending-inputs: reconcile after stop failed:', errorMessage(err));
+    },
+  });
+
+  // Serializes per-chat view work and lifecycle broadcasts so turn messages precede
+  // terminal-driven processing, stop, and run-terminal events. Synchronous lifecycle
+  // broadcasts would reintroduce the spinner-before-message race.
+  function scheduleChatTask(
+    chatId: string,
+    label: string,
+    task: () => Promise<void> | void,
+  ): void {
+    const previous = chatTaskTails.get(chatId) ?? Promise.resolve();
+    const current = previous.then(task).catch((error) => {
+      logger.warn(`${label}:`, errorMessage(error));
+      if (!hasChatTaskError) {
+        hasChatTaskError = true;
+        firstChatTaskError = error;
+      }
+    });
+    chatTaskTails.set(chatId, current);
+    activeChatTasks.add(current);
+    void current.then(() => {
+      activeChatTasks.delete(current);
+      if (chatTaskTails.get(chatId) === current) chatTaskTails.delete(chatId);
+    });
+  }
+
+  async function waitForIdle(): Promise<void> {
+    while (activeChatTasks.size > 0) {
+      await Promise.all([...activeChatTasks]);
+    }
+    if (hasChatTaskError) {
+      const error = firstChatTaskError;
+      firstChatTaskError = undefined;
+      hasChatTaskError = false;
+      throw error;
+    }
+  }
 
   scheduledPrompts.onInvalidated((reason) => {
     broadcast(new ScheduledPromptsInvalidatedMessage(reason));
+  });
+
+  function deleteSearchChat(chatId: string): void {
+    if (!searchIndex) return;
+    try {
+      searchIndex.deleteChat(chatId);
+    } catch (err) {
+      logger.warn(`search-index: delete failed for ${chatId}:`, errorMessage(err));
+    }
+  }
+
+  function markSearchChatDirty(chatId: string): void {
+    if (!searchIndex) return;
+    try {
+      searchIndex.sourceMayHaveChanged(chatId);
+    } catch (err) {
+      logger.warn(`search-index: mark dirty failed for ${chatId}:`, errorMessage(err));
+    }
+  }
+
+  function markSearchCatalogDirty(chatId?: string): void {
+    if (!searchIndex) return;
+    try {
+      searchIndex.catalogMayHaveChanged(chatId);
+    } catch (err) {
+      logger.warn('search-index: catalog refresh failed:', errorMessage(err));
+    }
+  }
+
+  snippets.onInvalidated((reason) => {
+    broadcast(new SnippetsInvalidatedMessage(reason));
   });
 
   function turnFailureKey(
@@ -130,6 +248,24 @@ export function wireServerEvents({
     return wasProcessFailure;
   }
 
+  function deferTerminalFailure(failure: DeferredTerminalFailure): void {
+    const key = turnFailureKey(failure.chatId, failure.turnMetadata);
+    const existing = deferredTerminalFailures.get(key);
+    // Preserves the first provider failure and lets it supersede a queue wrapper.
+    if (existing?.source === 'agent' || (existing && failure.source === 'queue')) return;
+    deferredTerminalFailures.set(key, failure);
+  }
+
+  function takeDeferredTerminalFailure(
+    chatId: string,
+    turnMetadata?: TurnEventMetadata,
+  ): DeferredTerminalFailure | undefined {
+    const key = turnFailureKey(chatId, turnMetadata);
+    const failure = deferredTerminalFailures.get(key);
+    deferredTerminalFailures.delete(key);
+    return failure;
+  }
+
   function broadcastAgentFailure(
     chatId: string,
     message: string,
@@ -146,65 +282,143 @@ export function wireServerEvents({
     );
   }
 
+  async function settleExecutionCommand(
+    chatId: string,
+    turnMetadata: TurnEventMetadata | undefined,
+    status: 'finished' | 'failed',
+    error?: string,
+  ): Promise<void> {
+    if (!turnMetadata?.commandType || !turnMetadata.clientRequestId) return;
+    await commandLedger.settleTerminal(
+      commandLedgerKey(turnMetadata.commandType, chatId, turnMetadata.clientRequestId),
+      status,
+      error ? { error } : {},
+    );
+  }
+
+  async function markPublicTurnTerminal(
+    chatId: string,
+    turnMetadata?: TurnEventMetadata,
+    interruptionReason?: 'user-stop' | 'chat-deleted',
+  ): Promise<void> {
+    if (!turnMetadata?.turnId) return;
+    await commandLedger.markPublicTerminal(chatId, turnMetadata.turnId, interruptionReason);
+  }
+
+  function interruptionReason(intent: ChatStopIntent): 'user-stop' | 'chat-deleted' {
+    return intent === 'chat-deletion' ? 'chat-deleted' : 'user-stop';
+  }
+
+  function reconcilePendingAfterTerminal(chatId: string, context: string): void {
+    pendingInputs.reconcileNativeHistory(chatId).catch((err) => {
+      logger.warn(`pending-inputs: reconcile after ${context} failed:`, errorMessage(err));
+    });
+  }
+
   async function reloadAfterProcessError(
     chatId: string,
     message: string,
     turnMetadata?: TurnEventMetadata,
   ): Promise<void> {
     markProcessFailure(chatId, turnMetadata);
-    chatViews.invalidateFence(chatId);
-    try {
-      const reload = await chatNativeReloader.reloadFromNative(
-        chatId,
-        'process-error',
-        message,
+    const recovery = await processErrorRecovery.recover(chatId, message);
+    if (recovery.settlementError !== undefined) {
+      logger.warn(
+        'pending-inputs: process-error settlement failed:',
+        errorMessage(recovery.settlementError),
       );
-      pendingInputs.discardChat(chatId);
+    }
+    if (recovery.kind === 'generation-reset') {
       broadcast(
         new ChatGenerationResetMessage(
           chatId,
-          reload.generationId,
+          recovery.reload.generationId,
           'process-error',
-          reload.lastSeq,
+          recovery.reload.lastSeq,
         ),
       );
-    } catch (err) {
-      logger.warn('chat-view: process-error reload failed:', errorMessage(err));
-      try {
-        const reset = await chatViews.appendToCurrentOrEmpty(chatId, [
-          new ErrorMessage(
-            new Date().toISOString(),
-            PROCESS_ERROR_RELOAD_FAILED_NOTICE,
+    } else if (recovery.kind === 'fallback-appended') {
+      logger.warn(
+        'chat-view: process-error reload failed:',
+        errorMessage(recovery.reloadError),
+      );
+      if (recovery.appended.messages.length > 0) {
+        markSearchChatDirty(chatId);
+        broadcast(
+          new ChatMessagesMessage(
+            chatId,
+            recovery.appended.generationId,
+            recovery.appended.messages,
+            turnMetadata?.turnId,
+            turnMetadata?.clientRequestId,
+            turnMetadata?.upstreamRequestId,
           ),
-        ]);
-        pendingInputs.discardChat(chatId);
-        if (reset.messages.length > 0) {
-          broadcast(
-            new ChatMessagesMessage(
-              chatId,
-              reset.generationId,
-              reset.messages,
-              turnMetadata?.turnId,
-              turnMetadata?.clientRequestId,
-              turnMetadata?.upstreamRequestId,
-            ),
-          );
-        }
-      } catch (resetErr) {
-        logger.warn(
-          'chat-view: process-error fallback append failed:',
-          errorMessage(resetErr),
         );
       }
+    } else {
+      logger.warn(
+        'chat-view: process-error reload and fallback failed:',
+        errorMessage(recovery.reloadError),
+        errorMessage(recovery.fallbackError),
+      );
     }
-    broadcastAgentFailure(chatId, message, turnMetadata);
+  }
+
+  async function handleAgentFailure(
+    chatId: string,
+    agentErrorMessage: string,
+    turnMetadata?: TurnEventMetadata,
+  ): Promise<void> {
+    await settleExecutionCommand(chatId, turnMetadata, 'failed', agentErrorMessage);
+    await reloadAfterProcessError(chatId, agentErrorMessage, turnMetadata);
+    broadcastAgentFailure(chatId, agentErrorMessage, turnMetadata);
+    await markPublicTurnTerminal(chatId, turnMetadata);
+  }
+
+  async function handleQueueFailure(
+    chatId: string,
+    queueErrorMessage: string,
+    options: TurnEventMetadata,
+  ): Promise<void> {
+    // Clears queue-dispatching's optimistic state when launch fails before the provider starts.
+    broadcast(new ChatProcessingUpdatedMessage(chatId, processing.phase(chatId)));
+    if (consumeProcessFailure(chatId, options)) return;
+    await settleExecutionCommand(chatId, options, 'failed', queueErrorMessage);
+    if (options.clientRequestId) {
+      pendingInputs.markFailed(chatId, options.clientRequestId);
+    }
+    await pendingInputs.reconcileNativeHistory(chatId);
+    broadcastAgentFailure(chatId, queueErrorMessage, options);
+    await markPublicTurnTerminal(chatId, options);
+  }
+
+  function releaseDeferredTerminalFailure(
+    failure: DeferredTerminalFailure,
+  ): void {
+    if (failure.source === 'agent') {
+      scheduleChatTask(failure.chatId, 'server-events: deferred agent failure failed', () =>
+        handleAgentFailure(failure.chatId, failure.message, failure.turnMetadata));
+      return;
+    }
+    scheduleChatTask(failure.chatId, 'server-events: deferred queue failure failed', () =>
+      handleQueueFailure(failure.chatId, failure.message, failure.turnMetadata));
   }
 
   const chatExists = (chatId: string) => Boolean(chatRegistry.getChat(chatId));
+
+  // A settled view still numbers its messages from the event stream until it is rebuilt from
+  // native history, so reconcile once the chat stops working. Chats report idle more than once
+  // per settle; the reconciler debounces and re-checks ownership before it acts.
+  queue.onChatIdle((chatId) => {
+    if (!chatExists(chatId)) return;
+    idleReconciler.noteIdle(chatId);
+  });
+
   agentRegistry.onMessages((chatId, messages, turnMetadata) => {
     if (!chatExists(chatId)) return;
     const fence = chatViews.captureFence(chatId);
-    void (async () => {
+    scheduleChatTask(chatId, 'chat-view: message ingestion failed', async () => {
+      if (!chatExists(chatId)) return;
       try {
         const parsed = parseChatMessages(messages);
         const appended = await chatViews.appendAfterEnsuringGeneration(
@@ -214,9 +428,24 @@ export function wireServerEvents({
           { fence },
         );
         if (appended.skipped) return;
-        if (parsed.length > 0)
-          metadata.updateFromAppendedMessages(chatId, parsed);
+        const committedMessages = appended.messages.map((entry) => entry.message);
+        if (committedMessages.length > 0) {
+          metadata.updateFromAppendedMessages(chatId, committedMessages);
+          markSearchChatDirty(chatId);
+        }
         if (appended.messages.length > 0) {
+          if (turnMetadata?.turnId) {
+            await commandLedger.appendAssistantMessages(
+              chatId,
+              turnMetadata.turnId,
+              committedMessages
+                .flatMap((message) => (
+                  message.type === 'assistant-message' && message.content.length > 0
+                    ? [message.content]
+                    : []
+                )),
+            );
+          }
           broadcast(
             new ChatMessagesMessage(
               chatId,
@@ -228,75 +457,103 @@ export function wireServerEvents({
             ),
           );
         }
-        await pendingInputs.reconcile(chatId);
+        await pendingInputs.reconcileRetainedHistory(chatId);
       } catch (err) {
         logger.warn(
           'chat-view: append failed; reloading from native:',
           errorMessage(err),
         );
+        if (turnMetadata?.turnId) {
+          await commandLedger.markTurnOutputUnavailable(
+            chatId,
+            turnMetadata.turnId,
+            'recovery',
+          );
+        }
         await reloadAfterProcessError(chatId, errorMessage(err), turnMetadata);
       }
-    })();
+    });
   });
 
-  agentRegistry.onProcessing((chatId, isProcessing) => {
+  const publishProcessing = (chatId: string) => {
     if (!chatExists(chatId)) return;
-    if (isProcessing) expectedUserAborts.clear(chatId);
-    broadcast(new ChatProcessingUpdatedMessage(chatId, isProcessing));
+    // Captures the phase before scheduling so rapid stop and terminal transitions
+    // preserve the intermediate stopping state.
+    const phase = processing.phase(chatId);
+    scheduleChatTask(chatId, 'server-events: processing broadcast failed', () => {
+      if (!chatExists(chatId)) return;
+      broadcast(new ChatProcessingUpdatedMessage(chatId, phase));
+    });
+  };
+  agentRegistry.onProcessing((chatId) => {
+    publishProcessing(chatId);
+  });
+  queue.onProcessingInvalidated((chatId) => {
+    publishProcessing(chatId);
   });
   agentRegistry.onSessionCreated((chatId) => {
     if (!chatExists(chatId)) return;
+    markSearchCatalogDirty(chatId);
     broadcast(new ChatSessionCreatedMessage(chatId));
   });
   agentRegistry.onFinished((chatId, exitCode, turnMetadata) => {
     if (!chatExists(chatId)) return;
-    expectedUserAborts.clear(chatId);
-    broadcast(
-      new AgentRunFinishedMessage(
-        chatId,
-        exitCode,
-        turnMetadata?.turnId,
-        turnMetadata?.clientRequestId,
-        turnMetadata?.upstreamRequestId,
-      ),
-    );
-    pendingInputs.reconcile(chatId).catch((err) => {
-      logger.warn(
-        'pending-inputs: reconcile after finish failed:',
-        errorMessage(err),
+    const queuedFinalization = queue.getQueuedTurnFinalization(chatId, turnMetadata?.turnId);
+    const expectedAbort = userAbortLifecycle.onTurnTerminal(chatId, turnMetadata);
+    queue.onAgentTurnTerminal(chatId, turnMetadata);
+    scheduleChatTask(chatId, 'server-events: turn completion failed', async () => {
+      if (!chatExists(chatId)) return;
+      if (queuedFinalization && await queuedFinalization !== 'committed') return;
+      await settleExecutionCommand(chatId, turnMetadata, 'finished');
+      if (!expectedAbort) await pendingInputs.reconcileNativeHistory(chatId);
+      if (!chatExists(chatId)) return;
+      broadcast(
+        new AgentRunFinishedMessage(
+          chatId,
+          exitCode,
+          turnMetadata?.turnId,
+          turnMetadata?.clientRequestId,
+          turnMetadata?.upstreamRequestId,
+        ),
       );
-    });
-    queue.checkChatIdle(chatId).catch((err) => {
-      logger.warn('queue: checkChatIdle error:', errorMessage(err));
+      if (!expectedAbort) await markPublicTurnTerminal(chatId, turnMetadata);
+      void queue.checkChatIdle(chatId).catch((err) => {
+        logger.warn('queue: checkChatIdle error:', errorMessage(err));
+      });
     });
   });
   agentRegistry.onFailed((chatId, agentErrorMessage, turnMetadata) => {
     if (!chatExists(chatId)) return;
-    if (expectedUserAborts.has(chatId)) {
+    const queuedFinalization = queue.getQueuedTurnFinalization(chatId, turnMetadata?.turnId);
+    const expectedAbort = userAbortLifecycle.onTurnTerminal(chatId, turnMetadata);
+    queue.onAgentTurnTerminal(chatId, turnMetadata);
+    if (expectedAbort === 'deferred') {
+      deferTerminalFailure({
+        source: 'agent',
+        chatId,
+        message: agentErrorMessage,
+        ...(turnMetadata ? { turnMetadata } : {}),
+      });
       queue.checkChatIdle(chatId).catch((err) => {
         logger.warn('queue: checkChatIdle error:', errorMessage(err));
       });
       return;
     }
-    if (
-      turnMetadata?.commandType === 'chat-start' &&
-      turnMetadata.clientRequestId
-    ) {
-      commandLedger
-        .updateCommand('chat-start', chatId, turnMetadata.clientRequestId, {
-          status: 'failed',
-          error: agentErrorMessage,
-        })
-        .catch((err) => {
-          logger.warn(
-            'commands: failed to mark chat-start command failed:',
-            errorMessage(err),
-          );
-        });
+    if (expectedAbort) {
+      scheduleChatTask(chatId, 'server-events: interrupted command settlement failed', () =>
+        settleExecutionCommand(chatId, turnMetadata, 'finished'));
+      queue.checkChatIdle(chatId).catch((err) => {
+        logger.warn('queue: checkChatIdle error:', errorMessage(err));
+      });
+      return;
     }
-    void reloadAfterProcessError(chatId, agentErrorMessage, turnMetadata);
-    queue.checkChatIdle(chatId).catch((err) => {
-      logger.warn('queue: checkChatIdle error:', errorMessage(err));
+    scheduleChatTask(chatId, 'server-events: turn failure handling failed', async () => {
+      if (!chatExists(chatId)) return;
+      if (queuedFinalization && await queuedFinalization !== 'committed') return;
+      await handleAgentFailure(chatId, agentErrorMessage, turnMetadata);
+      void queue.checkChatIdle(chatId).catch((err) => {
+        logger.warn('queue: checkChatIdle error:', errorMessage(err));
+      });
     });
   });
 
@@ -333,10 +590,24 @@ export function wireServerEvents({
     telegramNotifier.setBotToken(telegramSettings.getBotToken());
     void broadcastRemoteSettings();
   });
-  chatRegistry.onChatRemoved((chatId) => {
+  chatRegistry.onChatAdded((chatId) => {
+    markSearchCatalogDirty(chatId);
+  });
+  chatRegistry.onChatRemoved((chatId, removalReason) => {
+    agentRegistry.discardTurn(chatId);
+    userAbortLifecycle.discard(chatId);
+    for (const key of deferredTerminalFailures.keys()) {
+      if (key.startsWith(`${chatId}:`)) deferredTerminalFailures.delete(key);
+    }
     pendingInputs.clearChat(chatId, 'chat-removed');
     chatViews.deleteChatView(chatId);
-    broadcast(new ChatSessionDeletedWsMessage(chatId));
+    deleteSearchChat(chatId);
+    scheduleChatTask(chatId, 'server-events: chat removal settlement failed', async () => {
+      broadcast(new ChatSessionDeletedWsMessage(chatId));
+      if (removalReason === 'user-deletion') {
+        await commandLedger.markChatInterrupted(chatId, 'chat-deleted');
+      }
+    });
     shareStore.revokeShareByChatId(chatId).catch((err) => {
       logger.warn(
         'share-store: failed to revoke share on chat removal:',
@@ -349,6 +620,7 @@ export function wireServerEvents({
     broadcast(new ChatReadUpdatedV1Message(chatId, lastReadAt));
   });
   chatRegistry.onChatProjectPathUpdated((payload) => {
+    markSearchCatalogDirty(payload.chatId);
     broadcast(
       new ChatProjectPathUpdatedMessage(
         payload.chatId,
@@ -359,52 +631,115 @@ export function wireServerEvents({
       ),
     );
   });
+  chatRegistry.onChatTagsUpdated((chatId) => {
+    scheduleChatTask(chatId, 'server-events: chat tag invalidation failed', () => {
+      if (!chatExists(chatId)) return;
+      broadcast(new ChatListRefreshRequestedMessage('tags-updated', chatId));
+    });
+  });
 
-  queue.onQueueUpdated((chatId, queueState) => {
+  queue.onExecutionControlUpdated((chatId, controlState) => {
     broadcast(
-      new QueueStateUpdatedMessage(chatId, toClientQueueState(queueState)),
+      new ChatExecutionControlUpdatedMessage(
+        chatId,
+        toClientChatExecutionControlState(controlState),
+      ),
     );
   });
-  queue.onSessionStopRequested((chatId) => {
-    expectedUserAborts.mark(chatId);
+  queue.onSessionStopRequested((chatId, stopId, preparingTurn, intent) => {
+    userAbortLifecycle.onStopRequested(chatId, stopId, preparingTurn);
   });
   queue.onDispatching((chatId, entryId, content) => {
     broadcast(new QueueDispatchingMessage(chatId, entryId, content));
   });
   queue.onChatMessages((chatId, generationId, messages, eventMetadata = {}) => {
-    metadata.updateFromAppendedMessages(
-      chatId,
-      messages.map((entry) => entry.message),
-    );
-    broadcast(
-      new ChatMessagesMessage(
-        chatId,
-        generationId,
-        messages,
-        eventMetadata.turnId,
-        eventMetadata.clientRequestId,
-      ),
-    );
+    scheduleChatTask(chatId, 'server-events: queued chat message update failed', () => {
+      if (!chatExists(chatId)) return;
+      const parsedMessages = messages.map((entry) => entry.message);
+      metadata.updateFromAppendedMessages(chatId, parsedMessages);
+      if (parsedMessages.length > 0) markSearchChatDirty(chatId);
+      broadcast(
+        new ChatMessagesMessage(
+          chatId,
+          generationId,
+          messages,
+          eventMetadata.turnId,
+          eventMetadata.clientRequestId,
+        ),
+      );
+    });
   });
   pendingInputs.store.onUpdated((input) => {
     broadcast(new PendingUserInputUpdatedMessage(input));
   });
+  pendingInputs.store.onStatusUpdated((chatId, clientRequestId, deliveryStatus) => {
+    broadcast(new PendingUserInputStatusUpdatedMessage(chatId, clientRequestId, deliveryStatus));
+  });
   pendingInputs.store.onCleared((chatId, clientRequestId, reason) => {
-    if (reason !== 'chat-removed') return;
     broadcast(
       new PendingUserInputClearedMessage(chatId, clientRequestId, reason),
     );
   });
-  queue.onSessionStopped((chatId, success) => {
-    if (!success) expectedUserAborts.clear(chatId);
-    broadcast(new ChatSessionStoppedMessage(chatId, success));
+  queue.onSessionStopped((chatId, outcome, intent, stopId, waitMs) => {
+    logger.info('queue: Stop resolved', {
+      chatId,
+      stopId,
+      intent,
+      outcome,
+      phase: processing.phase(chatId),
+      waitMs,
+    });
+    const abortAcknowledged = isAbortAcknowledged(outcome);
+    const acknowledgement = userAbortLifecycle.onSessionStopped(
+      chatId,
+      stopId,
+      abortAcknowledged,
+    );
+    if (acknowledgement.terminalDisposition === 'suppress') {
+      const failure = takeDeferredTerminalFailure(chatId, acknowledgement.turn);
+      if (failure) {
+        scheduleChatTask(chatId, 'server-events: interrupted command settlement failed', () =>
+          settleExecutionCommand(chatId, failure.turnMetadata, 'finished'));
+      }
+    } else if (acknowledgement.terminalDisposition === 'release') {
+      const failure = takeDeferredTerminalFailure(chatId, acknowledgement.turn);
+      if (failure) releaseDeferredTerminalFailure(failure);
+      else reconcilePendingAfterTerminal(chatId, 'rejected stop');
+    }
+    publishProcessing(chatId);
+    scheduleChatTask(chatId, 'server-events: session-stopped broadcast failed', () => {
+      if (!chatExists(chatId)) return;
+      broadcast(new ChatSessionStoppedMessage(chatId, outcome, intent));
+    });
+    if (acknowledgement.turn?.turnId) {
+      scheduleChatTask(chatId, 'server-events: interrupted receipt settlement failed', async () => {
+        if (abortAcknowledged) {
+          await markPublicTurnTerminal(chatId, acknowledgement.turn, interruptionReason(intent));
+        } else {
+          await commandLedger.publishDeferredTerminal(chatId, acknowledgement.turn!.turnId!);
+        }
+      });
+    }
   });
   queue.onTurnFailed((chatId, queueErrorMessage, options = {}) => {
-    if (consumeProcessFailure(chatId, options)) return;
-    if (expectedUserAborts.has(chatId)) return;
-    if (options.clientRequestId) {
-      pendingInputs.markFailed(chatId, options.clientRequestId);
+    const expectedAbort = userAbortLifecycle.onTurnTerminal(chatId, options);
+    if (expectedAbort === 'deferred') {
+      deferTerminalFailure({
+        source: 'queue',
+        chatId,
+        message: queueErrorMessage,
+        turnMetadata: options,
+      });
+      return;
     }
-    broadcastAgentFailure(chatId, queueErrorMessage, options);
+    if (expectedAbort) return;
+    scheduleChatTask(chatId, 'server-events: queued turn failure handling failed', () =>
+      handleQueueFailure(chatId, queueErrorMessage, options));
   });
+  queue.onTurnSettled((chatId, turn) => {
+    userAbortLifecycle.onTurnSettled(chatId, turn);
+    if (turn) agentRegistry.settleTurn(chatId, turn);
+  });
+
+  return { waitForIdle };
 }

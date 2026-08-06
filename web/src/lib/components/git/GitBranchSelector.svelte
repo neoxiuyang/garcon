@@ -32,6 +32,7 @@
 		remoteStatus?: GitRemoteStatus | null;
 		isOpen: boolean;
 		isLoading?: boolean;
+		disabled?: boolean;
 		isMobile?: boolean;
 		side?: DropdownSide;
 		align?: DropdownAlign;
@@ -58,6 +59,7 @@
 		remoteStatus = null,
 		isOpen,
 		isLoading = false,
+		disabled = false,
 		isMobile = false,
 		side = 'bottom',
 		align = 'start',
@@ -138,12 +140,6 @@
 		cn(
 			'w-72 max-w-[calc(100vw-1rem)] max-h-[min(28rem,var(--bits-popover-content-available-height))] overflow-hidden rounded-lg border-border p-0 shadow-lg',
 			menuClass,
-		),
-	);
-	const searchInputClass = $derived(
-		cn(
-			'w-full rounded border border-border bg-background py-1.5 pl-7 pr-2 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent',
-			isMobile ? 'text-[16px] leading-6' : 'text-xs',
 		),
 	);
 	const switchBranchTitle = $derived(
@@ -292,7 +288,10 @@
 				scheduleRefSearch(searchQuery);
 			}}
 			placeholder={m.git_branch_selector_find_ref()}
-			class={searchInputClass}
+			class={cn(
+				'w-full rounded border border-border bg-background py-1.5 pl-7 pr-2 text-base text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent',
+				isMobile ? 'leading-6' : 'sm:pointer-fine:text-xs',
+			)}
 			aria-label={m.git_branch_selector_find_ref_label()}
 			role="combobox"
 			aria-controls={listboxId}
@@ -325,6 +324,7 @@
 		aria-haspopup="listbox"
 		aria-expanded={isOpen}
 		aria-label={m.git_branch_selector_trigger_label({ branch: currentBranchLabel })}
+		{disabled}
 		class={resolvedTriggerClass}
 		title={currentBranchLabel}
 	>

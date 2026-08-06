@@ -6,7 +6,7 @@ const originalPerformance = globalThis.performance;
 
 async function loadGenerator() {
 	vi.resetModules();
-	return import('$lib/chat/sessions/client-chat-id.js');
+	return import('$shared/client-chat-id');
 }
 
 afterEach(() => {
@@ -30,6 +30,17 @@ describe('createClientChatId', () => {
 
 	it('uses a canonical ID when the high-resolution clock is unavailable', async () => {
 		vi.stubGlobal('performance', undefined);
+		vi.spyOn(Date, 'now').mockReturnValue(1_783_725_900_000);
+		const { createClientChatId } = await loadGenerator();
+
+		expect(createClientChatId()).toBe('1783725900000000');
+	});
+
+	it('falls back to the epoch clock when the browser reports a non-epoch time origin', async () => {
+		vi.stubGlobal('performance', {
+			timeOrigin: 297_645_421.59,
+			now: () => 32.755,
+		});
 		vi.spyOn(Date, 'now').mockReturnValue(1_783_725_900_000);
 		const { createClientChatId } = await loadGenerator();
 

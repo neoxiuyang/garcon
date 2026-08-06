@@ -1,46 +1,68 @@
-import { applyChatViewMessages, type ChatViewMessage } from '$shared/chat-view';
-import { UserMessage, type ChatMessage } from '$shared/chat-types';
+import { applyChatViewMessages, type ChatViewMessage, type ChatViewPage } from '$shared/chat-view';
+import {
+	AssistantMessage,
+	ErrorMessage,
+	PermissionRequestMessage,
+	ThinkingMessage,
+	UserMessage,
+	isToolUseMessage,
+	type ChatMessage,
+	type UserMessageDeliveryStatus,
+} from '$shared/chat-types';
 import { normalizePendingUserInput, type PendingUserInput } from '$shared/pending-user-input';
 import { ChatTranscriptCache } from './chat-transcript-cache.svelte';
 import { getChatMessages } from '$lib/api/chats.js';
 import type { LocalNoticeRow, LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
 import { createRandomId } from '$lib/utils/random-id';
+import { ConversationFeedMutationState } from './ConversationFeedMutationState.svelte.js';
+import type { ConversationFeedMutationKind } from './conversation-feed-mutations.js';
+import type {
+	ActiveTranscriptPort,
+	ChatCursor,
+	ChatLoadMessagesOptions,
+	ChatRestoreResult,
+} from './active-transcript-port.js';
+import { collectEarlierTranscriptMessages } from './transcript-page-progress.js';
+import {
+	applyPendingDeliveryStatuses,
+	mergeRowsWithPendingInputs,
+	sortPendingInputs,
+	uniqueEntriesByClientRequestId,
+	type ChatTranscriptRow,
+} from './transcript-row-projection.js';
+export type {
+	ActiveTranscriptPort,
+	ChatCursor,
+	ChatLoadMessagesOptions,
+	ChatRestoreResult,
+} from './active-transcript-port.js';
+export type { ChatTranscriptRow } from './transcript-row-projection.js';
 
 const MESSAGES_PER_PAGE = 50;
 export const INITIAL_VISIBLE_MESSAGES = 100;
+export const ACTIVE_TRANSCRIPT_RETENTION_LIMIT = 200;
 type ChatPage = Awaited<ReturnType<typeof getChatMessages>>;
-type MessageApplyResult = 'applied' | 'generation-changed' | 'gap-detected';
+type SnapshotBatch = { generationId: string; messages: ChatViewMessage[]; noticeRevision: number };
+export type MessageApplyResult = 'applied' | 'generation-changed' | 'gap-detected';
 type PageApplyResult = MessageApplyResult | 'stale';
 
 export type ChatLoadStatus = 'idle' | 'loading' | 'loaded' | 'empty' | 'error';
+export type TranscriptPageLoadResult = 'loaded' | 'exhausted' | 'invalidated' | 'failed';
+export type TranscriptPageDirection = 'earlier' | 'later';
+export type TranscriptPageStatus = 'idle' | 'loading' | 'error';
+export type TranscriptWindowLoadResult = 'loaded' | 'invalidated' | 'failed';
+export type TranscriptWindowTarget = 'initial' | 'latest';
 
-export interface ChatLoadMessagesOptions {
-	minimumLimit?: number;
+export interface TranscriptPageState {
+	status: TranscriptPageStatus;
+	error: string | null;
 }
 
-export interface ChatRestoreResult {
-	count: number;
-	stale: boolean;
-}
-
-export interface ChatCursor {
-	generationId: string;
-	lastSeq: number;
-}
-
-export interface ChatTranscriptRow {
-	kind: 'message';
-	id: string;
-	message: ChatMessage;
-	seq?: number;
+function idlePageState(): TranscriptPageState {
+	return { status: 'idle', error: null };
 }
 
 export type ChatDisplayRow = ChatTranscriptRow | LocalNoticeRow;
-
-function localMessageId(): string {
-	return createRandomId();
-}
-
 function pendingInputsFromPage(page: Pick<ChatPage, 'pendingUserInputs'>): PendingUserInput[] {
 	return sortPendingInputs(
 		page.pendingUserInputs
@@ -49,34 +71,55 @@ function pendingInputsFromPage(page: Pick<ChatPage, 'pendingUserInputs'>): Pendi
 	);
 }
 
-export class ActiveTranscriptState {
+export class ActiveTranscriptState implements ActiveTranscriptPort {
 	readonly transcriptCache: ChatTranscriptCache;
 	activeChatId = $state<string | null>(null);
 	entries = $state<ChatViewMessage[]>([]);
 	generationId = $state('');
+	windowRevision = $state(0);
 	lastSeq = $state(0);
 	oldestSeq = $state(0);
 	pendingUserInputs = $state<PendingUserInput[]>([]);
-	localNotices = $state<LocalNoticeRow[]>([]);
+	localNotices = $state<(LocalNoticeRow & { revision: number })[]>([]);
 	visibleMessageCount = $state(INITIAL_VISIBLE_MESSAGES);
 	isLoadingMessages = $state(false);
-	isLoadingMoreMessages = $state(false);
-	hasMoreMessages = $state(false);
+	hasEarlierMessages = $state(false);
+	pageStates = $state<Record<TranscriptPageDirection, TranscriptPageState>>({
+		earlier: idlePageState(),
+		later: idlePageState(),
+	});
 	totalMessages = $state(0);
 	isUserScrolledUp = $state(false);
 	loadStatus = $state<ChatLoadStatus>('idle');
 	loadError = $state<string | null>(null);
-	#snapshotBuffer: Array<{ generationId: string; messages: ChatViewMessage[] }> | null = null;
+	#snapshotBuffer: SnapshotBatch[] | null = null;
 	#loadEpoch = 0;
-	#isLoadingMore = false;
+	#localNoticeRevision = 0;
+	#localNoticeRevisionAtLoadStart = 0;
+	#pendingUserInputsRevision = 0;
+	#pendingUserInputsRevisionAtLoadStart = 0;
+	#pageLoadPromise: Promise<TranscriptPageLoadResult> | null = null;
+	#loadingPageChatId: string | null = null;
+	#loadingPageDirection: TranscriptPageDirection | null = null;
+	#pageLoadOperationEpoch = 0;
+	#windowNavigationEpoch = 0;
+	#preserveExpandedVisibleWindow = false;
+	#feedMutations = new ConversationFeedMutationState();
 
 	constructor(transcriptCache = new ChatTranscriptCache({ limit: INITIAL_VISIBLE_MESSAGES })) {
 		this.transcriptCache = transcriptCache;
 	}
 
+	#renderEntries = $derived.by(() =>
+		applyPendingDeliveryStatuses(
+			uniqueEntriesByClientRequestId(this.entries),
+			this.pendingUserInputs,
+		),
+	);
+
 	#echoedClientRequestIds = $derived.by(() => {
 		const ids = new Set<string>();
-		for (const entry of this.entries) {
+		for (const entry of this.#renderEntries) {
 			const message = entry.message;
 			if (message instanceof UserMessage && message.metadata?.clientRequestId) {
 				ids.add(message.metadata.clientRequestId);
@@ -85,8 +128,12 @@ export class ActiveTranscriptState {
 		return ids;
 	});
 
+	#displayLocalNotices = $derived(
+		this.hasLaterMessages ? ([] as LocalNoticeRow[]) : this.localNotices,
+	);
+
 	#displayRows = $derived.by(() => {
-		const durableRows = this.entries.map((entry) => ({
+		const durableRows = this.#renderEntries.map((entry) => ({
 			kind: 'message' as const,
 			id: `${this.generationId}:${entry.seq}`,
 			seq: entry.seq,
@@ -96,43 +143,63 @@ export class ActiveTranscriptState {
 			this.visiblePendingInputs.length === 0
 				? durableRows
 				: mergeRowsWithPendingInputs(durableRows, this.visiblePendingInputs);
-		if (this.localNotices.length === 0) return merged;
-		return [...merged, ...this.localNotices];
+		if (this.#displayLocalNotices.length === 0) return merged;
+		return [...merged, ...this.#displayLocalNotices];
 	});
 
 	#displayMessages = $derived.by(() =>
 		this.#displayRows.flatMap((row) => (row.kind === 'message' ? [row.message] : [])),
 	);
 
-	#displayMessageCount = $derived.by(() => this.#displayRows.length);
+	#displayMessageCount = $derived.by(
+		() =>
+			this.#renderEntries.length +
+			this.visiblePendingInputs.length +
+			this.#displayLocalNotices.length,
+	);
 
 	#visibleRows = $derived.by(() => {
-		if (this.#displayRows.length <= this.visibleMessageCount) {
-			return this.#displayRows;
-		}
-		return this.#displayRows.slice(-this.visibleMessageCount);
-	});
+		const noticeCount = Math.min(this.#displayLocalNotices.length, this.visibleMessageCount);
+		const visibleNotices = this.#displayLocalNotices.slice(-noticeCount);
+		const messageLimit = this.visibleMessageCount - noticeCount;
+		if (messageLimit === 0) return visibleNotices;
 
-	#bottomVisibleRowId = $derived.by(() => this.#visibleRows.at(-1)?.id ?? null);
+		const durableRows = this.#renderEntries.slice(-messageLimit).map((entry) => ({
+			kind: 'message' as const,
+			id: `${this.generationId}:${entry.seq}`,
+			seq: entry.seq,
+			message: entry.message,
+		}));
+		const pendingInputs = this.visiblePendingInputs;
+		const messageRows =
+			pendingInputs.length === 0
+				? durableRows
+				: mergeRowsWithPendingInputs(durableRows, pendingInputs).slice(-messageLimit);
+		return [...messageRows, ...visibleNotices];
+	});
 
 	#visibleMessages = $derived.by(() =>
 		this.#visibleRows.flatMap((row) => (row.kind === 'message' ? [row.message] : [])),
 	);
 
 	get chatMessages(): ChatMessage[] {
-		return this.entries.map((entry) => entry.message);
+		return this.#renderEntries.map((entry) => entry.message);
+	}
+
+	get feedMutationClock() {
+		return this.#feedMutations.clock;
 	}
 
 	get displayMessages(): ChatMessage[] {
 		return this.#displayMessages;
 	}
 
-	get visibleRows(): ChatDisplayRow[] {
-		return this.#visibleRows;
+	get displayRows(): readonly ChatDisplayRow[] {
+		return this.#displayRows;
 	}
 
-	get bottomVisibleRowId(): string | null {
-		return this.#bottomVisibleRowId;
+	get visibleRows(): ChatDisplayRow[] {
+		return this.#visibleRows;
 	}
 
 	get displayMessageCount(): number {
@@ -143,7 +210,41 @@ export class ActiveTranscriptState {
 		return this.#visibleMessages;
 	}
 
+	get newestLoadedSeq(): number {
+		return this.entries.at(-1)?.seq ?? 0;
+	}
+
+	get hasLaterMessages(): boolean {
+		return this.newestLoadedSeq > 0 && this.newestLoadedSeq < this.lastSeq;
+	}
+
+	get hasEarlierRowsToReveal(): boolean {
+		const firstVisibleSeq = this.#visibleRows.find(
+			(row): row is ChatTranscriptRow => row.kind === 'message' && row.seq !== undefined,
+		)?.seq;
+		return (
+			firstVisibleSeq !== undefined && (this.entries[0]?.seq ?? firstVisibleSeq) < firstVisibleSeq
+		);
+	}
+
+	get canLoadEarlier(): boolean {
+		return this.hasEarlierRowsToReveal || this.hasEarlierMessages;
+	}
+
+	get canAutoFillEarlier(): boolean {
+		return (
+			this.hasEarlierRowsToReveal ||
+			(this.hasEarlierMessages &&
+				this.entries.length + MESSAGES_PER_PAGE <= ACTIVE_TRANSCRIPT_RETENTION_LIMIT)
+		);
+	}
+
+	get canLoadLater(): boolean {
+		return this.hasLaterMessages;
+	}
+
 	get visiblePendingInputs(): PendingUserInput[] {
+		if (this.hasLaterMessages) return [];
 		return this.pendingUserInputs.filter(
 			(input) => !this.#echoedClientRequestIds.has(input.clientRequestId),
 		);
@@ -157,28 +258,23 @@ export class ActiveTranscriptState {
 		chatId: string,
 		generationId: string,
 		messages: ChatViewMessage[],
+		noticeRevision = this.#localNoticeRevision,
 	): MessageApplyResult {
+		const previousLastSeq = this.lastSeq;
 		if (this.#snapshotBuffer) {
 			this.transcriptCache.applyMessages(chatId, generationId, messages);
-			this.#snapshotBuffer.push({ generationId, messages });
+			this.#snapshotBuffer.push({ generationId, messages, noticeRevision });
 			return 'applied';
 		}
 		if (this.generationId && generationId !== this.generationId) {
+			this.#invalidatePageLoad();
 			this.transcriptCache.markStale(chatId);
-			this.entries = [];
-			this.lastSeq = 0;
-			this.oldestSeq = 0;
-			this.generationId = generationId;
-			this.localNotices = [];
 			return 'generation-changed';
 		}
 		const result = this.transcriptCache.applyMessages(chatId, generationId, messages);
 		if (result.status === 'generation-changed') {
-			this.entries = [];
-			this.lastSeq = 0;
-			this.oldestSeq = 0;
-			this.generationId = generationId;
-			this.localNotices = [];
+			this.#invalidatePageLoad();
+			this.transcriptCache.markStale(chatId);
 			return 'generation-changed';
 		}
 		if (result.status !== 'applied') {
@@ -191,33 +287,73 @@ export class ActiveTranscriptState {
 			);
 			return 'gap-detected';
 		}
-		const applied = applyChatViewMessages(this.entries, messages, this.lastSeq);
-		if (applied.status === 'applied') {
+		const responseMessageTypes = messages.flatMap((entry) => {
+			if (entry.seq <= previousLastSeq) return [];
+			const type = responseMessageType(entry.message);
+			return type ? [type] : [];
+		});
+		const cursorAdvanced = result.lastSeq > previousLastSeq;
+		if (this.hasLaterMessages) {
 			this.generationId = generationId;
-			this.entries = applied.messages;
+			this.lastSeq = result.lastSeq;
+			if (result.changed || cursorAdvanced) {
+				this.clearLocalNotices(noticeRevision);
+			}
+			if (this.entries.length > 0 && this.loadStatus !== 'error') {
+				this.loadStatus = 'loaded';
+			}
+			if (result.changed || cursorAdvanced) {
+				this.#recordFeedMutation('live-append', responseMessageTypes);
+			}
+			return 'applied';
+		}
+		const applied = applyChatViewMessages(this.entries, messages, this.lastSeq);
+		let entriesChanged = applied.status === 'applied' && applied.changed;
+		if (applied.status === 'applied') {
+			const shouldCompact =
+				!this.isUserScrolledUp && this.visibleMessageCount <= INITIAL_VISIBLE_MESSAGES;
+			const nextEntries =
+				shouldCompact && applied.messages.length > ACTIVE_TRANSCRIPT_RETENTION_LIMIT
+					? applied.messages.slice(-ACTIVE_TRANSCRIPT_RETENTION_LIMIT)
+					: applied.messages;
+			this.generationId = generationId;
+			if (nextEntries !== this.entries) this.entries = nextEntries;
 			this.lastSeq = applied.lastSeq;
 			this.oldestSeq = this.entries[0]?.seq ?? 0;
+			if (nextEntries.length < applied.messages.length) {
+				this.hasEarlierMessages = true;
+				this.visibleMessageCount = Math.min(this.visibleMessageCount, INITIAL_VISIBLE_MESSAGES);
+				this.#preserveExpandedVisibleWindow = false;
+			}
 		} else {
 			const restored = this.transcriptCache.get(chatId);
 			if (!restored || restored.generationId !== generationId) return 'gap-detected';
+			this.#invalidatePageLoad();
+			entriesChanged = true;
 			this.generationId = restored.generationId;
 			this.entries = restored.messages;
 			this.lastSeq = restored.lastSeq;
 			this.oldestSeq = restored.oldestSeq;
 		}
-		if (result.changed) {
-			this.localNotices = [];
+		if (entriesChanged) {
+			this.clearLocalNotices(noticeRevision);
 		}
 		this.totalMessages = this.entries.length;
+		if (entriesChanged && this.#preserveExpandedVisibleWindow) {
+			this.visibleMessageCount = Math.max(this.visibleMessageCount, this.displayMessageCount);
+		}
 		if (this.entries.length > 0 && this.loadStatus !== 'error') {
 			this.loadStatus = 'loaded';
+		}
+		if (entriesChanged) {
+			this.#recordFeedMutation('live-append', responseMessageTypes);
 		}
 		return 'applied';
 	}
 
 	beginSnapshotLoad(): number {
-		const epoch = ++this.#loadEpoch;
-		this.#snapshotBuffer = [];
+		const epoch = this.#beginLoadEpoch();
+		this.#snapshotBuffer ??= [];
 		this.isLoadingMessages = true;
 		this.loadStatus = 'loading';
 		this.loadError = null;
@@ -230,32 +366,56 @@ export class ActiveTranscriptState {
 		this.isLoadingMessages = false;
 	}
 
+	#finishFailedSnapshotLoad(chatId: string, epoch: number): boolean {
+		if (epoch !== this.#loadEpoch) return false;
+		if (this.activeChatId && this.activeChatId !== chatId) {
+			this.abortSnapshotLoad(epoch);
+			return false;
+		}
+
+		const buffered = this.#snapshotBuffer ?? [];
+		this.#snapshotBuffer = null;
+		this.isLoadingMessages = false;
+		for (const { generationId, messages, noticeRevision } of buffered) {
+			if (this.applyMessages(chatId, generationId, messages, noticeRevision) !== 'applied') break;
+		}
+		return true;
+	}
+
 	replaceGeneration(
 		chatId: string,
 		generationId: string,
 		messages: ChatViewMessage[],
-		options: { lastSeq: number; pendingUserInputs?: PendingUserInput[] } = { lastSeq: 0 },
+		options: Pick<ChatViewPage, 'lastSeq' | 'pageOldestSeq' | 'hasMore'> & {
+			pendingUserInputs?: PendingUserInput[];
+		},
 	): void {
+		this.#invalidatePageLoad();
+		this.#preserveExpandedVisibleWindow = false;
 		this.activeChatId = chatId;
 		this.#loadEpoch += 1;
 		this.#snapshotBuffer = null;
-		this.transcriptCache.replace(chatId, generationId, messages, options.lastSeq);
+		this.transcriptCache.replaceFromPage(chatId, {
+			generationId,
+			messages,
+			lastSeq: options.lastSeq,
+			pageOldestSeq: options.pageOldestSeq,
+			hasMore: options.hasMore,
+		});
+		this.windowRevision += 1;
 		this.generationId = generationId;
 		this.entries = messages;
 		this.lastSeq = options.lastSeq;
-		this.oldestSeq = messages.length > 0 ? messages[0].seq : 0;
-		this.hasMoreMessages = false;
+		this.oldestSeq = options.pageOldestSeq;
+		this.hasEarlierMessages = options.hasMore;
 		this.totalMessages = messages.length;
-		this.pendingUserInputs = options.pendingUserInputs
-			? sortPendingInputs(options.pendingUserInputs)
-			: [];
+		this.#replacePendingUserInputs(options.pendingUserInputs ?? []);
 		this.visibleMessageCount = INITIAL_VISIBLE_MESSAGES;
 		this.localNotices = [];
 		this.loadStatus = messages.length === 0 ? 'empty' : 'loaded';
 		this.loadError = null;
 		this.isLoadingMessages = false;
-		this.isLoadingMoreMessages = false;
-		this.#isLoadingMore = false;
+		this.#recordFeedMutation('replacement');
 	}
 
 	setFromPage(
@@ -278,24 +438,34 @@ export class ActiveTranscriptState {
 			(batch) => batch.generationId !== page.generationId,
 		);
 		if (hasBufferedGenerationChange) {
+			this.#invalidatePageLoad();
 			this.isLoadingMessages = false;
 			return 'generation-changed';
 		}
 
+		this.#invalidatePageLoad();
 		this.transcriptCache.replaceFromPage(chatId, page);
+		this.windowRevision += 1;
+		if (page.generationId !== this.generationId) {
+			this.#preserveExpandedVisibleWindow = false;
+			this.visibleMessageCount = Math.min(this.visibleMessageCount, INITIAL_VISIBLE_MESSAGES);
+		}
 		this.generationId = page.generationId;
 		this.entries = page.messages;
 		this.lastSeq = page.lastSeq;
 		this.oldestSeq = page.pageOldestSeq;
-		this.hasMoreMessages = page.hasMore;
+		this.hasEarlierMessages = page.hasMore;
 		this.totalMessages = page.messages.length;
-		this.pendingUserInputs = pendingInputsFromPage(page);
-		this.localNotices = [];
+		if (this.#pendingUserInputsRevision === this.#pendingUserInputsRevisionAtLoadStart) {
+			this.#replacePendingUserInputs(pendingInputsFromPage(page));
+		}
+		this.clearLocalNotices(this.#localNoticeRevisionAtLoadStart);
 		this.loadStatus = page.messages.length === 0 ? 'empty' : 'loaded';
 		this.loadError = null;
 		this.isLoadingMessages = false;
-		for (const batch of buffered) {
-			const result = this.applyMessages(chatId, batch.generationId, batch.messages);
+		this.#recordFeedMutation('replacement');
+		for (const { generationId, messages, noticeRevision } of buffered) {
+			const result = this.applyMessages(chatId, generationId, messages, noticeRevision);
 			if (result !== 'applied') return result;
 		}
 		return 'applied';
@@ -327,9 +497,10 @@ export class ActiveTranscriptState {
 
 				this.abortSnapshotLoad(epoch);
 			} catch (error) {
-				this.abortSnapshotLoad(epoch);
-				this.loadStatus = 'error';
-				this.loadError = error instanceof Error ? error.message : 'Failed to load messages';
+				if (this.#finishFailedSnapshotLoad(chatId, epoch)) {
+					this.loadStatus = 'error';
+					this.loadError = error instanceof Error ? error.message : 'Failed to load messages';
+				}
 				throw error;
 			}
 		}
@@ -339,40 +510,159 @@ export class ActiveTranscriptState {
 		throw new Error(this.loadError);
 	}
 
-	async loadMoreMessages(chatId: string): Promise<boolean> {
-		if (this.#isLoadingMore || this.isLoadingMoreMessages) return false;
-		if (!this.hasMoreMessages || !chatId) return false;
+	async loadEarlierPage(chatId: string): Promise<TranscriptPageLoadResult> {
+		return this.#loadPage('earlier', chatId);
+	}
 
-		this.#isLoadingMore = true;
-		this.isLoadingMoreMessages = true;
-		try {
-			const page = await getChatMessages({
-				chatId,
-				limit: MESSAGES_PER_PAGE,
-				beforeSeq: this.oldestSeq,
-			});
-			if (page.generationId !== this.generationId) {
-				await this.loadMessages(chatId);
-				return false;
-			}
-			if (page.messages.length === 0) {
-				this.hasMoreMessages = false;
-				return false;
-			}
-			this.entries = [...page.messages, ...this.entries];
-			this.oldestSeq = page.messages[0].seq;
-			this.lastSeq = Math.max(this.lastSeq, page.lastSeq);
-			this.hasMoreMessages = page.hasMore;
-			this.totalMessages = this.entries.length;
-			this.visibleMessageCount += page.messages.length;
-			return true;
-		} catch (error) {
-			console.error('Error loading more messages:', error);
-			return false;
-		} finally {
-			this.#isLoadingMore = false;
-			this.isLoadingMoreMessages = false;
+	async loadLaterPage(chatId: string): Promise<TranscriptPageLoadResult> {
+		return this.#loadPage('later', chatId);
+	}
+
+	async #loadPage(
+		direction: TranscriptPageDirection,
+		chatId: string,
+	): Promise<TranscriptPageLoadResult> {
+		if (this.#pageLoadPromise) {
+			return this.#loadingPageDirection === direction && this.#loadingPageChatId === chatId
+				? this.#pageLoadPromise
+				: 'invalidated';
 		}
+		if (!chatId || (direction === 'earlier' ? !this.hasEarlierMessages : !this.hasLaterMessages)) {
+			return 'exhausted';
+		}
+
+		const generationId = this.generationId;
+		const operationEpoch = this.#pageLoadOperationEpoch;
+		const newestSeq = this.newestLoadedSeq;
+		const retryError =
+			this.pageStates[direction].status === 'error' ? this.pageStates[direction].error : null;
+		this.pageStates[direction] = { status: 'loading', error: retryError };
+		const loadPromise = this.#performPageLoad(
+			direction,
+			chatId,
+			generationId,
+			operationEpoch,
+			newestSeq,
+		);
+		this.#pageLoadPromise = loadPromise;
+		this.#loadingPageChatId = chatId;
+		this.#loadingPageDirection = direction;
+		try {
+			return await loadPromise;
+		} finally {
+			if (this.#pageLoadPromise === loadPromise) {
+				this.#pageLoadPromise = null;
+				this.#loadingPageChatId = null;
+				this.#loadingPageDirection = null;
+				if (this.pageStates[direction].status === 'loading') {
+					this.pageStates[direction] = idlePageState();
+				}
+			}
+		}
+	}
+
+	async #performPageLoad(
+		direction: TranscriptPageDirection,
+		chatId: string,
+		generationId: string,
+		operationEpoch: number,
+		newestSeq: number,
+	): Promise<TranscriptPageLoadResult> {
+		try {
+			const page = await getChatMessages(
+				direction === 'earlier'
+					? { chatId, limit: MESSAGES_PER_PAGE, beforeSeq: this.oldestSeq }
+					: {
+							chatId,
+							limit: MESSAGES_PER_PAGE,
+							beforeSeq: Math.min(newestSeq + MESSAGES_PER_PAGE + 1, this.lastSeq + 1),
+						},
+			);
+			if (!this.#isCurrentPageLoad(chatId, generationId, operationEpoch)) {
+				return 'invalidated';
+			}
+			if (page.generationId !== generationId) {
+				await this.loadMessages(chatId);
+				return 'invalidated';
+			}
+			return direction === 'earlier'
+				? this.#applyEarlierPage(page)
+				: this.#applyLaterPage(page, newestSeq);
+		} catch (error) {
+			if (this.#isCurrentPageLoad(chatId, generationId, operationEpoch)) {
+				this.pageStates[direction] = {
+					status: 'error',
+					error: error instanceof Error ? error.message : 'Page load failed',
+				};
+			}
+			console.error(`Error loading ${direction} messages:`, error);
+			return 'failed';
+		}
+	}
+
+	#applyEarlierPage(page: ChatPage): TranscriptPageLoadResult {
+		if (page.messages.length === 0) {
+			if (page.hasMore)
+				throw new Error('Earlier transcript page did not advance the loaded window');
+			this.hasEarlierMessages = false;
+			return 'exhausted';
+		}
+		const addedMessages = collectEarlierTranscriptMessages(this.oldestSeq, page.messages);
+		if (addedMessages.length === 0) {
+			if (page.hasMore)
+				throw new Error('Earlier transcript page did not advance the loaded window');
+			this.hasEarlierMessages = false;
+			return 'exhausted';
+		}
+		this.entries = [...addedMessages, ...this.entries];
+		this.oldestSeq = addedMessages[0].seq;
+		this.lastSeq = Math.max(this.lastSeq, page.lastSeq);
+		this.hasEarlierMessages = page.hasMore;
+		this.totalMessages = this.entries.length;
+		this.visibleMessageCount += addedMessages.length;
+		this.#rememberExpandedVisibleWindow();
+		this.#recordFeedMutation('history-earlier');
+		return 'loaded';
+	}
+
+	#applyLaterPage(page: ChatPage, newestSeq: number): TranscriptPageLoadResult {
+		const previousEntryCount = this.entries.length;
+		const applied = applyChatViewMessages(this.entries, page.messages, newestSeq);
+		if (applied.status !== 'applied' || !applied.changed) {
+			throw new Error('Later transcript page did not advance the loaded window');
+		}
+
+		this.entries = applied.messages;
+		this.lastSeq = Math.max(this.lastSeq, page.lastSeq);
+		this.totalMessages = this.entries.length;
+		this.visibleMessageCount += this.entries.length - previousEntryCount;
+		this.#rememberExpandedVisibleWindow();
+		this.#recordFeedMutation('history-later');
+		return 'loaded';
+	}
+
+	invalidatePendingHistoryLoad(): void {
+		this.#invalidatePageLoad();
+	}
+
+	invalidatePendingWindowNavigation(): void {
+		this.#windowNavigationEpoch += 1;
+	}
+
+	#isCurrentPageLoad(chatId: string, generationId: string, operationEpoch: number): boolean {
+		return (
+			this.#pageLoadOperationEpoch === operationEpoch &&
+			this.activeChatId === chatId &&
+			this.generationId === generationId
+		);
+	}
+
+	#invalidatePageLoad(): void {
+		this.#pageLoadOperationEpoch += 1;
+		this.#pageLoadPromise = null;
+		this.#loadingPageChatId = null;
+		this.#loadingPageDirection = null;
+		this.pageStates = { earlier: idlePageState(), later: idlePageState() };
 	}
 
 	appendLocalNotice(noticeType: LocalNoticeType, content: string): void {
@@ -380,20 +670,26 @@ export class ActiveTranscriptState {
 			...this.localNotices,
 			{
 				kind: 'local-notice',
-				id: `local_${localMessageId()}`,
+				id: `local_${createRandomId()}`,
 				noticeType,
 				content,
 				timestamp: new Date().toISOString(),
+				revision: ++this.#localNoticeRevision,
 			},
 		];
+		this.#growExpandedVisibleWindow();
+		this.#recordFeedMutation('presentation-structure');
 	}
 
-	clearLocalNotices(): void {
-		this.localNotices = [];
+	clearLocalNotices(throughRevision = this.#localNoticeRevision): void {
+		const next = this.localNotices.filter((notice) => notice.revision > throughRevision);
+		if (next.length === this.localNotices.length) return;
+		this.localNotices = next;
+		this.#recordFeedMutation('presentation-structure');
 	}
 
 	setPendingUserInputs(inputs: PendingUserInput[]): void {
-		this.pendingUserInputs = sortPendingInputs(inputs);
+		this.#replacePendingUserInputs(inputs);
 	}
 
 	upsertPendingUserInput(input: PendingUserInput): void {
@@ -402,48 +698,187 @@ export class ActiveTranscriptState {
 		const index = next.findIndex((entry) => entry.clientRequestId === input.clientRequestId);
 		if (index >= 0) next[index] = input;
 		else next.push(input);
-		this.pendingUserInputs = sortPendingInputs(next);
+		this.#replacePendingUserInputs(next);
 	}
 
 	clearPendingUserInput(clientRequestId: string): void {
-		this.pendingUserInputs = this.pendingUserInputs.filter(
+		const next = this.pendingUserInputs.filter(
 			(input) => input.clientRequestId !== clientRequestId,
 		);
+		if (next.length === this.pendingUserInputs.length) return;
+		this.#replacePendingUserInputs(next);
 	}
 
 	updatePendingUserInputDeliveryStatus(
 		clientRequestId: string,
-		deliveryStatus: 'submitting' | 'accepted' | 'failed',
+		deliveryStatus: UserMessageDeliveryStatus,
 	): void {
-		this.pendingUserInputs = this.pendingUserInputs.map((input) =>
-			input.clientRequestId === clientRequestId ? { ...input, deliveryStatus } : input,
+		const current = this.pendingUserInputs.find(
+			(input) => input.clientRequestId === clientRequestId,
+		);
+		if (!current || current.deliveryStatus === deliveryStatus) return;
+		this.#replacePendingUserInputs(
+			this.pendingUserInputs.map((input) =>
+				input.clientRequestId === clientRequestId ? { ...input, deliveryStatus } : input,
+			),
 		);
 	}
 
+	#replacePendingUserInputs(inputs: PendingUserInput[]): void {
+		this.#pendingUserInputsRevision += 1;
+		this.pendingUserInputs = sortPendingInputs(inputs);
+		this.#growExpandedVisibleWindow();
+		this.#recordFeedMutation('presentation-structure');
+	}
+
 	clearMessages(): void {
+		this.#invalidatePageLoad();
+		this.#preserveExpandedVisibleWindow = false;
+		this.#loadEpoch += 1;
+		this.windowRevision += 1;
 		this.entries = [];
 		this.generationId = '';
 		this.lastSeq = 0;
 		this.oldestSeq = 0;
-		this.pendingUserInputs = [];
+		this.#replacePendingUserInputs([]);
 		this.localNotices = [];
-		this.hasMoreMessages = false;
+		this.hasEarlierMessages = false;
 		this.totalMessages = 0;
 		this.loadStatus = 'idle';
 		this.loadError = null;
+		this.isLoadingMessages = false;
 		this.#snapshotBuffer = null;
+		this.#recordFeedMutation('replacement');
 	}
 
-	loadEarlierMessages(): void {
-		this.visibleMessageCount += 100;
+	compactToRecentMessages(): boolean {
+		if (this.entries.length <= ACTIVE_TRANSCRIPT_RETENTION_LIMIT) return false;
+		this.entries = this.entries.slice(-ACTIVE_TRANSCRIPT_RETENTION_LIMIT);
+		this.oldestSeq = this.entries[0]?.seq ?? 0;
+		this.totalMessages = this.entries.length;
+		this.hasEarlierMessages = true;
+		this.visibleMessageCount = Math.min(this.visibleMessageCount, INITIAL_VISIBLE_MESSAGES);
+		this.#preserveExpandedVisibleWindow = false;
+		this.#recordFeedMutation('presentation-structure');
+		return true;
 	}
 
-	async loadAllMessages(chatId: string): Promise<void> {
-		while (this.hasMoreMessages) {
-			const loaded = await this.loadMoreMessages(chatId);
-			if (!loaded) break;
+	revealEarlierLoadedRows(): boolean {
+		const previousCount = this.visibleMessageCount;
+		this.visibleMessageCount = Math.min(this.displayMessageCount, previousCount + 100);
+		const changed = this.visibleMessageCount > previousCount;
+		if (changed) {
+			this.pageStates.earlier = idlePageState();
+			this.#rememberExpandedVisibleWindow();
+			this.#recordFeedMutation('history-earlier');
 		}
+		return changed;
+	}
+
+	revealAllLoadedMessages(): void {
+		const changed = this.visibleMessageCount < this.displayMessageCount;
 		this.visibleMessageCount = Math.max(this.visibleMessageCount, this.displayMessageCount);
+		this.#rememberExpandedVisibleWindow();
+		if (changed) this.#recordFeedMutation('initial');
+	}
+
+	async navigateToWindow(
+		chatId: string,
+		target: TranscriptWindowTarget,
+	): Promise<TranscriptWindowLoadResult> {
+		if (!chatId || this.activeChatId !== chatId) return 'invalidated';
+		if (this.#snapshotBuffer) return 'invalidated';
+		const alreadyAtTarget =
+			target === 'latest'
+				? !this.hasLaterMessages
+				: this.hasLaterMessages ||
+					(this.oldestSeq === 1 &&
+						this.entries.length <= MESSAGES_PER_PAGE &&
+						this.entries.at(-1)?.seq === this.lastSeq);
+
+		const windowNavigationEpoch = ++this.#windowNavigationEpoch;
+		const loadEpoch = this.#beginLoadEpoch();
+		this.#invalidatePageLoad();
+		this.isLoadingMessages = false;
+		if (alreadyAtTarget) return 'loaded';
+
+		const generationId = this.generationId;
+		const latestLastSeq = this.lastSeq;
+
+		try {
+			const page = await getChatMessages(
+				target === 'initial'
+					? {
+							chatId,
+							limit: MESSAGES_PER_PAGE,
+							beforeSeq: Math.min(latestLastSeq + 1, MESSAGES_PER_PAGE + 1),
+						}
+					: { chatId, limit: MESSAGES_PER_PAGE },
+			);
+			if (
+				windowNavigationEpoch !== this.#windowNavigationEpoch ||
+				loadEpoch !== this.#loadEpoch ||
+				this.activeChatId !== chatId ||
+				this.generationId !== generationId
+			) {
+				return 'invalidated';
+			}
+			if (page.generationId !== generationId) {
+				this.transcriptCache.markStale(chatId);
+				return 'invalidated';
+			}
+
+			if (target === 'latest') {
+				const cached = this.transcriptCache.get(chatId);
+				const latestPage =
+					cached &&
+					!cached.stale &&
+					cached.generationId === page.generationId &&
+					cached.lastSeq > page.lastSeq
+						? {
+								...page,
+								messages: cached.messages,
+								lastSeq: cached.lastSeq,
+								pageOldestSeq: cached.oldestSeq,
+							}
+						: page;
+				return this.setFromPage(chatId, latestPage, loadEpoch) === 'applied'
+					? 'loaded'
+					: 'invalidated';
+			}
+
+			this.#preserveExpandedVisibleWindow = false;
+			this.windowRevision += 1;
+			this.entries = page.messages;
+			this.oldestSeq = page.pageOldestSeq;
+			this.hasEarlierMessages = false;
+			this.totalMessages = page.messages.length;
+			this.visibleMessageCount = page.messages.length;
+			if (this.hasLaterMessages) {
+				this.isUserScrolledUp = true;
+			}
+			this.loadStatus = page.messages.length === 0 ? 'empty' : 'loaded';
+			this.loadError = null;
+			this.#recordFeedMutation('replacement');
+			return 'loaded';
+		} catch (error) {
+			if (
+				windowNavigationEpoch !== this.#windowNavigationEpoch ||
+				loadEpoch !== this.#loadEpoch ||
+				this.activeChatId !== chatId ||
+				this.generationId !== generationId
+			) {
+				return 'invalidated';
+			}
+			console.error(`Error loading ${target} messages:`, error);
+			return 'failed';
+		}
+	}
+
+	#beginLoadEpoch(): number {
+		this.#pendingUserInputsRevisionAtLoadStart = this.#pendingUserInputsRevision;
+		this.#localNoticeRevisionAtLoadStart = this.#localNoticeRevision;
+		return ++this.#loadEpoch;
 	}
 
 	resetForNewChat(): void {
@@ -456,6 +891,7 @@ export class ActiveTranscriptState {
 		this.activeChatId = chatId;
 		this.resetForNewChat();
 		if (!chatId) return null;
+		// Publishes the bounded cache window atomically; the virtual feed limits mounted row work.
 		const restored = this.transcriptCache.get(chatId);
 		if (!restored) return null;
 		this.entries = restored.messages;
@@ -463,7 +899,8 @@ export class ActiveTranscriptState {
 		this.lastSeq = restored.lastSeq;
 		this.oldestSeq = restored.oldestSeq;
 		this.totalMessages = restored.messages.length;
-		this.hasMoreMessages = false;
+		// Preserves the earlier boundary across cache restore so validation cannot insert it after paint.
+		this.hasEarlierMessages = restored.oldestSeq > 1;
 		this.loadStatus = restored.messages.length === 0 ? 'empty' : 'loaded';
 		return { count: restored.messages.length, stale: restored.stale };
 	}
@@ -471,52 +908,36 @@ export class ActiveTranscriptState {
 	removeCachedMessages(chatId: string): void {
 		this.transcriptCache.remove(chatId);
 	}
-}
 
-function sortPendingInputs(inputs: PendingUserInput[]): PendingUserInput[] {
-	return inputs.slice().sort((left, right) => left.createdAt.localeCompare(right.createdAt));
-}
+	#recordFeedMutation(
+		kind: ConversationFeedMutationKind,
+		responseMessageTypes: readonly string[] = [],
+	): void {
+		this.#feedMutations.record(kind, responseMessageTypes);
+	}
 
-function pendingInputToMessage(input: PendingUserInput): UserMessage {
-	return new UserMessage(input.createdAt, input.content, input.images, {
-		clientRequestId: input.clientRequestId,
-		turnId: input.turnId,
-		deliveryStatus: input.deliveryStatus,
-	});
-}
-
-function pendingInputToRow(input: PendingUserInput): ChatTranscriptRow {
-	return {
-		kind: 'message',
-		id: `pending:${input.clientRequestId}`,
-		message: pendingInputToMessage(input),
-	};
-}
-
-function mergeRowsWithPendingInputs(
-	rows: ChatTranscriptRow[],
-	pendingInputs: PendingUserInput[],
-): ChatTranscriptRow[] {
-	if (rows.length === 0) return pendingInputs.map(pendingInputToRow);
-
-	const pendingRows = pendingInputs.map(pendingInputToRow);
-	const merged: ChatTranscriptRow[] = [];
-	let messageIndex = 0;
-	let pendingIndex = 0;
-
-	while (messageIndex < rows.length && pendingIndex < pendingRows.length) {
-		const row = rows[messageIndex];
-		const pending = pendingRows[pendingIndex];
-		if (row.message.timestamp.localeCompare(pending.message.timestamp) < 0) {
-			merged.push(row);
-			messageIndex += 1;
-		} else {
-			merged.push(pending);
-			pendingIndex += 1;
+	#rememberExpandedVisibleWindow(): void {
+		if (
+			this.#renderEntries.length > INITIAL_VISIBLE_MESSAGES &&
+			this.visibleMessageCount >= this.#renderEntries.length
+		) {
+			this.#preserveExpandedVisibleWindow = true;
+			this.#growExpandedVisibleWindow();
 		}
 	}
 
-	if (messageIndex < rows.length) merged.push(...rows.slice(messageIndex));
-	if (pendingIndex < pendingRows.length) merged.push(...pendingRows.slice(pendingIndex));
-	return merged;
+	#growExpandedVisibleWindow(): void {
+		if (!this.#preserveExpandedVisibleWindow) return;
+		this.visibleMessageCount = Math.max(this.visibleMessageCount, this.displayMessageCount);
+	}
+}
+
+function responseMessageType(message: ChatMessage): string | null {
+	return message instanceof AssistantMessage ||
+		message instanceof ThinkingMessage ||
+		message instanceof ErrorMessage ||
+		message instanceof PermissionRequestMessage ||
+		isToolUseMessage(message)
+		? message.type
+		: null;
 }

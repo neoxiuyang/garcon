@@ -3,48 +3,55 @@
 
 import { untrack } from 'svelte';
 import {
-	ChatSessionsRunningMessage,
 	ChatSubscribedMessage,
+	ReconnectStateMessage,
+	WsPongMessage,
 	parseServerWsMessage,
 } from '$shared/ws-events';
-import type { QueueState } from '$shared/queue-state';
+import type { ChatExecutionControlState } from '$shared/chat-execution-control';
 import type { ChatViewMessage } from '$shared/chat-view';
 import type { ChatTranscriptCursor } from '$lib/chat/transcript/chat-transcript-cache.svelte.js';
-import type { ActiveTranscriptState } from '$lib/chat/transcript/active-transcript-state.svelte.js';
-import type { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
-import { extractRunningChatIds } from '$lib/events/handlers/chat-sessions-running';
-
-interface ReconnectChatSession {
-	id: string;
-	status?: string;
-}
+import type { ActiveTranscriptPort } from '$lib/chat/transcript/active-transcript-state.svelte.js';
+import type { ConversationUiPort } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
+import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions.svelte.js';
+import { getChatExecutionControl } from '$lib/api/chats.js';
+import type { WsMessageConsumer } from './connection.svelte.js';
 
 export interface ReconnectWsPort {
 	isConnected: boolean;
 	sendRequest(message: object): Promise<Record<string, unknown>>;
+	addMessageConsumer(consumer: WsMessageConsumer): () => void;
 }
 
-export interface ReconnectTranscriptState {
-	getCursor(): ReturnType<ActiveTranscriptState['getCursor']>;
-	applyMessages: ActiveTranscriptState['applyMessages'];
-	loadMessages(chatId: string): Promise<unknown>;
+export type ReconnectTranscriptState = Pick<
+	ActiveTranscriptPort,
+	'getCursor' | 'applyMessages' | 'setPendingUserInputs' | 'loadMessages'
+> & {
 	transcriptCache: {
 		markStale(chatId: string): void;
 		markValidated(chatId: string): void;
 	};
-}
+};
 
-export type ReconnectConversationUiState = Pick<ConversationUiState, 'setMessageQueueFromRefresh'>;
+export type ReconnectConversationUiState = Pick<
+	ConversationUiPort,
+	| 'executionControlChatIds'
+	| 'removeExecutionControl'
+	| 'setExecutionControlFromRefresh'
+	| 'markExecutionControlSocketDisconnected'
+	| 'confirmExecutionControlSocketInstance'
+>;
 
 export interface ChatReconnectCoordinatorOptions {
 	ws: ReconnectWsPort;
 	chatState: ReconnectTranscriptState;
 	conversationUi: ReconnectConversationUiState;
-	getSelectedChat: () => ReconnectChatSession | null;
-	getSelectedChatId: () => string | null;
-	getQueue: (chatId: string) => Promise<{ queue: QueueState }>;
-	reconcileProcessing: (activeChatIds: Set<string>) => void;
-	quietRefreshChats: () => Promise<void> | void;
+	sessions: Pick<
+		ChatSessionsPort,
+		| 'selectedChatId'
+		| 'quietRefreshChats'
+	>;
+	getExecutionControl?: (chatId: string) => Promise<{ control: ChatExecutionControlState }>;
 	getBackgroundCursors: () => ChatTranscriptCursor[];
 	getVisibleChatIds?: () => string[];
 	getVisibleChatCursor?: (chatId: string) => ChatTranscriptCursor | null;
@@ -65,6 +72,7 @@ export interface ChatReconnectCoordinatorOptions {
 }
 
 const BACKGROUND_RESUME_LIMIT = 20;
+const CONTROL_REFRESH_CONCURRENCY = 4;
 
 export class ChatReconnectCoordinator {
 	#wasConnected = false;
@@ -74,6 +82,15 @@ export class ChatReconnectCoordinator {
 	constructor(private readonly options: ChatReconnectCoordinatorOptions) {}
 
 	mount(): void {
+		$effect(() =>
+			this.options.ws.addMessageConsumer((data) => {
+				if (data.type !== 'ws-pong') return false;
+				const message = parseServerWsMessage(data);
+				if (!(message instanceof WsPongMessage)) return false;
+				this.options.conversationUi.confirmExecutionControlSocketInstance(message.serverInstanceId);
+				return false;
+			}),
+		);
 		$effect(() => {
 			const connected = this.options.ws.isConnected;
 			untrack(() => {
@@ -86,6 +103,7 @@ export class ChatReconnectCoordinator {
 		if (!connected) {
 			this.#wasConnected = false;
 			this.#reconnectEpoch += 1;
+			this.options.conversationUi.markExecutionControlSocketDisconnected();
 			return;
 		}
 		if (this.#wasConnected) return;
@@ -94,15 +112,13 @@ export class ChatReconnectCoordinator {
 	}
 
 	async #handleConnected(): Promise<void> {
-		const selected = this.options.getSelectedChat();
-		const chatId = this.options.getSelectedChatId();
-
-		if (selected?.status === 'running') {
-			void this.#refreshQueue(selected.id);
-		}
+		const chatId = this.options.sessions.selectedChatId;
 
 		if (!this.#hasConnectedBefore) {
 			this.#hasConnectedBefore = true;
+			const epoch = ++this.#reconnectEpoch;
+			const globalState = await this.#reconcileGlobalState(chatId, epoch);
+			if (epoch === this.#reconnectEpoch) await globalState.controlRefresh;
 			return;
 		}
 
@@ -111,51 +127,116 @@ export class ChatReconnectCoordinator {
 	}
 
 	async #reconcileAfterReconnect(selectedChatId: string | null, epoch: number): Promise<void> {
-		const runningChatIds = await this.#requestRunningChatIds();
-		if (epoch !== this.#reconnectEpoch) return;
-
-		this.options.reconcileProcessing(runningChatIds);
-		await this.options.quietRefreshChats();
-		if (epoch !== this.#reconnectEpoch) return;
-
-		if (selectedChatId && runningChatIds.has(selectedChatId)) {
-			await this.#refreshQueue(selectedChatId);
-		}
-
+		let selectedResume: Promise<void> = Promise.resolve();
 		if (selectedChatId) {
 			this.options.chatState.transcriptCache.markStale(selectedChatId);
-			await this.#resumeSelectedChat(selectedChatId, epoch);
+			selectedResume = this.#resumeSelectedChat(selectedChatId, epoch);
 		}
 
 		const visibleChatIds = this.#visibleChatIds(selectedChatId);
-		await this.#resumeVisibleChats(visibleChatIds, epoch);
-
 		const excludedBackgroundChatIds = new Set([
 			...visibleChatIds,
 			...(selectedChatId ? [selectedChatId] : []),
 		]);
-		await this.#resumeBackgroundChats(excludedBackgroundChatIds, runningChatIds, epoch);
+		const globalReconciliation = this.#reconcileGlobalState(selectedChatId, epoch);
+		const visibleResume = this.#resumeVisibleChats(visibleChatIds, epoch);
+		const backgroundResume = this.#resumeBackgroundChats(excludedBackgroundChatIds, epoch);
+		const [, globalState] = await Promise.all([
+			Promise.all([selectedResume, visibleResume, backgroundResume]),
+			globalReconciliation,
+		]);
+		if (epoch !== this.#reconnectEpoch) return;
+		await globalState.controlRefresh;
 	}
 
-	async #requestRunningChatIds(): Promise<Set<string>> {
+	async #reconcileGlobalState(
+		selectedChatId: string | null,
+		epoch: number,
+	): Promise<{ controlRefresh: Promise<void> }> {
+		const { controlRefresh } = await this.#requestReconnectState(
+			this.#knownControlChatIds(selectedChatId),
+			epoch,
+		);
+		if (epoch !== this.#reconnectEpoch) {
+			return { controlRefresh: Promise.resolve() };
+		}
+
+		await this.#refreshChatsQuietly();
+		if (epoch !== this.#reconnectEpoch) {
+			return { controlRefresh: Promise.resolve() };
+		}
+
+		return { controlRefresh };
+	}
+
+	async #requestReconnectState(
+		controlChatIds: string[],
+		epoch: number,
+	): Promise<{ controlRefresh: Promise<void> }> {
 		try {
 			const raw = await this.options.ws.sendRequest({
-				type: 'chats-running-query',
+				type: 'reconnect-state-query',
+				controlChatIds,
 			});
 			const message = parseServerWsMessage(raw);
-			if (!(message instanceof ChatSessionsRunningMessage)) return new Set();
-			return extractRunningChatIds(message);
+			if (!(message instanceof ReconnectStateMessage) || epoch !== this.#reconnectEpoch) {
+				throw new Error('Unexpected reconnect-state response');
+			}
+			this.options.conversationUi.confirmExecutionControlSocketInstance(message.serverInstanceId);
+
+			const requestedChatIds = new Set(controlChatIds);
+			const returnedChatIds = new Set<string>();
+			const unavailableChatIds: string[] = [];
+			for (const result of message.controlResults) {
+				if (!requestedChatIds.has(result.chatId)) continue;
+				returnedChatIds.add(result.chatId);
+				if (result.outcome === 'snapshot') {
+					this.options.conversationUi.setExecutionControlFromRefresh(result.chatId, result.control);
+				} else if (result.outcome === 'not-found') {
+					this.options.conversationUi.removeExecutionControl(result.chatId);
+				} else {
+					unavailableChatIds.push(result.chatId);
+				}
+			}
+			for (const chatId of controlChatIds) {
+				if (!returnedChatIds.has(chatId)) unavailableChatIds.push(chatId);
+			}
+
+			return {
+				controlRefresh: this.#refreshControls(unavailableChatIds, epoch),
+			};
 		} catch {
-			return new Set();
+			return {
+				controlRefresh: this.#refreshControls(controlChatIds, epoch),
+			};
 		}
 	}
 
-	async #refreshQueue(chatId: string): Promise<void> {
+	async #refreshControl(chatId: string, expectedEpoch?: number): Promise<void> {
 		try {
-			const result = await this.options.getQueue(chatId);
-			this.options.conversationUi.setMessageQueueFromRefresh(chatId, result.queue);
+			const result = await (this.options.getExecutionControl ?? getChatExecutionControl)(chatId);
+			if (expectedEpoch !== undefined && expectedEpoch !== this.#reconnectEpoch) return;
+			this.options.conversationUi.setExecutionControlFromRefresh(chatId, result.control);
 		} catch {
 			// Later queue broadcasts will converge the visible queue state.
+		}
+	}
+
+	#knownControlChatIds(selectedChatId: string | null): string[] {
+		return [
+			...(selectedChatId ? [selectedChatId] : []),
+			...this.options.conversationUi.executionControlChatIds,
+		].filter((chatId, index, all) => chatId && all.indexOf(chatId) === index);
+	}
+
+	async #refreshControls(chatIds: string[], epoch: number): Promise<void> {
+		for (let index = 0; index < chatIds.length; index += CONTROL_REFRESH_CONCURRENCY) {
+			if (epoch !== this.#reconnectEpoch) return;
+			await Promise.all(
+				chatIds
+					.slice(index, index + CONTROL_REFRESH_CONCURRENCY)
+					.map((chatId) => this.#refreshControl(chatId, epoch)),
+			);
 		}
 	}
 
@@ -163,7 +244,7 @@ export class ChatReconnectCoordinator {
 		const cursor = this.options.chatState.getCursor();
 		try {
 			const message = await this.#subscribe(chatId, cursor.generationId, cursor.lastSeq);
-			if (epoch !== this.#reconnectEpoch || this.options.getSelectedChatId() !== chatId) return;
+			if (epoch !== this.#reconnectEpoch || this.options.sessions.selectedChatId !== chatId) return;
 
 			if (message.mode === 'snapshot-required') {
 				await this.#loadSelectedSnapshot(chatId, epoch);
@@ -183,9 +264,10 @@ export class ChatReconnectCoordinator {
 				await this.#loadSelectedSnapshot(chatId, epoch);
 				return;
 			}
+			this.options.chatState.setPendingUserInputs(message.pendingUserInputs);
 			this.options.chatState.transcriptCache.markValidated(chatId);
 		} catch {
-			if (epoch !== this.#reconnectEpoch || this.options.getSelectedChatId() !== chatId) return;
+			if (epoch !== this.#reconnectEpoch || this.options.sessions.selectedChatId !== chatId) return;
 			try {
 				await this.#loadSelectedSnapshot(chatId, epoch);
 			} catch {
@@ -195,9 +277,9 @@ export class ChatReconnectCoordinator {
 	}
 
 	async #loadSelectedSnapshot(chatId: string, epoch: number): Promise<void> {
-		if (epoch !== this.#reconnectEpoch || this.options.getSelectedChatId() !== chatId) return;
+		if (epoch !== this.#reconnectEpoch || this.options.sessions.selectedChatId !== chatId) return;
 		await this.options.chatState.loadMessages(chatId);
-		if (epoch !== this.#reconnectEpoch || this.options.getSelectedChatId() !== chatId) return;
+		if (epoch !== this.#reconnectEpoch || this.options.sessions.selectedChatId !== chatId) return;
 		this.options.chatState.transcriptCache.markValidated(chatId);
 	}
 
@@ -211,18 +293,18 @@ export class ChatReconnectCoordinator {
 			if (epoch !== this.#reconnectEpoch) return;
 			const cursor = this.options.getVisibleChatCursor?.(chatId) ?? null;
 			if (!cursor) {
-				await this.options.loadVisibleChatSnapshot?.(chatId);
+				await this.#loadVisibleSnapshot(chatId, epoch);
 				continue;
 			}
 			try {
 				const message = await this.#subscribe(chatId, cursor.generationId, cursor.lastSeq);
 				if (epoch !== this.#reconnectEpoch) return;
 				if (message.mode === 'snapshot-required') {
-					await this.options.loadVisibleChatSnapshot?.(chatId);
+					await this.#loadVisibleSnapshot(chatId, epoch);
 					continue;
 				}
 				if (message.messages.length === 0 && message.lastSeq > cursor.lastSeq) {
-					await this.options.loadVisibleChatSnapshot?.(chatId);
+					await this.#loadVisibleSnapshot(chatId, epoch);
 					continue;
 				}
 				if (message.messages.length > 0) {
@@ -233,28 +315,25 @@ export class ChatReconnectCoordinator {
 						message.lastSeq,
 					);
 					if (applied === false) {
-						await this.options.loadVisibleChatSnapshot?.(chatId);
+						await this.#loadVisibleSnapshot(chatId, epoch);
 					}
 				}
 			} catch {
-				await this.options.loadVisibleChatSnapshot?.(chatId);
+				await this.#loadVisibleSnapshot(chatId, epoch);
 			}
 		}
 	}
 
-	async #resumeBackgroundChats(
-		excludedChatIds: Set<string>,
-		runningChatIds: Set<string>,
-		epoch: number,
-	): Promise<void> {
+	async #loadVisibleSnapshot(chatId: string, epoch: number): Promise<void> {
+		if (epoch !== this.#reconnectEpoch) return;
+		await this.options.loadVisibleChatSnapshot?.(chatId);
+	}
+
+	async #resumeBackgroundChats(excludedChatIds: Set<string>, epoch: number): Promise<void> {
 		const cursors = this.options
 			.getBackgroundCursors()
 			.filter((cursor) => !excludedChatIds.has(cursor.chatId))
 			.filter((cursor) => cursor.generationId && cursor.lastSeq > 0)
-			.sort(
-				(left, right) =>
-					Number(runningChatIds.has(right.chatId)) - Number(runningChatIds.has(left.chatId)),
-			)
 			.slice(0, BACKGROUND_RESUME_LIMIT);
 
 		let shouldRefresh = false;
@@ -291,7 +370,15 @@ export class ChatReconnectCoordinator {
 		}
 
 		if (epoch === this.#reconnectEpoch && shouldRefresh) {
-			await this.options.quietRefreshChats();
+			await this.#refreshChatsQuietly();
+		}
+	}
+
+	async #refreshChatsQuietly(): Promise<void> {
+		try {
+			await this.options.sessions.quietRefreshChats();
+		} catch (error) {
+			console.warn('[ChatReconnectCoordinator] Chat-list refresh failed', error);
 		}
 	}
 

@@ -11,11 +11,16 @@ import { KeyedPromiseLock } from '../lib/keyed-lock.ts';
 import {
   ChatNameStore,
   ChatOrderStore,
+  FeatureSettingsStore,
   FolderStore,
   SavedSearchStore,
   StartupDefaultsStore,
   UiSettingsStore,
 } from './domain-stores.js';
+import {
+  DEFAULT_REMOTE_FEATURE_SETTINGS,
+  normalizeRemoteFeatureSettings,
+} from '../../common/settings.js';
 import {
   normalizeRemoteSettingsVersion,
   normalizeUiSettings,
@@ -34,10 +39,13 @@ import {
 import type { IChatRegistry } from '../chats/store.js';
 import { createLogger } from '../lib/log.js';
 import { errorMessage, hasNodeErrorCode } from '../lib/errors.js';
+import { isRecord } from '../../common/json.js';
+import type { ReorderChatRequest } from '../../common/chat-order-contracts.js';
 
 const logger = createLogger('settings:store');
 import type {
   ChatFolder,
+  ChatReorderResult,
   ProjectSettings,
   ReorderResult,
   SavedChatSearch,
@@ -55,8 +63,6 @@ const LEGACY_LAST_KEYS = [
   'lastModelProtocol',
   'lastPermissionMode',
   'lastThinkingMode',
-  'lastClaudeThinkingMode',
-  'lastAmpAgentMode',
 ] as const;
 
 interface SanitizedSettingsResult {
@@ -68,8 +74,10 @@ type SessionNameChangedCallback = (chatId: string, title: string) => void;
 type ListChangedCallback = (reason: string, chatId: string) => void;
 type RemoteSettingsChangedCallback = () => void;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+interface SettingsStoreEvents {
+  'session-name-changed': Parameters<SessionNameChangedCallback>;
+  'list-changed': Parameters<ListChangedCallback>;
+  'remote-settings-changed': Parameters<RemoteSettingsChangedCallback>;
 }
 
 function stringRecord(raw: Record<string, unknown>): Record<string, string> {
@@ -82,6 +90,7 @@ function stringRecord(raw: Record<string, unknown>): Record<string, string> {
 
 function createEmpty(): ProjectSettings {
   return {
+    features: structuredClone(DEFAULT_REMOTE_FEATURE_SETTINGS),
     ui: {},
     paths: {},
     chatNames: {},
@@ -149,6 +158,12 @@ function sanitizeSavedSearch(raw: unknown): SavedChatSearch | null {
 function sanitizeProjectSettings(parsed: unknown): SanitizedSettingsResult {
   const raw = isRecord(parsed) ? parsed : {};
   let migrated = !isRecord(parsed);
+  const rawFeatures = isRecord(raw.features) ? raw.features : null;
+  const rawTranscriptSearch = isRecord(rawFeatures?.transcriptSearch)
+    ? rawFeatures.transcriptSearch
+    : null;
+  if (typeof rawTranscriptSearch?.enabled !== 'boolean') migrated = true;
+  const features = normalizeRemoteFeatureSettings(raw.features);
   const chatFolders = Array.isArray(raw.chatFolders)
     ? raw.chatFolders.map(sanitizeFolder).filter((folder): folder is ChatFolder => Boolean(folder))
     : [];
@@ -180,8 +195,6 @@ function sanitizeProjectSettings(parsed: unknown): SanitizedSettingsResult {
   const hasLegacyModeFields = [
     'lastPermissionMode',
     'lastThinkingMode',
-    'lastClaudeThinkingMode',
-    'lastAmpAgentMode',
   ].some((key) => key in raw);
   if (hasLegacyModeFields) {
     const legacyDefaults = legacyExecutionDefaults(raw);
@@ -196,6 +209,7 @@ function sanitizeProjectSettings(parsed: unknown): SanitizedSettingsResult {
 
   return {
     settings: {
+    features,
     ui: normalizeUiSettings(raw.ui),
     paths: pathResult.paths,
     chatNames: isRecord(raw.chatNames) ? stringRecord(raw.chatNames) : {},
@@ -212,13 +226,14 @@ function sanitizeProjectSettings(parsed: unknown): SanitizedSettingsResult {
   };
 }
 
-export class SettingsStore extends EventEmitter {
+export class SettingsStore extends EventEmitter<SettingsStoreEvents> {
   #cache: ProjectSettings | null = null;
   #mutationDraft: ProjectSettings | null = null;
   #workspaceDir: string;
   #writeLock = new KeyedPromiseLock();
   #chatNames: ChatNameStore;
   #uiSettings: UiSettingsStore;
+  #featureSettings: FeatureSettingsStore;
   #startupDefaults: StartupDefaultsStore;
   #chatOrder: ChatOrderStore;
   #savedSearches: SavedSearchStore;
@@ -239,6 +254,7 @@ export class SettingsStore extends EventEmitter {
     };
     this.#chatNames = new ChatNameStore(context);
     this.#uiSettings = new UiSettingsStore(context);
+    this.#featureSettings = new FeatureSettingsStore(context);
     this.#startupDefaults = new StartupDefaultsStore(context);
     this.#chatOrder = new ChatOrderStore(context);
     this.#savedSearches = new SavedSearchStore(context);
@@ -343,12 +359,24 @@ export class SettingsStore extends EventEmitter {
     return this.#chatNames.setSessionName(chatId, title);
   }
 
+  async setSessionNameIfAbsent(chatId: string, title: string): Promise<boolean> {
+    return this.#chatNames.setSessionNameIfAbsent(chatId, title);
+  }
+
   async removeSessionName(chatId: string): Promise<void> {
     return this.#chatNames.removeSessionName(chatId);
   }
 
   getUiSettings(): ProjectSettings['ui'] {
     return this.#uiSettings.getUiSettings();
+  }
+
+  getFeatureSettings(): ProjectSettings['features'] {
+    return this.#featureSettings.getFeatureSettings();
+  }
+
+  async setTranscriptSearchEnabled(enabled: boolean): Promise<ProjectSettings['features']> {
+    return this.#featureSettings.setTranscriptSearchEnabled(enabled);
   }
 
   async setUiSettings(patch: Record<string, unknown>): Promise<ProjectSettings['ui']> {
@@ -373,13 +401,17 @@ export class SettingsStore extends EventEmitter {
 
   getRemoteSettingsSnapshotSource(): {
     version: number;
+    features: ProjectSettings['features'];
     ui: ProjectSettings['ui'];
     paths: ProjectSettings['paths'];
     pinnedChatIds: string[];
     recentAgentSettings: ProjectSettings['recentAgentSettings'];
     executionDefaults: ProjectSettings['executionDefaults'];
   } {
-    return this.#uiSettings.getRemoteSettingsSnapshotSource();
+    return {
+      ...this.#uiSettings.getRemoteSettingsSnapshotSource(),
+      features: this.#featureSettings.getFeatureSettings(),
+    };
   }
 
   getArchivedChatIds(): string[] {
@@ -433,8 +465,11 @@ export class SettingsStore extends EventEmitter {
     return this.#chatOrder.toggleArchive(chatId);
   }
 
-  async reorderWindow(list: string, rawOldOrder: unknown, rawNewOrder: unknown): Promise<ReorderResult> {
-    return this.#chatOrder.reorderWindow(list, rawOldOrder, rawNewOrder);
+  async reorderChat(
+    request: ReorderChatRequest,
+    isKnownChat: (chatId: string) => boolean,
+  ): Promise<ChatReorderResult> {
+    return this.#chatOrder.reorderChat(request, isKnownChat);
   }
 
   getSavedSearches(): SavedChatSearch[] {
@@ -473,7 +508,4 @@ export class SettingsStore extends EventEmitter {
     return this.#folders.removeFolder(folderId);
   }
 
-  async reorderRelative(chatId: string, refId: string, mode: string): Promise<ReorderResult> {
-    return this.#chatOrder.reorderRelative(chatId, refId, mode);
-  }
 }

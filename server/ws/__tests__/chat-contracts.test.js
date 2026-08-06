@@ -13,17 +13,8 @@ const chatViewMessage = {
   message: { type: 'user-message', content: 'hello', timestamp: '2024-01-01T00:00:00Z' },
 };
 
-const mockAgents = {
-  getRunningSessions: mock(() => ({
-    claude: [],
-    codex: [],
-    opencode: [],
-    amp: [],
-    factory: [],
-    'direct-anthropic-compatible': [],
-    'direct-openai-compatible': [],
-    'direct-openai-responses-compatible': [],
-  })),
+const mockProcessing = {
+  snapshot: mock(() => [{ chatId: 'chat-running', phase: 'running' }]),
 };
 
 const mockRegistry = {
@@ -50,20 +41,46 @@ const mockNativeReloader = {
   })),
 };
 
+const mockQueue = {
+  readChatExecutionControl: mock(() => Promise.resolve(storedQueue())),
+};
+
+const mockPendingInputs = {
+  listForTransport: mock(() => []),
+};
+
+function storedQueue() {
+  return {
+    serverInstanceId: 'server-instance-test',
+    entries: [],
+    recentlyDispatched: [],
+    appliedCommands: [],
+    pause: null,
+    reorderRevision: 0,
+    version: 3,
+    updatedAt: '2024-01-01T00:00:00.000Z',
+  };
+}
+
 const injectedMocks = [
-  mockAgents.getRunningSessions,
+  mockProcessing.snapshot,
   mockRegistry.getChat,
   mockChatViews.readReplay,
   mockNativeReloader.reloadFromNative,
+  mockQueue.readChatExecutionControl,
+  mockPendingInputs.listForTransport,
 ];
 
 const moduleMocks = [sendWebSocketJson];
 
 function createHandler() {
   const instance = new ChatHandler({
-    agents: mockAgents,
+    serverInstanceId: 'server-instance-test',
+    processing: mockProcessing,
     chatViews: mockChatViews,
     nativeReloader: mockNativeReloader,
+    queue: mockQueue,
+    pendingInputs: mockPendingInputs,
     registry: mockRegistry,
   });
   return instance.createHandler();
@@ -86,6 +103,14 @@ function lastPublishedPayload(ws) {
   return calls.length > 0 ? JSON.parse(calls[calls.length - 1][1]) : null;
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
 describe('chat WebSocket handler', () => {
   let ws;
   let chatHandler;
@@ -93,7 +118,9 @@ describe('chat WebSocket handler', () => {
   beforeEach(() => {
     injectedMocks.forEach((fn) => fn.mockClear());
     moduleMocks.forEach((fn) => fn.mockClear());
+    mockProcessing.snapshot.mockReturnValue([{ chatId: 'chat-running', phase: 'running' }]);
     mockRegistry.getChat.mockReturnValue({ agentId: 'claude', nativePath: '/tmp/session.jsonl', agentSessionId: 'abc' });
+    mockQueue.readChatExecutionControl.mockResolvedValue(storedQueue());
     mockChatViews.readReplay.mockReturnValue({
       generationId: 'generation-1',
       mode: 'delta',
@@ -117,16 +144,209 @@ describe('chat WebSocket handler', () => {
     expect(ws.subscribe).toHaveBeenCalledWith('chat');
   });
 
-  it('responds with running sessions', async () => {
+  it('responds with a processing snapshot and per-chat queue outcomes for reconnect', async () => {
     await chatHandler.message(ws, {
-      type: 'chats-running-query',
-      clientRequestId: 'req-running-1',
+      type: 'reconnect-state-query',
+      clientRequestId: 'req-reconnect-1',
+      controlChatIds: ['chat-1', 'chat-2'],
+    });
+
+    expect(mockQueue.readChatExecutionControl).toHaveBeenCalledTimes(2);
+    expect(lastSentPayload()).toEqual({
+      type: 'reconnect-state',
+      clientRequestId: 'req-reconnect-1',
+      serverInstanceId: 'server-instance-test',
+      processing: {
+        outcome: 'snapshot',
+        chats: [{ chatId: 'chat-running', phase: 'running' }],
+      },
+      controlResults: [
+        { chatId: 'chat-1', outcome: 'snapshot', control: expect.objectContaining({ version: 3 }) },
+        { chatId: 'chat-2', outcome: 'snapshot', control: expect.objectContaining({ version: 3 }) },
+      ],
+    });
+  });
+
+  it('omits the server-only pause stack from reconnect execution-control snapshots', async () => {
+    mockQueue.readChatExecutionControl.mockResolvedValue({
+      ...storedQueue(),
+      pause: {
+        kind: 'manual',
+        id: 'pause-manual',
+        pausedAt: '2024-01-01T00:00:00.000Z',
+      },
+      resumePauses: [{
+        kind: 'provider-error',
+        id: 'pause-provider',
+        pausedAt: '2023-12-31T23:59:00.000Z',
+        entryId: 'entry-1',
+        errorCode: 'PROVIDER_FAILED',
+        message: 'provider failed',
+      }],
+    });
+
+    await chatHandler.message(ws, {
+      type: 'reconnect-state-query',
+      clientRequestId: 'req-reconnect-hidden-pauses',
+      controlChatIds: ['chat-1'],
+    });
+
+    const control = lastSentPayload().controlResults[0].control;
+    expect(control.queue.pause).toMatchObject({
+      kind: 'manual',
+      id: 'pause-manual',
+    });
+    expect(control.queue).not.toHaveProperty('resumePauses');
+  });
+
+  it('returns an authoritative empty processing snapshot', async () => {
+    mockProcessing.snapshot.mockReturnValue([]);
+
+    await chatHandler.message(ws, {
+      type: 'reconnect-state-query',
+      clientRequestId: 'req-reconnect-empty',
+      controlChatIds: [],
+    });
+
+    expect(lastSentPayload()).toEqual({
+      type: 'reconnect-state',
+      clientRequestId: 'req-reconnect-empty',
+      serverInstanceId: 'server-instance-test',
+      processing: { outcome: 'snapshot', chats: [] },
+      controlResults: [],
+    });
+  });
+
+  it('returns explicit not-found and unavailable reconnect queue outcomes', async () => {
+    mockRegistry.getChat.mockImplementation((chatId) => (
+      chatId === 'deleted-chat'
+        ? null
+        : { agentId: 'claude', nativePath: '/tmp/session.jsonl', agentSessionId: 'abc' }
+    ));
+    mockQueue.readChatExecutionControl.mockImplementation((chatId) => (
+      chatId === 'unavailable-chat'
+        ? Promise.reject(new Error('disk unavailable'))
+        : Promise.resolve(storedQueue())
+    ));
+
+    await chatHandler.message(ws, {
+      type: 'reconnect-state-query',
+      clientRequestId: 'req-reconnect-2',
+      controlChatIds: ['chat-1', 'deleted-chat', 'unavailable-chat'],
+    });
+
+    expect(mockQueue.readChatExecutionControl).toHaveBeenCalledTimes(2);
+    expect(lastSentPayload()).toMatchObject({
+      type: 'reconnect-state',
+      serverInstanceId: 'server-instance-test',
+      processing: {
+        outcome: 'snapshot',
+        chats: [{ chatId: 'chat-running', phase: 'running' }],
+      },
+      controlResults: [
+        { chatId: 'chat-1', outcome: 'snapshot' },
+        { chatId: 'deleted-chat', outcome: 'not-found' },
+        { chatId: 'unavailable-chat', outcome: 'unavailable' },
+      ],
+    });
+  });
+
+  it('preserves queue outcomes when the processing projection is unavailable', async () => {
+    mockProcessing.snapshot.mockImplementation(() => {
+      throw new Error('mapping incomplete');
+    });
+    mockRegistry.getChat.mockImplementation((chatId) => (
+      chatId === 'deleted-chat'
+        ? null
+        : { agentId: 'claude', nativePath: '/tmp/session.jsonl', agentSessionId: 'abc' }
+    ));
+    mockQueue.readChatExecutionControl.mockImplementation((chatId) => (
+      chatId === 'unavailable-chat'
+        ? Promise.reject(new Error('disk unavailable'))
+        : Promise.resolve(storedQueue())
+    ));
+
+    await chatHandler.message(ws, {
+      type: 'reconnect-state-query',
+      clientRequestId: 'req-reconnect-processing-unavailable',
+      controlChatIds: ['chat-1', 'deleted-chat', 'unavailable-chat'],
     });
 
     expect(lastSentPayload()).toMatchObject({
-      type: 'chat-sessions-running',
-      clientRequestId: 'req-running-1',
-      sessions: mockAgents.getRunningSessions(),
+      type: 'reconnect-state',
+      clientRequestId: 'req-reconnect-processing-unavailable',
+      serverInstanceId: 'server-instance-test',
+      processing: { outcome: 'unavailable' },
+      controlResults: [
+        { chatId: 'chat-1', outcome: 'snapshot' },
+        { chatId: 'deleted-chat', outcome: 'not-found' },
+        { chatId: 'unavailable-chat', outcome: 'unavailable' },
+      ],
+    });
+  });
+
+  it('captures processing after asynchronous queue reads finish', async () => {
+    const heldQueue = deferred();
+    let chats = [{ chatId: 'chat-before', phase: 'running' }];
+    mockProcessing.snapshot.mockImplementation(() => chats);
+    mockQueue.readChatExecutionControl.mockReturnValue(heldQueue.promise);
+
+    const response = chatHandler.message(ws, {
+      type: 'reconnect-state-query',
+      clientRequestId: 'req-reconnect-late-capture',
+      controlChatIds: ['chat-1'],
+    });
+    await Promise.resolve();
+    expect(mockProcessing.snapshot).not.toHaveBeenCalled();
+
+    chats = [{ chatId: 'chat-after', phase: 'stopping' }];
+    heldQueue.resolve(storedQueue());
+    await response;
+
+    expect(lastSentPayload()).toMatchObject({
+      type: 'reconnect-state',
+      serverInstanceId: 'server-instance-test',
+      processing: {
+        outcome: 'snapshot',
+        chats: [{ chatId: 'chat-after', phase: 'stopping' }],
+      },
+    });
+  });
+
+  it('sends an immediate correlated error for unexpected reconnect failures', async () => {
+    mockRegistry.getChat.mockImplementation(() => {
+      throw new Error('registry unavailable');
+    });
+
+    await chatHandler.message(ws, {
+      type: 'reconnect-state-query',
+      clientRequestId: 'req-reconnect-failed',
+      controlChatIds: ['chat-1'],
+    });
+
+    expect(lastSentPayload()).toEqual({
+      type: 'client-request-error',
+      clientRequestId: 'req-reconnect-failed',
+      requestType: 'reconnect-state-query',
+      code: 'INTERNAL_ERROR',
+      message: 'Failed to reconcile reconnect state',
+      retryable: true,
+    });
+  });
+
+  it('sends an uncorrelated fault when a failed reconnect request has no ID', async () => {
+    mockRegistry.getChat.mockImplementation(() => {
+      throw new Error('registry unavailable');
+    });
+
+    await chatHandler.message(ws, {
+      type: 'reconnect-state-query',
+      controlChatIds: ['chat-1'],
+    });
+
+    expect(lastSentPayload()).toEqual({
+      type: 'ws-fault',
+      error: 'Failed to reconcile reconnect state',
     });
   });
 
@@ -135,12 +355,21 @@ describe('chat WebSocket handler', () => {
       type: 'ws-ping',
       clientRequestId: 'req-ping-1',
       sentAt: 1234,
+      processing: {
+        outcome: 'snapshot',
+        chats: [{ chatId: 'chat-running', phase: 'running' }],
+      },
     });
 
     expect(lastSentPayload()).toMatchObject({
       type: 'ws-pong',
       clientRequestId: 'req-ping-1',
       sentAt: 1234,
+      serverInstanceId: 'server-instance-test',
+      processing: {
+        outcome: 'snapshot',
+        chats: [{ chatId: 'chat-running', phase: 'running' }],
+      },
     });
     expect(typeof lastSentPayload().serverTime).toBe('string');
   });
@@ -156,6 +385,14 @@ describe('chat WebSocket handler', () => {
   });
 
   it('replays same-generation deltas for a subscribe cursor', async () => {
+    const pendingInput = {
+      chatId: '123',
+      clientRequestId: 'req-unconfirmed',
+      content: 'unconfirmed while disconnected',
+      createdAt: '2024-01-01T00:00:00.000Z',
+      deliveryStatus: 'unconfirmed',
+    };
+    mockPendingInputs.listForTransport.mockReturnValueOnce([pendingInput]);
     await chatHandler.message(ws, {
       type: 'chat-subscribe',
       chatId: '123',
@@ -173,7 +410,9 @@ describe('chat WebSocket handler', () => {
       mode: 'delta',
       messages: [chatViewMessage],
       lastSeq: 1,
+      pendingUserInputs: [pendingInput],
     });
+    expect(mockPendingInputs.listForTransport).toHaveBeenCalledWith('123');
   });
 
   it('returns snapshot-required with null generationId when no view is loaded', async () => {
@@ -193,6 +432,7 @@ describe('chat WebSocket handler', () => {
       chatId: '123',
       generationId: null,
       mode: 'snapshot-required',
+      pendingUserInputs: [],
       messages: [],
       lastSeq: 0,
     });
@@ -250,6 +490,7 @@ describe('chat WebSocket handler', () => {
       lastSeq: 1,
     });
     expect(ws.publish.mock.calls[0][0]).toBe('chat');
+    expect(ws.publish.mock.calls[0][2]).toBe(true);
   });
 
   it('returns retryable CHAT_RUNNING for running-chat reload failures', async () => {

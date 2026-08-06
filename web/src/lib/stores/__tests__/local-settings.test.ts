@@ -7,22 +7,162 @@ describe('LocalSettingsStore', () => {
 		localStorage.clear();
 	});
 
-	it('defaults max chat width to none', () => {
+	it('defaults max chat width and file opening preferences', () => {
 		const store = createLocalSettingsStore();
 
+		expect(store.desktopLayoutOrder).toEqual(['chat-list', 'main', 'workspace-sidebar']);
 		expect(store.chatMaxWidth).toBe('none');
+		expect(store.overlayBackdropEffects).toBe(true);
+		expect(store.allowDirectChats).toBe(false);
 		expect(store.sidebarGroupByProject).toBe(true);
 		expect(store.sidebarGroupNestedProjectPaths).toBe(false);
 		expect(store.sidebarCompactChatItems).toBe(false);
 		expect(store.sidebarSortMode).toBe('manual');
+		expect(store.reduceMotion).toBe(false);
 		expect(store.showQuickCommitTray).toBe(true);
-		expect(store.textEditorOpenPlacement).toBe('dialog');
-		expect(store.imageViewerOpenPlacement).toBe('dialog');
-		expect(store.markdownViewerOpenPlacement).toBe('dialog');
+		expect(store.textEditorOpenPlacement).toBe('source');
+		expect(store.imageViewerOpenPlacement).toBe('source');
+		expect(store.markdownViewerOpenPlacement).toBe('source');
 		expect(store.terminalFontSize).toBe('13');
 		expect(store.hiddenToolTypes).toEqual([]);
 
 		store.destroy();
+	});
+
+	it('persists and restores the desktop layout order', () => {
+		const store = createLocalSettingsStore();
+		store.set('desktopLayoutOrder', ['workspace-sidebar', 'chat-list', 'main']);
+
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({
+			desktopLayoutOrder: ['workspace-sidebar', 'chat-list', 'main'],
+		});
+
+		const restored = createLocalSettingsStore();
+		expect(restored.desktopLayoutOrder).toEqual(['workspace-sidebar', 'chat-list', 'main']);
+
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('persists and sanitizes global shortcut overrides', () => {
+		const store = createLocalSettingsStore();
+		store.set('globalShortcuts', {
+			'delete-chat': { key: 'X', ctrl: true },
+			'new-chat': null,
+		});
+
+		const restored = createLocalSettingsStore();
+		expect(restored.globalShortcuts).toEqual({
+			'delete-chat': { key: 'x', ctrl: true },
+			'new-chat': null,
+		});
+
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('drops malformed persisted global shortcuts', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({
+				globalShortcuts: {
+					'delete-chat': { key: 'Control', ctrl: true },
+					unknown: { key: 'x', ctrl: true },
+				},
+			}),
+		);
+
+		const store = createLocalSettingsStore();
+		expect(store.globalShortcuts).toEqual({});
+		store.destroy();
+	});
+
+	it.each([
+		['chat-list', 'main'],
+		['chat-list', 'main', 'main'],
+		['chat-list', 'main', 'unknown'],
+		'chat-list,main,workspace-sidebar',
+	])('falls back atomically for malformed desktop layout order %j', (desktopLayoutOrder) => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ desktopLayoutOrder }),
+		);
+
+		const store = createLocalSettingsStore();
+
+		expect(store.desktopLayoutOrder).toEqual(['chat-list', 'main', 'workspace-sidebar']);
+		store.destroy();
+	});
+
+	it('copies desktop layout arrays between stores and snapshots', () => {
+		const first = createLocalSettingsStore();
+		const second = createLocalSettingsStore();
+
+		expect(first.desktopLayoutOrder).not.toBe(second.desktopLayoutOrder);
+		expect(first.snapshot().desktopLayoutOrder).not.toBe(first.desktopLayoutOrder);
+
+		first.destroy();
+		second.destroy();
+	});
+
+	it('normalizes malformed desktop layout orders passed to set', () => {
+		const store = createLocalSettingsStore();
+
+		store.set('desktopLayoutOrder', ['main', 'main', 'chat-list']);
+
+		expect(store.desktopLayoutOrder).toEqual(['chat-list', 'main', 'workspace-sidebar']);
+		store.destroy();
+	});
+
+	it('persists and restores disabled overlay backdrop effects', () => {
+		const store = createLocalSettingsStore();
+		store.set('overlayBackdropEffects', false);
+
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ overlayBackdropEffects: false });
+
+		const restored = createLocalSettingsStore();
+		expect(restored.overlayBackdropEffects).toBe(false);
+
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('defaults malformed overlay backdrop effects to enabled', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ overlayBackdropEffects: 'disabled' }),
+		);
+
+		const store = createLocalSettingsStore();
+
+		expect(store.overlayBackdropEffects).toBe(true);
+		store.destroy();
+	});
+
+	it('persists direct chat opt-in and rejects malformed persisted values', () => {
+		const store = createLocalSettingsStore();
+		store.toggle('allowDirectChats');
+
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ allowDirectChats: true });
+
+		const restored = createLocalSettingsStore();
+		expect(restored.allowDirectChats).toBe(true);
+		restored.destroy();
+		store.destroy();
+
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ allowDirectChats: 'enabled' }),
+		);
+		const malformed = createLocalSettingsStore();
+		expect(malformed.allowDirectChats).toBe(false);
+		malformed.destroy();
 	});
 
 	it('persists the terminal font size', () => {
@@ -52,27 +192,59 @@ describe('LocalSettingsStore', () => {
 		store.destroy();
 	});
 
-	it('persists independent file opening placements', () => {
+	it('persists and restores independent file opening preferences', () => {
 		const store = createLocalSettingsStore();
-		store.set('textEditorOpenPlacement', 'main');
+		store.set('textEditorOpenPlacement', 'other');
 		store.set('imageViewerOpenPlacement', 'sidebar');
 		store.set('markdownViewerOpenPlacement', 'dialog');
 
 		expect(
 			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
 		).toMatchObject({
-			textEditorOpenPlacement: 'main',
+			textEditorOpenPlacement: 'other',
 			imageViewerOpenPlacement: 'sidebar',
 			markdownViewerOpenPlacement: 'dialog',
 		});
 
 		const restored = createLocalSettingsStore();
-		expect(restored.textEditorOpenPlacement).toBe('main');
+		expect(restored.textEditorOpenPlacement).toBe('other');
 		expect(restored.imageViewerOpenPlacement).toBe('sidebar');
 		expect(restored.markdownViewerOpenPlacement).toBe('dialog');
 
 		store.destroy();
 		restored.destroy();
+	});
+
+	it('preserves valid legacy fixed placement values', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({
+				textEditorOpenPlacement: 'main',
+				imageViewerOpenPlacement: 'sidebar',
+				markdownViewerOpenPlacement: 'dialog',
+			}),
+		);
+
+		const store = createLocalSettingsStore();
+
+		expect(store.textEditorOpenPlacement).toBe('main');
+		expect(store.imageViewerOpenPlacement).toBe('sidebar');
+		expect(store.markdownViewerOpenPlacement).toBe('dialog');
+		store.destroy();
+	});
+
+	it('defaults missing file opening preferences to source', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ imageViewerOpenPlacement: 'main' }),
+		);
+
+		const store = createLocalSettingsStore();
+
+		expect(store.textEditorOpenPlacement).toBe('source');
+		expect(store.imageViewerOpenPlacement).toBe('main');
+		expect(store.markdownViewerOpenPlacement).toBe('source');
+		store.destroy();
 	});
 
 	it('falls back independently for invalid file opening placements', () => {
@@ -87,26 +259,26 @@ describe('LocalSettingsStore', () => {
 
 		const store = createLocalSettingsStore();
 
-		expect(store.textEditorOpenPlacement).toBe('dialog');
+		expect(store.textEditorOpenPlacement).toBe('source');
 		expect(store.imageViewerOpenPlacement).toBe('sidebar');
-		expect(store.markdownViewerOpenPlacement).toBe('dialog');
+		expect(store.markdownViewerOpenPlacement).toBe('source');
 		store.destroy();
 	});
 
 	it('persists hidden tool groups', () => {
 		const store = createLocalSettingsStore();
-		const commands = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'commands');
-		if (!commands) throw new Error('expected command tool group');
-		store.setToolTypesHidden(commands.toolTypes, true);
+		const bash = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'bash');
+		if (!bash) throw new Error('expected Bash tool group');
+		store.setToolTypesHidden(bash.toolTypes, true);
 
-		expect(store.areToolTypesHidden(commands.toolTypes)).toBe(true);
+		expect(store.areToolTypesHidden(bash.toolTypes)).toBe(true);
 		expect(
 			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
-		).toMatchObject({ hiddenToolTypes: commands.toolTypes });
+		).toMatchObject({ hiddenToolTypes: bash.toolTypes });
 
 		const restored = createLocalSettingsStore();
-		expect(restored.areToolTypesHidden(commands.toolTypes)).toBe(true);
-		restored.setToolTypesHidden(commands.toolTypes, false);
+		expect(restored.areToolTypesHidden(bash.toolTypes)).toBe(true);
+		restored.setToolTypesHidden(bash.toolTypes, false);
 		expect(restored.hiddenToolTypes).toEqual([]);
 
 		store.destroy();
@@ -121,10 +293,54 @@ describe('LocalSettingsStore', () => {
 
 		const store = createLocalSettingsStore();
 
-		const commands = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'commands');
-		if (!commands) throw new Error('expected command tool group');
-		expect(store.hiddenToolTypes).toEqual(commands.toolTypes);
-		expect(store.areToolTypesHidden(commands.toolTypes)).toBe(true);
+		const bash = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'bash');
+		if (!bash) throw new Error('expected Bash tool group');
+		expect(store.hiddenToolTypes).toEqual(bash.toolTypes);
+		expect(store.areToolTypesHidden(bash.toolTypes)).toBe(true);
+		store.destroy();
+	});
+
+	it('keeps Bash and Exec visibility independent', () => {
+		const store = createLocalSettingsStore();
+		const bash = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'bash');
+		const exec = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'exec');
+		if (!bash || !exec) throw new Error('expected Bash and Exec tool groups');
+
+		store.setToolTypesHidden(bash.toolTypes, true);
+
+		expect(store.hiddenToolTypes).toEqual(bash.toolTypes);
+		expect(store.areToolTypesHidden(bash.toolTypes)).toBe(true);
+		expect(store.areToolTypesHidden(exec.toolTypes)).toBe(false);
+
+		store.setToolTypesHidden(exec.toolTypes, true);
+		store.setToolTypesHidden(bash.toolTypes, false);
+
+		expect(store.hiddenToolTypes).toEqual(exec.toolTypes);
+		expect(store.areToolTypesHidden(bash.toolTypes)).toBe(false);
+		expect(store.areToolTypesHidden(exec.toolTypes)).toBe(true);
+		store.destroy();
+	});
+
+	it('preserves legacy combined command selections across the split', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({
+				hiddenToolTypes: [
+					'bash-tool-use',
+					'exec-tool-use',
+					'wait-tool-use',
+					'write-stdin-tool-use',
+				],
+			}),
+		);
+
+		const store = createLocalSettingsStore();
+		const bash = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'bash');
+		const exec = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'exec');
+		if (!bash || !exec) throw new Error('expected Bash and Exec tool groups');
+
+		expect(store.areToolTypesHidden(bash.toolTypes)).toBe(true);
+		expect(store.areToolTypesHidden(exec.toolTypes)).toBe(true);
 		store.destroy();
 	});
 
@@ -188,6 +404,7 @@ describe('LocalSettingsStore', () => {
 		store.set('sidebarGroupNestedProjectPaths', true);
 		store.set('sidebarCompactChatItems', true);
 		store.set('showQuickCommitTray', false);
+		store.toggle('reduceMotion');
 
 		expect(
 			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
@@ -197,12 +414,17 @@ describe('LocalSettingsStore', () => {
 			sidebarGroupNestedProjectPaths: true,
 			sidebarCompactChatItems: true,
 			showQuickCommitTray: false,
+			reduceMotion: true,
 		});
+
+		const restored = createLocalSettingsStore();
+		expect(restored.reduceMotion).toBe(true);
+		restored.destroy();
 
 		store.destroy();
 	});
 
-	it('syncs max chat width across storage events', () => {
+	it('syncs settings across storage events', () => {
 		const firstStore = createLocalSettingsStore();
 		const secondStore = createLocalSettingsStore();
 
@@ -211,11 +433,14 @@ describe('LocalSettingsStore', () => {
 			JSON.stringify({
 				...firstStore.snapshot(),
 				chatMaxWidth: 'small',
+				overlayBackdropEffects: false,
 				sidebarGroupByProject: true,
 				sidebarGroupNestedProjectPaths: true,
 				sidebarCompactChatItems: true,
 				showQuickCommitTray: false,
-				textEditorOpenPlacement: 'main',
+				allowDirectChats: true,
+				desktopLayoutOrder: ['main', 'workspace-sidebar', 'chat-list'],
+				textEditorOpenPlacement: 'source',
 				imageViewerOpenPlacement: 'sidebar',
 				markdownViewerOpenPlacement: 'main',
 			}),
@@ -228,11 +453,18 @@ describe('LocalSettingsStore', () => {
 		);
 
 		expect(secondStore.chatMaxWidth).toBe('small');
+		expect(secondStore.overlayBackdropEffects).toBe(false);
 		expect(secondStore.sidebarGroupByProject).toBe(true);
 		expect(secondStore.sidebarGroupNestedProjectPaths).toBe(true);
 		expect(secondStore.sidebarCompactChatItems).toBe(true);
 		expect(secondStore.showQuickCommitTray).toBe(false);
-		expect(secondStore.textEditorOpenPlacement).toBe('main');
+		expect(secondStore.allowDirectChats).toBe(true);
+		expect(secondStore.desktopLayoutOrder).toEqual([
+			'main',
+			'workspace-sidebar',
+			'chat-list',
+		]);
+		expect(secondStore.textEditorOpenPlacement).toBe('source');
 		expect(secondStore.imageViewerOpenPlacement).toBe('sidebar');
 		expect(secondStore.markdownViewerOpenPlacement).toBe('main');
 
@@ -253,5 +485,44 @@ describe('LocalSettingsStore', () => {
 		expect(store.sidebarGroupNestedProjectPaths).toBe(false);
 
 		store.destroy();
+	});
+
+	it('defaults the snippet trigger and persists valid values', () => {
+		const store = createLocalSettingsStore();
+		expect(store.snippetTrigger).toBe(';;');
+
+		store.set('snippetTrigger', '!!');
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ snippetTrigger: '!!' });
+
+		const restored = createLocalSettingsStore();
+		expect(restored.snippetTrigger).toBe('!!');
+
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('coerces invalid snippet triggers on set and on parse', () => {
+		const store = createLocalSettingsStore();
+
+		store.set('snippetTrigger', ';');
+		expect(store.snippetTrigger).toBe(';;');
+		store.set('snippetTrigger', 'ab');
+		expect(store.snippetTrigger).toBe(';;');
+		store.set('snippetTrigger', ';@');
+		expect(store.snippetTrigger).toBe(';;');
+		store.set('snippetTrigger', ';;ok');
+		expect(store.snippetTrigger).toBe(';;ok');
+
+		store.destroy();
+
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ snippetTrigger: 'way-too-long' }),
+		);
+		const restored = createLocalSettingsStore();
+		expect(restored.snippetTrigger).toBe(';;');
+		restored.destroy();
 	});
 });

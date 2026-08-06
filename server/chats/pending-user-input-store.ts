@@ -1,11 +1,30 @@
 import { EventEmitter } from 'events';
-import type { PendingUserInput, PendingUserInputClearReason } from '../../common/pending-user-input.js';
+import type { UserMessageDeliveryStatus } from '../../common/chat-types.js';
+import type {
+  PendingUserInput,
+  PendingUserInputClearReason,
+} from '../../common/pending-user-input.js';
+import { errorMessage } from '../lib/errors.ts';
+import { createLogger } from '../lib/log.ts';
+
+const logger = createLogger('pending-user-input-store');
 
 export type PendingUserInputRecord = PendingUserInput;
-export type PendingUserInputStoreClearReason = PendingUserInputClearReason | 'persisted';
+export type PendingUserInputStoreClearReason = PendingUserInputClearReason;
 
 type UpdatedCallback = (input: PendingUserInput) => void;
+type StatusUpdatedCallback = (
+  chatId: string,
+  clientRequestId: string,
+  deliveryStatus: UserMessageDeliveryStatus,
+) => void;
 type ClearedCallback = (chatId: string, clientRequestId: string, reason: PendingUserInputStoreClearReason) => void;
+
+interface PendingUserInputEvents {
+  updated: Parameters<UpdatedCallback>;
+  'status-updated': Parameters<StatusUpdatedCallback>;
+  cleared: Parameters<ClearedCallback>;
+}
 
 function byCreatedAt(left: { createdAt: string }, right: { createdAt: string }): number {
   return left.createdAt.localeCompare(right.createdAt);
@@ -21,10 +40,11 @@ function clonePendingInput(record: PendingUserInputRecord): PendingUserInput {
     ...(record.clientMessageId ? { clientMessageId: record.clientMessageId } : {}),
     ...(record.turnId ? { turnId: record.turnId } : {}),
     ...(record.images ? { images: record.images } : {}),
+    ...(record.attachments ? { attachments: record.attachments } : {}),
   };
 }
 
-export class PendingUserInputStore extends EventEmitter {
+export class PendingUserInputStore extends EventEmitter<PendingUserInputEvents> {
   #recordsByChatId = new Map<string, PendingUserInputRecord[]>();
 
   listForChat(chatId: string): PendingUserInput[] {
@@ -42,7 +62,7 @@ export class PendingUserInputStore extends EventEmitter {
     return (this.#recordsByChatId.get(chatId)?.length ?? 0) > 0;
   }
 
-  upsert(input: PendingUserInput): PendingUserInput {
+  upsert(input: PendingUserInputRecord): PendingUserInput {
     const records = this.#recordsByChatId.get(input.chatId) ?? [];
     const index = records.findIndex((record) => record.clientRequestId === input.clientRequestId);
     const next: PendingUserInputRecord = { ...input };
@@ -60,6 +80,40 @@ export class PendingUserInputStore extends EventEmitter {
     const normalized = clonePendingInput(stored);
     this.emit('updated', normalized);
     return normalized;
+  }
+
+  updateDeliveryStatus(
+    chatId: string,
+    clientRequestId: string,
+    deliveryStatus: UserMessageDeliveryStatus,
+  ): boolean {
+    const records = this.#recordsByChatId.get(chatId);
+    const record = records?.find((candidate) => candidate.clientRequestId === clientRequestId);
+    if (!record) return false;
+    if (record.deliveryStatus === deliveryStatus) return true;
+    record.deliveryStatus = deliveryStatus;
+    try {
+      this.emit('status-updated', chatId, clientRequestId, deliveryStatus);
+    } catch (error) {
+      logger.warn(
+        'delivery-status listener failed after update:',
+        errorMessage(error, 'Unknown delivery-status listener failure'),
+      );
+    }
+    return true;
+  }
+
+  isCurrentRecord(chatId: string, record: PendingUserInputRecord): boolean {
+    return this.#recordsByChatId.get(chatId)?.some((candidate) => candidate === record) ?? false;
+  }
+
+  updateDeliveryStatusIfCurrent(
+    chatId: string,
+    record: PendingUserInputRecord,
+    deliveryStatus: UserMessageDeliveryStatus,
+  ): boolean {
+    if (!this.isCurrentRecord(chatId, record)) return false;
+    return this.updateDeliveryStatus(chatId, record.clientRequestId, deliveryStatus);
   }
 
   clear(chatId: string, clientRequestId: string, reason: PendingUserInputStoreClearReason): boolean {
@@ -107,6 +161,10 @@ export class PendingUserInputStore extends EventEmitter {
 
   onUpdated(callback: UpdatedCallback): void {
     this.on('updated', callback);
+  }
+
+  onStatusUpdated(callback: StatusUpdatedCallback): void {
+    this.on('status-updated', callback);
   }
 
   onCleared(callback: ClearedCallback): void {

@@ -10,9 +10,11 @@
 	import NotificationHost from '$lib/components/shared/NotificationHost.svelte';
 	import type { MobileWorkspaceTabId } from '$lib/components/workspace/mobile-workspace-tabs';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { DesktopLayoutEdge } from '$lib/layout/desktop-layout.js';
 
 	const lazySettings = () => import('../settings/Settings.svelte');
 	const lazyScheduledPrompts = () => import('../settings/ScheduledPromptsDialog.svelte');
+	const lazySnippets = () => import('../snippets/SnippetsDialog.svelte');
 	import {
 		getNavigation,
 		getChatSessions,
@@ -88,15 +90,17 @@
 	let mobileViewportBaselineHeight = $state<number | null>(null);
 	let mobileKeyboardVisible = $state(false);
 	let reloadSelectedChatFn = $state<((chatId: string) => Promise<void>) | null>(null);
-	const effectiveWorkspaceFullscreen = $derived(
-		!isMobile && workspace.layout.snapshot.manualFullscreen,
+	const workspaceFullscreen = $derived(
+		!isMobile && workspace.layout.snapshot.fullscreenHost !== null,
 	);
 	const hideLeftForGit = $derived(
 		!isMobile &&
 			localSettings.hideChatListWhenGitInMain &&
-			workspace.layout.activeMainKind === 'git',
+			(workspace.layout.activeMainKind === 'git' ||
+				workspace.layout.activeMainKind === 'git-history' ||
+				workspace.layout.activeMainKind === 'git-compare'),
 	);
-	const hideLeftSidebar = $derived(effectiveWorkspaceFullscreen || hideLeftForGit);
+	const hideLeftSidebar = $derived(workspaceFullscreen || hideLeftForGit);
 	const mobileActiveDescriptor = $derived(
 		workspace.layout.surface(workspace.layout.snapshot.mobileActiveSurfaceId),
 	);
@@ -113,11 +117,12 @@
 	});
 	const mobileTransientSurface = $derived(
 		mobileActiveDescriptor?.type === 'file' ||
-			(mobileActiveDescriptor?.type === 'singleton' && mobileActiveDescriptor.kind === 'commit'),
+			(mobileActiveDescriptor?.type === 'singleton' &&
+				(mobileActiveDescriptor.kind === 'commit' ||
+					mobileActiveDescriptor.kind === 'git-history' ||
+					mobileActiveDescriptor.kind === 'git-compare')),
 	);
-	const notificationDesktopLeftPx = $derived(
-		hideLeftSidebar ? 16 : localSettings.sidebarWidth + 16,
-	);
+	let notificationDesktopInlineStartPx = $state(16);
 	const sidebarMounted = $derived(!isMobile || appShell.sidebarOpen);
 	const displayedSidebarChatIds = $derived.by(() =>
 		buildSidebarDisplayChatIds({
@@ -227,18 +232,6 @@
 	function quietRefresh() {
 		return sessions.quietRefreshChats();
 	}
-
-	// Fetches chat list + processing state whenever the WS connects
-	// (initial page load and reconnect).
-	$effect(() => {
-		if (!ws.isConnected) return;
-		sessions.refreshChatsAndReconcileProcessing().catch((error) => {
-			console.warn(
-				'app-shell: failed to reconcile running chats:',
-				error instanceof Error ? error.message : String(error),
-			);
-		});
-	});
 
 	$effect(() => {
 		const status = ws.connectionStatus;
@@ -453,36 +446,41 @@
 	/>
 {/snippet}
 
+{#snippet desktopChatList(placement: { dividerEdge: DesktopLayoutEdge })}
+	<div
+		data-desktop-layout-pane="chat-list"
+		data-workspace-chat-list
+		onfocusin={() => workspace.noteChatListFocus()}
+		onpointerdown={() => workspace.noteChatListFocus()}
+		class="relative h-full shrink-0 overflow-hidden border-border"
+		class:border-s={placement.dividerEdge === 'start' && !hideLeftSidebar}
+		class:border-e={placement.dividerEdge === 'end' && !hideLeftSidebar}
+		class:pointer-events-none={hideLeftSidebar || workspaceOverlayOpen}
+		style:width={hideLeftSidebar ? '0px' : `${localSettings.sidebarWidth}px`}
+		aria-hidden={hideLeftSidebar || workspaceOverlayOpen}
+		inert={hideLeftSidebar || workspaceOverlayOpen}
+	>
+		{@render sidebarContent(false, handleChatSelect)}
+		{#if !hideLeftSidebar}
+			<ResizeHandle
+				edge={placement.dividerEdge}
+				width={localSettings.sidebarWidth}
+				onResize={(width) => localSettings.set('sidebarWidth', width)}
+			/>
+		{/if}
+	</div>
+{/snippet}
+
 <div
 	class="flex w-screen overflow-hidden bg-background text-foreground"
 	class:mobile-shell={isMobile}
 	class:h-dvh={!isMobile}
 	class:flex-col={isMobile}
 >
-	{#if !isMobile}
-		<div
-			data-workspace-chat-list
-			onfocusin={() => workspace.noteChatListFocus()}
-			onpointerdown={() => workspace.noteChatListFocus()}
-			class={`relative h-full overflow-hidden ${hideLeftSidebar ? 'w-0 border-r-0 pointer-events-none' : 'flex-shrink-0 border-r border-border'} ${workspaceOverlayOpen ? 'pointer-events-none' : ''}`}
-			style:width={hideLeftSidebar ? '0px' : `${localSettings.sidebarWidth}px`}
-			aria-hidden={hideLeftSidebar || workspaceOverlayOpen}
-			inert={hideLeftSidebar || workspaceOverlayOpen}
-		>
-			{@render sidebarContent(false, handleChatSelect)}
-			{#if !hideLeftSidebar}
-				<ResizeHandle
-					width={localSettings.sidebarWidth}
-					onResize={(width) => localSettings.set('sidebarWidth', width)}
-				/>
-			{/if}
-		</div>
-	{/if}
-
 	{#if isMobile && appShell.sidebarOpen}
 		<div class="fixed inset-0 z-40">
 			<button
-				class="absolute inset-0 bg-foreground/40"
+				class="absolute inset-0 transient-backdrop"
 				onclick={closeMobileSidebar}
 				aria-label={m.layout_close_sidebar()}
 			></button>
@@ -503,10 +501,12 @@
 		<div class="min-h-0 flex-1 overflow-hidden">
 			<WorkspaceRoot
 				{isMobile}
+				desktopLayoutOrder={localSettings.desktopLayoutOrder}
+				desktopChatListWidth={localSettings.sidebarWidth}
+				desktopChatListHidden={hideLeftSidebar}
+				{desktopChatList}
+				onMainInlineStartChange={(pixels) => (notificationDesktopInlineStartPx = pixels + 16)}
 				onMenuClick={isMobile ? toggleMobileSidebar : undefined}
-				isDesktopFullscreen={effectiveWorkspaceFullscreen}
-				onToggleDesktopFullscreen={() =>
-					void workspace.setManualFullscreen(!effectiveWorkspaceFullscreen)}
 				onRegisterReload={handleRegisterReload}
 				onOverlayModalChange={(open) => (workspaceOverlayOpen = open)}
 				chatActions={workspaceChatActions}
@@ -563,7 +563,7 @@
 <FileDialogHost />
 <FileDirtyUnloadGuard />
 <WorkspaceCloseGuard />
-<NotificationHost {notifications} desktopLeftPx={notificationDesktopLeftPx} />
+<NotificationHost {notifications} desktopInlineStartPx={notificationDesktopInlineStartPx} />
 
 {#if appShell.showSettings}
 	{#await lazySettings() then { default: Settings }}
@@ -574,5 +574,11 @@
 {#if appShell.showScheduledPrompts}
 	{#await lazyScheduledPrompts() then { default: ScheduledPromptsDialog }}
 		<ScheduledPromptsDialog />
+	{/await}
+{/if}
+
+{#if appShell.showSnippets}
+	{#await lazySnippets() then { default: SnippetsDialog }}
+		<SnippetsDialog />
 	{/await}
 {/if}

@@ -8,21 +8,41 @@ import {
 } from '$lib/utils/local-persistence';
 import type { DesktopPlacement } from '$lib/workspace/surface-types.js';
 import { parseFontSizeOption, type FontSizeOption } from '$lib/utils/font-size.js';
+import {
+	DEFAULT_DESKTOP_LAYOUT_ORDER,
+	normalizeDesktopLayoutOrder,
+	type DesktopLayoutOrder,
+} from '$lib/layout/desktop-layout.js';
+import {
+	sanitizeGlobalShortcutOverrides,
+	type GlobalShortcutOverrides,
+} from '$lib/workspace/global-shortcuts.js';
+import {
+	DEFAULT_SNIPPET_TRIGGER,
+	normalizeSnippetTrigger,
+} from '$lib/chat/composer/snippet-trigger.js';
 
 export type ThemeMode = 'dark' | 'light' | 'system';
 export const CHAT_MAX_WIDTH_VALUES = ['none', 'large', 'medium', 'small'] as const;
 export type ChatMaxWidth = (typeof CHAT_MAX_WIDTH_VALUES)[number];
 export const SIDEBAR_SORT_MODE_VALUES = ['manual', 'recent'] as const;
 export type SidebarSortMode = (typeof SIDEBAR_SORT_MODE_VALUES)[number];
+export type FileOpenPlacementPreference = DesktopPlacement | 'source' | 'other';
 export const FILE_OPEN_PLACEMENT_VALUES = [
+	'source',
+	'other',
 	'dialog',
 	'main',
 	'sidebar',
-] as const satisfies readonly DesktopPlacement[];
+] as const satisfies readonly FileOpenPlacementPreference[];
 export const HIDEABLE_TOOL_GROUPS = [
 	{
-		id: 'commands',
-		toolTypes: ['bash-tool-use', 'exec-tool-use', 'wait-tool-use', 'write-stdin-tool-use'],
+		id: 'bash',
+		toolTypes: ['bash-tool-use', 'write-stdin-tool-use'],
+	},
+	{
+		id: 'exec',
+		toolTypes: ['exec-tool-use', 'wait-tool-use'],
 	},
 	{
 		id: 'file-reads',
@@ -74,13 +94,18 @@ export const HIDEABLE_TOOL_TYPE_VALUES: readonly HideableToolType[] = HIDEABLE_T
 export interface LocalSettingsSnapshot {
 	theme: ThemeMode;
 	colorblindMode: boolean;
+	overlayBackdropEffects: boolean;
 	autoExpandTools: boolean;
 	showThinking: boolean;
+	allowDirectChats: boolean;
+	reduceMotion: boolean;
 	showQuickCommitTray: boolean;
 	autoScrollToBottom: boolean;
 	sendByShiftEnter: boolean;
+	snippetTrigger: string;
 	chatMaxWidth: ChatMaxWidth;
 	hideChatListWhenGitInMain: boolean;
+	desktopLayoutOrder: DesktopLayoutOrder;
 	sidebarVisible: boolean;
 	sidebarWidth: number;
 	sidebarGroupByProject: boolean;
@@ -93,17 +118,21 @@ export interface LocalSettingsSnapshot {
 	gitDiffFontSize: string;
 	markdownViewerFontSize: string;
 	terminalFontSize: FontSizeOption;
-	textEditorOpenPlacement: DesktopPlacement;
-	imageViewerOpenPlacement: DesktopPlacement;
-	markdownViewerOpenPlacement: DesktopPlacement;
+	textEditorOpenPlacement: FileOpenPlacementPreference;
+	imageViewerOpenPlacement: FileOpenPlacementPreference;
+	markdownViewerOpenPlacement: FileOpenPlacementPreference;
 	language: string;
 	hiddenToolTypes: HideableToolType[];
+	globalShortcuts: GlobalShortcutOverrides;
 }
 
 type BooleanLocalSettingKey =
 	| 'colorblindMode'
+	| 'overlayBackdropEffects'
 	| 'autoExpandTools'
 	| 'showThinking'
+	| 'allowDirectChats'
+	| 'reduceMotion'
 	| 'showQuickCommitTray'
 	| 'autoScrollToBottom'
 	| 'sendByShiftEnter'
@@ -118,13 +147,18 @@ type BooleanLocalSettingKey =
 const DEFAULTS: LocalSettingsSnapshot = {
 	theme: 'system',
 	colorblindMode: false,
+	overlayBackdropEffects: true,
 	autoExpandTools: false,
 	showThinking: true,
+	allowDirectChats: false,
+	reduceMotion: false,
 	showQuickCommitTray: true,
 	autoScrollToBottom: true,
 	sendByShiftEnter: false,
+	snippetTrigger: DEFAULT_SNIPPET_TRIGGER,
 	chatMaxWidth: 'none',
 	hideChatListWhenGitInMain: false,
+	desktopLayoutOrder: [...DEFAULT_DESKTOP_LAYOUT_ORDER],
 	sidebarVisible: true,
 	sidebarWidth: 320,
 	sidebarGroupByProject: true,
@@ -137,11 +171,12 @@ const DEFAULTS: LocalSettingsSnapshot = {
 	gitDiffFontSize: '12',
 	markdownViewerFontSize: '12',
 	terminalFontSize: '13',
-	textEditorOpenPlacement: 'dialog',
-	imageViewerOpenPlacement: 'dialog',
-	markdownViewerOpenPlacement: 'dialog',
+	textEditorOpenPlacement: 'source',
+	imageViewerOpenPlacement: 'source',
+	markdownViewerOpenPlacement: 'source',
 	language: 'en',
 	hiddenToolTypes: [],
+	globalShortcuts: {},
 };
 
 function parseBoolean(value: unknown, fallback: boolean): boolean {
@@ -178,13 +213,17 @@ function parseSidebarSortMode(value: unknown): SidebarSortMode {
 		: DEFAULTS.sidebarSortMode;
 }
 
-export function isFileOpenPlacement(value: unknown): value is DesktopPlacement {
+export function isFileOpenPlacement(value: unknown): value is FileOpenPlacementPreference {
 	return (
-		typeof value === 'string' && FILE_OPEN_PLACEMENT_VALUES.includes(value as DesktopPlacement)
+		typeof value === 'string' &&
+		FILE_OPEN_PLACEMENT_VALUES.includes(value as FileOpenPlacementPreference)
 	);
 }
 
-function parseFileOpenPlacement(value: unknown, fallback: DesktopPlacement): DesktopPlacement {
+function parseFileOpenPlacement(
+	value: unknown,
+	fallback: FileOpenPlacementPreference,
+): FileOpenPlacementPreference {
 	return isFileOpenPlacement(value) ? value : fallback;
 }
 
@@ -200,16 +239,24 @@ function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 	return {
 		theme: parseTheme(parsed.theme),
 		colorblindMode: parseBoolean(parsed.colorblindMode, DEFAULTS.colorblindMode),
+		overlayBackdropEffects: parseBoolean(
+			parsed.overlayBackdropEffects,
+			DEFAULTS.overlayBackdropEffects,
+		),
 		autoExpandTools: parseBoolean(parsed.autoExpandTools, DEFAULTS.autoExpandTools),
 		showThinking: parseBoolean(parsed.showThinking, DEFAULTS.showThinking),
+		allowDirectChats: parseBoolean(parsed.allowDirectChats, DEFAULTS.allowDirectChats),
+		reduceMotion: parseBoolean(parsed.reduceMotion, DEFAULTS.reduceMotion),
 		showQuickCommitTray: parseBoolean(parsed.showQuickCommitTray, DEFAULTS.showQuickCommitTray),
 		autoScrollToBottom: parseBoolean(parsed.autoScrollToBottom, DEFAULTS.autoScrollToBottom),
 		sendByShiftEnter: parseBoolean(parsed.sendByShiftEnter, DEFAULTS.sendByShiftEnter),
+		snippetTrigger: normalizeSnippetTrigger(parsed.snippetTrigger),
 		chatMaxWidth: parseChatMaxWidth(parsed.chatMaxWidth),
 		hideChatListWhenGitInMain: parseBoolean(
 			parsed.hideChatListWhenGitInMain,
 			DEFAULTS.hideChatListWhenGitInMain,
 		),
+		desktopLayoutOrder: normalizeDesktopLayoutOrder(parsed.desktopLayoutOrder),
 		sidebarVisible: parseBoolean(parsed.sidebarVisible, DEFAULTS.sidebarVisible),
 		sidebarWidth: parseSidebarWidth(parsed.sidebarWidth),
 		sidebarGroupByProject: parseBoolean(
@@ -251,6 +298,7 @@ function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 		),
 		language: parseString(parsed.language, DEFAULTS.language),
 		hiddenToolTypes: normalizeHiddenToolTypes(parsed.hiddenToolTypes),
+		globalShortcuts: sanitizeGlobalShortcutOverrides(parsed.globalShortcuts),
 	};
 }
 
@@ -277,13 +325,18 @@ function persistLocalSettings(snapshot: LocalSettingsSnapshot): void {
 export class LocalSettingsStore {
 	theme = $state<ThemeMode>(DEFAULTS.theme);
 	colorblindMode = $state(DEFAULTS.colorblindMode);
+	overlayBackdropEffects = $state(DEFAULTS.overlayBackdropEffects);
 	autoExpandTools = $state(DEFAULTS.autoExpandTools);
 	showThinking = $state(DEFAULTS.showThinking);
+	allowDirectChats = $state(DEFAULTS.allowDirectChats);
+	reduceMotion = $state(DEFAULTS.reduceMotion);
 	showQuickCommitTray = $state(DEFAULTS.showQuickCommitTray);
 	autoScrollToBottom = $state(DEFAULTS.autoScrollToBottom);
 	sendByShiftEnter = $state(DEFAULTS.sendByShiftEnter);
+	snippetTrigger = $state(DEFAULTS.snippetTrigger);
 	chatMaxWidth = $state<ChatMaxWidth>(DEFAULTS.chatMaxWidth);
 	hideChatListWhenGitInMain = $state(DEFAULTS.hideChatListWhenGitInMain);
+	desktopLayoutOrder = $state<DesktopLayoutOrder>([...DEFAULT_DESKTOP_LAYOUT_ORDER]);
 	sidebarVisible = $state(DEFAULTS.sidebarVisible);
 	sidebarWidth = $state(DEFAULTS.sidebarWidth);
 	sidebarGroupByProject = $state(DEFAULTS.sidebarGroupByProject);
@@ -296,11 +349,14 @@ export class LocalSettingsStore {
 	gitDiffFontSize = $state(DEFAULTS.gitDiffFontSize);
 	markdownViewerFontSize = $state(DEFAULTS.markdownViewerFontSize);
 	terminalFontSize = $state(DEFAULTS.terminalFontSize);
-	textEditorOpenPlacement = $state<DesktopPlacement>(DEFAULTS.textEditorOpenPlacement);
-	imageViewerOpenPlacement = $state<DesktopPlacement>(DEFAULTS.imageViewerOpenPlacement);
-	markdownViewerOpenPlacement = $state<DesktopPlacement>(DEFAULTS.markdownViewerOpenPlacement);
+	textEditorOpenPlacement = $state<FileOpenPlacementPreference>(DEFAULTS.textEditorOpenPlacement);
+	imageViewerOpenPlacement = $state<FileOpenPlacementPreference>(DEFAULTS.imageViewerOpenPlacement);
+	markdownViewerOpenPlacement = $state<FileOpenPlacementPreference>(
+		DEFAULTS.markdownViewerOpenPlacement,
+	);
 	language = $state(DEFAULTS.language);
 	hiddenToolTypes = $state<HideableToolType[]>(DEFAULTS.hiddenToolTypes);
+	globalShortcuts = $state<GlobalShortcutOverrides>(DEFAULTS.globalShortcuts);
 
 	#storageListener = (event: StorageEvent) => {
 		if (event.key !== LOCAL_STORAGE_KEYS.localSettings) return;
@@ -322,10 +378,17 @@ export class LocalSettingsStore {
 	}
 
 	set<K extends keyof LocalSettingsSnapshot>(key: K, value: LocalSettingsSnapshot[K]): void {
-		const normalizedValue = key === 'hiddenToolTypes' ? normalizeHiddenToolTypes(value) : value;
-		(this as unknown as Record<K, LocalSettingsSnapshot[K]>)[key] =
-			normalizedValue as LocalSettingsSnapshot[K];
-		persistLocalSettings(this.snapshot());
+		const next = { ...this.snapshot(), [key]: value };
+		if (key === 'snippetTrigger') next.snippetTrigger = normalizeSnippetTrigger(value);
+		if (key === 'hiddenToolTypes') next.hiddenToolTypes = normalizeHiddenToolTypes(value);
+		if (key === 'desktopLayoutOrder') {
+			next.desktopLayoutOrder = normalizeDesktopLayoutOrder(value);
+		}
+		if (key === 'globalShortcuts') {
+			next.globalShortcuts = sanitizeGlobalShortcutOverrides(value);
+		}
+		this.#apply(next);
+		persistLocalSettings(next);
 	}
 
 	toggle(key: BooleanLocalSettingKey): void {
@@ -348,13 +411,18 @@ export class LocalSettingsStore {
 		return {
 			theme: this.theme,
 			colorblindMode: this.colorblindMode,
+			overlayBackdropEffects: this.overlayBackdropEffects,
 			autoExpandTools: this.autoExpandTools,
 			showThinking: this.showThinking,
+			allowDirectChats: this.allowDirectChats,
+			reduceMotion: this.reduceMotion,
 			showQuickCommitTray: this.showQuickCommitTray,
 			autoScrollToBottom: this.autoScrollToBottom,
 			sendByShiftEnter: this.sendByShiftEnter,
+			snippetTrigger: this.snippetTrigger,
 			chatMaxWidth: this.chatMaxWidth,
 			hideChatListWhenGitInMain: this.hideChatListWhenGitInMain,
+			desktopLayoutOrder: [...this.desktopLayoutOrder],
 			sidebarVisible: this.sidebarVisible,
 			sidebarWidth: this.sidebarWidth,
 			sidebarGroupByProject: this.sidebarGroupByProject,
@@ -372,19 +440,25 @@ export class LocalSettingsStore {
 			markdownViewerOpenPlacement: this.markdownViewerOpenPlacement,
 			language: this.language,
 			hiddenToolTypes: this.hiddenToolTypes,
+			globalShortcuts: { ...this.globalShortcuts },
 		};
 	}
 
 	#apply(snap: LocalSettingsSnapshot): void {
 		this.theme = snap.theme;
 		this.colorblindMode = snap.colorblindMode;
+		this.overlayBackdropEffects = snap.overlayBackdropEffects;
 		this.autoExpandTools = snap.autoExpandTools;
 		this.showThinking = snap.showThinking;
+		this.allowDirectChats = snap.allowDirectChats;
+		this.reduceMotion = snap.reduceMotion;
 		this.showQuickCommitTray = snap.showQuickCommitTray;
 		this.autoScrollToBottom = snap.autoScrollToBottom;
 		this.sendByShiftEnter = snap.sendByShiftEnter;
+		this.snippetTrigger = snap.snippetTrigger;
 		this.chatMaxWidth = snap.chatMaxWidth;
 		this.hideChatListWhenGitInMain = snap.hideChatListWhenGitInMain;
+		this.desktopLayoutOrder = [...snap.desktopLayoutOrder];
 		this.sidebarVisible = snap.sidebarVisible;
 		this.sidebarWidth = snap.sidebarWidth;
 		this.sidebarGroupByProject = snap.sidebarGroupByProject;
@@ -402,6 +476,7 @@ export class LocalSettingsStore {
 		this.markdownViewerOpenPlacement = snap.markdownViewerOpenPlacement;
 		this.language = snap.language;
 		this.hiddenToolTypes = snap.hiddenToolTypes;
+		this.globalShortcuts = { ...snap.globalShortcuts };
 	}
 }
 

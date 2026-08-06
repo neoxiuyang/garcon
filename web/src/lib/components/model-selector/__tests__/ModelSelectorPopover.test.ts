@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ModelSelectorPopoverHost from './ModelSelectorPopoverHost.svelte';
 import type { ModelSelectorRecentOption } from '../model-selector-types';
+import { DIRECT_ANTHROPIC_COMPATIBLE_AGENT_ID } from '$shared/agents';
 
 let originalMatchMedia: typeof window.matchMedia | undefined;
 
@@ -18,7 +19,8 @@ function installMatchMedia(matchesCompact: boolean): void {
 		configurable: true,
 		writable: true,
 		value: vi.fn((query: string) => ({
-			matches: query === '(max-width: 639px)' ? matchesCompact : false,
+			matches:
+				query === '(max-width: 639px)' || query === '(max-width: 899px)' ? matchesCompact : false,
 			media: query,
 			onchange: null,
 			addEventListener: vi.fn(),
@@ -116,6 +118,22 @@ function endpointRecent(): ModelSelectorRecentOption {
 	});
 }
 
+function directRecent(): ModelSelectorRecentOption {
+	return {
+		id: 'direct-openai-responses-compatible:responses-model',
+		agentId: 'direct-openai-responses-compatible',
+		modelValue: 'responses-model',
+		model: 'responses-model',
+		apiProviderId: null,
+		modelEndpointId: null,
+		modelProtocol: null,
+		agentLabel: 'Direct (Responses)',
+		sourceLabel: 'Direct (Responses)',
+		modelLabel: 'Responses Model',
+		displayLabel: 'Direct (Responses) · Responses Model',
+	};
+}
+
 function buttonForText(container: HTMLElement, text: string): HTMLElement {
 	const button = within(container).getByText(text).closest('button');
 	expect(button).toBeTruthy();
@@ -170,6 +188,153 @@ describe('ModelSelectorPopover', () => {
 		});
 		await waitFor(() => {
 			expect(screen.queryByRole('listbox', { name: 'Model' })).toBeNull();
+		});
+	});
+
+	it('stages a desktop generation model until an effort is selected', async () => {
+		const onChange = vi.fn();
+
+		render(ModelSelectorPopoverHost, {
+			value: { agentId: 'claude', model: 'model-0', thinkingMode: 'none' },
+			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			onChange,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0 .* Default/ }));
+		const input = await screen.findByPlaceholderText('Filter models...');
+		await fireEvent.input(input, { target: { value: 'model-119' } });
+		await fireEvent.click(await screen.findByText('Model 119'));
+
+		expect(onChange).not.toHaveBeenCalled();
+		expect(
+			screen.getByRole('button', { name: /Ultra Highest available reasoning effort/ }),
+		).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: /Max Maximum reasoning depth/ }));
+
+		await waitFor(() => {
+			expect(onChange).toHaveBeenCalledWith({
+				agentId: 'claude',
+				modelValue: 'model-119',
+				model: 'model-119',
+				apiProviderId: null,
+				modelEndpointId: null,
+				modelProtocol: null,
+				thinkingMode: 'max',
+			});
+		});
+	});
+
+	it('preserves saved endpoint routing when only effort changes outside the catalog', async () => {
+		const onChange = vi.fn();
+
+		render(ModelSelectorPopoverHost, {
+			value: {
+				agentId: 'claude',
+				model: 'removed-from-catalog',
+				apiProviderId: 'custom-provider',
+				modelEndpointId: 'custom-endpoint',
+				modelProtocol: 'anthropic-messages',
+				thinkingMode: 'none',
+			},
+			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			onChange,
+		});
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: /Claude .* removed-from-catalog .* Default/ }),
+		);
+		await fireEvent.click(screen.getByRole('button', { name: /High Thorough reasoning/ }));
+
+		await waitFor(() => {
+			expect(onChange).toHaveBeenCalledWith({
+				agentId: 'claude',
+				modelValue: 'removed-from-catalog',
+				model: 'removed-from-catalog',
+				apiProviderId: 'custom-provider',
+				modelEndpointId: 'custom-endpoint',
+				modelProtocol: 'anthropic-messages',
+				thinkingMode: 'high',
+			});
+		});
+	});
+
+	it('allows effort changes for a saved agent outside the catalog', async () => {
+		const onChange = vi.fn();
+
+		render(ModelSelectorPopoverHost, {
+			value: {
+				agentId: DIRECT_ANTHROPIC_COMPATIBLE_AGENT_ID,
+				model: 'removed-from-catalog',
+				apiProviderId: 'custom-provider',
+				modelEndpointId: 'custom-endpoint',
+				modelProtocol: 'anthropic-messages',
+				thinkingMode: 'none',
+			},
+			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			onChange,
+		});
+
+		await fireEvent.click(
+			screen.getByRole('button', {
+				name: /Direct \(Anthropic\) .* removed-from-catalog .* Default/,
+			}),
+		);
+		await fireEvent.click(screen.getByRole('button', { name: /High Thorough reasoning/ }));
+
+		await waitFor(() => {
+			expect(onChange).toHaveBeenCalledWith({
+				agentId: DIRECT_ANTHROPIC_COMPATIBLE_AGENT_ID,
+				modelValue: 'removed-from-catalog',
+				model: 'removed-from-catalog',
+				apiProviderId: 'custom-provider',
+				modelEndpointId: 'custom-endpoint',
+				modelProtocol: 'anthropic-messages',
+				thinkingMode: 'high',
+			});
+		});
+	});
+
+	it('advances compact generation selection from model to effort', async () => {
+		installMatchMedia(true);
+		const onChange = vi.fn();
+
+		render(ModelSelectorPopoverHost, {
+			value: { agentId: 'claude', model: 'model-0', thinkingMode: 'low' },
+			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			onChange,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0 .* Low/ }));
+		await chooseCodexModelInCompactLayout();
+
+		expect(onChange).not.toHaveBeenCalled();
+		expect(await screen.findByText('Effort')).toBeTruthy();
+		const selectedEffort = screen.getByRole('button', { name: /Low Light reasoning/ });
+		await waitFor(() => expect(document.activeElement).toBe(selectedEffort));
+		await fireEvent.click(
+			screen.getByRole('button', { name: /Ultra Highest available reasoning effort/ }),
+		);
+
+		await waitFor(() => {
+			expect(onChange).toHaveBeenCalledWith(
+				expect.objectContaining({
+					agentId: 'codex',
+					modelValue: 'codex-model-0',
+					thinkingMode: 'ultra',
+				}),
+			);
+		});
+	});
+
+	it('uses the wider compact breakpoint when the effort column is enabled', async () => {
+		render(ModelSelectorPopoverHost, {
+			value: { agentId: 'claude', model: 'model-0', thinkingMode: 'none' },
+			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			onChange: vi.fn(),
+		});
+
+		await waitFor(() => {
+			expect(window.matchMedia).toHaveBeenCalledWith('(max-width: 899px)');
 		});
 	});
 
@@ -371,7 +536,9 @@ describe('ModelSelectorPopover', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0/ }));
 
-		expect(screen.getByRole('button', { name: 'Claude' }).querySelector('.lucide-check')).toBeNull();
+		expect(
+			screen.getByRole('button', { name: 'Claude' }).querySelector('.lucide-check'),
+		).toBeNull();
 		expect(
 			screen.getByRole('button', { name: 'Claude OAuth' }).querySelector('.lucide-check'),
 		).toBeNull();
@@ -423,7 +590,7 @@ describe('ModelSelectorPopover', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0/ }));
 		const recentsButton = await screen.findByRole('button', { name: 'Recents' });
-		const agentHeader = screen.getByText('Agent');
+		const agentHeader = screen.getByText('Agents');
 
 		expect(
 			recentsButton.compareDocumentPosition(agentHeader) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -451,6 +618,70 @@ describe('ModelSelectorPopover', () => {
 		await waitFor(() => {
 			expect(screen.queryByText('Recent models')).toBeNull();
 		});
+	});
+
+	it('renders desktop Direct and Agents groups after recents in the required order', async () => {
+		render(ModelSelectorPopoverHost, {
+			value: { agentId: 'claude', model: 'model-0' },
+			mode: { agent: 'select', source: 'select', surface: 'composer' },
+			includeDirectAgents: true,
+			recents: [codexRecent()],
+			onChange: vi.fn(),
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0/ }));
+
+		const recentsButton = await screen.findByRole('button', { name: 'Recents' });
+		const groupHeaders = Array.from(
+			document.querySelectorAll<HTMLElement>('[data-slot="model-selector-agent-group"]'),
+		);
+		expect(groupHeaders.map((header) => header.textContent?.trim())).toEqual(['Direct', 'Agents']);
+		expect(
+			recentsButton.compareDocumentPosition(groupHeaders[0]) & Node.DOCUMENT_POSITION_FOLLOWING,
+		).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Chat Completions' })).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Responses' })).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Anthropic' })).toBeTruthy();
+	});
+
+	it('keeps direct trigger labels qualified while grouped options stay short', async () => {
+		render(ModelSelectorPopoverHost, {
+			value: {
+				agentId: 'direct-openai-responses-compatible',
+				model: 'responses-model',
+			},
+			mode: { agent: 'select', source: 'select', surface: 'settings' },
+			includeDirectAgents: true,
+			onChange: vi.fn(),
+		});
+
+		const trigger = screen.getByRole('button', {
+			name: /Direct \(Responses\).*Responses Model/,
+		});
+		await fireEvent.click(trigger);
+
+		expect(await screen.findByRole('button', { name: 'Responses' })).toBeTruthy();
+		expect(screen.queryByRole('button', { name: 'Direct (Responses)' })).toBeNull();
+	});
+
+	it('filters ineligible direct groups and recents', async () => {
+		render(ModelSelectorPopoverHost, {
+			value: { agentId: 'claude', model: 'model-0' },
+			mode: { agent: 'select', source: 'select', surface: 'composer' },
+			includeDirectAgents: true,
+			selectableAgentIds: ['claude', 'codex'],
+			recents: [directRecent(), codexRecent()],
+			onChange: vi.fn(),
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0/ }));
+
+		expect(
+			document.querySelector('[data-slot="model-selector-agent-group"][data-group="direct"]'),
+		).toBeNull();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Recents' }));
+		expect(screen.queryByRole('button', { name: directRecent().displayLabel })).toBeNull();
+		expect(screen.getByRole('button', { name: codexRecent().displayLabel })).toBeTruthy();
 	});
 
 	it('opens desktop selection at recents when requested with multiple recents', async () => {
@@ -545,11 +776,13 @@ describe('ModelSelectorPopover', () => {
 			onChange: vi.fn(),
 		});
 
-			await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0/ }));
+		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0/ }));
 
-			expect(document.querySelector('[data-slot="model-selector-compact"]')).toBeTruthy();
-			expect(document.querySelector('[data-popover-content]')).toBeNull();
-		const contentClass = document.querySelector('[data-slot="dialog-content"]')?.getAttribute('class');
+		expect(document.querySelector('[data-slot="model-selector-compact"]')).toBeTruthy();
+		expect(document.querySelector('[data-popover-content]')).toBeNull();
+		const contentClass = document
+			.querySelector('[data-slot="dialog-content"]')
+			?.getAttribute('class');
 		expect(contentClass).toContain('top-[var(--app-viewport-center-y)]');
 		expect(contentClass).toContain('left-[50%]');
 		expect(contentClass).toContain('translate-x-[-50%]');
@@ -588,6 +821,47 @@ describe('ModelSelectorPopover', () => {
 		const agentButton = screen.getByRole('button', { name: 'Codex' });
 		expect(agentButton.getAttribute('class')).toContain('px-2');
 		expect(agentButton.querySelector('.lucide-check')).toBeNull();
+	});
+
+	it('renders grouped agents in the compact top-level menu', async () => {
+		installMatchMedia(true);
+
+		render(ModelSelectorPopoverHost, {
+			value: { agentId: 'claude', model: 'model-0' },
+			mode: { agent: 'select', source: 'select', surface: 'composer' },
+			includeDirectAgents: true,
+			recents: [codexRecent()],
+			onChange: vi.fn(),
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0/ }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+
+		const groupHeaders = Array.from(
+			document.querySelectorAll<HTMLElement>('[data-slot="model-selector-agent-group"]'),
+		);
+		expect(groupHeaders.map((header) => header.textContent?.trim())).toEqual(['Direct', 'Agents']);
+		expect(screen.getByRole('button', { name: 'Chat Completions' })).toBeTruthy();
+	});
+
+	it('renders grouped agents in the compact agent pane', async () => {
+		installMatchMedia(true);
+
+		render(ModelSelectorPopoverHost, {
+			value: { agentId: 'claude', model: 'model-0' },
+			mode: { agent: 'select', source: 'select', surface: 'composer' },
+			includeDirectAgents: true,
+			onChange: vi.fn(),
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /Claude .* Model 0/ }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+
+		expect(screen.getByText('Agent')).toBeTruthy();
+		const groupHeaders = Array.from(
+			document.querySelectorAll<HTMLElement>('[data-slot="model-selector-agent-group"]'),
+		);
+		expect(groupHeaders.map((header) => header.textContent?.trim())).toEqual(['Direct', 'Agents']);
 	});
 
 	it('skips the compact provider pane when the selected agent has one provider', async () => {
@@ -686,9 +960,7 @@ describe('ModelSelectorPopover', () => {
 
 		expect(await screen.findByText('Recent models')).toBeTruthy();
 		expect(
-			screen
-				.getByRole('button', { name: 'Claude · Claude OAuth · Model 0' })
-				.getAttribute('class'),
+			screen.getByRole('button', { name: 'Claude · Claude OAuth · Model 0' }).getAttribute('class'),
 		).toContain('px-2');
 		expect(
 			screen

@@ -13,14 +13,14 @@ vi.mock('$lib/api/chats', () => ({
 	deleteChat: vi.fn(),
 	forkChat: vi.fn(),
 	getChatDetails: vi.fn(),
-	reorderChatsQuick: vi.fn(),
+	reorderChat: vi.fn(),
 	setChatTags: vi.fn(),
 	toggleArchive: vi.fn(),
 	togglePinned: vi.fn(),
 	updateChatProjectPath: vi.fn(),
 }));
 
-vi.mock('$lib/chat/sessions/client-chat-id.js', () => ({
+vi.mock('$shared/client-chat-id', () => ({
 	createClientChatId: () => 'fork-chat-id',
 }));
 
@@ -36,14 +36,14 @@ function makeChat(overrides: Partial<ChatSessionRecord> = {}): ChatSessionRecord
 		model: 'sonnet',
 		permissionMode: 'default',
 		thinkingMode: 'none',
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		createdAt: null,
 		lastActivityAt: null,
 		lastReadAt: null,
 		isPinned: false,
 		isArchived: false,
 		isProcessing: false,
+		processingPhase: null,
 		isUnread: false,
 		status: 'draft',
 		tags: [],
@@ -58,8 +58,7 @@ function makeServerChat(overrides: Partial<ChatListEntry> = {}): ChatListEntry {
 		model: 'sonnet',
 		permissionMode: 'default',
 		thinkingMode: 'none',
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		title: 'Fork',
 		projectPath: '/workspace/repo',
 		effectiveProjectKey: '/workspace/repo',
@@ -70,6 +69,8 @@ function makeServerChat(overrides: Partial<ChatListEntry> = {}): ChatListEntry {
 		isPinned: false,
 		isArchived: false,
 		isActive: false,
+		isProcessing: false,
+		processingPhase: null,
 		isUnread: false,
 		...overrides,
 	};
@@ -218,7 +219,7 @@ describe('ChatActionController', () => {
 			createdAt: '2026-07-14T00:00:00.000Z',
 			lastActivityAt: null,
 			agentSessionId: 'session-1',
-			nativePath: '/native/chat-1',
+			transcriptSource: null,
 		});
 
 		await controller.loadDetails('chat-1', dialogs);
@@ -248,7 +249,6 @@ describe('ChatActionController', () => {
 			effectiveProjectKey: '/workspace/canonical',
 			previousProjectPath: '/workspace/repo',
 			previousEffectiveProjectKey: '/workspace/repo',
-			nativePath: null,
 		});
 		const { controller, callbacks } = createHarness();
 

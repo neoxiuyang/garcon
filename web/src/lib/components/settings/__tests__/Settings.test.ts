@@ -44,8 +44,14 @@ describe('Settings', () => {
 		const remoteSettings = new RemoteSettingsStore();
 		const refreshSpy = vi.spyOn(remoteSettings, 'refreshInBackground').mockResolvedValue();
 		const onLocalSet = vi.fn();
+		const onLocalToggle = vi.fn();
 
-		const rendered = render(SettingsTestHost, { appShell, remoteSettings, onLocalSet });
+		const rendered = render(SettingsTestHost, {
+			appShell,
+			remoteSettings,
+			onLocalSet,
+			onLocalToggle,
+		});
 
 		try {
 			await waitFor(() => {
@@ -118,29 +124,118 @@ describe('Settings', () => {
 			await fireEvent.click(screen.getByRole('tab', { name: 'Local Settings' }));
 			expect(appShell.settingsTab).toBe('local');
 			expect(screen.queryByRole('heading', { name: 'Local Settings' })).toBeNull();
+			expect(screen.getByRole('heading', { name: 'Desktop layout' })).toBeTruthy();
+			const desktopLayoutRows = document.querySelectorAll('[data-desktop-layout-setting-pane]');
+			expect(
+				Array.from(desktopLayoutRows, (row) =>
+					row.getAttribute('data-desktop-layout-setting-pane'),
+				),
+			).toEqual(['chat-list', 'main', 'workspace-sidebar']);
+			expect(
+				(screen.getByRole('button', { name: 'Move Chat list up' }) as HTMLButtonElement).disabled,
+			).toBe(true);
+			expect(
+				(
+					screen.getByRole('button', {
+						name: 'Move Workspace sidebar down',
+					}) as HTMLButtonElement
+				).disabled,
+			).toBe(true);
+			const moveChatDown = screen.getByRole('button', { name: 'Move Chat list down' });
+			const moveChatDownFocus = vi.spyOn(moveChatDown, 'focus');
+			moveChatDown.focus();
+			await fireEvent.click(moveChatDown);
+			await waitFor(() => {
+				expect(
+					Array.from(document.querySelectorAll('[data-desktop-layout-setting-pane]'), (row) =>
+						row.getAttribute('data-desktop-layout-setting-pane'),
+					),
+				).toEqual(['main', 'chat-list', 'workspace-sidebar']);
+			});
+			expect(moveChatDownFocus).toHaveBeenCalled();
+			expect(document.activeElement).toBe(moveChatDown);
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Move Chat list up' }));
+			await waitFor(() => {
+				expect(
+					Array.from(document.querySelectorAll('[data-desktop-layout-setting-pane]'), (row) =>
+						row.getAttribute('data-desktop-layout-setting-pane'),
+					),
+				).toEqual(['chat-list', 'main', 'workspace-sidebar']);
+			});
+			const moveMainUp = screen.getByRole('button', { name: 'Move Main view up' });
+			moveMainUp.focus();
+			await fireEvent.click(moveMainUp);
+			expect(onLocalSet).toHaveBeenCalledWith('desktopLayoutOrder', [
+				'main',
+				'chat-list',
+				'workspace-sidebar',
+			]);
+			await waitFor(() => {
+				expect(
+					Array.from(document.querySelectorAll('[data-desktop-layout-setting-pane]'), (row) =>
+						row.getAttribute('data-desktop-layout-setting-pane'),
+					),
+				).toEqual(['main', 'chat-list', 'workspace-sidebar']);
+			});
+			expect((moveMainUp as HTMLButtonElement).disabled).toBe(true);
+			expect(document.activeElement).toBe(
+				screen.getByRole('button', { name: 'Move Main view down' }),
+			);
 			expect(screen.getByText('Max chat width')).toBeTruthy();
+			const allowDirectChats = screen.getByRole('switch', { name: 'Allow direct chats' });
+			expect(allowDirectChats.getAttribute('aria-checked')).toBe('false');
+			expect(
+				screen.getByText(
+					'Enables chat sessions directly against configured LLM APIs. These sessions are not connected to a project and cannot read or modify your filesystem.',
+				),
+			).toBeTruthy();
+			await fireEvent.click(allowDirectChats);
+			expect(onLocalToggle).toHaveBeenCalledWith('allowDirectChats');
+			const reduceMotion = screen.getByRole('switch', { name: 'Reduce motion' });
+			expect(reduceMotion.getAttribute('aria-checked')).toBe('false');
+			await fireEvent.click(reduceMotion);
+			expect(onLocalToggle).toHaveBeenCalledWith('reduceMotion');
 			expect(screen.getByText('Hide tool calls')).toBeTruthy();
-			expect(screen.getByText('Command execution (Bash)')).toBeTruthy();
+			expect(screen.getByRole('switch', { name: 'Bash' })).toBeTruthy();
+			expect(screen.getByRole('switch', { name: 'Exec' })).toBeTruthy();
 			expect(screen.getByText('File reads and searches')).toBeTruthy();
 			expect(screen.getByText('File changes')).toBeTruthy();
 			expect(screen.getByText('Web searches and fetches')).toBeTruthy();
 			expect(screen.getByText('Tasks and plans')).toBeTruthy();
 			expect(screen.getByText('Provider and MCP tools')).toBeTruthy();
+			const overlayBackdropEffects = screen.getByRole('switch', {
+				name: 'Dim and blur behind overlays',
+			});
+			expect(overlayBackdropEffects.getAttribute('aria-checked')).toBe('true');
+			await fireEvent.click(overlayBackdropEffects);
+			expect(onLocalToggle).toHaveBeenCalledWith('overlayBackdropEffects');
 			expect(screen.getByText('File opening')).toBeTruthy();
 			const textEditorPlacement = screen.getByRole('combobox', { name: 'Text editors' });
 			const imageViewerPlacement = screen.getByRole('combobox', { name: 'Image viewers' });
 			const markdownViewerPlacement = screen.getByRole('combobox', {
 				name: 'Markdown viewers',
 			});
+			expect(screen.getAllByRole('option', { name: 'Same view' })).toHaveLength(3);
+			expect(screen.getAllByRole('option', { name: 'Other view' })).toHaveLength(3);
 			expect(screen.getAllByRole('option', { name: 'Dialog' })).toHaveLength(3);
 			expect(screen.getAllByRole('option', { name: 'Main view' })).toHaveLength(3);
 			expect(screen.getAllByRole('option', { name: 'Sidebar view' })).toHaveLength(3);
-			await fireEvent.change(textEditorPlacement, { target: { value: 'main' } });
+			expect((textEditorPlacement as HTMLSelectElement).value).toBe('source');
+			expect((imageViewerPlacement as HTMLSelectElement).value).toBe('source');
+			expect((markdownViewerPlacement as HTMLSelectElement).value).toBe('source');
+			await fireEvent.change(textEditorPlacement, { target: { value: 'other' } });
 			await fireEvent.change(imageViewerPlacement, { target: { value: 'sidebar' } });
-			await fireEvent.change(markdownViewerPlacement, { target: { value: 'main' } });
-			expect(onLocalSet).toHaveBeenCalledWith('textEditorOpenPlacement', 'main');
+			await fireEvent.change(markdownViewerPlacement, { target: { value: 'dialog' } });
+			expect(onLocalSet).toHaveBeenCalledWith('textEditorOpenPlacement', 'other');
 			expect(onLocalSet).toHaveBeenCalledWith('imageViewerOpenPlacement', 'sidebar');
-			expect(onLocalSet).toHaveBeenCalledWith('markdownViewerOpenPlacement', 'main');
+			expect(onLocalSet).toHaveBeenCalledWith('markdownViewerOpenPlacement', 'dialog');
+			await fireEvent.change(textEditorPlacement, { target: { value: 'source' } });
+			await fireEvent.change(imageViewerPlacement, { target: { value: 'source' } });
+			await fireEvent.change(markdownViewerPlacement, { target: { value: 'source' } });
+			expect(onLocalSet).toHaveBeenCalledWith('textEditorOpenPlacement', 'source');
+			expect(onLocalSet).toHaveBeenCalledWith('imageViewerOpenPlacement', 'source');
+			expect(onLocalSet).toHaveBeenCalledWith('markdownViewerOpenPlacement', 'source');
 			expect(screen.queryByText('Group chats by project')).toBeNull();
 			expect(screen.queryByText('Group nested project paths')).toBeNull();
 			expect(
@@ -157,7 +252,9 @@ describe('Settings', () => {
 			await fireEvent.click(screen.getByRole('tab', { name: 'Shortcuts' }));
 			expect(appShell.settingsTab).toBe('shortcuts');
 			expect(
-				screen.getByText('Keyboard shortcuts and slash commands available across the app.'),
+				screen.getByText(
+					'View and customize keyboard shortcuts, or reference composer and slash commands.',
+				),
 			).toBeTruthy();
 			expect(screen.getByText('New chat')).toBeTruthy();
 			expect(screen.getByText('Delete selected chat')).toBeTruthy();
@@ -165,6 +262,10 @@ describe('Settings', () => {
 			expect(screen.getByText('/compact')).toBeTruthy();
 			expect(screen.getByText('/fork [<prompt>]')).toBeTruthy();
 			expect(screen.getByText('/rename <title>')).toBeTruthy();
+			expect(screen.getByText('/move <top|bottom>')).toBeTruthy();
+			expect(screen.getByText('/tag <add|rm> <tag> [tag...]')).toBeTruthy();
+			expect(screen.getByText('/snippet <short-name> [arguments]')).toBeTruthy();
+			expect(screen.getByText('/s <short-name> [arguments]')).toBeTruthy();
 		} finally {
 			appShell.closeSettings();
 			rendered.unmount();

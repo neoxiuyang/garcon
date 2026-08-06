@@ -97,7 +97,7 @@ describe('workspace layout persistence', () => {
 			{ type: 'place-in-dialog', surfaceId: file.id },
 			{ type: 'register-surface', surface: terminal, host: 'main' },
 			{ type: 'focus-host', host: 'main', surfaceId: terminal.id },
-			{ type: 'set-manual-fullscreen', enabled: true },
+			{ type: 'set-fullscreen-host', host: 'main' },
 		]);
 		const serialized = serializeWorkspaceLayout(snapshot);
 
@@ -108,7 +108,25 @@ describe('workspace layout persistence', () => {
 		]);
 		expect(serialized.main.active).toEqual({ type: 'terminal', terminalId: 'a' });
 		expect(JSON.stringify(serialized)).not.toContain('file:a');
-		expect(JSON.stringify(serialized)).not.toContain('manualFullscreen');
+		expect(JSON.stringify(serialized)).not.toContain('fullscreenHost');
+		expect(
+			parsePersistedWorkspaceLayout(JSON.stringify(serialized)).snapshot.fullscreenHost,
+		).toBeNull();
+	});
+
+	it('preserves sidebar placement but not sidebar fullscreen', () => {
+		const snapshot = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+			{ type: 'set-sidebar-open', open: true },
+			{ type: 'set-fullscreen-host', host: 'sidebar' },
+		]);
+		const serialized = serializeWorkspaceLayout(snapshot);
+		const restored = parsePersistedWorkspaceLayout(JSON.stringify(serialized)).snapshot;
+
+		expect(serialized.sidebarOpen).toBe(true);
+		expect(restored.sidebarOpen).toBe(true);
+		expect(restored.sidebar.order).toEqual(snapshot.sidebar.order);
+		expect(restored.sidebar.activeId).toBe(snapshot.sidebar.activeId);
+		expect(restored.fullscreenHost).toBeNull();
 	});
 
 	it('round-trips intentionally unplaced terminal sessions', () => {
@@ -125,5 +143,67 @@ describe('workspace layout persistence', () => {
 		expect(restored.source).toBe('valid');
 		expect(restored.snapshot.unplacedTerminalIds).toEqual(['a']);
 		expect(restored.snapshot.surfaces[terminal.id]).toBeUndefined();
+	});
+
+	it('round-trips standalone History and Compare desktop placements', () => {
+		const snapshot = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+			{
+				type: 'register-surface',
+				surface: {
+					id: 'singleton:git-history',
+					type: 'singleton',
+					kind: 'git-history',
+				},
+				host: 'main',
+			},
+			{
+				type: 'register-surface',
+				surface: {
+					id: 'singleton:git-compare',
+					type: 'singleton',
+					kind: 'git-compare',
+				},
+				host: 'sidebar',
+			},
+		]);
+
+		const serialized = serializeWorkspaceLayout(snapshot);
+		const restored = parsePersistedWorkspaceLayout(JSON.stringify(serialized));
+
+		expect(serialized.main.order).toContainEqual({
+			type: 'singleton',
+			kind: 'git-history',
+		});
+		expect(serialized.sidebar.order).toContainEqual({
+			type: 'singleton',
+			kind: 'git-compare',
+		});
+		expect(restored.snapshot.main.order).toContain('singleton:git-history');
+		expect(restored.snapshot.sidebar.order).toContain('singleton:git-compare');
+	});
+
+	it('does not serialize mobile-only History or Compare', () => {
+		const snapshot = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+			{
+				type: 'register-surface',
+				surface: {
+					id: 'singleton:git-history',
+					type: 'singleton',
+					kind: 'git-history',
+				},
+			},
+			{
+				type: 'register-surface',
+				surface: {
+					id: 'singleton:git-compare',
+					type: 'singleton',
+					kind: 'git-compare',
+				},
+			},
+		]);
+
+		expect(JSON.stringify(serializeWorkspaceLayout(snapshot))).not.toMatch(
+			/git-history|git-compare/,
+		);
 	});
 });

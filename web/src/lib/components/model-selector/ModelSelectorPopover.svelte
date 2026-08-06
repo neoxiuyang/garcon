@@ -6,6 +6,7 @@
 	import { getModelCatalog } from '$lib/context';
 	import { cn } from '$lib/utils/cn.js';
 	import * as m from '$lib/paraglide/messages.js';
+	import type { SessionAgentId } from '$lib/types/app';
 	import { ModelSelectorState } from './model-selector-state.svelte';
 	import ModelSelectorColumnsLayout from './ModelSelectorColumnsLayout.svelte';
 	import ModelSelectorCompactLayout from './ModelSelectorCompactLayout.svelte';
@@ -22,6 +23,7 @@
 		onChange: (next: ModelSelectorChange) => void | Promise<void>;
 		recents?: ModelSelectorRecentOption[];
 		preferRecentsOnOpen?: boolean;
+		selectableAgentIds?: readonly SessionAgentId[];
 		disabled?: boolean;
 		align?: 'start' | 'center' | 'end';
 		side?: 'top' | 'right' | 'bottom' | 'left';
@@ -35,6 +37,7 @@
 		onChange,
 		recents = [],
 		preferRecentsOnOpen = false,
+		selectableAgentIds,
 		disabled = false,
 		align = 'end',
 		side = 'bottom',
@@ -59,6 +62,9 @@
 		get preferRecentsOnOpen() {
 			return preferRecentsOnOpen;
 		},
+		get selectableAgentIds() {
+			return selectableAgentIds;
+		},
 		onChange: (next) => onChange(next),
 	});
 
@@ -69,9 +75,13 @@
 	const showAgent = $derived(mode.agent === 'select');
 	const sourceSelectionEnabled = $derived(mode.source === 'select');
 	const showSource = $derived(selector.shouldShowSourcePicker);
+	const showEffort = $derived(selector.effortSelectionEnabled);
 	const surfaceIsSettings = $derived(mode.surface === 'settings');
 	const contentWidthClass = $derived.by(() => {
 		if (!showAgent && !sourceSelectionEnabled) return 'w-[min(22rem,calc(100vw-1rem))]';
+		if (showAgent && sourceSelectionEnabled && showEffort) {
+			return 'w-[min(62rem,calc(100vw-1rem))]';
+		}
 		if (showAgent && sourceSelectionEnabled) return 'w-[min(50rem,calc(100vw-1rem))]';
 		return 'w-[min(38rem,calc(100vw-1rem))]';
 	});
@@ -90,7 +100,8 @@
 
 	onMount(() => {
 		if (typeof window.matchMedia !== 'function') return;
-		const mediaQuery = window.matchMedia('(max-width: 639px)');
+		const compactMaxWidth = showAgent && sourceSelectionEnabled && showEffort ? 899 : 639;
+		const mediaQuery = window.matchMedia(`(max-width: ${compactMaxWidth}px)`);
 		const updateLayout = () => {
 			isCompactLayout = mediaQuery.matches;
 		};
@@ -135,14 +146,18 @@
 
 		return () => {
 			window.clearTimeout(listenerId);
-			ownerDocument.removeEventListener('pointerdown', handleDocumentPointerDown, { capture: true });
+			ownerDocument.removeEventListener('pointerdown', handleDocumentPointerDown, {
+				capture: true,
+			});
 		};
 	});
 </script>
 
 {#snippet triggerContent()}
 	<span class="flex min-w-0 flex-1 flex-col overflow-hidden leading-tight">
-		<span class="truncate font-medium">{selector.triggerPrimary || m.model_selector_unavailable()}</span>
+		<span class="truncate font-medium"
+			>{selector.triggerPrimary || m.model_selector_unavailable()}</span
+		>
 		{#if showTriggerSecondaryLine}
 			<span
 				data-slot="model-selector-trigger-secondary"

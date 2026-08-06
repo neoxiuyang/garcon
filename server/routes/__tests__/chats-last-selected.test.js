@@ -24,11 +24,13 @@ function createFixture() {
     ensureInNormal: mock(() => Promise.resolve(undefined)),
     togglePin: mock(() => Promise.resolve({ isPinned: true })),
     toggleArchive: mock(() => Promise.resolve({ isArchived: true })),
-    reorderWindow: mock(() => Promise.resolve({ success: true })),
-    reorderRelative: mock(() => Promise.resolve({ success: true })),
+  reorderChat: mock(() => Promise.resolve({
+    success: true,
+    response: { success: true, chatId: 'chat', orderGroup: 'normal', changed: true },
+  })),
   };
   const queue = {
-    abort: mock(() => Promise.resolve(false)),
+    abortForChatDeletion: mock(() => Promise.resolve(false)),
     deleteChatQueueFile: mock(() => Promise.resolve(undefined)),
   };
   const pathCache = {
@@ -63,8 +65,10 @@ function createFixture() {
   };
   const pendingInputs = {
     register: mock(() => Promise.resolve(undefined)),
-    reconcile: mock(() => Promise.resolve(undefined)),
+    reconcileRetainedHistory: mock(() => Promise.resolve(undefined)),
+    reconcileNativeHistory: mock(() => Promise.resolve(undefined)),
     listForChat: mock(() => []),
+    hasInFlightForChat: mock(() => false),
     clearChat: mock(() => undefined),
   };
   const lastSelectedChat = new InMemoryLastSelectedChatState();
@@ -88,14 +92,26 @@ function createFixture() {
 
 function chatEntry(projectPath = '/proj') {
   return {
-    agentId: 'claude',
+    agentId: 'test-agent',
+    agentSessionId: 'test-session',
+    nativeSession: {
+      ownerId: 'test-agent',
+      schemaVersion: 1,
+      value: { id: 'test-session' },
+    },
+    agentOwnershipEpoch: 'epoch-1',
+    agentSettingsById: {
+      'test-agent': {
+        ownerId: 'test-agent',
+        schemaVersion: 1,
+        values: {},
+      },
+    },
     projectPath,
     tags: [],
     model: 'sonnet',
     permissionMode: 'default',
     thinkingMode: 'none',
-    claudeThinkingMode: 'auto',
-    ampAgentMode: 'smart',
   };
 }
 

@@ -6,18 +6,24 @@
 		getModelCatalog,
 		getSplitLayout,
 		getChatInteractionGate,
+		getGitViewLauncher,
 	} from '$lib/context';
 	import * as m from '$lib/paraglide/messages.js';
 	import ChatEmptyState from '$lib/components/chat/ChatEmptyState.svelte';
 	import ChatLoadingState from '$lib/components/chat/ChatLoadingState.svelte';
 	import ConversationWorkspace from '$lib/components/chat/ConversationWorkspace.svelte';
+	import SubagentManagementControl from '$lib/components/chat/SubagentManagementControl.svelte';
 	import SplitContainer from '$lib/components/split/SplitContainer.svelte';
 	import { SplitPanePreviewStore } from '$lib/chat/split/split-pane-preview-store.svelte.js';
 	import { ChatTranscriptCache } from '$lib/chat/transcript/chat-transcript-cache.svelte.js';
 	import { INITIAL_VISIBLE_MESSAGES } from '$lib/chat/transcript/active-transcript-state.svelte.js';
+	import type { SubagentToolbarState } from '$lib/chat/transcript/subagent-toolbar-state.svelte.js';
+	import type {
+		UserMessageNavigatorCommand,
+		UserMessageNavigatorRegistration,
+	} from '$lib/chat/transcript/user-message-navigator-controller.svelte.js';
 	import { getSplitPaneTextScale } from '$lib/chat/split/split-pane-text-scale.js';
 	import { canUseForkAction } from '$lib/chat/actions/fork-at-message-action.js';
-	import { toggleChatSplitMode } from '$lib/chat/split/chat-split-actions.js';
 	import { cn } from '$lib/utils/cn';
 	import CurrentChatMenu from '$lib/components/layout/CurrentChatMenu.svelte';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
@@ -27,6 +33,7 @@
 		type SplitDropZone,
 	} from './split-drop-controller.svelte';
 	import { resolveChatSurfacePresentation } from './chat-surface-presentation.js';
+	import type { ChatDraftAppend } from '$lib/chat/composer/chat-draft-append.js';
 
 	interface WorkspaceChatActions {
 		requestDelete: (chat: ChatSessionRecord) => void;
@@ -54,10 +61,11 @@
 		isVisible: boolean;
 		isInteractive: boolean;
 		onMenuClick?: () => void;
-		isDesktopFullscreen?: boolean;
-		onToggleDesktopFullscreen?: () => void;
 		onRegisterReload?: (fn: (chatId: string) => Promise<void>) => void;
 		onRegisterSubmit?: (fn: (message: string) => Promise<boolean>) => void;
+		onRegisterUserMessageNavigator?: (command: UserMessageNavigatorRegistration) => void;
+		onRegisterAppendToDraft?: (fn: ChatDraftAppend) => void;
+		subagentToolbar: SubagentToolbarState;
 		chatActions?: WorkspaceChatActions;
 	}
 
@@ -67,10 +75,11 @@
 		isVisible,
 		isInteractive,
 		onMenuClick,
-		isDesktopFullscreen = false,
-		onToggleDesktopFullscreen,
 		onRegisterReload,
 		onRegisterSubmit,
+		onRegisterUserMessageNavigator,
+		onRegisterAppendToDraft,
+		subagentToolbar,
 		chatActions = noopChatActions,
 	}: ChatSurfaceProps = $props();
 
@@ -79,8 +88,10 @@
 	const modelCatalog = getModelCatalog();
 	const splitLayout = getSplitLayout();
 	const chatInteractionGate = getChatInteractionGate();
+	const gitViews = getGitViewLauncher();
 	const chatTranscriptCache = new ChatTranscriptCache({ limit: INITIAL_VISIBLE_MESSAGES });
 	const splitPanePreviews = new SplitPanePreviewStore(chatTranscriptCache);
+	let openUserMessageNavigator = $state<UserMessageNavigatorCommand | null>(null);
 
 	// Derives selected chat from the canonical session store.
 	const selectedChat = $derived(sessions.selectedChat);
@@ -100,7 +111,6 @@
 	const reserveConversationTopFloatingToolbar = $derived(
 		reserveTopFloatingToolbar || (isMobileLayout && hasUsableChatContext),
 	);
-	const canToggleDesktopFullscreen = $derived(!isMobileLayout && !!onToggleDesktopFullscreen);
 	const canUpdateSelectedProjectPath = $derived(
 		selectedChat
 			? (modelCatalog.supportsUpdateProjectPath?.(selectedChat.agentId) ?? false)
@@ -131,8 +141,13 @@
 		onRegisterSubmit?.(fn);
 	}
 
-	function toggleSplitMode() {
-		toggleChatSplitMode(splitLayout, sessions, selectedChat);
+	function handleRegisterUserMessageNavigator(command: UserMessageNavigatorRegistration): void {
+		openUserMessageNavigator = command;
+		onRegisterUserMessageNavigator?.(command);
+	}
+
+	function handleRegisterAppendToDraft(fn: ChatDraftAppend): void {
+		onRegisterAppendToDraft?.(fn);
 	}
 
 	function handleSplitFocusPane(paneId: string) {
@@ -271,7 +286,13 @@
 			canRenderConversation &&
 			(!isSplitWorkspaceActive || Boolean(focusedOverlayRect)),
 	);
+	let prepareConversationHide: (() => void) | null = $state(null);
 	const conversationWorkspaceTextScale = $derived(isSplitWorkspaceActive ? splitPaneTextScale : 1);
+
+	$effect.pre(() => {
+		if (conversationWorkspaceVisible) return;
+		untrack(() => prepareConversationHide?.());
+	});
 
 	// Keeps sessions.selectedChatId in sync with the split layout's focused pane.
 	// Handles sidebar clicks (which only update sessions) by navigating the focused
@@ -305,17 +326,18 @@
 		<CurrentChatMenu
 			{selectedChat}
 			{isMobileLayout}
-			splitEnabled={splitLayout.isEnabled}
-			canToggleSplitView
-			{isDesktopFullscreen}
-			{canToggleDesktopFullscreen}
 			canReload
 			canUpdateProjectPath={canUpdateSelectedProjectPath}
 			canFork={canForkSelectedChat}
 			canForkNow={canForkSelectedChatNow}
 			{shadow}
-			onToggleSplitMode={toggleSplitMode}
-			{onToggleDesktopFullscreen}
+			onOpenUserMessageNavigator={openUserMessageNavigator ?? undefined}
+			onOpenGitHistory={isMobileLayout
+				? () => void gitViews.openHistory({ presentation: 'mobile' })
+				: undefined}
+			onOpenGitCompare={isMobileLayout
+				? () => void gitViews.openCompare({ presentation: 'mobile' })
+				: undefined}
 			onRename={() => chatActions.requestRename(selectedChat)}
 			onDetails={() => chatActions.requestDetails(selectedChat)}
 			onReload={() => chatActions.reload(selectedChat)}
@@ -329,13 +351,27 @@
 
 <div class="h-full flex flex-col relative" inert={!isInteractive}>
 	{#if isMobileLayout && hasUsableChatContext}
-		<div data-mobile-current-chat-menu class="absolute right-3 top-3 z-20 sm:hidden">
-			{@render currentChatMenu(true)}
+		{@const toolbarModel = subagentToolbar.model}
+		<div
+			data-mobile-chat-toolbar
+			class="pointer-events-none absolute inset-x-3 top-3 z-20 flex min-w-0 items-start justify-between gap-2"
+		>
+			<div class="pointer-events-auto min-w-0">
+				{#if toolbarModel}
+					<SubagentManagementControl
+						model={toolbarModel}
+						onJumpToTool={(anchorId) => subagentToolbar.jumpToTool(anchorId)}
+					/>
+				{/if}
+			</div>
+			<div data-mobile-current-chat-menu class="pointer-events-auto shrink-0">
+				{@render currentChatMenu(true)}
+			</div>
 		</div>
 	{/if}
 
 	<div class="flex-1 min-h-0 overflow-hidden">
-		<!-- svelte-ignore a11y_no_static_element_interactions -- drop target for initiating split mode and focused-pane measurement root -->
+		<!-- svelte-ignore a11y_no_static_element_interactions -- split-mode native drop target also owns focused-pane measurement; follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register -->
 		<div
 			class="h-full relative"
 			bind:this={splitRootEl}
@@ -382,7 +418,11 @@
 				style:height={conversationWorkspaceHeight}
 			>
 				<ConversationWorkspace
+					{subagentToolbar}
 					onRegisterSubmit={handleRegisterSubmit}
+					onRegisterUserMessageNavigator={handleRegisterUserMessageNavigator}
+					onRegisterPrepareHide={(prepare) => (prepareConversationHide = prepare)}
+					onRegisterAppendToDraft={handleRegisterAppendToDraft}
 					{onRegisterReload}
 					transcriptCache={chatTranscriptCache}
 					reserveTopFloatingToolbar={reserveConversationTopFloatingToolbar}
@@ -408,7 +448,7 @@
 				</div>
 			{/if}
 			{#if splitDrop.showActiveSplitDropLayer}
-				<!-- svelte-ignore a11y_no_static_element_interactions -- drag target only exists during native drag-and-drop -->
+				<!-- svelte-ignore a11y_no_static_element_interactions -- transient target exists only during native drag-and-drop; follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register -->
 				<div
 					class="absolute inset-0 z-40 pointer-events-auto"
 					data-split-drag-layer

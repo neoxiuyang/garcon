@@ -7,14 +7,16 @@ function makeSession(overrides = {}) {
   return {
     agentId: 'claude',
     agentSessionId: 'agent-session',
-    nativePath: null,
+    nativeSession: null,
+    agentOwnershipEpoch: 'epoch-1',
+    agentSettingsById: {
+      claude: { ownerId: 'claude', schemaVersion: 1, values: {} },
+    },
     projectPath: '/alias',
     tags: ['work'],
     model: 'opus',
     permissionMode: 'default',
     thinkingMode: 'none',
-    claudeThinkingMode: 'auto',
-    ampAgentMode: 'smart',
     ...overrides,
   };
 }
@@ -53,7 +55,7 @@ function makeDeps() {
           lastMessage: 'Latest line',
         })),
       },
-      agents: { isAgentSessionRunning: mock(() => true) },
+      processing: { phase: mock(() => 'running') },
       pathCache: {
         resolveProjectPath: mock(() =>
           Promise.resolve({
@@ -91,8 +93,65 @@ describe('ChatListProjector', () => {
       isPinned: false,
       isArchived: false,
       isActive: true,
+      isProcessing: true,
+      processingPhase: 'running',
       title: 'First line',
     });
+  });
+
+  it('builds a path-independent normalized summary', () => {
+    const { deps, session } = makeDeps();
+    session.tags = ['Review Needed', 'cli', 'review-needed'];
+    session.modelProtocol = 'anthropic-messages';
+    deps.pathCache.resolveProjectPath.mockImplementation(() => {
+      throw new Error('summary must not resolve the project path');
+    });
+    const projector = new ChatListProjector(deps);
+
+    expect(projector.buildSummary(CHAT_ID)).toEqual({
+      chat: {
+        id: CHAT_ID,
+        agentId: 'claude',
+        model: 'opus',
+        apiProviderId: null,
+        modelEndpointId: null,
+        modelProtocol: 'anthropic-messages',
+        permissionMode: 'default',
+        thinkingMode: 'none',
+        title: 'First line',
+        projectPath: '/alias',
+        tags: ['cli', 'review-needed'],
+        activity: {
+          createdAt: '2026-01-01T00:00:00.000Z',
+          lastActivityAt: '2026-01-02T00:00:00.000Z',
+        },
+      },
+      processingPhase: 'running',
+    });
+    expect(deps.pathCache.resolveProjectPath).not.toHaveBeenCalled();
+    expect(deps.processing.phase).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns no summary for an unknown chat', () => {
+    const { deps } = makeDeps();
+    deps.registry.getChat.mockReturnValue(null);
+
+    expect(new ChatListProjector(deps).buildSummary(CHAT_ID)).toBeNull();
+    expect(deps.processing.phase).not.toHaveBeenCalled();
+  });
+
+  it('uses the default title when the first message starts with a blank line', () => {
+    const { deps } = makeDeps();
+    deps.metadata.getChatMetadata.mockReturnValue({
+      createdAt: '2026-01-01T00:00:00.000Z',
+      lastActivity: '2026-01-02T00:00:00.000Z',
+      firstMessage: '\nFirst visible line',
+      lastMessage: 'Latest line',
+    });
+
+    expect(new ChatListProjector(deps).buildSummary(CHAT_ID)?.chat.title).toBe(
+      'New Session',
+    );
   });
 
   it('uses pinned, normal, archived precedence for corrupt overlap', async () => {

@@ -8,7 +8,7 @@ import {
 	highlightActiveLine,
 	keymap,
 } from '@codemirror/view';
-import { EditorState, Compartment, Text, type Extension } from '@codemirror/state';
+import { EditorSelection, EditorState, Compartment, Text, type Extension } from '@codemirror/state';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import {
 	foldGutter,
@@ -30,6 +30,8 @@ export interface EditorPresentationSettings {
 	readonly fontSize: number;
 }
 
+const MIN_TOUCH_EDITOR_FONT_SIZE = 16;
+
 function normalizedDocument(content: string): Text {
 	return Text.of(content.split(/\r\n?|\n/));
 }
@@ -46,6 +48,10 @@ export class CodeEditorController {
 	#rendererGeneration = 0;
 	#baselineDocument: Text | null = null;
 	#lineSeparator: '\n' | '\r\n';
+	readonly #handleScroll = (): void => {
+		const view = this.#view;
+		if (view) this.#captureScroll(view);
+	};
 
 	constructor(
 		readonly session: FileSession,
@@ -61,21 +67,41 @@ export class CodeEditorController {
 	attach(parent: HTMLElement): number {
 		if (this.#view) throw new Error('File editor renderer is already attached');
 		const lease = ++this.#rendererGeneration;
-		const editorState = this.session.editorState ?? this.createInitialState();
+		const editorState = this.session.editorState ?? this.createState(this.session.content);
+		const scrollSnapshot = this.session.editorScrollSnapshot;
+		const scrollLeft = this.session.textScrollLeft;
+		const scrollTop = this.session.textScrollTop;
 		this.#view = new EditorView({
 			state: editorState,
 			parent,
+			scrollTo: scrollSnapshot ?? undefined,
 			dispatchTransactions: (transactions, view) => {
 				view.update(transactions);
-				this.capture(view.state);
+				this.capture(view);
 			},
 		});
+		this.#view.scrollDOM.addEventListener('scroll', this.#handleScroll);
 		this.reconfigure();
 		void this.applyLanguage();
+		const attachedView = this.#view;
+		attachedView.requestMeasure({
+			key: this,
+			read: () => undefined,
+			write: () => {
+				if (this.#view !== attachedView || lease !== this.#rendererGeneration) return;
+				if (!scrollSnapshot || (scrollLeft !== 0 && attachedView.scrollDOM.scrollLeft === 0)) {
+					attachedView.scrollDOM.scrollLeft = scrollLeft;
+				}
+				if (!scrollSnapshot || (scrollTop !== 0 && attachedView.scrollDOM.scrollTop === 0)) {
+					attachedView.scrollDOM.scrollTop = scrollTop;
+				}
+				this.#captureScroll(attachedView);
+			},
+		});
 		requestAnimationFrame(() => {
-			if (!this.#view || lease !== this.#rendererGeneration) return;
-			this.#view.scrollDOM.scrollTop = this.session.textScrollTop;
-			this.applyRequestedLocation();
+			if (this.#view === attachedView && lease === this.#rendererGeneration) {
+				this.applyRequestedLocation();
+			}
 		});
 		return lease;
 	}
@@ -93,9 +119,11 @@ export class CodeEditorController {
 	#detachCurrent(): void {
 		const view = this.#view;
 		if (!view) return;
+		// Detached browser scroll containers report zero after Svelte removes the surface DOM.
+		if (view.scrollDOM.isConnected) this.#captureScroll(view);
+		view.scrollDOM.removeEventListener('scroll', this.#handleScroll);
 		this.session.editorState = view.state;
 		this.session.content = this.#serializeDocument(view.state.doc);
-		this.session.textScrollTop = view.scrollDOM.scrollTop;
 		view.destroy();
 		this.#view = null;
 	}
@@ -126,13 +154,41 @@ export class CodeEditorController {
 			: this.session.content !== content;
 	}
 
-	resetContent(content: string): void {
+	replaceContentFromDisk(content: string): void {
+		const view = this.#view;
+		const previousState = view?.state ?? this.session.editorState;
+		const previousSelection = previousState?.selection.main;
+		const nextDocument = normalizedDocument(content);
+		const anchor = Math.min(previousSelection?.anchor ?? 0, nextDocument.length);
+		const head = Math.min(previousSelection?.head ?? anchor, nextDocument.length);
+		const scrollLeft = view?.scrollDOM.scrollLeft ?? this.session.textScrollLeft;
+		const scrollTop = view?.scrollDOM.scrollTop ?? this.session.textScrollTop;
+		const nextState = this.createState(nextDocument, EditorSelection.single(anchor, head));
+
 		this.session.baseline = content;
 		this.session.content = content;
-		this.session.editorState = null;
 		this.session.dirty = false;
 		this.#lineSeparator = lineSeparatorFor(content);
-		this.#baselineDocument = normalizedDocument(content);
+		this.#baselineDocument = nextDocument;
+		this.session.editorScrollSnapshot = null;
+
+		if (!view) {
+			this.session.editorState = previousState ? nextState : null;
+			return;
+		}
+
+		this.session.editorState = nextState;
+		view.setState(nextState);
+		this.reconfigure();
+		void this.applyLanguage();
+		this.session.textScrollLeft = scrollLeft;
+		this.session.textScrollTop = scrollTop;
+		requestAnimationFrame(() => {
+			if (this.#view !== view) return;
+			view.scrollDOM.scrollLeft = scrollLeft;
+			view.scrollDOM.scrollTop = scrollTop;
+			this.#captureScroll(view);
+		});
 	}
 
 	applyRequestedLocation(): void {
@@ -157,9 +213,10 @@ export class CodeEditorController {
 		this.#languageGeneration += 1;
 	}
 
-	private createInitialState(): EditorState {
+	private createState(content: string | Text, selection?: EditorSelection): EditorState {
 		const editorState = EditorState.create({
-			doc: this.session.content,
+			doc: content,
+			selection,
 			extensions: [
 				highlightActiveLineGutter(),
 				highlightSpecialChars(),
@@ -181,18 +238,24 @@ export class CodeEditorController {
 	}
 
 	private dynamicExtensions(): Extension[] {
+		const configuredFontSize = this.settings.fontSize;
 		const extensions: Extension[] = [
 			EditorView.theme({
-				'&': { fontSize: `${this.settings.fontSize}px` },
 				'.cm-content, .cm-gutters': {
+					fontSize: `${Math.max(MIN_TOUCH_EDITOR_FONT_SIZE, configuredFontSize)}px`,
 					fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+				},
+				'@media (pointer: fine)': {
+					'.cm-content, .cm-gutters': { fontSize: `${configuredFontSize}px` },
 				},
 			}),
 		];
 		if (this.settings.isDark) extensions.push(oneDark);
 		if (this.settings.showLineNumbers) extensions.push(lineNumbers());
 		if (this.settings.wordWrap) extensions.push(EditorView.lineWrapping);
-		if (this.session.readOnly) extensions.push(EditorState.readOnly.of(true));
+		if (this.session.readOnly || this.session.refreshing) {
+			extensions.push(EditorState.readOnly.of(true));
+		}
 		if (this.session.showDiff && this.session.oldContent !== null) {
 			extensions.push(
 				unifiedMergeView({
@@ -205,10 +268,17 @@ export class CodeEditorController {
 		return extensions;
 	}
 
-	private capture(editorState: EditorState): void {
-		this.session.editorState = editorState;
+	private capture(view: EditorView): void {
+		this.session.editorState = view.state;
 		this.#baselineDocument ??= normalizedDocument(this.session.baseline);
-		this.session.dirty = !editorState.doc.eq(this.#baselineDocument);
+		this.session.dirty = !view.state.doc.eq(this.#baselineDocument);
+		this.#captureScroll(view);
+	}
+
+	#captureScroll(view: EditorView): void {
+		this.session.editorScrollSnapshot = view.scrollSnapshot();
+		this.session.textScrollLeft = view.scrollDOM.scrollLeft;
+		this.session.textScrollTop = view.scrollDOM.scrollTop;
 	}
 
 	#serializeDocument(document: Text): string {

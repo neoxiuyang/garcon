@@ -31,9 +31,29 @@ describe('selectMobileEntrySurface', () => {
 		expect(selectMobileEntrySurface(closedSidebar, 'singleton:files')).toBe('singleton:chat');
 
 		const fullscreen = reduceWorkspaceLayout(openSidebar, [
-			{ type: 'set-manual-fullscreen', enabled: true },
+			{ type: 'set-fullscreen-host', host: 'main' },
 		]);
 		expect(selectMobileEntrySurface(fullscreen, 'singleton:files')).toBe('singleton:chat');
+
+		const sidebarFullscreen = reduceWorkspaceLayout(openSidebar, [
+			{ type: 'set-fullscreen-host', host: 'sidebar' },
+		]);
+		expect(selectMobileEntrySurface(sidebarFullscreen, 'singleton:chat')).toBe('singleton:files');
+	});
+
+	it('keeps a dialog ahead of the fullscreen host', () => {
+		const snapshot = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+			{ type: 'set-sidebar-open', open: true },
+			{ type: 'set-fullscreen-host', host: 'sidebar' },
+			{
+				type: 'register-surface',
+				surface: { id: 'file:dialog', type: 'file', fileSessionId: 'dialog' },
+				host: 'main',
+			},
+			{ type: 'place-in-dialog', surfaceId: 'file:dialog' },
+		]);
+
+		expect(selectMobileEntrySurface(snapshot, 'singleton:files')).toBe('file:dialog');
 	});
 });
 
@@ -85,5 +105,60 @@ describe('planDesktopReturnMutations', () => {
 		expect(planDesktopReturnMutations(layout, ['file:mobile'])).toEqual([
 			{ type: 'assign-to-host', surfaceId: 'file:mobile', destination: 'main' },
 		]);
+	});
+
+	it('removes mobile-only History and Compare instead of assigning them to desktop', () => {
+		const mobile = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+			{
+				type: 'register-surface',
+				surface: {
+					id: 'singleton:git-history',
+					type: 'singleton',
+					kind: 'git-history',
+				},
+			},
+			{
+				type: 'register-surface',
+				surface: {
+					id: 'singleton:git-compare',
+					type: 'singleton',
+					kind: 'git-compare',
+				},
+			},
+		]);
+
+		expect(
+			planDesktopReturnMutations(mobile, ['singleton:git-compare', 'singleton:git-history']),
+		).toEqual([
+			{ type: 'remove-surface', surfaceId: 'singleton:git-compare' },
+			{ type: 'remove-surface', surfaceId: 'singleton:git-history' },
+		]);
+	});
+
+	it('does not remove a History or Compare surface with desktop ownership', () => {
+		const desktop = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+			{
+				type: 'register-surface',
+				surface: {
+					id: 'singleton:git-history',
+					type: 'singleton',
+					kind: 'git-history',
+				},
+				host: 'main',
+			},
+			{
+				type: 'register-surface',
+				surface: {
+					id: 'singleton:git-compare',
+					type: 'singleton',
+					kind: 'git-compare',
+				},
+				host: 'sidebar',
+			},
+		]);
+
+		expect(
+			planDesktopReturnMutations(desktop, ['singleton:git-history', 'singleton:git-compare']),
+		).toEqual([]);
 	});
 });

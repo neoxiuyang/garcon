@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy, tick } from 'svelte';
 	import {
 		UserMessage,
 		AssistantMessage,
@@ -13,7 +14,10 @@
 	import type { PermissionDecisionPayload } from '$shared/chat-command-contracts';
 	import type { SessionAgentId } from '$lib/types/app';
 	import type { ConversationMessageChatContext } from '$lib/chat/transcript/conversation-message-context.js';
-	import { ChevronRight, CircleAlert, FileText, LoaderCircle } from '@lucide/svelte';
+	import ChevronRight from '@lucide/svelte/icons/chevron-right';
+	import CircleAlert from '@lucide/svelte/icons/circle-alert';
+	import FileText from '@lucide/svelte/icons/file-text';
+	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import EllipsisVertical from '@lucide/svelte/icons/ellipsis-vertical';
 	import { getChatSessions, getFileSessions, getAppShell, getLocalSettings } from '$lib/context';
 	import Markdown from './Markdown.svelte';
@@ -40,6 +44,10 @@
 		askUserQuestionTerminalFromResult,
 		type PermissionTerminalState,
 	} from '$lib/chat/transcript/conversation-feed-items.js';
+	import type {
+		ConversationDisclosureStatePort,
+		PermissionQuestionDraft,
+	} from './ConversationFeedItemState.svelte.js';
 
 	const MESSAGE_CONTEXT_MENU_LONG_PRESS_MS = 250;
 	const MESSAGE_CONTEXT_INTERACTIVE_SELECTOR =
@@ -47,6 +55,8 @@
 
 	interface Props {
 		message: ChatMessage;
+		rowId?: string;
+		anchorId?: string;
 		index: number;
 		forkUpToSeq?: number;
 		prevMessage: ChatMessage | null;
@@ -64,10 +74,16 @@
 		onForkChat?: (upToSeq?: number) => void;
 		onGenerateTitleFromMessage?: (message: string, messageSeq?: number) => void | Promise<void>;
 		canForkAtMessageNow?: boolean;
+		disclosureState?: ConversationDisclosureStatePort;
+		permissionDraft?: (permissionRequestId: string) => PermissionQuestionDraft;
+		onPermissionDraftChange?: (permissionRequestId: string, draft: PermissionQuestionDraft) => void;
+		acquireTransientActivity?: (close: () => void) => () => void;
 	}
 
 	let {
 		message,
+		rowId,
+		anchorId,
 		index,
 		forkUpToSeq,
 		prevMessage,
@@ -81,6 +97,10 @@
 		onForkChat,
 		onGenerateTitleFromMessage,
 		canForkAtMessageNow = true,
+		disclosureState,
+		permissionDraft,
+		onPermissionDraftChange,
+		acquireTransientActivity,
 	}: Props = $props();
 
 	const sessions = getChatSessions();
@@ -157,9 +177,11 @@
 	const userDeliveryTitle = $derived(
 		userDeliveryStatus === 'submitting'
 			? m.chat_message_delivery_sending()
-			: userDeliveryStatus === 'failed'
-				? m.chat_message_delivery_failed()
-				: '',
+			: userDeliveryStatus === 'unconfirmed'
+				? m.chat_message_delivery_unconfirmed()
+				: userDeliveryStatus === 'failed'
+					? m.chat_message_delivery_failed()
+					: '',
 	);
 
 	const showNonAssistantHeader = $derived(!isGrouped && message instanceof ErrorMessage);
@@ -191,11 +213,11 @@
 	const messageMenuText = $derived(getMessageMenuText());
 	const canGenerateTitleFromMessage = $derived(
 		Boolean(
-			asUser &&
-				messageMenuText.trim() &&
-				activeChatContext?.chatId &&
-				forkUpToSeq !== undefined &&
-				onGenerateTitleFromMessage,
+			(asUser || asAssistant) &&
+			messageMenuText.trim() &&
+			activeChatContext?.chatId &&
+			forkUpToSeq !== undefined &&
+			onGenerateTitleFromMessage,
 		),
 	);
 	function attachmentMimeType(attachment: { data?: string; mimeType?: string }): string {
@@ -213,6 +235,27 @@
 	let selectTextDialogOpen = $state(false);
 	let messageLongPressTimer: ReturnType<typeof setTimeout> | null = null;
 	let suppressNextMenuButtonClick = false;
+	let releaseMessageMenu: (() => void) | null = null;
+	let releaseSelectionDialog: (() => void) | null = null;
+
+	async function releaseAfterPortalClose(release: (() => void) | null): Promise<void> {
+		if (!release) return;
+		await tick();
+		release();
+	}
+
+	function handleMessageMenuOpenChange(open: boolean): void {
+		if (open) {
+			releaseMessageMenu ??=
+				acquireTransientActivity?.(() => handleMessageMenuOpenChange(false)) ?? null;
+			messageMenuOpen = true;
+			return;
+		}
+		messageMenuOpen = false;
+		const release = releaseMessageMenu;
+		releaseMessageMenu = null;
+		void releaseAfterPortalClose(release);
+	}
 
 	function openContextMenuFromButton(e: MouseEvent) {
 		e.preventDefault();
@@ -284,11 +327,11 @@
 		suppressNextMenuButtonClick =
 			event.target instanceof Element &&
 			Boolean(event.target.closest('.chat-message-menu-button, .chat-message-action-button'));
-		messageMenuOpen = false;
+		handleMessageMenuOpenChange(false);
 	}
 
 	function closeMessageMenuFromInteractOutside(): void {
-		messageMenuOpen = false;
+		handleMessageMenuOpenChange(false);
 	}
 
 	// Closes touch context menus on pointerdown because Bits UI defers touch dismissal to click.
@@ -340,6 +383,7 @@
 
 	function openSelectTextDialog(): void {
 		if (!messageMenuText) return;
+		releaseSelectionDialog ??= acquireTransientActivity?.(closeSelectTextDialog) ?? null;
 		selectTextDialogOpen = true;
 	}
 
@@ -350,6 +394,9 @@
 
 	function closeSelectTextDialog(): void {
 		selectTextDialogOpen = false;
+		const release = releaseSelectionDialog;
+		releaseSelectionDialog = null;
+		void releaseAfterPortalClose(release);
 	}
 
 	/** Routes a file-like markdown link to the viewer overlay. */
@@ -358,14 +405,15 @@
 		const chat = activeChatContext;
 		if (!chat?.projectPath) return;
 		const resolved = resolveFileLinkTarget(link.rawHref, {
-			projectBasePath,
-			chatProjectPath: chat.projectPath,
+			fileRootPath: projectBasePath,
+			sourceDirectoryPath: chat.projectPath,
 		});
 		if (!resolved) return;
 		void fileSessions.open({
 			fileRootPath: resolved.fileRootPath,
 			relativePath: resolved.relativePath,
 			mode: 'auto',
+			origin: appShell.isMobile ? 'mobile' : 'main',
 			reason: 'user-open',
 			line: resolved.line,
 			col: resolved.col,
@@ -378,21 +426,37 @@
 		const chat = activeChatContext;
 		if (!chat?.projectPath) return;
 		const resolved = resolveFileOpenTarget(filePath, {
-			projectBasePath,
-			chatProjectPath: chat.projectPath,
+			fileRootPath: projectBasePath,
+			sourceDirectoryPath: chat.projectPath,
 		});
 		if (!resolved) return;
 		void fileSessions.open({
 			fileRootPath: resolved.fileRootPath,
 			relativePath: resolved.relativePath,
 			mode: 'auto',
+			origin: appShell.isMobile ? 'mobile' : 'main',
 			reason: 'user-open',
 			line: resolved.line,
 			col: resolved.col,
 		});
 	}
 
-	let thinkingOpen = $state(true);
+	let localThinkingOpen = $state(true);
+	let thinkingOpen = $derived(
+		disclosureState?.open('thinking', 'thinking', true) ?? localThinkingOpen,
+	);
+
+	function toggleThinking(): void {
+		const next = !thinkingOpen;
+		if (disclosureState) disclosureState.setOpen('thinking', 'thinking', next, true);
+		else localThinkingOpen = next;
+	}
+
+	onDestroy(() => {
+		clearMessageLongPressTimer();
+		releaseMessageMenu?.();
+		releaseSelectionDialog?.();
+	});
 </script>
 
 {#snippet floatingMessageMenuButton(positionClass: string)}
@@ -410,13 +474,13 @@
 {/snippet}
 
 {#if !shouldHideThinking}
-	<div class={messageClass}>
+	<div class={messageClass} data-chat-row-id={rowId} data-chat-anchor-id={anchorId}>
 		{#if asUser}
 			<div
 				class="user-message-row group/message mt-1 flex w-full min-w-0 items-stretch gap-1.5 sm:w-auto sm:max-w-[85%]"
 				data-message-menu-open={messageMenuOpen ? 'true' : undefined}
 			>
-				<ContextMenu bind:open={messageMenuOpen}>
+				<ContextMenu open={messageMenuOpen} onOpenChange={handleMessageMenuOpenChange}>
 					<ContextMenuTrigger
 						bind:ref={messageMenuTriggerRef}
 						class="user-message-context-target chat-message-context-target message-context-menu-trigger relative block bg-user-bubble text-user-bubble-foreground data-[state=open]:bg-user-bubble-selected rounded-xl border border-border px-3 py-2 shadow-sm flex-1 sm:flex-initial min-w-0 max-w-full"
@@ -428,27 +492,31 @@
 									variant="user"
 									fileLinkBasePath={projectBasePath}
 									onLinkNavigate={handleLinkNavigate}
+									{acquireTransientActivity}
 								/>
 							</div>
 							{#if asUser.images && asUser.images.length > 0}
-									<div class="mt-2 grid grid-cols-2 gap-2">
-										{#each asUser.images as img, idx (img.name || idx)}
-											{#if isImageAttachment(img)}
-												<img
-													src={img.data}
-													alt={img.name}
-													class="rounded-lg max-w-full h-auto cursor-pointer hover:opacity-90 transition-opacity"
+								<div class="mt-2 grid grid-cols-2 gap-2">
+									{#each asUser.images as img, idx (img.name || idx)}
+										{#if isImageAttachment(img)}
+											<img
+												src={img.data}
+												alt={img.name}
+												class="rounded-lg max-w-full h-auto cursor-pointer hover:opacity-90 transition-opacity"
+											/>
+										{:else}
+											<div
+												class="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-background/70 px-2 py-1.5 text-foreground"
+											>
+												<FileText
+													class="h-4 w-4 flex-shrink-0 text-muted-foreground"
+													aria-hidden="true"
 												/>
-											{:else}
-												<div
-													class="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-background/70 px-2 py-1.5 text-foreground"
-												>
-													<FileText class="h-4 w-4 flex-shrink-0 text-muted-foreground" aria-hidden="true" />
-													<span class="truncate text-xs">{img.name}</span>
-												</div>
-											{/if}
-										{/each}
-									</div>
+												<span class="truncate text-xs">{img.name}</span>
+											</div>
+										{/if}
+									{/each}
+								</div>
 							{/if}
 						</div>
 					</ContextMenuTrigger>
@@ -457,40 +525,41 @@
 						onInteractOutside={closeMessageMenuFromInteractOutside}
 					>
 						<MessageActionMenu
-								canFork={Boolean(onForkChat && forkUpToSeq)}
-								canForkNow={canForkAtMessageNow}
-								onFork={handleFork}
-								onCopy={copyText}
-								onSendToNewSession={sendToNewSession}
-								onSelectText={openSelectTextDialog}
-								onGenerateTitleFromMessage={canGenerateTitleFromMessage
-									? generateTitleFromCurrentMessage
-									: undefined}
-							/>
-						</ContextMenuContent>
-					</ContextMenu>
-					<div
-						class="user-message-accessory-rail relative w-3.5 shrink-0 [@media(hover:hover)_and_(pointer:fine)]:w-7"
-					>
-						{@render floatingMessageMenuButton('bottom-0 right-0')}
-						{#if userDeliveryStatus === 'submitting' || userDeliveryStatus === 'failed'}
-							<span
-								class={cn(
-									'user-message-delivery-indicator absolute left-1/2 top-1/2 inline-flex size-3.5 -translate-x-1/2 -translate-y-1/2 items-center justify-center',
-									userDeliveryStatus === 'failed' && 'text-status-error-foreground',
-								)}
-								title={userDeliveryTitle}
-								aria-label={userDeliveryTitle}
-							>
-								{#if userDeliveryStatus === 'submitting'}
-									<LoaderCircle class="size-3.5 animate-spin" />
-								{:else}
-									<CircleAlert class="size-3" />
-								{/if}
-							</span>
-						{/if}
-					</div>
+							canFork={Boolean(onForkChat && forkUpToSeq)}
+							canForkNow={canForkAtMessageNow}
+							onFork={handleFork}
+							onCopy={copyText}
+							onSendToNewSession={sendToNewSession}
+							onSelectText={openSelectTextDialog}
+							onGenerateTitleFromMessage={canGenerateTitleFromMessage
+								? generateTitleFromCurrentMessage
+								: undefined}
+						/>
+					</ContextMenuContent>
+				</ContextMenu>
+				<div
+					class="user-message-accessory-rail relative w-3.5 shrink-0 [@media(hover:hover)_and_(pointer:fine)]:w-7"
+				>
+					{@render floatingMessageMenuButton('bottom-0 right-0')}
+					{#if userDeliveryStatus === 'submitting' || userDeliveryStatus === 'unconfirmed' || userDeliveryStatus === 'failed'}
+						<span
+							class={cn(
+								'user-message-delivery-indicator absolute left-1/2 top-1/2 inline-flex size-3.5 -translate-x-1/2 -translate-y-1/2 items-center justify-center',
+								userDeliveryStatus === 'failed' && 'text-status-error-foreground',
+								userDeliveryStatus === 'unconfirmed' && 'text-status-warning-muted-foreground',
+							)}
+							title={userDeliveryTitle}
+							aria-label={userDeliveryTitle}
+						>
+							{#if userDeliveryStatus === 'submitting'}
+								<LoaderCircle class="size-3.5 animate-spin" />
+							{:else}
+								<CircleAlert class="size-3" />
+							{/if}
+						</span>
+					{/if}
 				</div>
+			</div>
 		{:else}
 			<div class="w-full">
 				{#if showNonAssistantHeader}
@@ -522,6 +591,12 @@
 							onDecision={onPermissionDecision ?? (() => {})}
 							{onExitPlanMode}
 							{chatContext}
+							draft={permissionDraft?.(exitPlanPermissionRequest.permissionRequestId)}
+							{acquireTransientActivity}
+							onDraftChange={onPermissionDraftChange
+								? (draft) =>
+										onPermissionDraftChange(exitPlanPermissionRequest.permissionRequestId, draft)
+								: undefined}
 						/>
 					{:else if askUserQuestionPermissionRequest}
 						<PermissionRequestRow
@@ -529,6 +604,15 @@
 							terminal={askUserQuestionTerminal}
 							onDecision={onPermissionDecision ?? (() => {})}
 							{chatContext}
+							draft={permissionDraft?.(askUserQuestionPermissionRequest.permissionRequestId)}
+							{acquireTransientActivity}
+							onDraftChange={onPermissionDraftChange
+								? (draft) =>
+										onPermissionDraftChange(
+											askUserQuestionPermissionRequest.permissionRequestId,
+											draft,
+										)
+								: undefined}
 						/>
 					{:else if asToolUse}
 						<ChatToolEventRenderer
@@ -541,6 +625,8 @@
 							onFileOpen={handleToolFileOpen}
 							{projectBasePath}
 							{chatProjectPath}
+							{disclosureState}
+							{acquireTransientActivity}
 						/>
 					{:else if asThinking}
 						<ChatEventCard variant="thinking" compact>
@@ -548,9 +634,7 @@
 								<button
 									type="button"
 									class="flex w-full items-center gap-2 text-left cursor-pointer"
-									onclick={() => {
-										thinkingOpen = !thinkingOpen;
-									}}
+									onclick={toggleThinking}
 									aria-expanded={thinkingOpen}
 								>
 									<span class="text-xs font-medium text-muted-foreground"
@@ -567,26 +651,26 @@
 											variant="thinking"
 											fileLinkBasePath={projectBasePath}
 											onLinkNavigate={handleLinkNavigate}
+											{acquireTransientActivity}
 										/>
 									</div>
 								{/if}
 							{/snippet}
 						</ChatEventCard>
 					{:else if asAssistant}
-						<ContextMenu bind:open={messageMenuOpen}>
+						<ContextMenu open={messageMenuOpen} onOpenChange={handleMessageMenuOpenChange}>
 							<ContextMenuTrigger
 								bind:ref={messageMenuTriggerRef}
 								class="assistant-message-context-target chat-message-context-target message-context-menu-trigger relative -my-1 block w-full py-1"
 							>
-								<div
-									class="group/message relative [@media(hover:hover)_and_(pointer:fine)]:pr-8"
-								>
+								<div class="group/message relative [@media(hover:hover)_and_(pointer:fine)]:pr-8">
 									<div class="px-px text-sm text-foreground">
 										<Markdown
 											source={formattedContent}
 											variant="assistant"
 											fileLinkBasePath={projectBasePath}
 											onLinkNavigate={handleLinkNavigate}
+											{acquireTransientActivity}
 										/>
 									</div>
 									{@render floatingMessageMenuButton('-bottom-1 right-1')}
@@ -603,6 +687,9 @@
 									onCopy={copyText}
 									onSendToNewSession={sendToNewSession}
 									onSelectText={openSelectTextDialog}
+									onGenerateTitleFromMessage={canGenerateTitleFromMessage
+										? generateTitleFromCurrentMessage
+										: undefined}
 								/>
 							</ContextMenuContent>
 						</ContextMenu>
@@ -617,6 +704,11 @@
 							message={asCompaction}
 							{projectBasePath}
 							onLinkNavigate={handleLinkNavigate}
+							{acquireTransientActivity}
+							open={disclosureState?.open('compaction', 'compaction', false)}
+							onOpenChange={disclosureState
+								? (open) => disclosureState.setOpen('compaction', 'compaction', open, false)
+								: undefined}
 						/>
 					{:else if asAgentSwitch}
 						<AgentSwitchRow message={asAgentSwitch} />
@@ -627,6 +719,11 @@
 							onDecision={onPermissionDecision}
 							{onExitPlanMode}
 							{chatContext}
+							draft={permissionDraft?.(asPermissionRequest.permissionRequestId)}
+							{acquireTransientActivity}
+							onDraftChange={onPermissionDraftChange
+								? (draft) => onPermissionDraftChange(asPermissionRequest.permissionRequestId, draft)
+								: undefined}
 						/>
 					{/if}
 				</div>

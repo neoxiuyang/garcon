@@ -1,24 +1,57 @@
 // Typed API client for git operations. All functions require the `project`
 // parameter (the project path on disk) to scope operations.
 
-import { apiGet, apiPost, type ApiFetchOptions } from './client.js';
+import {
+	apiGet,
+	apiPost,
+	type ApiFetchOptions,
+} from './client.js';
+import {
+	getGitReviewDocumentFileBodies,
+	type GitReviewBodyPurpose,
+	type GitReviewBodyState,
+	type GitReviewCollectionLimit,
+	type GitReviewDocumentIndexedFileBodiesResponse,
+	type GitReviewDocumentLimits,
+	type GitReviewFileBody,
+	type GitReviewLimitReason,
+	type GitReviewDocumentSummary,
+} from './git-review-documents.js';
+export {
+	getGitReviewDocumentFileBodies,
+	type GitFileReviewMode,
+	type GitReviewBodyPurpose,
+	type GitReviewBodyState,
+	type GitReviewCollectionLimit,
+	type GitReviewDocumentFileBodiesExpired,
+	type GitReviewDocumentFileBodiesReady,
+	type GitReviewDocumentFileBodiesResponse,
+	type GitReviewDocumentFileBodiesStale,
+	type GitReviewDocumentIndexedFileBodiesReady,
+	type GitReviewDocumentIndexedFileBodiesResponse,
+	type GitReviewDocumentLimits,
+	type GitReviewFileBody,
+	type GitReviewFilePatchBody,
+	type GitReviewFileSummary,
+	type GitReviewLimitReason,
+	type GitReviewDocumentSummary,
+	DEFAULT_GIT_REVIEW_DOCUMENT_LIMITS,
+} from './git-review-documents.js';
+import {
+	finishGitReviewPerformanceSpan,
+	registerGitReviewDocument,
+	startGitReviewPerformanceSpan,
+} from '$lib/git/review/git-review-performance.js';
 
 // Workbench contract types
 
 export type GitChangeKind = 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed';
-export type GitStatusCode = ' ' | 'M' | 'A' | 'D' | 'R' | 'C' | 'U' | '?' | '!';
+export type GitStatusCode = ' ' | 'M' | 'A' | 'D' | 'R' | 'C' | 'T' | 'U' | '?' | '!';
 export type GitFileReviewCategory = 'normal' | 'generated' | 'lockfile' | 'binary' | 'large';
 export type GitStageMode = 'stage' | 'unstage';
 export const GIT_FRESHNESS_POLL_MS = 15_000;
-export const GIT_WORKBENCH_FINGERPRINT_VERSION = 1;
+export const GIT_WORKING_TREE_FINGERPRINT_VERSION = 1;
 export const GIT_QUICK_SUMMARY_FINGERPRINT_VERSION = 1;
-export type GitDiffLimitReason =
-	| 'patch-too-large'
-	| 'too-many-rows'
-	| 'line-too-long'
-	| 'binary'
-	| 'unsupported-file-kind';
-
 export interface GitChangeStats {
 	additions: number;
 	deletions: number;
@@ -59,124 +92,6 @@ export interface GitChangesTreeResult {
 }
 
 export type GitDiffTab = 'unstaged' | 'staged';
-export type GitFileReviewMode = 'working' | 'staged';
-export type GitReviewBodyState = 'unloaded' | 'loading' | 'loaded' | 'binary' | 'too-large' | 'error';
-export type GitReviewLimitReason =
-	| 'collection-too-many-files'
-	| 'collection-too-many-rows'
-	| 'collection-too-many-bytes'
-	| 'file-too-many-rows'
-	| 'file-too-many-bytes'
-	| 'line-too-long'
-	| 'binary'
-	| 'unsupported-file-kind'
-	| 'git-timeout';
-
-export type GitRenderedDiffRowKind = 'hunk' | 'context' | 'add' | 'del';
-
-export interface GitRenderedDiffRow {
-	key: string;
-	kind: GitRenderedDiffRowKind;
-	hunkIndex: number;
-	hunkId: string;
-	beforeLine: number | null;
-	afterLine: number | null;
-	text: string;
-	diffLineIndex: number;
-}
-
-export interface GitRenderedHunk {
-	id: string;
-	header: string;
-	oldStart: number;
-	oldLines: number;
-	newStart: number;
-	newLines: number;
-	rowStartIndex: number;
-	rowEndIndex: number;
-}
-
-export interface GitFileReviewData {
-	path: string;
-	mode: GitFileReviewMode;
-	indexStatus?: GitStatusCode;
-	workTreeStatus?: GitStatusCode;
-	isBinary: boolean;
-	truncated: boolean;
-	truncatedReason?: string;
-	limitReason?: GitDiffLimitReason;
-	category?: GitFileReviewCategory;
-	rows: GitRenderedDiffRow[];
-	hunks: GitRenderedHunk[];
-	error?: string;
-}
-
-export interface GitReviewDocumentLimits {
-	maxSummaryFiles: number;
-	maxBodyBatchFiles: number;
-	maxLoadedRows: number;
-	maxLoadedPatchBytes: number;
-	maxFileRows: number;
-	maxFilePatchBytes: number;
-	maxLineBytes: number;
-	maxContextLines: number;
-	bodyConcurrency: number;
-}
-
-export interface GitReviewCollectionLimit {
-	reason: GitReviewLimitReason;
-	message: string;
-	visibleFiles: number;
-	totalFilesKnown: number;
-}
-
-export interface GitReviewFileSummary {
-	path: string;
-	originalPath?: string;
-	indexStatus: GitStatusCode;
-	workTreeStatus: GitStatusCode;
-	category: GitFileReviewCategory;
-	additions: number;
-	deletions: number;
-	estimatedRows: number;
-	bodyState: GitReviewBodyState;
-	bodyFingerprint: string;
-	isGenerated: boolean;
-	isBinary: boolean;
-	isTooLarge: boolean;
-	limitReason?: GitReviewLimitReason;
-	limitMessage?: string;
-}
-
-export interface GitReviewDocumentSummary {
-	documentId: string;
-	project: string;
-	mode: GitFileReviewMode;
-	context: number;
-	files: GitReviewFileSummary[];
-	limits: GitReviewDocumentLimits;
-	collectionLimit?: GitReviewCollectionLimit;
-}
-
-export interface GitReviewFileBody {
-	path: string;
-	bodyFingerprint: string;
-	bodyState: GitReviewBodyState;
-	category: GitFileReviewCategory;
-	isBinary: boolean;
-	isTooLarge: boolean;
-	rows: GitRenderedDiffRow[];
-	hunks: GitRenderedHunk[];
-	limitReason?: GitReviewLimitReason;
-	limitMessage?: string;
-	error?: string;
-}
-
-export interface GitReviewFileBodiesResponse {
-	documentId: string;
-	files: Record<string, GitReviewFileBody>;
-	errors: Record<string, string>;
-}
 
 export interface GitWorkbenchSnapshotTarget {
 	projectPath: string;
@@ -211,42 +126,39 @@ export interface GitWorkbenchSnapshotNotRepository {
 }
 
 export type GitWorkbenchSnapshotResponse =
-	| GitWorkbenchSnapshotReady
-	| GitWorkbenchSnapshotNotRepository;
+	GitWorkbenchSnapshotReady | GitWorkbenchSnapshotNotRepository;
 
-export type GitWorkbenchFingerprintResponse =
-	| GitWorkbenchFingerprintReady
-	| GitWorkbenchFingerprintNotRepository
-	| GitWorkbenchFingerprintUnknown;
+export type GitWorkingTreeFingerprintResponse =
+	| GitWorkingTreeFingerprintReady
+	| GitWorkingTreeFingerprintNotRepository
+	| GitWorkingTreeFingerprintUnknown;
 
-export interface GitWorkbenchFingerprintReady {
+export interface GitWorkingTreeFingerprintReady {
 	status: 'ready';
 	project: string;
-	fingerprintVersion: typeof GIT_WORKBENCH_FINGERPRINT_VERSION;
+	fingerprintVersion: typeof GIT_WORKING_TREE_FINGERPRINT_VERSION;
 	fingerprint: string;
 	changedPathCount: number;
 }
 
-export interface GitWorkbenchFingerprintNotRepository {
+export interface GitWorkingTreeFingerprintNotRepository {
 	status: 'not-git-repository';
 	project: string;
-	fingerprintVersion: typeof GIT_WORKBENCH_FINGERPRINT_VERSION;
+	fingerprintVersion: typeof GIT_WORKING_TREE_FINGERPRINT_VERSION;
 	fingerprint: null;
 	message: string;
 }
 
-export interface GitWorkbenchFingerprintUnknown {
+export interface GitWorkingTreeFingerprintUnknown {
 	status: 'unknown';
 	project: string;
-	fingerprintVersion: typeof GIT_WORKBENCH_FINGERPRINT_VERSION;
+	fingerprintVersion: typeof GIT_WORKING_TREE_FINGERPRINT_VERSION;
 	fingerprint: null;
 	message: string;
 }
 
 export type GitQuickSummaryResponse =
-	| GitQuickSummaryReady
-	| GitQuickSummaryNotRepository
-	| GitQuickSummaryUnknown;
+	GitQuickSummaryReady | GitQuickSummaryNotRepository | GitQuickSummaryUnknown;
 
 export interface GitQuickSummaryReady {
 	status: 'ready';
@@ -281,17 +193,6 @@ export interface GitQuickSummaryUnknown {
 	message: string;
 }
 
-export interface GitReviewCommentDraft {
-	id: string;
-	filePath: string;
-	side: 'before' | 'after';
-	line: number;
-	lineEnd?: number;
-	body: string;
-	severity: 'note' | 'warning' | 'blocker';
-	createdAt: string;
-}
-
 export interface GitWorktreeItem {
 	name: string;
 	path: string;
@@ -299,6 +200,7 @@ export interface GitWorktreeItem {
 	isCurrent: boolean;
 	isMain: boolean;
 	isPathMissing: boolean;
+	lastModifiedAt: string | null;
 }
 
 export interface GitTargetCandidate {
@@ -388,13 +290,7 @@ export interface GitCommitParentOption {
 }
 
 export type GitCommitFileStatus =
-	| 'added'
-	| 'modified'
-	| 'deleted'
-	| 'renamed'
-	| 'copied'
-	| 'type-changed'
-	| 'unknown';
+	'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'type-changed' | 'unknown';
 
 export interface GitCommitFileSummary {
 	path: string;
@@ -404,6 +300,7 @@ export interface GitCommitFileSummary {
 	category: GitFileReviewCategory;
 	additions: number;
 	deletions: number;
+	statsKnown?: boolean;
 	estimatedRows: number;
 	bodyState: GitReviewBodyState;
 	bodyFingerprint: string;
@@ -436,14 +333,11 @@ export interface GitCommitSnapshotNotFound {
 	message: string;
 }
 
-export type GitCommitSnapshotResponse =
-	| GitCommitSnapshotReady
-	| GitCommitSnapshotNotFound;
+export type GitCommitSnapshotResponse = GitCommitSnapshotReady | GitCommitSnapshotNotFound;
 
-export interface GitCommitFileBodiesResponse {
-	documentId: string;
-	files: Record<string, GitCommitFileBody>;
-	errors: Record<string, string>;
+export interface GitDiffFileRequest {
+	path: string;
+	originalPath?: string;
 }
 
 export interface ConfirmAction {
@@ -517,14 +411,6 @@ export interface GitGraphCommit {
 	author: string;
 	date: string;
 	subject: string;
-}
-
-export interface GitCompareFile {
-	path: string;
-	status: string;
-	originalPath?: string;
-	additions: number;
-	deletions: number;
 }
 
 interface SuccessResponse {
@@ -649,33 +535,43 @@ export async function getGitCommitSnapshot(
 		bodyCandidateCount?: number;
 	},
 ): Promise<GitCommitSnapshotResponse> {
-	const {
-		parent = null,
-		context = 5,
-		bodyCandidateCount = 8,
-		...fetchOptions
-	} = options ?? {};
-	return apiPost<GitCommitSnapshotResponse>(
-		'/api/v1/git/history/commit/snapshot',
-		{ project, commit, parent, context, bodyCandidateCount },
-		fetchOptions,
-	);
+	const { parent = null, context = 5, bodyCandidateCount = 8, ...fetchOptions } = options ?? {};
+	const span = startGitReviewPerformanceSpan('snapshot');
+	try {
+		const response = await apiPost<GitCommitSnapshotResponse>(
+			'/api/v1/git/history/commit/snapshot',
+			{ project, commit, parent, context, bodyCandidateCount },
+			fetchOptions,
+		);
+		if (response.status === 'ready') registerGitReviewDocument(response.documentId, span);
+		return response;
+	} finally {
+		finishGitReviewPerformanceSpan(span);
+	}
 }
 
 export async function getGitCommitFileBodies(
 	project: string,
 	documentId: string,
 	commit: string,
-	files: string[],
+	files: GitDiffFileRequest[],
 	options?: ApiFetchOptions & {
 		parent?: string | null;
 		context?: number;
+		purpose?: GitReviewBodyPurpose;
 	},
-): Promise<GitCommitFileBodiesResponse> {
-	const { parent = null, context = 5, ...fetchOptions } = options ?? {};
-	return apiPost<GitCommitFileBodiesResponse>(
-		'/api/v1/git/history/commit/files',
-		{ project, documentId, commit, parent, context, files },
+): Promise<GitReviewDocumentIndexedFileBodiesResponse> {
+	const {
+		parent: _parent = null,
+		context: _context = 5,
+		purpose = 'prefetch',
+		...fetchOptions
+	} = options ?? {};
+	return getGitReviewDocumentFileBodies(
+		project,
+		documentId,
+		files.map((file) => file.path),
+		purpose,
 		fetchOptions,
 	);
 }
@@ -684,11 +580,7 @@ export async function generateCommitMessage(
 	project: string,
 	files: string[],
 ): Promise<GenerateCommitMessageResponse> {
-	return apiPost(
-		'/api/v1/git/generate-commit-message',
-		{ project, files },
-		{ timeoutMs: 120_000 },
-	);
+	return apiPost('/api/v1/git/generate-commit-message', { project, files }, { timeoutMs: 120_000 });
 }
 
 export async function getRemoteStatus(project: string): Promise<GitRemoteStatus> {
@@ -745,25 +637,34 @@ export async function getGitWorkbenchSnapshot(
 ): Promise<GitWorkbenchSnapshotResponse> {
 	const mode = tab === 'staged' ? 'staged' : 'working';
 	const { selectedFile = null, bodyCandidateCount = 8, ...fetchOptions } = options ?? {};
-	return apiPost<GitWorkbenchSnapshotResponse>(
-		'/api/v1/git/workbench/snapshot',
-		{
-			project,
-			mode,
-			context,
-			selectedFile,
-			bodyCandidateCount,
-		},
-		fetchOptions,
-	);
+	const span = startGitReviewPerformanceSpan('snapshot');
+	try {
+		const response = await apiPost<GitWorkbenchSnapshotResponse>(
+			'/api/v1/git/workbench/snapshot',
+			{
+				project,
+				mode,
+				context,
+				selectedFile,
+				bodyCandidateCount,
+			},
+			fetchOptions,
+		);
+		if (response.status === 'ready') {
+			registerGitReviewDocument(response.reviewSummary.documentId, span);
+		}
+		return response;
+	} finally {
+		finishGitReviewPerformanceSpan(span);
+	}
 }
 
-export async function getGitWorkbenchFingerprint(
+export async function getGitWorkingTreeFingerprint(
 	project: string,
 	options?: ApiFetchOptions,
-): Promise<GitWorkbenchFingerprintResponse> {
-	return apiPost<GitWorkbenchFingerprintResponse>(
-		'/api/v1/git/workbench/fingerprint',
+): Promise<GitWorkingTreeFingerprintResponse> {
+	return apiPost<GitWorkingTreeFingerprintResponse>(
+		'/api/v1/git/working-tree/fingerprint',
 		{ project },
 		options,
 	);
@@ -782,14 +683,12 @@ export async function getGitReviewFileBodies(
 	files: string[],
 	tab: GitDiffTab,
 	context = 5,
-	options?: ApiFetchOptions,
-): Promise<GitReviewFileBodiesResponse> {
-	const mode = tab === 'staged' ? 'staged' : 'working';
-	return apiPost<GitReviewFileBodiesResponse>(
-		'/api/v1/git/review-document/files',
-		{ project, documentId, files, mode, context },
-		options,
-	);
+	options?: ApiFetchOptions & { purpose?: GitReviewBodyPurpose },
+): Promise<GitReviewDocumentIndexedFileBodiesResponse> {
+	void tab;
+	void context;
+	const { purpose = 'prefetch', ...fetchOptions } = options ?? {};
+	return getGitReviewDocumentFileBodies(project, documentId, files, purpose, fetchOptions);
 }
 
 export async function getGitConflicts(
@@ -898,23 +797,14 @@ export async function getGitGraph(
 	);
 }
 
-export async function getGitCompare(
-	project: string,
-	base: string,
-	head: string,
-	options?: ApiFetchOptions,
-): Promise<{ files: GitCompareFile[] }> {
-	return apiGet<{ files: GitCompareFile[] }>(
-		`/api/v1/git/compare?${projectParam(project)}&base=${encodeURIComponent(base)}&head=${encodeURIComponent(head)}`,
-		options,
-	);
-}
-
 export async function getGitTargetCandidates(
 	project: string,
 	options?: ApiFetchOptions,
 ): Promise<{ targets: GitTargetCandidate[] }> {
-	return apiGet<{ targets: GitTargetCandidate[] }>(`/api/v1/git/targets?${projectParam(project)}`, options);
+	return apiGet<{ targets: GitTargetCandidate[] }>(
+		`/api/v1/git/targets?${projectParam(project)}`,
+		options,
+	);
 }
 
 export async function gitStageSelection(

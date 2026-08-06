@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { SubagentToolbarState } from '$lib/chat/transcript/subagent-toolbar-state.svelte.js';
 	import ConversationWorkspace from '../ConversationWorkspace.svelte';
 	import {
 		setAppShell,
@@ -13,9 +14,11 @@
 		setTransientLayers,
 		setGitQuickSummary,
 		setGitBranchActions,
+		setChatProcessingReconciler,
 	} from '$lib/context';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
 	import type { DrainCursor } from '$lib/ws/connection.svelte';
+	import type { ChatProcessingPresentationRegistry } from '$lib/ws/chat-processing-reconciler.svelte.js';
 	import KeyboardShortcuts from '$lib/components/shared/KeyboardShortcuts.svelte';
 	import { ChatInteractionGate } from '$lib/workspace/chat-interaction-gate.svelte';
 	import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte';
@@ -23,7 +26,7 @@
 	import { GitQuickSummaryStore } from '$lib/git/surface/git-quick-summary.svelte.js';
 	import { GitBranchSelectorState } from '$lib/git/targets/git-branch-selector-state.svelte.js';
 
-	const selectedChat: ChatSessionRecord = {
+	let selectedChat = $state<ChatSessionRecord>({
 		id: 'chat-1',
 		projectPath: '/workspace/project',
 		effectiveProjectKey: '/workspace/project',
@@ -34,18 +37,18 @@
 		model: 'sonnet',
 		permissionMode: 'default',
 		thinkingMode: 'none',
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		createdAt: '2026-01-01T00:00:00.000Z',
 		lastActivityAt: '2026-01-01T00:00:00.000Z',
 		lastReadAt: null,
 		isPinned: false,
 		isArchived: false,
 		isProcessing: true,
+		processingPhase: 'running',
 		isUnread: false,
 		status: 'running',
 		tags: [],
-	};
+	});
 
 	const sessions = {
 		get selectedChatId() {
@@ -63,10 +66,11 @@
 		get order() {
 			return [selectedChat.id];
 		},
-		startupByChatId: {},
-		hasChat: (chatId: string) => chatId === selectedChat.id,
-		isDraft: () => false,
-		patchDraftStartup: () => {},
+			startupByChatId: {},
+			hasChat: (chatId: string) => chatId === selectedChat.id,
+			isDraft: () => false,
+			processingPhase: () => selectedChat.processingPhase,
+			patchDraftStartup: () => {},
 		patchPreview: () => {},
 		patchChat: () => {},
 		patchLastReadAt: () => {},
@@ -74,7 +78,7 @@
 		upsertServerChat: () => {},
 		removeChat: () => {},
 		setSelectedChatId: () => {},
-		setChatProcessing: () => {},
+		applyProcessingEvent: () => {},
 		reconcileProcessing: () => {},
 		quietRefreshChats: () => Promise.resolve(),
 	};
@@ -95,8 +99,12 @@
 		trimOffset: 0,
 		isConnected: false,
 		registerCursor: (_cursor: DrainCursor) => () => {},
+		addMessageConsumer: () => () => {},
 		sendRequest: () => Promise.resolve({}),
 	} as never);
+	setChatProcessingReconciler({
+		addPresentation: () => () => {},
+	} satisfies ChatProcessingPresentationRegistry);
 	setReadReceiptOutbox({
 		enqueue: () => {},
 	} as never);
@@ -110,9 +118,19 @@
 			modelProtocol: null,
 		}),
 		isLocalModel: () => false,
-		supportsFork: () => true,
-		supportsForkWhileRunning: () => true,
-	} as never);
+		getAgentLabel: (agentId: string) => agentId,
+		getDefaultAgentSettings: (agentId: string) => ({
+			ownerId: agentId,
+			schemaVersion: 1,
+			values: {},
+		}),
+		getPermissionModes: () => ['default', 'acceptEdits', 'manualBypass', 'bypassPermissions'],
+		getThinkingModes: () => ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+			supportsFork: () => true,
+			supportsForkWhileRunning: () => true,
+			supportsSteering: (agentId: string) => agentId === 'claude' || agentId === 'codex',
+			supportsGoals: (agentId: string) => agentId === 'codex',
+		} as never);
 
 	const chatInteractionGate = new ChatInteractionGate();
 	const transientLayers = new TransientLayerRegistry(chatInteractionGate);
@@ -135,6 +153,7 @@
 		appShell: {} as never,
 		navigation: {} as never,
 		files: {} as never,
+		localSettings: { globalShortcuts: {} } as never,
 	});
 	setWorkspaceCoordinator(workspace);
 	setWorkspaceShortcuts(workspaceShortcuts);
@@ -142,6 +161,7 @@
 	setGitQuickSummary(new GitQuickSummaryStore());
 	setGitBranchActions(new GitBranchSelectorState());
 
+	const subagentToolbar = new SubagentToolbarState();
 	let showTestLayer = $state(false);
 	let testLayerElement = $state<HTMLElement | null>(null);
 	$effect(() => {
@@ -162,7 +182,17 @@
 
 <KeyboardShortcuts />
 <button type="button" onclick={() => (showTestLayer = true)}>Open test layer</button>
+<button type="button" onclick={() => (selectedChat.agentId = 'claude')}>Use Claude</button>
+<button type="button" onclick={() => (selectedChat.agentId = 'codex')}>Use Codex</button>
+<button type="button" onclick={() => (selectedChat.agentId = 'opencode')}>Use unsupported agent</button>
+<button
+	type="button"
+	onclick={() => {
+		selectedChat.isProcessing = !selectedChat.isProcessing;
+		selectedChat.processingPhase = selectedChat.isProcessing ? 'running' : null;
+	}}
+>Toggle processing</button>
 {#if showTestLayer}
 	<div bind:this={testLayerElement} role="dialog" tabindex="-1" aria-label="Test dialog"></div>
 {/if}
-<ConversationWorkspace isVisible={true} />
+<ConversationWorkspace isVisible={true} {subagentToolbar} />

@@ -6,36 +6,49 @@ import {
 	togglePinned,
 	toggleArchive,
 	markChatsReadBatch,
-	reorderChats,
-	reorderChatsQuick,
+	reorderChat,
 	forkChat,
 	validateStart,
 	runChat,
 	generateChatTitle,
 	forkRunChat,
 	stopChat,
+	interruptAndSendChat,
 	sendPermissionDecision,
-	enqueueChatMessage,
-	getChatQueue,
-	dequeueChatMessage,
+	createQueuedInput,
+	replaceQueuedInput,
+	deleteQueuedInput,
+	moveQueuedInput,
+	steerChat,
+	steerQueuedEntry,
+	submitGoalControl,
+	getChatExecutionControl,
 	clearChatQueue,
 	pauseChatQueue,
 	resumeChatQueue,
 	updateExecutionSettings,
 	updateChatModel,
 	updateChatProjectPath,
-	getRunningChats,
 	getChatMessages,
 	getChatDetails,
 	setLastSelectedChat,
 } from '../chats';
 import type { ChatListResponse } from '$shared/chat-list';
+import type { CommandErrorCode } from '$shared/chat-command-contracts';
+import { CHAT_STOP_OUTCOMES } from '$shared/chat-types';
+import { ApiError } from '../client';
 
 vi.stubGlobal('localStorage', {
 	getItem: () => 'test-token',
 	setItem: () => {},
 	removeItem: () => {},
 });
+
+const CLAUDE_SETTINGS = {
+	ownerId: 'claude',
+	schemaVersion: 1,
+	values: { thinkingMode: 'auto' },
+} as const;
 
 describe('chats API contract', () => {
 	let fetchMock: ReturnType<typeof vi.fn>;
@@ -45,6 +58,46 @@ describe('chats API contract', () => {
 			status,
 			headers: { 'Content-Type': 'application/json' },
 		});
+	}
+
+	function emptyControl() {
+		return {
+			serverInstanceId: 'server-instance-test',
+			queue: {
+				entries: [],
+				dispatchingEntryId: null,
+				steeringEntryId: null,
+				recentlyDispatched: [],
+				pause: null,
+				reorderRevision: 0,
+			},
+			version: 0,
+			updatedAt: null,
+		};
+	}
+
+	function chatEntry(id: string) {
+		return {
+			id,
+			agentId: 'claude',
+			model: 'opus',
+			permissionMode: 'default',
+			thinkingMode: 'none',
+			agentSettings: CLAUDE_SETTINGS,
+			title: 'Chat',
+			projectPath: '/project',
+			effectiveProjectKey: '/project',
+			orderGroup: 'normal',
+			tags: [],
+			activity: { createdAt: null, lastActivityAt: null, lastReadAt: null },
+			preview: { lastMessage: '' },
+			isPinned: false,
+			isArchived: false,
+			isActive: false,
+			isProcessing: true,
+			processingPhase: 'running',
+			isUnread: false,
+		};
 	}
 
 	beforeEach(() => {
@@ -65,8 +118,7 @@ describe('chats API contract', () => {
 					model: 'opus',
 					permissionMode: 'default',
 					thinkingMode: 'none',
-					claudeThinkingMode: 'auto',
-					ampAgentMode: 'smart',
+					agentSettings: CLAUDE_SETTINGS,
 					title: 'Chat 1',
 					projectPath: '/repo',
 					effectiveProjectKey: '/repo',
@@ -77,6 +129,8 @@ describe('chats API contract', () => {
 					isPinned: false,
 					isArchived: false,
 					isActive: false,
+					isProcessing: false,
+					processingPhase: null,
 					isUnread: false,
 				},
 			],
@@ -93,6 +147,52 @@ describe('chats API contract', () => {
 		expect(url).toBe('/api/v1/chats');
 		expect(opts.method ?? 'GET').toBe('GET');
 	});
+
+	it.each([
+		[true, 'running'],
+		[true, 'stopping'],
+		[false, null],
+	] as const)(
+		'round-trips the REST processing pair %s/%s',
+		async (isProcessing, processingPhase) => {
+			const payload = {
+				sessions: [
+					{
+						id: 'chat-1',
+						isProcessing,
+						processingPhase,
+					},
+				],
+				total: 1,
+				lastSelectedChatId: 'chat-1',
+			} as unknown as ChatListResponse;
+			fetchMock.mockResolvedValue(jsonResponse(payload));
+
+			await expect(listChats()).resolves.toMatchObject({
+				sessions: [{ isProcessing, processingPhase }],
+			});
+		},
+	);
+
+	it.each([
+		[false, 'running'],
+		[false, 'stopping'],
+		[true, null],
+		[true, 'unknown'],
+	])(
+		'rejects the contradictory REST processing pair %s/%s',
+		async (isProcessing, processingPhase) => {
+			fetchMock.mockResolvedValue(
+				jsonResponse({
+					sessions: [{ id: 'chat-1', isProcessing, processingPhase }],
+					total: 1,
+					lastSelectedChatId: 'chat-1',
+				}),
+			);
+
+			await expect(listChats()).rejects.toThrow('Invalid chat list processing response');
+		},
+	);
 
 	it('setLastSelectedChat sends PUT /api/v1/chats/last-selected', async () => {
 		const payload = { success: true as const, lastSelectedChatId: 'chat-1' };
@@ -114,7 +214,7 @@ describe('chats API contract', () => {
 			createdAt: '2026-02-20T10:00:00.000Z',
 			lastActivityAt: '2026-02-21T11:00:00.000Z',
 			agentSessionId: 'thread-abc',
-			nativePath: '/tmp/session.jsonl',
+			transcriptSource: null,
 		};
 		fetchMock.mockResolvedValue(jsonResponse(payload));
 
@@ -126,7 +226,8 @@ describe('chats API contract', () => {
 	});
 
 	it('startChat sends POST with correct shape', async () => {
-		fetchMock.mockResolvedValue(jsonResponse({ success: true, chatId: 'c-1' }));
+		const payload = { success: true, chatId: 'c-1', chat: chatEntry('c-1') };
+		fetchMock.mockResolvedValue(jsonResponse(payload));
 
 		const result = await startChat({
 			clientRequestId: 'req-start-1',
@@ -137,12 +238,11 @@ describe('chats API contract', () => {
 			model: 'opus',
 			permissionMode: 'default',
 			thinkingMode: 'none',
-			claudeThinkingMode: 'auto',
-			ampAgentMode: 'smart',
+			agentSettings: CLAUDE_SETTINGS,
 			command: 'hello',
 		});
 
-		expect(result).toEqual({ success: true, chatId: 'c-1' });
+		expect(result).toEqual(payload);
 		const [url, opts] = fetchMock.mock.calls[0];
 		expect(url).toBe('/api/v1/chats/start');
 		expect(opts.method).toBe('POST');
@@ -156,14 +256,13 @@ describe('chats API contract', () => {
 			model: 'opus',
 			permissionMode: 'default',
 			thinkingMode: 'none',
-			claudeThinkingMode: 'auto',
-			ampAgentMode: 'smart',
+			agentSettings: CLAUDE_SETTINGS,
 			command: 'hello',
 		});
 	});
 
 	it('startChat forwards top-level images and explicit tags', async () => {
-		fetchMock.mockResolvedValue(jsonResponse({ success: true }));
+		fetchMock.mockResolvedValue(jsonResponse({ success: true, chat: chatEntry('c-2') }));
 		const images = [{ data: 'data:image/png;base64,abc', name: 'diagram.png' }];
 
 		await startChat({
@@ -175,8 +274,7 @@ describe('chats API contract', () => {
 			model: 'm',
 			permissionMode: 'acceptEdits',
 			thinkingMode: 'medium',
-			claudeThinkingMode: 'off',
-			ampAgentMode: 'smart',
+			agentSettings: { ...CLAUDE_SETTINGS, values: { thinkingMode: 'off' } },
 			command: 'test',
 			images,
 			tags: ['fast'],
@@ -185,10 +283,39 @@ describe('chats API contract', () => {
 		const body = JSON.parse(fetchMock.mock.calls[0][1].body);
 		expect(body.permissionMode).toBe('acceptEdits');
 		expect(body.thinkingMode).toBe('medium');
-		expect(body.claudeThinkingMode).toBe('off');
+		expect(body.agentSettings.values.thinkingMode).toBe('off');
 		expect(body.images).toEqual(images);
 		expect(body).not.toHaveProperty('options');
 		expect(body.tags).toEqual(['fast']);
+	});
+
+	it('startChat rejects a recovered response after the chat was deleted', async () => {
+		fetchMock.mockResolvedValue(jsonResponse({
+			success: true,
+			commandType: 'chat-start',
+			clientRequestId: 'req-deleted',
+			chatId: 'c-deleted',
+			turnId: 'turn-deleted',
+			status: 'duplicate',
+			acceptedAt: '2026-08-01T00:00:00.000Z',
+			chat: null,
+		}));
+
+		await expect(startChat({
+			clientRequestId: 'req-deleted',
+			clientMessageId: 'msg-deleted',
+			chatId: 'c-deleted',
+			agentId: 'claude',
+			projectPath: '/project',
+			model: 'opus',
+			permissionMode: 'default',
+			thinkingMode: 'none',
+			agentSettings: CLAUDE_SETTINGS,
+			command: 'hello',
+		})).rejects.toMatchObject({
+			status: 410,
+			errorCode: 'SESSION_NOT_FOUND',
+		});
 	});
 
 	it('generateChatTitle sends POST /api/v1/chats/title/generate', async () => {
@@ -213,7 +340,7 @@ describe('chats API contract', () => {
 	});
 
 	it('startChat normalizes invalid mode values before sending the request', async () => {
-		fetchMock.mockResolvedValue(jsonResponse({ success: true }));
+		fetchMock.mockResolvedValue(jsonResponse({ success: true, chat: chatEntry('c-3') }));
 
 		await startChat({
 			clientRequestId: 'req-start-3',
@@ -224,15 +351,14 @@ describe('chats API contract', () => {
 			model: 'm',
 			permissionMode: 'bogus' as any,
 			thinkingMode: 'very-hard' as any,
-			claudeThinkingMode: 'sometimes' as any,
-			ampAgentMode: 'smart',
+			agentSettings: CLAUDE_SETTINGS,
 			command: 'test',
 		});
 
 		const body = JSON.parse(fetchMock.mock.calls[0][1].body);
 		expect(body.permissionMode).toBe('default');
 		expect(body.thinkingMode).toBe('none');
-		expect(body.claudeThinkingMode).toBe('auto');
+		expect(body.agentSettings).toEqual(CLAUDE_SETTINGS);
 	});
 
 	it('runChat sends POST /api/v1/chats/run with command identity', async () => {
@@ -254,8 +380,7 @@ describe('chats API contract', () => {
 			command: 'hello',
 			permissionMode: 'default',
 			thinkingMode: 'none',
-			claudeThinkingMode: 'auto',
-			ampAgentMode: 'smart',
+			agentSettings: CLAUDE_SETTINGS,
 			model: 'opus',
 		});
 
@@ -293,8 +418,7 @@ describe('chats API contract', () => {
 			command: 'continue',
 			permissionMode: 'default',
 			thinkingMode: 'none',
-			claudeThinkingMode: 'auto',
-			ampAgentMode: 'smart',
+			agentSettings: CLAUDE_SETTINGS,
 			model: 'opus',
 		});
 
@@ -318,7 +442,8 @@ describe('chats API contract', () => {
 				clientRequestId: 'req-stop',
 				status: 'accepted',
 				acceptedAt: 't',
-				stopped: true,
+				outcome: 'interrupt-requested',
+				control: emptyControl(),
 			}),
 		);
 
@@ -361,47 +486,315 @@ describe('chats API contract', () => {
 		});
 	});
 
-	it('queue helpers use REST endpoints and encode identifiers', async () => {
-		fetchMock.mockImplementation(() =>
-			Promise.resolve(
-				jsonResponse({ success: true, chatId: 'c/1', queue: { entries: [], paused: false } }),
-			),
+	it('interruptAndSendChat uses a distinct command endpoint', async () => {
+		fetchMock.mockResolvedValue(
+			jsonResponse({
+				success: true,
+				commandType: 'agent-interrupt-and-send',
+				clientRequestId: 'req-interrupt',
+				status: 'accepted',
+				acceptedAt: 't',
+				outcome: 'already-idle',
+				control: emptyControl(),
+			}),
 		);
 
-		await getChatQueue('c/1');
+		await interruptAndSendChat({
+			clientRequestId: 'req-interrupt',
+			chatId: 'c-1',
+			agentId: 'claude',
+		});
+
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/chats/interrupt-and-send');
+		expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+			clientRequestId: 'req-interrupt',
+			chatId: 'c-1',
+			agentId: 'claude',
+		});
+	});
+
+	it.each(CHAT_STOP_OUTCOMES)('accepts the %s Stop outcome', async (outcome) => {
+		fetchMock.mockResolvedValue(
+			jsonResponse({
+				success: true,
+				commandType: 'agent-stop',
+				clientRequestId: 'req-stop',
+				status: 'accepted',
+				acceptedAt: 't',
+				outcome,
+				control: emptyControl(),
+			}),
+		);
+
+		await expect(
+			stopChat({ clientRequestId: 'req-stop', chatId: 'c-1', agentId: 'claude' }),
+		).resolves.toMatchObject({ outcome });
+	});
+
+	it('rejects missing and unknown Stop outcomes at the HTTP boundary', async () => {
+		const response = {
+			success: true,
+			commandType: 'agent-stop',
+			clientRequestId: 'req-stop',
+			status: 'accepted',
+			acceptedAt: 't',
+			control: emptyControl(),
+		};
+		fetchMock
+			.mockResolvedValueOnce(jsonResponse(response))
+			.mockResolvedValueOnce(jsonResponse({ ...response, outcome: 'unexpected' }));
+
+		await expect(
+			stopChat({ clientRequestId: 'req-stop', chatId: 'c-1', agentId: 'claude' }),
+		).rejects.toThrow('Invalid chat Stop outcome response');
+		await expect(
+			interruptAndSendChat({
+				clientRequestId: 'req-interrupt',
+				chatId: 'c-1',
+				agentId: 'claude',
+			}),
+		).rejects.toThrow('Invalid chat Stop outcome response');
+	});
+
+	it('queue helpers use REST endpoints and encode identifiers', async () => {
+		const control = emptyControl();
+		fetchMock.mockImplementation(() =>
+			Promise.resolve(jsonResponse({ success: true, chatId: 'c/1', control })),
+		);
+
+		await getChatExecutionControl('c/1');
 		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/chats/queue?chatId=c%2F1');
 		expect(fetchMock.mock.calls[0][1].method ?? 'GET').toBe('GET');
 
-		await enqueueChatMessage({
+		await createQueuedInput({
 			clientRequestId: 'req-queue',
 			chatId: 'c/1',
-			content: 'steer now',
-			delivery: 'active',
+			content: 'queue this',
 		});
-		expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/chats/queue/enqueue');
+		expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/chats/queue/entries');
+		expect(fetchMock.mock.calls[1][1].method).toBe('POST');
 		expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
 			clientRequestId: 'req-queue',
 			chatId: 'c/1',
-			content: 'steer now',
-			delivery: 'active',
+			content: 'queue this',
 		});
 
-		await dequeueChatMessage('c/1', 'entry/1');
-		await clearChatQueue('c/1');
-		await pauseChatQueue('c/1');
-		await resumeChatQueue('c/1');
-
-		expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/chats/queue/dequeue');
+		await replaceQueuedInput({
+			clientRequestId: 'req-replace',
+			chatId: 'c/1',
+			entryId: 'entry/1',
+			content: 'replacement',
+			expectedRevision: 3,
+		});
+		expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/chats/queue/entries');
+		expect(fetchMock.mock.calls[2][1].method).toBe('PUT');
 		expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({
+			clientRequestId: 'req-replace',
+			chatId: 'c/1',
+			entryId: 'entry/1',
+			content: 'replacement',
+			expectedRevision: 3,
+		});
+
+		await deleteQueuedInput({
+			clientRequestId: 'req-delete',
 			chatId: 'c/1',
 			entryId: 'entry/1',
 		});
-		expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/chats/queue/clear');
-		expect(fetchMock.mock.calls[4][0]).toBe('/api/v1/chats/queue/pause');
-		expect(fetchMock.mock.calls[5][0]).toBe('/api/v1/chats/queue/resume');
+		expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/chats/queue/entries');
+		expect(fetchMock.mock.calls[3][1].method).toBe('DELETE');
+		expect(JSON.parse(fetchMock.mock.calls[3][1].body)).toEqual({
+			clientRequestId: 'req-delete',
+			chatId: 'c/1',
+			entryId: 'entry/1',
+		});
+
+		await moveQueuedInput({
+			clientRequestId: 'req-move',
+			chatId: 'c/1',
+			entryId: 'entry/2',
+			targetEntryId: 'entry/1',
+			placement: 'before',
+			expectedReorderRevision: 4,
+			expectedSourceRevision: 2,
+			expectedTargetRevision: 3,
+		});
+		expect(fetchMock.mock.calls[4][0]).toBe('/api/v1/chats/queue/entries/move');
+		expect(fetchMock.mock.calls[4][1].method).toBe('PUT');
+		expect(JSON.parse(fetchMock.mock.calls[4][1].body)).toEqual({
+			clientRequestId: 'req-move',
+			chatId: 'c/1',
+			entryId: 'entry/2',
+			targetEntryId: 'entry/1',
+			placement: 'before',
+			expectedReorderRevision: 4,
+			expectedSourceRevision: 2,
+			expectedTargetRevision: 3,
+		});
+
+		await submitGoalControl({
+			clientRequestId: 'req-goal',
+			chatId: 'c/1',
+			content: '/goal pause',
+		});
+		expect(fetchMock.mock.calls[5][0]).toBe('/api/v1/chats/goal-control');
+		expect(fetchMock.mock.calls[5][1].method).toBe('POST');
+
+		await steerChat({
+			clientRequestId: 'req-steer',
+			clientMessageId: 'message-steer',
+			chatId: 'c/1',
+			content: 'steer now',
+		});
+		expect(fetchMock.mock.calls[6][0]).toBe('/api/v1/chats/steer');
+		expect(fetchMock.mock.calls[6][1].method).toBe('POST');
+		expect(JSON.parse(fetchMock.mock.calls[6][1].body)).toEqual({
+			clientRequestId: 'req-steer',
+			clientMessageId: 'message-steer',
+			chatId: 'c/1',
+			content: 'steer now',
+		});
+
+		await clearChatQueue('c/1');
+		await pauseChatQueue('c/1');
+		await resumeChatQueue('c/1', 'pause/1');
+
+		expect(fetchMock.mock.calls[7][0]).toBe('/api/v1/chats/queue/clear');
+		expect(fetchMock.mock.calls[8][0]).toBe('/api/v1/chats/queue/pause');
+		expect(fetchMock.mock.calls[9][0]).toBe('/api/v1/chats/queue/resume');
+		expect(JSON.parse(fetchMock.mock.calls[9][1].body)).toEqual({
+			chatId: 'c/1',
+			pauseId: 'pause/1',
+		});
 	});
 
-	it('settings, model, project path, running, and history helpers use REST endpoints', async () => {
+	it('posts queued steering observations without client-supplied content', async () => {
+		const control = emptyControl();
+		fetchMock.mockResolvedValueOnce(
+			jsonResponse(
+				{
+					success: true,
+					commandType: 'steer',
+					clientRequestId: 'request-queue-steer',
+					chatId: 'c/1',
+					status: 'accepted',
+					acceptedAt: '2026-08-02T00:00:00.000Z',
+					turnId: 'turn-active',
+					serverInstanceId: control.serverInstanceId,
+					control,
+				},
+				202,
+			),
+		);
+
+		await expect(
+			steerQueuedEntry({
+				clientRequestId: 'request-queue-steer',
+				clientMessageId: 'message-queue-steer',
+				chatId: 'c/1',
+				entryId: 'entry/1',
+				expectedRevision: 3,
+				expectedReorderRevision: 7,
+			}),
+		).resolves.toMatchObject({ control });
+
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/chats/queue/entries/steer');
+		expect(fetchMock.mock.calls[0][1].method).toBe('POST');
+		expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+			clientRequestId: 'request-queue-steer',
+			clientMessageId: 'message-queue-steer',
+			chatId: 'c/1',
+			entryId: 'entry/1',
+			expectedRevision: 3,
+			expectedReorderRevision: 7,
+		});
+	});
+
+	it('rejects malformed present queue-steer control snapshots', async () => {
+		fetchMock.mockResolvedValueOnce(
+			jsonResponse(
+				{
+					success: true,
+					commandType: 'steer',
+					clientRequestId: 'request-queue-steer',
+					chatId: 'c-1',
+					status: 'accepted',
+					acceptedAt: '2026-08-02T00:00:00.000Z',
+					turnId: 'turn-active',
+					serverInstanceId: 'server-instance-test',
+					control: { ...emptyControl(), queue: { entries: [] } },
+				},
+				202,
+			),
+		);
+
+		await expect(
+			steerQueuedEntry({
+				clientRequestId: 'request-queue-steer',
+				clientMessageId: 'message-queue-steer',
+				chatId: 'c-1',
+				entryId: 'entry-1',
+				expectedRevision: 3,
+				expectedReorderRevision: 7,
+			}),
+		).rejects.toThrow('Invalid queued steer execution control response');
+	});
+
+	it('rejects missing or mismatched queued-steer server identities', async () => {
+		const response = {
+			success: true,
+			commandType: 'steer',
+			clientRequestId: 'request-queue-steer',
+			chatId: 'c-1',
+			status: 'accepted',
+			acceptedAt: '2026-08-02T00:00:00.000Z',
+			turnId: 'turn-active',
+			control: emptyControl(),
+		};
+		const request = {
+			clientRequestId: 'request-queue-steer',
+			clientMessageId: 'message-queue-steer',
+			chatId: 'c-1',
+			entryId: 'entry-1',
+			expectedRevision: 3,
+			expectedReorderRevision: 7,
+		};
+		fetchMock.mockResolvedValueOnce(jsonResponse(response, 202));
+		await expect(steerQueuedEntry(request)).rejects.toThrow(
+			'Invalid queued steer server instance response',
+		);
+
+		fetchMock.mockResolvedValueOnce(
+			jsonResponse({ ...response, serverInstanceId: 'server-other' }, 202),
+		);
+		await expect(steerQueuedEntry(request)).rejects.toThrow(
+			'Mismatched queued steer server instance response',
+		);
+	});
+
+	it('rejects queue controls without a bounded opaque server instance ID', async () => {
+		for (const serverInstanceId of [
+			undefined,
+			null,
+			'',
+			' server-a',
+			'server-a ',
+			'x'.repeat(129),
+		]) {
+			fetchMock.mockResolvedValueOnce(
+				jsonResponse({
+					success: true,
+					chatId: 'chat-1',
+					control: { ...emptyControl(), serverInstanceId },
+				}),
+			);
+			await expect(getChatExecutionControl('chat-1')).rejects.toThrow(
+				'Invalid chat execution control response',
+			);
+		}
+	});
+
+	it('settings, model, project path, and history helpers use REST endpoints', async () => {
 		fetchMock.mockImplementation((url: string) =>
 			Promise.resolve(
 				jsonResponse(
@@ -447,19 +840,15 @@ describe('chats API contract', () => {
 			projectPath: '/workspace/repo-worktree',
 		});
 
-		await getRunningChats();
-		expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/chats/running');
-		expect(fetchMock.mock.calls[3][1].method ?? 'GET').toBe('GET');
-
 		const messages = await getChatMessages({ chatId: 'c/1', limit: 50, beforeSeq: 20 });
-		expect(fetchMock.mock.calls[4][0]).toBe(
+		expect(fetchMock.mock.calls[3][0]).toBe(
 			'/api/v1/chats/messages?chatId=c%2F1&limit=50&beforeSeq=20',
 		);
-		expect(fetchMock.mock.calls[4][1].method ?? 'GET').toBe('GET');
+		expect(fetchMock.mock.calls[3][1].method ?? 'GET').toBe('GET');
 		expect(messages.generationId).toBe('generation-1');
 
 		await getChatMessages({ chatId: 'c/2' });
-		expect(fetchMock.mock.calls[5][0]).toBe('/api/v1/chats/messages?chatId=c%2F2&limit=50');
+		expect(fetchMock.mock.calls[4][0]).toBe('/api/v1/chats/messages?chatId=c%2F2&limit=50');
 	});
 
 	it('rejects malformed chat message page metadata', async () => {
@@ -541,40 +930,62 @@ describe('chats API contract', () => {
 		expect(body.entries).toEqual(entries);
 	});
 
-	it('reorderChats sends list, oldOrder, newOrder', async () => {
-		fetchMock.mockResolvedValue(jsonResponse({ success: true }));
+	it('reorderChat sends and parses a boundary placement', async () => {
+		const result = {
+			success: true as const,
+			chatId: 'c-1',
+			orderGroup: 'normal' as const,
+			changed: true,
+		};
+		fetchMock.mockResolvedValue(jsonResponse(result));
 
-		await reorderChats({
-			list: 'normal',
-			oldOrder: ['a', 'b'],
-			newOrder: ['b', 'a'],
+		await expect(reorderChat({
+			chatId: 'c-1',
+			placement: { kind: 'boundary', boundary: 'top' },
+		})).resolves.toEqual(result);
+
+		const [url, options] = fetchMock.mock.calls[0];
+		expect(url).toBe('/api/v1/chats/reorder');
+		expect(options.method).toBe('POST');
+		expect(JSON.parse(options.body)).toEqual({
+			chatId: 'c-1',
+			placement: { kind: 'boundary', boundary: 'top' },
+		});
+	});
+
+	it('reorderChat sends a relative placement', async () => {
+		fetchMock.mockResolvedValue(jsonResponse({
+			success: true,
+			chatId: 'c-1',
+			orderGroup: 'pinned',
+			changed: false,
+		}));
+
+		await reorderChat({
+			chatId: 'c-1',
+			placement: { kind: 'relative', referenceChatId: 'c-2', position: 'before' },
 		});
 
-		const body = JSON.parse(fetchMock.mock.calls[0][1].body);
-		expect(body.list).toBe('normal');
-		expect(body.oldOrder).toEqual(['a', 'b']);
-		expect(body.newOrder).toEqual(['b', 'a']);
+		expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+			chatId: 'c-1',
+			placement: { kind: 'relative', referenceChatId: 'c-2', position: 'before' },
+		});
 	});
 
-	it('reorderChatsQuick sends chatId with an above neighbor', async () => {
-		fetchMock.mockResolvedValue(jsonResponse({ success: true }));
+	for (const [name, response] of [
+		['missing chat ID', { success: true, orderGroup: 'normal', changed: true }],
+		['invalid group', { success: true, chatId: 'c-1', orderGroup: 'orphan', changed: true }],
+		['invalid changed value', { success: true, chatId: 'c-1', orderGroup: 'normal', changed: 'yes' }],
+	] as const) {
+		it(`rejects a reorder response with ${name}`, async () => {
+			fetchMock.mockResolvedValue(jsonResponse(response));
 
-		await reorderChatsQuick({ chatId: 'c-1', chatIdAbove: 'c-0' });
-
-		const body = JSON.parse(fetchMock.mock.calls[0][1].body);
-		expect(body.chatId).toBe('c-1');
-		expect(body.chatIdAbove).toBe('c-0');
-	});
-
-	it('reorderChatsQuick sends chatId with a below neighbor', async () => {
-		fetchMock.mockResolvedValue(jsonResponse({ success: true }));
-
-		await reorderChatsQuick({ chatId: 'c-1', chatIdBelow: 'c-2' });
-
-		const body = JSON.parse(fetchMock.mock.calls[0][1].body);
-		expect(body.chatId).toBe('c-1');
-		expect(body.chatIdBelow).toBe('c-2');
-	});
+			await expect(reorderChat({
+				chatId: 'c-1',
+				placement: { kind: 'boundary', boundary: 'bottom' },
+			})).rejects.toThrow('Invalid chat reorder response');
+		});
+	}
 
 	it('forkChat sends POST with sourceChatId and chatId', async () => {
 		fetchMock.mockResolvedValue(
@@ -590,15 +1001,55 @@ describe('chats API contract', () => {
 		expect(JSON.parse(opts.body)).toEqual({ sourceChatId: '1', chatId: '2' });
 	});
 
-	it('forkChat sends an optional message cutoff sequence', async () => {
+	it('forkChat surfaces retryable transcript-persistence refusals', async () => {
+		const errorCode = 'TRANSCRIPT_NOT_YET_PERSISTED' satisfies CommandErrorCode;
+		fetchMock.mockResolvedValue(
+			jsonResponse(
+				{
+					success: false,
+					error: "This chat's transcript hasn't been written yet. Try the fork again in a moment.",
+					errorCode,
+					retryable: true,
+				},
+				409,
+			),
+		);
+
+		let failure: unknown;
+		try {
+			await forkChat({ sourceChatId: '1', chatId: '2' });
+		} catch (error) {
+			failure = error;
+		}
+
+		expect(failure).toBeInstanceOf(ApiError);
+		expect(failure).toMatchObject({
+			status: 409,
+			message: "This chat's transcript hasn't been written yet. Try the fork again in a moment.",
+			errorCode,
+			retryable: true,
+		});
+	});
+
+	it('forkChat sends an optional generation-bound message cutoff', async () => {
 		fetchMock.mockResolvedValue(
 			jsonResponse({ success: true, sourceChatId: '1', chatId: '2', agentId: 'codex' }),
 		);
 
-		await forkChat({ sourceChatId: '1', chatId: '2', upToSeq: 7 });
+		await forkChat({
+			sourceChatId: '1',
+			chatId: '2',
+			upToSeq: 7,
+			generationId: 'generation-1',
+		});
 
 		const [, opts] = fetchMock.mock.calls[0];
-		expect(JSON.parse(opts.body)).toEqual({ sourceChatId: '1', chatId: '2', upToSeq: 7 });
+		expect(JSON.parse(opts.body)).toEqual({
+			sourceChatId: '1',
+			chatId: '2',
+			upToSeq: 7,
+			generationId: 'generation-1',
+		});
 	});
 
 	it('validateStart calls GET /api/v1/chats/validate-start', async () => {

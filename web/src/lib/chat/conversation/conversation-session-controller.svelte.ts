@@ -4,63 +4,76 @@
 // callback functions supplied through the deps interface.
 
 import {
-	dequeueChatMessage,
-	enqueueChatMessage,
-	getChatQueue,
-	resumeChatQueue,
-	runChat,
 	sendPermissionDecision,
-	startChat,
 	stopChat,
-	updateChatModel,
-	updateExecutionSettings,
+	interruptAndSendChat,
 } from '$lib/api/chats.js';
-import type { ChatImage } from '$shared/chat-types';
-import { createClientCommandId } from '$lib/chat/conversation/client-command-id.js';
-import { parseForkCommand } from '$lib/chat/composer/fork-command.js';
+import { ApiError } from '$lib/api/client.js';
 import {
-	parseCompactCommand,
-	isCodexGoalCommand,
-	parseRenameCommand,
-	parseScheduleInCommand,
-	parseSteerCommand,
-} from '$lib/chat/composer/slash-commands.js';
+	isStopSatisfied,
+	type ChatImage,
+	type ChatStopOutcome,
+} from '$shared/chat-types';
+import { createClientCommandId } from '$lib/chat/conversation/client-command-id.js';
+import { CommandOutcomeUnknownError } from '$lib/chat/conversation/idempotent-command.js';
 import {
 	INITIAL_VISIBLE_MESSAGES,
-	type ActiveTranscriptState,
+	type ActiveTranscriptPort,
 } from '$lib/chat/transcript/active-transcript-state.svelte.js';
 import type { ChatTranscriptCache } from '$lib/chat/transcript/chat-transcript-cache.svelte.js';
 import type { ComposerState } from '$lib/chat/composer/composer.svelte.js';
 import type { AgentState } from '$lib/chat/conversation/agent-state.svelte.js';
 import type { ConversationLifecycleState } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
-import type { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
+import type { ConversationUiPort } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
+import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions.svelte.js';
 import type { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
-import type { AmpAgentMode, PermissionMode, ThinkingMode } from '$lib/types/chat';
-import { normalizeThinkingModeForAgent } from '$shared/chat-modes';
-import type { ChatSessionRecord, ChatStartupConfig } from '$lib/types/chat-session';
+import type { PermissionMode, ThinkingMode } from '$lib/types/chat';
+import type { AgentSettingDescriptor, AgentSettingsEnvelope } from '$shared/agent-integration';
+import type { JsonValue } from '$shared/json';
+import {
+	normalizeSupportedPermissionMode,
+	normalizeSupportedThinkingMode,
+} from '$shared/execution-defaults';
 import type { SessionAgentId } from '$lib/types/app';
 import type { ApiProtocol } from '$shared/api-providers';
-import type { PermissionDecisionPayload } from '$shared/chat-command-contracts';
-import type { ChatListEntry } from '$shared/chat-list';
+import type {
+	PermissionDecisionPayload,
+	QueueEntryPlacement,
+} from '$shared/chat-command-contracts';
+import type { QueueEntry } from '$shared/queue-state';
 import {
 	ConversationAgentSwitchService,
 	type AgentSwitchSelection,
 } from '$lib/chat/conversation/conversation-agent-switch-service.js';
 import { ConversationSlashCommandService } from '$lib/chat/conversation/conversation-slash-command-service.js';
+import { ConversationQueueController } from '$lib/chat/conversation/conversation-queue-controller.svelte.js';
+import { ConversationSettingsController } from '$lib/chat/conversation/conversation-settings-controller.svelte.js';
+import { AcceptedInputSubmissionService } from '$lib/chat/conversation/accepted-input-submission-service.js';
+import type { ConversationSubmissionOutcome } from '$lib/chat/conversation/conversation-submission-outcome.js';
+import { classifySubmission } from '$lib/chat/conversation/submission-classifier.js';
 import {
 	errorDetail,
-	pendingUserInput,
 	prepareChatImages,
 } from '$lib/chat/conversation/conversation-submission-helpers.js';
+import {
+	submitDraftRoute,
+	submitGoalControlRoute,
+	submitQueueRoute,
+	submitRunRoute,
+	submitSteerRoute,
+} from '$lib/chat/conversation/submission-routes.js';
 import * as m from '$lib/paraglide/messages.js';
 
 type SessionTranscriptState = Pick<
-	ActiveTranscriptState,
+	ActiveTranscriptPort,
 	| 'activeChatId'
+	| 'entries'
 	| 'chatMessages'
+	| 'getCursor'
 	| 'isUserScrolledUp'
 	| 'activateChat'
 	| 'appendLocalNotice'
+	| 'clearPendingUserInput'
 	| 'clearLocalNotices'
 	| 'loadMessages'
 	| 'updatePendingUserInputDeliveryStatus'
@@ -73,6 +86,7 @@ type SessionComposerState = Pick<
 	ComposerState,
 	| 'inputText'
 	| 'images'
+	| 'contentRevision'
 	| 'isSubmitting'
 	| 'clearAfterSubmit'
 	| 'clearImages'
@@ -89,9 +103,9 @@ type SessionAgentState = Pick<
 	| 'modelProtocol'
 	| 'permissionMode'
 	| 'thinkingMode'
-	| 'claudeThinkingMode'
-	| 'ampAgentMode'
+	| 'agentSettings'
 	| 'setAgentId'
+	| 'setAgentSettings'
 	| 'setModelSelection'
 >;
 
@@ -100,41 +114,63 @@ type SessionLifecycleState = Pick<
 	| 'currentChatId'
 	| 'loadingStatus'
 	| 'beginTurn'
+	| 'beginStopping'
 	| 'clearTurnStatus'
+	| 'restoreStopping'
+	| 'applyProcessingPhase'
 	| 'markTurnRunning'
 	| 'setCurrentChatId'
 	| 'setLoadingStatus'
 >;
 
 type SessionConversationUiState = Pick<
-	ConversationUiState,
+	ConversationUiPort,
 	| 'pendingPermissionRequests'
 	| 'previousPermissionMode'
 	| 'clearPendingPermissionRequests'
-	| 'setMessageQueue'
-	| 'setMessageQueueFromRefresh'
+	| 'getExecutionControl'
+	| 'setExecutionControlFromLiveUpdate'
+	| 'setExecutionControlFromRefresh'
+	| 'isExecutionControlSocketInstanceConfirmed'
 	| 'setPendingPermissionRequests'
 	| 'setPreviousPermissionMode'
 >;
 
 type SessionStartupCoordinator = Pick<StartupCoordinator, 'beginLocalStartup' | 'completeStartup'>;
 
+interface DirectAdmissionBarrier {
+	settled: Promise<void>;
+	release: () => void;
+}
+
+function createDirectAdmissionBarrier(): DirectAdmissionBarrier {
+	let release!: () => void;
+	const settled = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	return { settled, release };
+}
+
 export interface SessionControllerDeps {
-	sessions: {
-		selectedChatId: string | null;
-		selectedChat: ChatSessionRecord | null;
-		byId: Record<string, ChatSessionRecord>;
-		startupByChatId: Record<string, ChatStartupConfig>;
-		isDraft: (chatId: string) => boolean;
-		patchDraftStartup: (chatId: string, patch: Partial<ChatStartupConfig>) => void;
-		patchChat: (chatId: string, patch: Partial<ChatSessionRecord>) => void;
-		patchLastReadAt: (chatId: string, lastReadAt: string) => void;
-		applyStartEntry: (entry: ChatListEntry) => void;
-		upsertServerChat: (entry: ChatListEntry) => void;
-		setChatProcessing: (chatId: string, isProcessing: boolean) => void;
-		setSelectedChatId: (id: string | null) => void;
-		renameChat: (chatId: string, newTitle: string) => Promise<boolean>;
-	};
+	sessions: Pick<
+		ChatSessionsPort,
+		| 'selectedChatId'
+		| 'selectedChat'
+		| 'byId'
+		| 'startupByChatId'
+		| 'isDraft'
+		| 'patchDraftStartup'
+		| 'patchChat'
+		| 'patchLastReadAt'
+		| 'applyStartEntry'
+		| 'applyProcessingEvent'
+		| 'processingPhase'
+		| 'upsertServerChat'
+		| 'setSelectedChatId'
+		| 'renameChat'
+		| 'moveChatToBoundary'
+		| 'setChatTags'
+	>;
 	chatState: SessionTranscriptState;
 	composerState: SessionComposerState;
 	agentState: SessionAgentState;
@@ -163,8 +199,13 @@ export interface SessionControllerDeps {
 			modelEndpointId?: string | null,
 		) => string;
 		getAgentLabel: (agentId: SessionAgentId) => string;
+		getDefaultAgentSettings: (agentId: SessionAgentId) => AgentSettingsEnvelope;
+		getPermissionModes: (agentId: SessionAgentId) => readonly PermissionMode[];
+		getThinkingModes: (agentId: SessionAgentId) => readonly ThinkingMode[];
 		supportsFork: (agentId: SessionAgentId) => boolean;
 		supportsForkWhileRunning: (agentId: SessionAgentId) => boolean;
+		supportsSteering: (agentId: SessionAgentId) => boolean;
+		supportsGoals: (agentId: SessionAgentId) => boolean;
 	};
 	appShell: {
 		openNewChatDialog: (opts: { prefill: string }) => void;
@@ -173,38 +214,87 @@ export interface SessionControllerDeps {
 	navigation: { navigateToChat?: (chatId: string) => void };
 	/** Rebuilds the chat transcript from native history (e.g. after an agent switch). */
 	reloadTranscript?: (chatId: string) => Promise<void>;
+	requestProcessingSnapshot: (source: 'admission' | 'stop-probe') => Promise<unknown>;
 	setIsViewportPinnedToBottom: (v: boolean) => void;
 	setInitialBottomRestorePending: (chatId: string | null) => void;
 	scrollToBottom: () => void;
 }
 
+function isExecutionControlAdmissionConflict(error: unknown): boolean {
+	return (
+		error instanceof ApiError &&
+		error.retryable &&
+		error.errorCode === 'SESSION_BUSY'
+	);
+}
+
 export class ConversationSessionController {
 	#lastChatId: string | null = null;
+	#pendingDirectAdmissions = $state.raw<ReadonlyMap<string, DirectAdmissionBarrier>>(new Map());
 	readonly #slashCommands: ConversationSlashCommandService;
 	readonly #agentSwitch: ConversationAgentSwitchService;
+	readonly #acceptedInputs: AcceptedInputSubmissionService;
+	readonly #queue: ConversationQueueController;
+	readonly #settings: ConversationSettingsController;
 
 	constructor(private deps: SessionControllerDeps) {
-		this.#slashCommands = new ConversationSlashCommandService(deps);
+		this.#acceptedInputs = new AcceptedInputSubmissionService();
+		this.#slashCommands = new ConversationSlashCommandService({
+			...deps,
+			refetchTranscript: (chatId) => this.#loadChat(chatId),
+		}, this.#acceptedInputs);
 		this.#agentSwitch = new ConversationAgentSwitchService(deps);
+		const acceptedInputs = this.#acceptedInputs;
+		const agentSwitch = this.#agentSwitch;
+		this.#queue = new ConversationQueueController({
+			get sessions() { return deps.sessions; },
+			get chatState() { return deps.chatState; },
+			get composerState() { return deps.composerState; },
+			get lifecycle() { return deps.lifecycle; },
+			get conversationUi() { return deps.conversationUi; },
+			get acceptedInputs() { return acceptedInputs; },
+		});
+		this.#settings = new ConversationSettingsController({
+			get sessions() { return deps.sessions; },
+			get agentState() { return deps.agentState; },
+			get modelCatalog() { return deps.modelCatalog; },
+			get chatState() { return deps.chatState; },
+			get agentSwitch() { return agentSwitch; },
+		});
+	}
+
+	#executionModelSelection(): {
+		model: string;
+		apiProviderId: string | null;
+		modelEndpointId: string | null;
+		modelProtocol: ApiProtocol | null;
+	} {
+		const { agentState, modelCatalog } = this.deps;
+		const resolved = modelCatalog.selectionFor(
+			agentState.agentId,
+			agentState.model,
+			agentState.modelEndpointId,
+		);
+		if (resolved.modelEndpointId || !agentState.modelEndpointId) return resolved;
+		return {
+			model: resolved.model,
+			apiProviderId: agentState.apiProviderId,
+			modelEndpointId: agentState.modelEndpointId,
+			modelProtocol: agentState.modelProtocol,
+		};
 	}
 
 	#resetSelectionState(): void {
 		const { deps } = this;
+		const currentChatId = deps.lifecycle.currentChatId;
 		deps.chatState.activateChat(null);
 		deps.composerState.inputText = '';
 		deps.composerState.clearImages();
-		deps.lifecycle.clearTurnStatus();
+		if (currentChatId) deps.lifecycle.clearTurnStatus(currentChatId);
 		deps.lifecycle.setCurrentChatId(null);
 		deps.conversationUi.clearPendingPermissionRequests();
 		deps.setIsViewportPinnedToBottom(true);
 		deps.setInitialBottomRestorePending(null);
-	}
-
-	#markPendingUserInputDelivery(
-		clientRequestId: string,
-		deliveryStatus: 'accepted' | 'failed',
-	): void {
-		this.deps.chatState.updatePendingUserInputDeliveryStatus(clientRequestId, deliveryStatus);
 	}
 
 	// Deduplicates chat-switch calls so the component effect can be stateless.
@@ -244,7 +334,8 @@ export class ConversationSessionController {
 
 		deps.composerState.inputText = '';
 		deps.composerState.clearImages();
-		deps.lifecycle.clearTurnStatus();
+		const previousChatId = deps.lifecycle.currentChatId;
+		if (previousChatId) deps.lifecycle.clearTurnStatus(previousChatId);
 		deps.conversationUi.clearPendingPermissionRequests();
 		deps.setIsViewportPinnedToBottom(true);
 
@@ -283,18 +374,16 @@ export class ConversationSessionController {
 					modelEndpointId: startup.modelEndpointId ?? null,
 					modelProtocol: startup.modelProtocol ?? null,
 				});
-				if (startup.permissionMode) {
-					deps.agentState.permissionMode = startup.permissionMode;
-				}
-				if (startup.thinkingMode) {
-					deps.agentState.thinkingMode = normalizeThinkingModeForAgent(
-						startup.agentId as SessionAgentId,
-						startup.thinkingMode,
-					);
-				}
-				if (startup.ampAgentMode) {
-					deps.agentState.ampAgentMode = startup.ampAgentMode;
-				}
+				const startupAgentId = startup.agentId as SessionAgentId;
+				deps.agentState.permissionMode = normalizeSupportedPermissionMode(
+					startup.permissionMode,
+					deps.modelCatalog.getPermissionModes(startupAgentId),
+				);
+				deps.agentState.thinkingMode = normalizeSupportedThinkingMode(
+					startup.thinkingMode,
+					deps.modelCatalog.getThinkingModes(startupAgentId),
+				);
+				deps.agentState.setAgentSettings(startup.agentSettings);
 				if (startup.firstMessage?.trim() || (startup.initialImages?.length ?? 0) > 0) {
 					const startupText = startup.firstMessage.trim();
 					const startupImages = startup.initialImages ?? [];
@@ -309,16 +398,9 @@ export class ConversationSessionController {
 		}
 
 		deps.lifecycle.setCurrentChatId(chatId);
+		deps.lifecycle.applyProcessingPhase(chatId, deps.sessions.processingPhase(chatId));
 		deps.composerState.restoreDraft(chatId);
-		getChatQueue(chatId)
-			.then((result) => {
-				if (deps.sessions.selectedChatId === chatId) {
-					deps.conversationUi.setMessageQueueFromRefresh(chatId, result.queue);
-				}
-			})
-			.catch(() => {
-				// Queue state will refresh through later broadcasts or reconnect reconciliation.
-			});
+		void this.#queue.startControlRefresh(chatId);
 
 		if (
 			selected.lastActivityAt &&
@@ -328,17 +410,31 @@ export class ConversationSessionController {
 			deps.sessions.patchLastReadAt(chatId, selected.lastActivityAt);
 		}
 
-		deps.agentState.permissionMode = selected.permissionMode ?? 'default';
-		deps.agentState.thinkingMode = normalizeThinkingModeForAgent(
-			selected.agentId,
-			selected.thinkingMode ?? 'none',
+		deps.agentState.permissionMode = normalizeSupportedPermissionMode(
+			selected.permissionMode,
+			deps.modelCatalog.getPermissionModes(selected.agentId),
 		);
-		deps.agentState.ampAgentMode = selected.ampAgentMode ?? 'smart';
+		deps.agentState.thinkingMode = normalizeSupportedThinkingMode(
+			selected.thinkingMode,
+			deps.modelCatalog.getThinkingModes(selected.agentId),
+		);
+		deps.agentState.setAgentSettings(selected.agentSettings);
 
 		this.loadChat(chatId, { minimumMessageLimit: restored?.count ?? 0 });
 	}
 
 	async loadChat(chatId: string, options: { minimumMessageLimit?: number } = {}): Promise<void> {
+		try {
+			await this.#loadChat(chatId, options);
+		} catch {
+			// Leaves restored messages visible until reconnect or manual retry reloads them.
+		}
+	}
+
+	async #loadChat(
+		chatId: string,
+		options: { minimumMessageLimit?: number } = {},
+	): Promise<void> {
 		const { deps } = this;
 		let minimumMessageLimit =
 			options.minimumMessageLimit ??
@@ -352,297 +448,213 @@ export class ConversationSessionController {
 		}
 
 		if (deps.chatState.chatMessages.length > 0) {
-			requestAnimationFrame(() => deps.scrollToBottom());
+			this.#requestBottomRestore(chatId);
 		}
 
-		try {
-			await deps.chatState.loadMessages(chatId, {
-				minimumLimit: minimumMessageLimit,
-			});
-			if (deps.sessions.selectedChatId !== chatId) return;
+		await deps.chatState.loadMessages(chatId, {
+			minimumLimit: minimumMessageLimit,
+		});
+		if (deps.sessions.selectedChatId !== chatId) return;
 
-			deps.chatState.transcriptCache.markValidated(chatId);
-			requestAnimationFrame(() => deps.scrollToBottom());
+		deps.chatState.transcriptCache.markValidated(chatId);
+		this.#requestBottomRestore(chatId);
 
-			const record = deps.sessions.byId[chatId];
-			if (
-				record?.lastActivityAt &&
-				(!record.lastReadAt || record.lastReadAt < record.lastActivityAt)
-			) {
-				deps.readReceiptOutbox.enqueue(chatId, record.lastActivityAt);
-				deps.sessions.patchLastReadAt(chatId, record.lastActivityAt);
-			}
-		} catch {
-			// Leaves restored messages visible until reconnect or manual retry reloads them.
+		const record = deps.sessions.byId[chatId];
+		if (
+			record?.lastActivityAt &&
+			(!record.lastReadAt || record.lastReadAt < record.lastActivityAt)
+		) {
+			deps.readReceiptOutbox.enqueue(chatId, record.lastActivityAt);
+			deps.sessions.patchLastReadAt(chatId, record.lastActivityAt);
 		}
 	}
 
-	// Submits a message for a specific chat. Accepts explicit chatId to
-	// prevent selection-dependent races during draft startup.
+	#requestBottomRestore(chatId: string): void {
+		requestAnimationFrame(() => {
+			if (this.deps.sessions.selectedChatId !== chatId || this.deps.chatState.isUserScrolledUp) {
+				return;
+			}
+			this.deps.scrollToBottom();
+		});
+	}
+
+	isDirectAdmissionPending(chatId: string | null): boolean {
+		return chatId !== null && this.#pendingDirectAdmissions.has(chatId);
+	}
+
+	#claimDirectAdmission(chatId: string): DirectAdmissionBarrier | null {
+		if (this.#pendingDirectAdmissions.has(chatId)) return null;
+		const barrier = createDirectAdmissionBarrier();
+		const next = new Map(this.#pendingDirectAdmissions);
+		next.set(chatId, barrier);
+		this.#pendingDirectAdmissions = next;
+		return barrier;
+	}
+
+	#releaseDirectAdmission(chatId: string, barrier: DirectAdmissionBarrier): void {
+		if (this.#pendingDirectAdmissions.get(chatId) !== barrier) return;
+		const next = new Map(this.#pendingDirectAdmissions);
+		next.delete(chatId);
+		this.#pendingDirectAdmissions = next;
+		barrier.release();
+	}
+
+	#restorePreflightSubmission(
+		chatId: string,
+		text: string,
+		images: File[],
+		composerRevisionAfterClear: number | null,
+	): void {
+		const { composerState, sessions } = this.deps;
+		if (
+			composerRevisionAfterClear === null ||
+			sessions.selectedChatId !== chatId ||
+			composerState.contentRevision !== composerRevisionAfterClear
+		)
+			return;
+		composerState.inputText = text;
+		composerState.images = images;
+		composerState.saveDraft(chatId);
+	}
+
+	// Accepts an explicit chat ID so draft startup cannot race selection changes.
 	async submitForChat(
 		chatId: string,
 		messageOverride?: string,
 		imageOverride?: File[],
-	): Promise<void> {
+	): Promise<ConversationSubmissionOutcome> {
 		const { deps } = this;
+		const ownsComposer = messageOverride === undefined && imageOverride === undefined;
+		while (this.isDirectAdmissionPending(chatId)) {
+			if (ownsComposer) return 'no-op';
+			await this.#pendingDirectAdmissions.get(chatId)?.settled;
+		}
 		const selected = deps.sessions.byId[chatId];
-		if (!selected?.projectPath) return;
-		const isDraft = selected.status === 'draft';
-		const startup = deps.sessions.startupByChatId[chatId];
-
+		if (!selected?.projectPath) return 'no-op';
+		if (selected.status === 'draft' && deps.composerState.isSubmitting) return 'no-op';
 		const text = messageOverride ?? deps.composerState.inputText.trim();
 		const submissionImages = imageOverride ?? deps.composerState.images;
-		if (!text && submissionImages.length === 0) return;
-		const restoreComposerOnFailure = messageOverride === undefined && imageOverride === undefined;
+		if (!text && submissionImages.length === 0) return 'no-op';
+
 		const previousText = deps.composerState.inputText;
 		const previousImages = [...deps.composerState.images];
-		const renameCommand = parseRenameCommand(text);
-		if (renameCommand) {
-			await this.#slashCommands.submitRenameCommand(
-				chatId,
-				selected,
-				renameCommand.title,
-				[...submissionImages],
-				restoreComposerOnFailure,
-			);
-			return;
+		const slash = this.#slashCommands.dispatchSubmission({
+			chatId,
+			chat: selected,
+			text,
+			images: [...submissionImages],
+			ownsComposer,
+		});
+		if (slash.kind === 'handled') return slash.outcome;
+
+		const specializedContext = {
+			chatId,
+			chat: selected,
+			startup: deps.sessions.startupByChatId[chatId],
+			text,
+			content: slash.content,
+			images: [] as ChatImage[],
+			previousText,
+			previousImages,
+			ownsComposer,
+			composerRevisionAfterClear: null,
+		};
+		if (slash.kind === 'steer') {
+			return submitSteerRoute(deps, this.#acceptedInputs, specializedContext);
 		}
-		const scheduleInCommand = parseScheduleInCommand(text);
-		if (scheduleInCommand.kind !== 'not-command') {
-			await this.#slashCommands.submitScheduleInCommand(
-				chatId,
-				selected,
-				scheduleInCommand,
-				[...submissionImages],
-				restoreComposerOnFailure,
-			);
-			return;
+		if (slash.kind === 'goal-control') {
+			return submitGoalControlRoute(deps, this.#acceptedInputs, this.#queue, specializedContext);
 		}
 
-		const agentId = selected.agentId as SessionAgentId;
-		const steerCommand = parseSteerCommand(text);
-		if (steerCommand.kind !== 'not-command') {
-			if (steerCommand.kind === 'invalid') {
-				deps.chatState.appendLocalNotice('error', m.chat_notice_steer_prompt_required());
-				return;
-			}
-			if (agentId !== 'codex') {
-				deps.chatState.appendLocalNotice('error', m.chat_notice_steer_codex_only());
-				return;
-			}
-			if (selected.status !== 'running' || !selected.isProcessing) {
-				deps.chatState.appendLocalNotice('error', m.chat_notice_steer_requires_active_turn());
-				return;
-			}
+		const isDraft = selected.status === 'draft';
+		const activeTurn = selected.status === 'running' && selected.isProcessing;
+		let directAdmission: DirectAdmissionBarrier | null = null;
+		if (!isDraft && !activeTurn) {
+			directAdmission = this.#claimDirectAdmission(chatId);
+			if (!directAdmission) return 'no-op';
 		}
-		if (deps.modelCatalog.supportsFork(agentId)) {
-			const forkCommand = parseForkCommand(text);
-			if (forkCommand) {
-				const isProcessing = selected.status === 'running' && selected.isProcessing;
-				if (isProcessing && !deps.modelCatalog.supportsForkWhileRunning(agentId)) {
-					deps.chatState.appendLocalNotice('error', m.chat_notice_cannot_fork_processing());
-					return;
-				}
-				await this.#slashCommands.submitForkCommand(
+
+		let composerRevisionAfterClear: number | null = null;
+		if (ownsComposer) {
+			deps.composerState.clearAfterSubmit(chatId);
+			composerRevisionAfterClear = deps.composerState.contentRevision;
+		}
+
+		try {
+			const pendingControlRefresh = this.#queue.pendingControlRefresh(chatId);
+			if (!isDraft && !activeTurn && pendingControlRefresh) {
+				await this.#queue.settleControlRefresh(pendingControlRefresh);
+			}
+			const route = classifySubmission({
+				isDraft,
+				isProcessing: activeTurn,
+				control: deps.conversationUi.getExecutionControl(chatId),
+				hasAttachments: submissionImages.length > 0,
+			});
+			if (route === 'queue-attachments-unsupported') {
+				this.#restorePreflightSubmission(
 					chatId,
-					selected,
-					forkCommand.message,
-					[...submissionImages],
-					messageOverride === undefined && imageOverride === undefined,
+					previousText,
+					previousImages,
+					composerRevisionAfterClear,
 				);
-				return;
+				deps.chatState.appendLocalNotice('error', m.chat_notice_queue_attachments_unavailable());
+				return 'rejected';
 			}
-		}
+			if (route !== 'direct' && directAdmission) {
+				this.#releaseDirectAdmission(chatId, directAdmission);
+				directAdmission = null;
+			}
 
-		const compactCommand = parseCompactCommand(text);
-		if (compactCommand) {
-			await this.#slashCommands.submitCompactCommand(
-				chatId,
-				selected,
-				compactCommand.instructions,
-				messageOverride === undefined && imageOverride === undefined,
-			);
-			return;
-		}
-
-		if (selected.status === 'running' && selected.isProcessing && submissionImages.length > 0) {
-			deps.chatState.appendLocalNotice(
-				'error',
-				m.chat_notice_queue_attachments_unavailable_while_running(),
-			);
-			return;
-		}
-
-		const ownsDraftSubmission = isDraft;
-		if (ownsDraftSubmission) {
-			if (deps.composerState.isSubmitting) return;
-			deps.composerState.isSubmitting = true;
-		}
-
-		let imagePayload: ChatImage[] = [];
-		if (submissionImages.length > 0) {
+			if (route === 'draft') deps.composerState.isSubmitting = true;
+			let imagePayload: ChatImage[] = [];
 			try {
-				imagePayload = await prepareChatImages(submissionImages);
+				if (submissionImages.length > 0) imagePayload = await prepareChatImages(submissionImages);
 			} catch (error) {
 				console.error('[SessionController] Failed to prepare attachment payload:', error);
-				if (ownsDraftSubmission) {
-					deps.composerState.isSubmitting = false;
-				}
-				deps.chatState.appendLocalNotice(
-					'error',
-					m.chat_notice_failed_prepare_attachments({ detail: errorDetail(error) }),
-				);
-				return;
-			}
-		}
-
-		if (selected.status === 'running' && selected.isProcessing) {
-			const activeDelivery =
-				steerCommand.kind === 'valid' || (agentId === 'codex' && isCodexGoalCommand(text));
-			const content = steerCommand.kind === 'valid' ? steerCommand.prompt : text;
-			// Clear optimistically before awaiting the network, matching the
-			// non-queue path. Clearing after the await would wipe any text the
-			// user typed during the round-trip.
-			if (restoreComposerOnFailure) {
-				deps.composerState.clearAfterSubmit(chatId);
-			}
-			try {
-				const result = await enqueueChatMessage({
-					clientRequestId: createClientCommandId(),
+				if (route === 'draft') deps.composerState.isSubmitting = false;
+				this.#restorePreflightSubmission(
 					chatId,
-					content,
-					delivery: activeDelivery ? 'active' : 'queue',
-				});
-				deps.chatState.clearLocalNotices();
-				deps.conversationUi.setMessageQueue(chatId, result.queue);
-			} catch (err) {
-				if (restoreComposerOnFailure) {
-					deps.composerState.inputText = previousText;
-					deps.composerState.images = previousImages;
-					deps.composerState.saveDraft(chatId);
-				}
+					previousText,
+					previousImages,
+					composerRevisionAfterClear,
+				);
 				deps.chatState.appendLocalNotice(
 					'error',
-					m.chat_notice_failed_queue_message({ detail: errorDetail(err) }),
+					m.chat_notice_failed_prepare_attachments({
+						detail: errorDetail(error),
+					}),
 				);
+				return 'rejected';
 			}
-			return;
-		}
 
-		const clientRequestId = createClientCommandId();
-		const clientMessageId = createClientCommandId();
-		deps.chatState.upsertPendingUserInput(
-			pendingUserInput(chatId, text, imagePayload, clientRequestId, clientMessageId),
-		);
-		deps.chatState.isUserScrolledUp = false;
-		if (restoreComposerOnFailure) {
-			deps.composerState.clearAfterSubmit(chatId);
-		}
-		if (!ownsDraftSubmission) {
-			deps.composerState.isSubmitting = true;
-		}
-
-		if (isDraft) {
-			deps.startupCoordinator.beginLocalStartup(chatId);
-			const agentId = startup?.agentId ?? selected.agentId;
-			const model = startup?.model ?? selected.model ?? deps.agentState.model;
-			const apiProviderId =
-				startup?.apiProviderId ?? selected.apiProviderId ?? deps.agentState.apiProviderId;
-			const modelEndpointId =
-				startup?.modelEndpointId ?? selected.modelEndpointId ?? deps.agentState.modelEndpointId;
-			const modelProtocol =
-				startup?.modelProtocol ?? selected.modelProtocol ?? deps.agentState.modelProtocol;
-			const permissionMode = startup?.permissionMode ?? deps.agentState.permissionMode;
-			const thinkingMode = startup?.thinkingMode ?? deps.agentState.thinkingMode;
-			const claudeThinkingMode = startup?.claudeThinkingMode ?? deps.agentState.claudeThinkingMode;
-			const ampAgentMode = startup?.ampAgentMode ?? deps.agentState.ampAgentMode;
-
-			try {
-				const response = await startChat({
-					clientRequestId,
-					clientMessageId,
-					chatId,
-					agentId: agentId as typeof deps.agentState.agentId,
-					projectPath: selected.projectPath,
-					model,
-					apiProviderId,
-					modelEndpointId,
-					modelProtocol,
-					permissionMode,
-					thinkingMode,
-					claudeThinkingMode,
-					ampAgentMode,
-					command: text,
-					images: imagePayload.length > 0 ? imagePayload : undefined,
-					tags: startup?.tags,
-				});
-				deps.sessions.applyStartEntry(response.chat);
-				this.#markPendingUserInputDelivery(clientRequestId, 'accepted');
-				if (response.status === 'accepted') {
-					deps.lifecycle.beginTurn(chatId);
-					deps.sessions.setChatProcessing(chatId, true);
-				} else {
-					deps.startupCoordinator.completeStartup(chatId);
-				}
-			} catch (err) {
-				console.error('[SessionController] Failed to start chat:', err);
-				this.#markPendingUserInputDelivery(clientRequestId, 'failed');
-				deps.startupCoordinator.completeStartup(chatId);
-				deps.lifecycle.clearTurnStatus();
-				deps.sessions.setChatProcessing(chatId, false);
-				if (restoreComposerOnFailure) {
-					deps.composerState.inputText = previousText;
-					deps.composerState.images = previousImages;
-					deps.composerState.saveDraft(chatId);
-				}
-				deps.chatState.appendLocalNotice(
-					'error',
-					m.chat_notice_failed_start_chat({ detail: errorDetail(err) }),
-				);
-			} finally {
-				deps.composerState.isSubmitting = false;
+			const context = {
+				chatId,
+				chat: selected,
+				startup: deps.sessions.startupByChatId[chatId],
+				text,
+				content: slash.content,
+				images: imagePayload,
+				previousText,
+				previousImages,
+				ownsComposer,
+				composerRevisionAfterClear,
+			};
+			if (route === 'queue') {
+				return submitQueueRoute(deps, this.#acceptedInputs, this.#queue, context);
 			}
-		} else {
-			const selection = deps.modelCatalog.selectionFor(
-				deps.agentState.agentId,
-				deps.agentState.model,
-				deps.agentState.modelEndpointId,
+			if (route === 'draft') return submitDraftRoute(deps, this.#acceptedInputs, context);
+			const outcome = await submitRunRoute(
+				deps,
+				this.#acceptedInputs,
+				this.#queue,
+				context,
+				this.#executionModelSelection(),
 			);
-			try {
-				await runChat({
-					clientRequestId,
-					clientMessageId,
-					chatId,
-					command: text,
-					images: imagePayload.length > 0 ? imagePayload : undefined,
-					permissionMode: deps.agentState.permissionMode,
-					thinkingMode: deps.agentState.thinkingMode,
-					claudeThinkingMode: deps.agentState.claudeThinkingMode,
-					ampAgentMode: deps.agentState.ampAgentMode,
-					model: selection.model,
-					apiProviderId: selection.apiProviderId,
-					modelEndpointId: selection.modelEndpointId,
-					modelProtocol: selection.modelProtocol,
-				});
-				this.#markPendingUserInputDelivery(clientRequestId, 'accepted');
-				deps.lifecycle.beginTurn(chatId);
-				deps.sessions.setChatProcessing(chatId, true);
-			} catch (err) {
-				this.#markPendingUserInputDelivery(clientRequestId, 'failed');
-				deps.lifecycle.clearTurnStatus();
-				deps.sessions.setChatProcessing(chatId, false);
-				if (restoreComposerOnFailure) {
-					deps.composerState.inputText = previousText;
-					deps.composerState.images = previousImages;
-					deps.composerState.saveDraft(chatId);
-				}
-				deps.chatState.appendLocalNotice(
-					'error',
-					m.chat_notice_failed_send_message({ detail: errorDetail(err) }),
-				);
-			} finally {
-				deps.composerState.isSubmitting = false;
-			}
+			await deps.requestProcessingSnapshot('admission').catch(() => undefined);
+			return outcome;
+		} finally {
+			if (directAdmission) this.#releaseDirectAdmission(chatId, directAdmission);
 		}
 	}
 
@@ -654,37 +666,53 @@ export class ConversationSessionController {
 		return this.#slashCommands.forkChat(sourceChatId, upToSeq);
 	}
 
-	handleAbort(): void {
+	handleAbort(): Promise<void> {
+		const { conversationUi } = this.deps;
+		return this.#requestTurnStop(stopChat, (chatId, result) => {
+			conversationUi.setExecutionControlFromLiveUpdate(chatId, result.control);
+		});
+	}
+
+	handleInterruptAndSend(): Promise<void> {
+		const { conversationUi } = this.deps;
+		return this.#requestTurnStop(interruptAndSendChat, (chatId, result) => {
+			conversationUi.setExecutionControlFromLiveUpdate(chatId, result.control);
+		});
+	}
+
+	#requestTurnStop<T extends { outcome: ChatStopOutcome }>(
+		request: (input: Parameters<typeof stopChat>[0]) => Promise<T>,
+		onResult?: (chatId: string, result: T) => void,
+	): Promise<void> {
 		const { deps } = this;
 		const chatId = deps.sessions.selectedChatId || deps.lifecycle.currentChatId;
-		if (!chatId) return;
-		const previousLoadingStatus = deps.lifecycle.loadingStatus
-			? { ...deps.lifecycle.loadingStatus }
-			: null;
-		const stoppingStatus = { text: m.chat_loading_stopping(), tokens: 0, can_interrupt: false };
-		deps.lifecycle.setLoadingStatus(stoppingStatus);
-		void stopChat({
-			clientRequestId: createClientCommandId(),
+		if (!chatId) return Promise.resolve();
+		if (deps.lifecycle.loadingStatus?.can_interrupt === false) return Promise.resolve();
+		const clientRequestId = createClientCommandId();
+		const previous = deps.lifecycle.beginStopping(chatId, clientRequestId);
+		const restore = () => deps.lifecycle.restoreStopping(chatId, clientRequestId, previous);
+		const appendFailure = (detail: string) => {
+			if (deps.chatState.activeChatId !== chatId) return;
+			deps.chatState.appendLocalNotice(
+				'error',
+				m.chat_notice_failed_stop_chat({ detail }),
+			);
+		};
+		return request({
+			clientRequestId,
 			chatId,
 			agentId: deps.agentState.agentId,
 		})
-			.then(() => {
-				deps.lifecycle.clearTurnStatus();
-				deps.sessions.setChatProcessing(chatId, false);
+			.then(async (result) => {
+				onResult?.(chatId, result);
+				await deps.requestProcessingSnapshot('stop-probe').catch(() => undefined);
+				if (isStopSatisfied(result.outcome)) return;
+				restore();
+				appendFailure(m.chat_notice_stop_request_failed());
 			})
 			.catch((error) => {
-				const currentLoadingStatus = deps.lifecycle.loadingStatus;
-				if (
-					currentLoadingStatus?.text === stoppingStatus.text &&
-					currentLoadingStatus.tokens === stoppingStatus.tokens &&
-					currentLoadingStatus.can_interrupt === stoppingStatus.can_interrupt
-				) {
-					deps.lifecycle.setLoadingStatus(previousLoadingStatus);
-				}
-				deps.chatState.appendLocalNotice(
-					'error',
-					m.chat_notice_failed_stop_chat({ detail: errorDetail(error) }),
-				);
+				restore();
+				appendFailure(errorDetail(error));
 			});
 	}
 
@@ -733,34 +761,33 @@ export class ConversationSessionController {
 			deps.conversationUi.setPreviousPermissionMode(null);
 			deps.agentState.permissionMode = mode;
 			if (!chatId || !path) return;
-			const selection = deps.modelCatalog.selectionFor(
-				deps.agentState.agentId,
-				deps.agentState.model,
-				deps.agentState.modelEndpointId,
-			);
+			const selection = this.#executionModelSelection();
 
-			void runChat({
-				clientRequestId: createClientCommandId(),
-				clientMessageId: createClientCommandId(),
+			const submission = this.#acceptedInputs.run({
 				chatId,
 				command: buildApprovalMessage(),
 				permissionMode: mode,
 				thinkingMode: deps.agentState.thinkingMode,
-				claudeThinkingMode: deps.agentState.claudeThinkingMode,
-				ampAgentMode: deps.agentState.ampAgentMode,
+				agentSettings: deps.agentState.agentSettings,
 				model: selection.model,
 				apiProviderId: selection.apiProviderId,
 				modelEndpointId: selection.modelEndpointId,
 				modelProtocol: selection.modelProtocol,
-			})
+			});
+			void submission
+				.submit()
 				.then(() => {
 					deps.lifecycle.beginTurn(chatId);
-					deps.sessions.setChatProcessing(chatId, true);
 				})
-				.catch((error) => {
+				.catch(async (error) => {
+					if (isExecutionControlAdmissionConflict(error)) {
+						await this.#queue.settleControlRefresh(this.#queue.startControlRefresh(chatId));
+					}
 					deps.chatState.appendLocalNotice(
 						'error',
-						m.chat_notice_failed_resume_plan({ detail: errorDetail(error) }),
+						error instanceof CommandOutcomeUnknownError
+							? m.chat_notice_delivery_outcome_unconfirmed()
+							: m.chat_notice_failed_resume_plan({ detail: errorDetail(error) }),
 					);
 				});
 		};
@@ -801,207 +828,80 @@ export class ConversationSessionController {
 		}
 	}
 
-	handleQueueResume(): void {
-		const { deps } = this;
-		const chatId = deps.sessions.selectedChatId || deps.lifecycle.currentChatId;
-		if (!chatId) return;
-		void resumeChatQueue(chatId)
-			.then((result) => {
-				deps.conversationUi.setMessageQueue(chatId, result.queue);
-			})
-			.catch((error) => {
-				deps.chatState.appendLocalNotice(
-					'error',
-					m.chat_notice_failed_resume_queue({ detail: errorDetail(error) }),
-				);
-			});
+	handleQueuePause(): Promise<void> {
+		return this.#queue.handlePause();
 	}
 
-	handleDequeue(entryId: string): void {
-		const { deps } = this;
-		const chatId = deps.sessions.selectedChatId || deps.lifecycle.currentChatId;
-		if (!chatId) return;
-		void dequeueChatMessage(chatId, entryId)
-			.then((result) => {
-				deps.conversationUi.setMessageQueue(chatId, result.queue);
-			})
-			.catch((error) => {
-				deps.chatState.appendLocalNotice(
-					'error',
-					m.chat_notice_failed_remove_queued_message({ detail: errorDetail(error) }),
-				);
-			});
+	handleQueueResume(pauseId: string): Promise<void> {
+		return this.#queue.handleResume(pauseId);
 	}
 
-	// Entry point for the composer model selector. Same-agent selections keep the
-	// existing model-switch behavior; cross-agent selections continue the chat
-	// under a new agent, seeding a fresh runtime from the canonical transcript.
+	handleQueueControlError(action: 'pause' | 'resume', error: unknown): void {
+		this.#queue.handleControlError(action, error);
+	}
+
+	async pauseQueueForChat(chatId: string): Promise<void> {
+		await this.#queue.pauseForChat(chatId);
+	}
+
+	async resumeQueueForChat(chatId: string, pauseId: string): Promise<void> {
+		await this.#queue.resumeForChat(chatId, pauseId);
+	}
+
+	async createQueueEntryForChat(chatId: string, content: string): Promise<void> {
+		await this.#queue.createForChat(chatId, content);
+	}
+
+	async replaceQueueEntryForChat(
+		chatId: string,
+		entryId: string,
+		content: string,
+		expectedRevision: number,
+	): Promise<void> {
+		await this.#queue.replaceForChat(chatId, entryId, content, expectedRevision);
+	}
+
+	async deleteQueueEntryForChat(chatId: string, entryId: string): Promise<void> {
+		await this.#queue.deleteForChat(chatId, entryId);
+	}
+
+	async moveQueueEntryForChat(
+		chatId: string,
+		source: QueueEntry,
+		target: QueueEntry,
+		placement: QueueEntryPlacement,
+		reorderRevision: number,
+	): Promise<void> {
+		await this.#queue.moveForChat(chatId, source, target, placement, reorderRevision);
+	}
+
+	async handleSteerQueuedInput(entry: QueueEntry, reorderRevision: number): Promise<void> {
+		const chatId = this.deps.sessions.selectedChatId;
+		if (!chatId) return;
+		await this.#queue.steerHeadForChat(chatId, entry, reorderRevision);
+	}
+
+	async handleDeleteQueuedInput(entryId: string): Promise<void> {
+		await this.#queue.handleDelete(entryId);
+	}
+
 	handleModelSelectionChange(next: AgentSwitchSelection): void {
-		const { deps } = this;
-		const chatId = deps.sessions.selectedChatId;
-		if (!chatId) return;
-		const currentAgentId = deps.sessions.selectedChat?.agentId ?? deps.agentState.agentId;
-		if (next.agentId === currentAgentId) {
-			this.handleModelChange(next.modelValue);
-			return;
-		}
-		void this.#agentSwitch.switchAgent(chatId, next);
+		this.#settings.handleModelSelectionChange(next);
 	}
 
 	handleModelChange(model: string): void {
-		const { deps } = this;
-		const chatId = deps.sessions.selectedChatId;
-		if (!chatId) return;
-		const agentId = deps.agentState.agentId;
-		const selection = deps.modelCatalog.selectionFor(agentId, model);
-		if (deps.sessions.isDraft(chatId)) {
-			deps.agentState.setModelSelection({
-				model,
-				apiProviderId: selection.apiProviderId,
-				modelEndpointId: selection.modelEndpointId,
-				modelProtocol: selection.modelProtocol,
-			});
-			deps.sessions.patchDraftStartup(chatId, {
-				model: selection.model,
-				apiProviderId: selection.apiProviderId,
-				modelEndpointId: selection.modelEndpointId,
-				modelProtocol: selection.modelProtocol,
-			});
-			deps.sessions.patchChat(chatId, {
-				model: selection.model,
-				apiProviderId: selection.apiProviderId,
-				modelEndpointId: selection.modelEndpointId,
-				modelProtocol: selection.modelProtocol,
-			});
-			return;
-		}
-
-		// Block switching between local and cloud models within an active
-		// session. The CLI conversation history contains agent-specific
-		// artifacts (e.g. thinking-block signatures) that are invalid when
-		// replayed against a different backend.
-		const currentModel = deps.sessions.selectedChat?.model ?? deps.agentState.model;
-		const currentEndpointId =
-			deps.sessions.selectedChat?.modelEndpointId ?? deps.agentState.modelEndpointId;
-		const wasLocal = deps.modelCatalog.isLocalModel(agentId, currentModel, currentEndpointId);
-		const isLocal = deps.modelCatalog.isLocalModel(agentId, model, selection.modelEndpointId);
-		if (wasLocal !== isLocal) {
-			const target = isLocal ? m.chat_model_kind_local() : m.chat_model_kind_cloud();
-			deps.chatState.appendLocalNotice(
-				'error',
-				m.chat_notice_cannot_switch_model_mid_session({ target, model: selection.model }),
-			);
-			return;
-		}
-
-		const previousModel = deps.sessions.selectedChat?.model ?? deps.agentState.model;
-		const previousApiProviderId =
-			deps.sessions.selectedChat?.apiProviderId ?? deps.agentState.apiProviderId;
-		const previousEndpointId =
-			deps.sessions.selectedChat?.modelEndpointId ?? deps.agentState.modelEndpointId;
-		const previousProtocol =
-			deps.sessions.selectedChat?.modelProtocol ?? deps.agentState.modelProtocol;
-		deps.agentState.setModelSelection({
-			model,
-			apiProviderId: selection.apiProviderId,
-			modelEndpointId: selection.modelEndpointId,
-			modelProtocol: selection.modelProtocol,
-		});
-		void updateChatModel({
-			chatId,
-			model: selection.model,
-			apiProviderId: selection.apiProviderId,
-			modelEndpointId: selection.modelEndpointId,
-			modelProtocol: selection.modelProtocol,
-		}).catch((error) => {
-			deps.agentState.setModelSelection({
-				model: deps.modelCatalog.selectionValueFor(agentId, previousModel, previousEndpointId),
-				apiProviderId: previousApiProviderId ?? null,
-				modelEndpointId: previousEndpointId ?? null,
-				modelProtocol: previousProtocol ?? null,
-			});
-			deps.sessions.patchChat(chatId, {
-				model: previousModel,
-				apiProviderId: previousApiProviderId ?? null,
-				modelEndpointId: previousEndpointId ?? null,
-				modelProtocol: previousProtocol ?? null,
-			});
-			deps.chatState.appendLocalNotice(
-				'error',
-				m.chat_notice_failed_update_model({ detail: errorDetail(error) }),
-			);
-		});
-		deps.sessions.patchChat(chatId, {
-			model: selection.model,
-			apiProviderId: selection.apiProviderId,
-			modelEndpointId: selection.modelEndpointId,
-			modelProtocol: selection.modelProtocol,
-		});
+		this.#settings.handleModelChange(model);
 	}
 
 	handlePermissionModeChange(mode: PermissionMode): void {
-		const { deps } = this;
-		const chatId = deps.sessions.selectedChatId;
-		if (!chatId) return;
-		if (deps.sessions.isDraft(chatId)) {
-			deps.sessions.patchDraftStartup(chatId, { permissionMode: mode });
-			deps.sessions.patchChat(chatId, { permissionMode: mode });
-			return;
-		}
-		const previous = deps.sessions.selectedChat?.permissionMode ?? 'default';
-		deps.sessions.patchChat(chatId, { permissionMode: mode });
-		void updateExecutionSettings({ chatId, permissionMode: mode }).catch((error) => {
-			deps.agentState.permissionMode = previous;
-			deps.sessions.patchChat(chatId, { permissionMode: previous });
-			deps.chatState.appendLocalNotice(
-				'error',
-				m.chat_notice_failed_update_permission_mode({ detail: errorDetail(error) }),
-			);
-		});
+		this.#settings.handlePermissionModeChange(mode);
 	}
 
 	handleThinkingModeChange(mode: ThinkingMode): void {
-		const { deps } = this;
-		const chatId = deps.sessions.selectedChatId;
-		if (!chatId) return;
-		if (deps.sessions.isDraft(chatId)) {
-			deps.sessions.patchDraftStartup(chatId, { thinkingMode: mode });
-			deps.sessions.patchChat(chatId, { thinkingMode: mode });
-			return;
-		}
-		const previous = deps.sessions.selectedChat?.thinkingMode ?? 'none';
-		deps.sessions.patchChat(chatId, { thinkingMode: mode });
-		void updateExecutionSettings({ chatId, thinkingMode: mode }).catch((error) => {
-			deps.agentState.thinkingMode = normalizeThinkingModeForAgent(
-				deps.agentState.agentId,
-				previous,
-			);
-			deps.sessions.patchChat(chatId, { thinkingMode: previous });
-			deps.chatState.appendLocalNotice(
-				'error',
-				m.chat_notice_failed_update_thinking_mode({ detail: errorDetail(error) }),
-			);
-		});
+		this.#settings.handleThinkingModeChange(mode);
 	}
 
-	handleAmpAgentModeChange(mode: AmpAgentMode): void {
-		const { deps } = this;
-		const chatId = deps.sessions.selectedChatId;
-		if (!chatId) return;
-		if (deps.sessions.isDraft(chatId)) {
-			deps.sessions.patchDraftStartup(chatId, { ampAgentMode: mode });
-			deps.sessions.patchChat(chatId, { ampAgentMode: mode });
-			return;
-		}
-		const previous = deps.sessions.selectedChat?.ampAgentMode ?? 'smart';
-		deps.sessions.patchChat(chatId, { ampAgentMode: mode });
-		void updateExecutionSettings({ chatId, ampAgentMode: mode }).catch((error) => {
-			deps.agentState.ampAgentMode = previous;
-			deps.sessions.patchChat(chatId, { ampAgentMode: previous });
-			deps.chatState.appendLocalNotice(
-				'error',
-				m.chat_notice_failed_update_agent_mode({ detail: errorDetail(error) }),
-			);
-		});
+	handleAgentSettingChange(descriptor: AgentSettingDescriptor, value: JsonValue): void {
+		this.#settings.handleAgentSettingChange(descriptor, value);
 	}
 }

@@ -1,67 +1,47 @@
-// Shared agent types. Defines the typed contracts for session
-// lifecycle operations so that callers and agents share a single
-// source of truth for required fields.
-
+import type { AgentEndpointSelection } from '@garcon/common/agent-execution';
+import type { AgentSettingsEnvelope } from '@garcon/common/agent-integration';
+import type { ApiProtocol } from '@garcon/common/api-providers';
 import {
-  normalizeAmpAgentMode,
-  normalizeClaudeThinkingMode,
   normalizePermissionMode,
   normalizeThinkingMode,
-  type AmpAgentMode,
-  type ClaudeThinkingMode,
   type PermissionMode,
   type ThinkingMode,
-} from "../../common/chat-modes.js";
-import type { AgentCommandImage } from "../../common/ws-requests.js";
-import type { AgentId } from "../../common/agents.js";
-import type { ApiProtocol } from "../../common/api-providers.js";
-import type { CodexGoalCommand } from './codex/goal-command.js';
+} from '@garcon/common/chat-modes';
+import type { JsonObject } from '@garcon/common/json';
+import type { AgentCommandImage } from '@garcon/common/ws-requests';
+import type { AgentNativeSessionRef } from '@garcon/server-agent-interface';
 
-export type { AgentCommandImage, AmpAgentMode, ClaudeThinkingMode, PermissionMode, ThinkingMode };
-export type AgentName = AgentId;
+export type { AgentCommandImage, PermissionMode, ThinkingMode };
+export type AgentName = string;
+export type AgentExecutionCommandType =
+  | 'chat-start'
+  | 'agent-run'
+  | 'fork-run'
+  | 'agent-compact';
 
-export type CodexConfigValue = string | number | boolean | CodexConfigValue[] | { [key: string]: CodexConfigValue };
-export type CodexConfigObject = { [key: string]: CodexConfigValue };
-
-export interface CodexProviderConfig {
-  config: CodexConfigObject;
-  env?: Record<string, string>;
-}
-
-// Persisted chat execution state read from the registry.
 export interface PersistedChatExecutionConfig {
   projectPath?: string;
   model?: string;
   permissionMode?: PermissionMode;
   thinkingMode?: ThinkingMode;
-  claudeThinkingMode?: ClaudeThinkingMode;
-  ampAgentMode?: AmpAgentMode;
+  agentSettingsById?: Record<string, AgentSettingsEnvelope>;
 }
 
-// Core execution context shared by all session operations.
-export interface AgentExecutionConfig extends PersistedChatExecutionConfig {
-  chatId: string;
-  projectPath: string;
-  model: string;
-  permissionMode: PermissionMode;
-  thinkingMode: ThinkingMode;
-  apiProviderId?: string | null;
-  modelEndpointId?: string | null;
-  modelProtocol?: ApiProtocol | null;
-  clientRequestId?: string;
-  clientMessageId?: string;
-  turnId?: string;
+export interface AgentExecutionAdmission {
+  readonly signal: AbortSignal;
+  markStarted(): void;
 }
 
-export interface AgentEventMetadata {
-  upstreamRequestId?: string;
+export function assertExecutionAdmissionOpen(
+  request: { executionAdmission?: AgentExecutionAdmission },
+): void {
+  request.executionAdmission?.signal.throwIfAborted();
 }
 
 export interface AgentSessionSettingsPatch {
   permissionMode?: PermissionMode;
   thinkingMode?: ThinkingMode;
-  claudeThinkingMode?: ClaudeThinkingMode;
-  ampAgentMode?: AmpAgentMode;
+  agentSettingsPatch?: JsonObject;
   model?: string;
   apiProviderId?: string | null;
   modelEndpointId?: string | null;
@@ -78,57 +58,26 @@ export class UnsupportedAgentSettingError extends Error {
   }
 }
 
-// Request to start a new agent session.
-export interface StartSessionRequest extends AgentExecutionConfig {
-  command: string;
-  codexGoalCommand?: CodexGoalCommand;
-  codexSeedContext?: string;
-  images?: AgentCommandImage[];
-  envOverrides?: Record<string, string>;
-  codexConfig?: CodexProviderConfig;
-}
-
 export interface StartedAgentSession {
   agentSessionId: string;
-  nativePath: string | null;
+  nativeSession: AgentNativeSessionRef | null;
 }
 
-// Claude start requires a pre-generated agentSessionId.
-export interface ClaudeStartSessionRequest extends StartSessionRequest {
-  agentSessionId: string;
-}
-
-// Request to resume an existing session with a new user turn.
-export interface ResumeTurnRequest extends AgentExecutionConfig {
-  agentSessionId: string;
-  command: string;
-  codexGoalCommand?: CodexGoalCommand;
-  images?: AgentCommandImage[];
-  envOverrides?: Record<string, string>;
-  codexConfig?: CodexProviderConfig;
-  nativePath?: string | null;
-}
+// Deliberate mirror of AgentForkOutcome: server core types depend only on
+// common, never on the interface package; the runtime router is the sole
+// translation point between the two shapes.
+export type ForkedAgentSessionOutcome =
+  | { readonly kind: 'materialized'; readonly session: StartedAgentSession }
+  | { readonly kind: 'unmaterialized' };
 
 export interface PrepareProjectPathUpdateRequest {
   chatId: string;
   agentSessionId: string | null;
   previousProjectPath: string;
   nextProjectPath: string;
-  nativePath: string | null;
+  nativeSession: AgentNativeSessionRef | null;
 }
 
-// One-shot query with relaxed requirements (no session lifecycle).
-export interface SingleQueryRequest {
-  prompt: string;
-  model?: string;
-  permissionMode?: PermissionMode;
-  thinkingMode?: ThinkingMode;
-  claudeThinkingMode?: ClaudeThinkingMode;
-  cwd?: string;
-  projectPath?: string;
-}
-
-// Typed view of a chat registry entry used by agents.
 export interface AgentChatEntry {
   agentId: AgentName;
   projectPath: string;
@@ -139,9 +88,9 @@ export interface AgentChatEntry {
   modelProtocol?: ApiProtocol | null;
   permissionMode?: PermissionMode;
   thinkingMode?: ThinkingMode;
-  claudeThinkingMode?: ClaudeThinkingMode;
-  ampAgentMode?: AmpAgentMode;
-  nativePath?: string | null;
+  agentSettingsById?: Record<string, AgentSettingsEnvelope>;
+  nativeSession?: AgentNativeSessionRef | null;
+  agentOwnershipEpoch?: string;
 }
 
 export interface RequiredChatExecutionConfig extends PersistedChatExecutionConfig {
@@ -149,36 +98,26 @@ export interface RequiredChatExecutionConfig extends PersistedChatExecutionConfi
   model: string;
   permissionMode: PermissionMode;
   thinkingMode: ThinkingMode;
-  claudeThinkingMode: ClaudeThinkingMode;
-  ampAgentMode: AmpAgentMode;
+  agentSettingsById: Record<string, AgentSettingsEnvelope>;
 }
 
-// Validates persisted execution settings before they reach agents or queue drain.
 export function requireChatExecutionConfig(
   chatId: string,
   entry: PersistedChatExecutionConfig | null | undefined,
 ): RequiredChatExecutionConfig {
-  if (!entry) {
-    throw new Error(`Session not initialized: ${chatId}`);
-  }
-  if (!entry.projectPath) {
-    throw new Error(`Chat ${chatId} is missing projectPath`);
-  }
-  if (!entry.model) {
-    throw new Error(`Chat ${chatId} is missing model`);
-  }
+  if (!entry) throw new Error(`Session not initialized: ${chatId}`);
+  if (!entry.projectPath) throw new Error(`Chat ${chatId} is missing projectPath`);
+  if (!entry.model) throw new Error(`Chat ${chatId} is missing model`);
 
   return {
     projectPath: entry.projectPath,
     model: entry.model,
     permissionMode: normalizePermissionMode(entry.permissionMode),
     thinkingMode: normalizeThinkingMode(entry.thinkingMode),
-    claudeThinkingMode: normalizeClaudeThinkingMode(entry.claudeThinkingMode),
-    ampAgentMode: normalizeAmpAgentMode(entry.ampAgentMode),
+    agentSettingsById: entry.agentSettingsById ?? {},
   };
 }
 
-// Public API request for AgentRegistry.startSession().
 export interface StartAgentSessionRequest {
   chatId: string;
   command: string;
@@ -187,11 +126,9 @@ export interface StartAgentSessionRequest {
   model?: string;
   permissionMode?: PermissionMode;
   thinkingMode?: ThinkingMode;
-  claudeThinkingMode?: ClaudeThinkingMode;
-  ampAgentMode?: AmpAgentMode;
+  agentSettings?: AgentSettingsEnvelope;
 }
 
-// Public API request for AgentRegistry.runAgentTurn().
 export interface RunAgentTurnRequest {
   chatId: string;
   command: string;
@@ -202,13 +139,19 @@ export interface RunAgentTurnRequest {
   modelProtocol?: ApiProtocol | null;
   permissionMode?: PermissionMode;
   thinkingMode?: ThinkingMode;
-  claudeThinkingMode?: ClaudeThinkingMode;
-  ampAgentMode?: AmpAgentMode;
+  agentSettings?: AgentSettingsEnvelope;
 }
 
-// Runtime-supplied turn fields forwarded through the queue and WS layers.
 export type RunAgentTurnOptions = Omit<RunAgentTurnRequest, 'chatId' | 'command'> & {
   clientRequestId?: string;
   clientMessageId?: string;
   turnId?: string;
+  commandType?: AgentExecutionCommandType;
+  executionAdmission?: AgentExecutionAdmission;
+  integrationEndpoint?: AgentEndpointSelection | null;
 };
+
+export interface AgentSteerOptions {
+  readonly clientRequestId: string;
+  readonly clientMessageId: string;
+}

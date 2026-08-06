@@ -9,10 +9,6 @@ mock.module('../../lib/http-request.js', () => ({
   MalformedJsonError,
 }));
 
-mock.module('../../agents/claude/history-loader.js', () => ({
-  getClaudeSessionMessagesFromNativePath: mock(() => undefined),
-}));
-
 mock.module('../../chats/title-generator.js', () => ({
   maybeGenerateChatTitle: mock(() => Promise.resolve(undefined)),
   generateChatTitleFromMessage: mock(() => Promise.resolve({ chatId: '123', title: 'Generated Title' })),
@@ -25,6 +21,7 @@ mock.module('../../chats/fork-chat.js', () => ({
 
 import createChatRoutes from '../chats.js';
 import { createRouteChatListProjector, createRouteCommandLedger, createRouteCommandService, createRoutePathCache, createRoutePendingInputs } from './chat-routes-test-utils.js';
+import { DomainError } from '../../lib/domain-error.js';
 
 const SOURCE_CHAT_ID = '1783725900000300';
 const TARGET_CHAT_ID = '1783725900000301';
@@ -50,10 +47,17 @@ const settings = {
   ensureInNormal: mock(() => Promise.resolve(undefined)),
   togglePin: mock(() => Promise.resolve({ isPinned: true })),
   toggleArchive: mock(() => Promise.resolve({ isArchived: true })),
-  reorderWindow: mock(() => Promise.resolve({ success: true })),
-  reorderRelative: mock(() => Promise.resolve({ success: true })),
+  reorderChat: mock(() => Promise.resolve({
+    success: true,
+    response: { success: true, chatId: 'chat', orderGroup: 'normal', changed: true },
+  })),
 };
-const queue = { deleteChatQueueFile: mock(() => Promise.resolve(undefined)) };
+const queue = {
+  deleteChatQueueFile: mock(() => Promise.resolve(undefined)),
+  reserveTranscriptSnapshot: mock((chatId) => ({ chatId, reservationId: 'snapshot-reservation' })),
+  releaseTranscriptSnapshot: mock(() => Promise.resolve(undefined)),
+  ownsExecution: mock(() => false),
+};
 const pathCache = createRoutePathCache();
 const metadata = {
   addNewChatMetadata: mock(() => undefined),
@@ -69,6 +73,11 @@ const agents = {
   supportsForkAtMessage: mock(() => true),
   supportsForkWhileRunning: mock(() => false),
   isAgentSessionRunning: mock(() => false),
+  forkAgentSession: mock(() => Promise.resolve({
+    kind: 'materialized',
+    session: { agentSessionId: 'forked-session', nativeSession: null },
+  })),
+  discardForkedAgentSession: mock(() => Promise.resolve(undefined)),
 };
 
 const commandLedger = createRouteCommandLedger('chats-fork');
@@ -174,7 +183,7 @@ describe('POST /api/v1/chats/fork', () => {
     parseJsonBody.mockResolvedValue({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID });
     agents.supportsFork.mockImplementation(() => false);
     registry.getChat.mockImplementation((id) => {
-      if (id === SOURCE_CHAT_ID) return { agentId: 'opencode', projectPath: '/proj' };
+      if (id === SOURCE_CHAT_ID) return { agentId: 'unsupported-agent', projectPath: '/proj' };
       return null;
     });
 
@@ -184,14 +193,14 @@ describe('POST /api/v1/chats/fork', () => {
 
     expect(response.status).toBe(422);
     expect(body.success).toBe(false);
-    expect(body.error).toContain('opencode');
+    expect(body.error).toContain('unsupported-agent');
   });
 
   it('returns 409 when target chat already exists', async () => {
     parseJsonBody.mockResolvedValue({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID });
     registry.getChat.mockImplementation((id) => {
-      if (id === SOURCE_CHAT_ID) return { agentId: 'claude', projectPath: '/proj' };
-      if (id === TARGET_CHAT_ID) return { agentId: 'claude', projectPath: '/proj' };
+      if (id === SOURCE_CHAT_ID) return { agentId: 'test-agent', projectPath: '/proj' };
+      if (id === TARGET_CHAT_ID) return { agentId: 'test-agent', projectPath: '/proj' };
       return null;
     });
 
@@ -208,7 +217,20 @@ describe('POST /api/v1/chats/fork', () => {
     let forkedChat = null;
     parseJsonBody.mockResolvedValue({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID });
     registry.getChat.mockImplementation((id) => {
-      if (id === SOURCE_CHAT_ID) return { agentId: 'claude', projectPath: '/proj' };
+      if (id === SOURCE_CHAT_ID) return {
+        agentId: 'test-agent',
+        agentSessionId: 'source-session',
+        nativeSession: {
+          ownerId: 'test-agent',
+          schemaVersion: 1,
+          value: { id: 'source-session' },
+        },
+        agentOwnershipEpoch: 'source-epoch',
+        agentSettingsById: {
+          'test-agent': { ownerId: 'test-agent', schemaVersion: 1, values: {} },
+        },
+        projectPath: '/proj',
+      };
       if (id === TARGET_CHAT_ID) return forkedChat;
       return null;
     });
@@ -218,7 +240,17 @@ describe('POST /api/v1/chats/fork', () => {
     forkChatFileCopy.mockImplementation(async ({ registry: forkRegistry }) => {
       forkRegistry.addChat({
         id: TARGET_CHAT_ID,
-        agentId: 'claude',
+        agentId: 'test-agent',
+        agentSessionId: 'new-session',
+        nativeSession: {
+          ownerId: 'test-agent',
+          schemaVersion: 1,
+          value: { id: 'new-session' },
+        },
+        agentOwnershipEpoch: 'target-epoch',
+        agentSettingsById: {
+          'test-agent': { ownerId: 'test-agent', schemaVersion: 1, values: {} },
+        },
         projectPath: '/proj',
         model: '',
         tags: [],
@@ -226,9 +258,8 @@ describe('POST /api/v1/chats/fork', () => {
       return {
         sourceChatId: SOURCE_CHAT_ID,
         chatId: TARGET_CHAT_ID,
-        agentId: 'claude',
+        agentId: 'test-agent',
         agentSessionId: 'new-uuid',
-        nativePath: '/tmp/new-uuid.jsonl',
       };
     });
 
@@ -240,7 +271,7 @@ describe('POST /api/v1/chats/fork', () => {
     expect(body.success).toBe(true);
     expect(body.chat).toMatchObject({
       id: TARGET_CHAT_ID,
-      agentId: 'claude',
+      agentId: 'test-agent',
       projectPath: '/proj',
       effectiveProjectKey: '/proj',
       orderGroup: 'orphan',
@@ -258,10 +289,38 @@ describe('POST /api/v1/chats/fork', () => {
     expect(body.error).toBe('Malformed JSON');
   });
 
+  it('returns a structured 422 when the selected transcript is unavailable', async () => {
+    parseJsonBody.mockResolvedValue({
+      sourceChatId: SOURCE_CHAT_ID,
+      chatId: TARGET_CHAT_ID,
+      upToSeq: 2,
+    });
+    registry.getChat.mockImplementation((id) => {
+      if (id === SOURCE_CHAT_ID) return { agentId: 'test-agent', projectPath: '/proj' };
+      return null;
+    });
+    forkChatFileCopy.mockRejectedValue(new DomainError(
+      'TRANSCRIPT_UNAVAILABLE',
+      'Fork message is outside the source transcript',
+      422,
+    ));
+
+    const request = new Request('http://localhost/api/v1/chats/fork', { method: 'POST' });
+    const response = await handler(request);
+    const body = await response.json();
+
+    expect(response.status).toBe(422);
+    expect(body).toMatchObject({
+      success: false,
+      errorCode: 'TRANSCRIPT_UNAVAILABLE',
+      retryable: false,
+    });
+  });
+
   it('returns 500 for unexpected errors', async () => {
     parseJsonBody.mockResolvedValue({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID });
     registry.getChat.mockImplementation((id) => {
-      if (id === SOURCE_CHAT_ID) return { agentId: 'claude', projectPath: '/proj' };
+      if (id === SOURCE_CHAT_ID) return { agentId: 'test-agent', projectPath: '/proj' };
       return null;
     });
     forkChatFileCopy.mockRejectedValue(new Error('Disk full'));

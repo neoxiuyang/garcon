@@ -13,24 +13,36 @@
 	const transientLayers = getOptionalTransientLayers();
 	const initiallyOpen = untrack(() => open);
 	let wasOpen = initiallyOpen;
+	let focusReturnTarget = activeElement();
+
+	function activeElement(): HTMLElement | null {
+		return typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+			? document.activeElement
+			: null;
+	}
 	if (initiallyOpen && !transientLayers?.hasPendingMainInert) {
 		transientLayers?.open('main-inert', () => undefined);
 	}
 
 	function updateOpen(next: boolean): void {
 		if (!next && requestClose) {
-			requestClose();
+			// Restores the controlled value before a synchronous request callback may close it.
 			open = true;
+			requestClose();
 			return;
 		}
 		open = next;
 		onOpenChange?.(next);
 	}
 
-	setDialogLayerControl({ close: () => updateOpen(false) });
+	setDialogLayerControl({
+		close: () => updateOpen(false),
+		focusReturnTarget: () => focusReturnTarget,
+	});
 
 	$effect.pre(() => {
 		const nextOpen = open;
+		if (nextOpen && !wasOpen) focusReturnTarget = activeElement();
 		if (nextOpen && !wasOpen && !transientLayers?.hasPendingMainInert) {
 			transientLayers?.open('main-inert', () => undefined);
 		}

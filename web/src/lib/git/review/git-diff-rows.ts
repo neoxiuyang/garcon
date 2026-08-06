@@ -1,13 +1,9 @@
-import type {
-	GitDiffTab,
-	GitFileReviewData,
-	GitRenderedDiffRow,
-	GitReviewCommentDraft,
-} from '$lib/api/git.js';
+import type { GitDiffTab } from '$lib/api/git.js';
+import type { GitRenderedDiffRow } from './git-rendered-diff-types.js';
+import type { GitDiffSeverity, GitDiffSide } from '$lib/git/review/git-inline-comment.svelte.js';
 import { makeLineSelectionKey } from '$lib/git/review/git-line-selection.svelte.js';
 
-export type GitDiffSide = GitReviewCommentDraft['side'];
-export type GitDiffSeverity = GitReviewCommentDraft['severity'];
+export type { GitDiffSeverity, GitDiffSide } from '$lib/git/review/git-inline-comment.svelte.js';
 export type GitDiffContentKind = 'context' | 'add' | 'del';
 export type GitDiffRowKind = GitDiffContentKind | 'hunk-header';
 
@@ -48,6 +44,11 @@ export interface GitDiffComposerDraft {
 	severity: GitDiffSeverity;
 }
 
+export type GitDiffComposerTarget = Pick<
+	GitDiffComposerDraft,
+	'open' | 'filePath' | 'side' | 'line'
+>;
+
 export interface GitDiffLineContextTarget {
 	side: GitDiffSide;
 	line: number;
@@ -67,7 +68,6 @@ export interface UnifiedDiffRowView {
 	textClass: string;
 	textPrefix: string;
 	text: string;
-	comments: GitReviewCommentDraft[];
 	showComposer: boolean;
 	beforeContextTarget: GitDiffLineContextTarget | null;
 	afterContextTarget: GitDiffLineContextTarget | null;
@@ -90,7 +90,6 @@ export interface SplitDiffRowView {
 	key: string;
 	row: SplitDiffRow;
 	isHunkHeader: boolean;
-	comments: GitReviewCommentDraft[];
 	showComposer: boolean;
 	left: SplitDiffCellView | null;
 	right: SplitDiffCellView | null;
@@ -102,8 +101,7 @@ interface BuildUnifiedRowViewsOptions {
 	activeTab: GitDiffTab;
 	readOnly: boolean;
 	selectedLineKeys: Set<string>;
-	commentsByLineKey: Map<string, GitReviewCommentDraft[]>;
-	composerTarget: GitDiffComposerDraft | null;
+	composerTarget: GitDiffComposerTarget | null;
 }
 
 interface BuildSplitRowViewsOptions {
@@ -112,51 +110,34 @@ interface BuildSplitRowViewsOptions {
 	activeTab: GitDiffTab;
 	readOnly: boolean;
 	selectedLineKeys: Set<string>;
-	commentsByLineKey: Map<string, GitReviewCommentDraft[]>;
-	composerTarget: GitDiffComposerDraft | null;
+	composerTarget: GitDiffComposerTarget | null;
 }
 
-export function buildUnifiedDiffRows(reviewData: GitFileReviewData | null): RenderedDiffRow[] {
-	if (!reviewData || reviewData.isBinary) return [];
-
-	return buildUnifiedDiffRowsFromRenderedRows(reviewData.rows);
-}
-
-export function buildUnifiedDiffRowsFromRenderedRows(
-	rows: GitRenderedDiffRow[],
-): RenderedDiffRow[] {
-	return rows.map((row): RenderedDiffRow => {
-		if (row.kind === 'hunk') {
-			return {
-				key: row.key,
-				kind: 'hunk-header',
-				beforeLine: null,
-				afterLine: null,
-				beforeText: row.text,
-				afterText: '',
-				hunkId: row.hunkId,
-				hunkIndex: row.hunkIndex,
-				diffLineIndex: -1,
-			};
-		}
+export function renderUnifiedDiffRow(row: GitRenderedDiffRow): RenderedDiffRow {
+	if (row.kind === 'hunk') {
 		return {
 			key: row.key,
-			kind: row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : 'context',
-			beforeLine: row.beforeLine,
-			afterLine: row.afterLine,
-			beforeText: row.kind === 'add' ? '' : row.text,
-			afterText: row.kind === 'del' ? '' : row.text,
+			kind: 'hunk-header',
+			beforeLine: null,
+			afterLine: null,
+			beforeText: row.text,
+			afterText: '',
 			hunkId: row.hunkId,
 			hunkIndex: row.hunkIndex,
-			diffLineIndex: row.diffLineIndex,
+			diffLineIndex: -1,
 		};
-	});
-}
-
-export function buildUnifiedDiffRowsFromRendered(
-	reviewData: GitFileReviewData | null,
-): RenderedDiffRow[] {
-	return buildUnifiedDiffRows(reviewData);
+	}
+	return {
+		key: row.key,
+		kind: row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : 'context',
+		beforeLine: row.beforeLine,
+		afterLine: row.afterLine,
+		beforeText: row.kind === 'add' ? '' : row.text,
+		afterText: row.kind === 'del' ? '' : row.text,
+		hunkId: row.hunkId,
+		hunkIndex: row.hunkIndex,
+		diffLineIndex: row.diffLineIndex,
+	};
 }
 
 export function buildSplitDiffRows(rows: RenderedDiffRow[]): SplitDiffRow[] {
@@ -247,19 +228,6 @@ export function buildSplitDiffRows(rows: RenderedDiffRow[]): SplitDiffRow[] {
 	return result;
 }
 
-export function buildCommentsByLineKey(
-	comments: GitReviewCommentDraft[],
-): Map<string, GitReviewCommentDraft[]> {
-	const map = new Map<string, GitReviewCommentDraft[]>();
-	for (const comment of comments) {
-		const key = commentLineKey(comment.side, comment.line);
-		const existing = map.get(key) ?? [];
-		existing.push(comment);
-		map.set(key, existing);
-	}
-	return map;
-}
-
 export function getSelectableLineKeys(
 	rows: RenderedDiffRow[],
 	filePath: string,
@@ -273,12 +241,17 @@ export function getSelectableLineKeys(
 export function buildUnifiedDiffRowViews(
 	options: BuildUnifiedRowViewsOptions,
 ): UnifiedDiffRowView[] {
-	return options.rows.map((row) => {
+	return options.rows.map((row) => buildUnifiedDiffRowView(options, row));
+}
+
+export function buildUnifiedDiffRowView(
+	options: Omit<BuildUnifiedRowViewsOptions, 'rows'>,
+	row: RenderedDiffRow,
+): UnifiedDiffRowView {
 		const selectionKey = getUnifiedSelectionKey(row, options.filePath, options.activeTab);
 		const isSelectable = !options.readOnly && selectionKey !== null;
 		const isSelected = isSelectable && options.selectedLineKeys.has(selectionKey);
 		const showComposer = isComposerForUnifiedRow(row, options.composerTarget);
-		const comments = getUnifiedRowComments(row, options.commentsByLineKey);
 
 		return {
 			key: row.key,
@@ -291,32 +264,36 @@ export function buildUnifiedDiffRowViews(
 			textClass: unifiedTextClass(row.kind),
 			textPrefix: unifiedTextPrefix(row.kind),
 			text: unifiedText(row),
-			comments,
 			showComposer,
 			beforeContextTarget: getUnifiedContextTarget(row, 'before'),
 			afterContextTarget: getUnifiedContextTarget(row, 'after'),
 			rowContextTarget: getUnifiedContextTarget(row, row.kind === 'del' ? 'before' : 'after'),
 		};
-	});
 }
 
 export function buildSplitDiffRowViews(options: BuildSplitRowViewsOptions): SplitDiffRowView[] {
-	return options.rows.map((row) => ({
+	return options.rows.map((row) => buildSplitDiffRowView(options, row));
+}
+
+export function buildSplitDiffRowView(
+	options: Omit<BuildSplitRowViewsOptions, 'rows'>,
+	row: SplitDiffRow,
+): SplitDiffRowView {
+	return {
 		key: row.key,
 		row,
 		isHunkHeader: row.isHeader,
-		comments: getSplitRowComments(row, options.commentsByLineKey),
 		showComposer: isComposerForSplitRow(row, options.composerTarget),
 		left: row.left ? buildSplitCellView(row.left, 'before', row.hunkIndex ?? -1, options) : null,
 		right: row.right ? buildSplitCellView(row.right, 'after', row.hunkIndex ?? -1, options) : null,
-	}));
+	};
 }
 
 function buildSplitCellView(
 	cell: SplitDiffCell,
 	side: GitDiffSide,
 	hunkIndex: number,
-	options: BuildSplitRowViewsOptions,
+	options: Omit<BuildSplitRowViewsOptions, 'rows'>,
 ): SplitDiffCellView {
 	const selectionKey = getSplitCellSelectionKey(cell, side, options.filePath, options.activeTab);
 	const isSelectable = !options.readOnly && selectionKey !== null;
@@ -349,6 +326,14 @@ function getUnifiedSelectionKey(
 		row.kind === 'del' ? 'before' : 'after',
 		row.diffLineIndex,
 	);
+}
+
+export function getRenderedSelectionKey(
+	row: RenderedDiffRow,
+	filePath: string,
+	activeTab: GitDiffTab,
+): string | null {
+	return getUnifiedSelectionKey(row, filePath, activeTab);
 }
 
 function getSplitCellSelectionKey(
@@ -393,37 +378,9 @@ function getSplitContextTarget(
 	};
 }
 
-function getUnifiedRowComments(
-	row: RenderedDiffRow,
-	commentsByLineKey: Map<string, GitReviewCommentDraft[]>,
-): GitReviewCommentDraft[] {
-	const comments: GitReviewCommentDraft[] = [];
-	if ((row.kind === 'del' || row.kind === 'context') && row.beforeLine !== null) {
-		comments.push(...(commentsByLineKey.get(commentLineKey('before', row.beforeLine)) ?? []));
-	}
-	if ((row.kind === 'add' || row.kind === 'context') && row.afterLine !== null) {
-		comments.push(...(commentsByLineKey.get(commentLineKey('after', row.afterLine)) ?? []));
-	}
-	return comments;
-}
-
-function getSplitRowComments(
-	row: SplitDiffRow,
-	commentsByLineKey: Map<string, GitReviewCommentDraft[]>,
-): GitReviewCommentDraft[] {
-	const comments: GitReviewCommentDraft[] = [];
-	if (row.left?.line !== null && row.left?.line !== undefined) {
-		comments.push(...(commentsByLineKey.get(commentLineKey('before', row.left.line)) ?? []));
-	}
-	if (row.right?.line !== null && row.right?.line !== undefined) {
-		comments.push(...(commentsByLineKey.get(commentLineKey('after', row.right.line)) ?? []));
-	}
-	return comments;
-}
-
 function isComposerForUnifiedRow(
 	row: RenderedDiffRow,
-	composerTarget: GitDiffComposerDraft | null,
+	composerTarget: GitDiffComposerTarget | null,
 ): boolean {
 	if (row.kind === 'del') return isComposerForCell('before', row.beforeLine, composerTarget);
 	if (row.kind === 'add') return isComposerForCell('after', row.afterLine, composerTarget);
@@ -438,7 +395,7 @@ function isComposerForUnifiedRow(
 
 function isComposerForSplitRow(
 	row: SplitDiffRow,
-	composerTarget: GitDiffComposerDraft | null,
+	composerTarget: GitDiffComposerTarget | null,
 ): boolean {
 	return (
 		isComposerForCell('before', row.left?.line ?? null, composerTarget) ||
@@ -449,7 +406,7 @@ function isComposerForSplitRow(
 function isComposerForCell(
 	side: GitDiffSide,
 	line: number | null,
-	composerTarget: GitDiffComposerDraft | null,
+	composerTarget: GitDiffComposerTarget | null,
 ): boolean {
 	if (!composerTarget?.open || line === null) return false;
 	return composerTarget.side === side && composerTarget.line === line;
@@ -537,8 +494,4 @@ function unifiedText(row: RenderedDiffRow): string {
 	if (row.kind === 'add') return row.afterText;
 	if (row.kind === 'del') return row.beforeText;
 	return row.beforeText || row.afterText;
-}
-
-function commentLineKey(side: GitDiffSide, line: number): string {
-	return `${side}:${line}`;
 }

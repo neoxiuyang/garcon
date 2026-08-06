@@ -3,7 +3,8 @@
 	// Fetches the command list for the active agent/project when first shown,
 	// then filters locally by query.
 
-	import { Slash, Sparkles } from '@lucide/svelte';
+	import Slash from '@lucide/svelte/icons/slash';
+	import Sparkles from '@lucide/svelte/icons/sparkles';
 	import { getSlashCommands, type SlashCommand } from '$lib/api/commands.js';
 	import { BUILTIN_SLASH_COMMANDS } from '$lib/chat/composer/slash-commands.js';
 	import { FixedVirtualWindow } from '$lib/components/virtual/fixed-virtual-window.svelte';
@@ -23,6 +24,8 @@
 		isVisible: boolean;
 		query: string;
 		supportsFork: boolean;
+		supportsSteering: boolean;
+		supportsGoals: boolean;
 		canScheduleIn: boolean;
 		onSelect: (name: string) => void;
 		onClose: () => void;
@@ -36,6 +39,8 @@
 		isVisible,
 		query,
 		supportsFork,
+		supportsSteering,
+		supportsGoals,
 		canScheduleIn,
 		onSelect,
 		onClose,
@@ -92,7 +97,8 @@
 		const builtins = BUILTIN_SLASH_COMMANDS.filter((command) => {
 			if (command.name === 'fork') return supportsFork;
 			if (command.name === 'in') return canScheduleIn;
-			if (command.name === 'goal' || command.name === 'steer') return agent === 'codex';
+			if (command.name === 'steer') return supportsSteering;
+			if (command.name === 'goal') return supportsGoals;
 			return true;
 		});
 		const builtinNames = new Set(builtins.map((command) => command.name));
@@ -104,19 +110,21 @@
 
 	// Filters commands by query (case-insensitive). The list itself is scrollable,
 	// so discovered Codex skills remain visible beyond the built-ins.
-	// Prefix matches rank ahead of substring matches.
+	// Exact matches rank ahead of prefixes so short aliases remain selectable.
 	let filteredCommands = $derived.by(() => {
 		if (!query) return mergedCommands;
 
 		const lowerQuery = query.toLowerCase();
+		const exact: SlashCommand[] = [];
 		const prefix: SlashCommand[] = [];
 		const contains: SlashCommand[] = [];
 		for (const command of mergedCommands) {
 			const name = command.name.toLowerCase();
-			if (name.startsWith(lowerQuery)) prefix.push(command);
+			if (name === lowerQuery) exact.push(command);
+			else if (name.startsWith(lowerQuery)) prefix.push(command);
 			else if (name.includes(lowerQuery)) contains.push(command);
 		}
-		return [...prefix, ...contains];
+		return [...exact, ...prefix, ...contains];
 	});
 	const virtualWindow = new FixedVirtualWindow({
 		get itemCount() {

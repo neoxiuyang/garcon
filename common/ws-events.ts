@@ -1,18 +1,35 @@
 import type { ChatGenerationResetReason, ChatViewMessage } from './chat-view';
 import { parseChatViewMessages } from './chat-view';
+import {
+  CHAT_STOP_OUTCOMES,
+  CHAT_PROCESSING_PHASES,
+  type ChatProcessingEntry,
+  type ChatProcessingPhase,
+  type ChatStopIntent,
+  type ChatStopOutcome,
+  type UserMessageDeliveryStatus,
+} from './chat-types';
 import type {
   PendingUserInput,
   PendingUserInputClearReason,
 } from './pending-user-input';
 import { normalizePendingUserInput } from './pending-user-input';
-import type { QueueState } from './queue-state';
-import { normalizeQueueState } from './queue-state';
+import type { ChatExecutionControlState } from './chat-execution-control';
+import {
+  parseChatExecutionControlState,
+  parseExecutionControlServerInstanceId,
+} from './chat-execution-control';
 import type { RemoteSettingsSnapshot } from './settings';
+import type { ErrorCode } from './error-codes';
 import { normalizeRemoteSettingsSnapshot } from './settings';
 import {
   isScheduledPromptsInvalidationReason,
   type ScheduledPromptsInvalidationReason,
 } from './scheduled-prompts';
+import {
+  isSnippetsInvalidationReason,
+  type SnippetsInvalidationReason,
+} from './snippets';
 
 export class ChatMessagesMessage {
   readonly type = 'chat-messages' as const;
@@ -37,6 +54,7 @@ export class ChatSubscribedMessage {
     public mode: ChatSubscribeMode,
     public messages: ChatViewMessage[],
     public lastSeq: number,
+    public pendingUserInputs: PendingUserInput[],
   ) {}
 }
 
@@ -113,7 +131,8 @@ export class ChatSessionStoppedMessage {
   readonly type = 'chat-session-stopped' as const;
   constructor(
     public chatId: string,
-    public success: boolean,
+    public outcome: ChatStopOutcome,
+    public intent: ChatStopIntent,
   ) {}
 }
 
@@ -121,15 +140,15 @@ export class ChatProcessingUpdatedMessage {
   readonly type = 'chat-processing-updated' as const;
   constructor(
     public chatId: string,
-    public isProcessing: boolean,
+    public phase: ChatProcessingPhase | null,
   ) {}
 }
 
-export class QueueStateUpdatedMessage {
-  readonly type = 'queue-state-updated' as const;
+export class ChatExecutionControlUpdatedMessage {
+  readonly type = 'chat-execution-control-updated' as const;
   constructor(
     public chatId: string,
-    public queue: QueueState,
+    public control: ChatExecutionControlState,
   ) {}
 }
 
@@ -142,9 +161,37 @@ export class QueueDispatchingMessage {
   ) {}
 }
 
+export type ReconnectControlResult =
+  | { chatId: string; outcome: 'snapshot'; control: ChatExecutionControlState }
+  | { chatId: string; outcome: 'not-found' }
+  | { chatId: string; outcome: 'unavailable' };
+
+export type ChatProcessingSnapshotResult =
+  | { outcome: 'snapshot'; chats: ChatProcessingEntry[] }
+  | { outcome: 'unavailable' };
+
+export class ReconnectStateMessage {
+  readonly type = 'reconnect-state' as const;
+  constructor(
+    public processing: ChatProcessingSnapshotResult,
+    public controlResults: ReconnectControlResult[],
+    public serverInstanceId: string,
+    public clientRequestId?: string,
+  ) {}
+}
+
 export class PendingUserInputUpdatedMessage {
   readonly type = 'pending-user-input-updated' as const;
   constructor(public input: PendingUserInput) {}
+}
+
+export class PendingUserInputStatusUpdatedMessage {
+  readonly type = 'pending-user-input-status-updated' as const;
+  constructor(
+    public chatId: string,
+    public clientRequestId: string,
+    public deliveryStatus: UserMessageDeliveryStatus,
+  ) {}
 }
 
 export class PendingUserInputClearedMessage {
@@ -153,14 +200,6 @@ export class PendingUserInputClearedMessage {
     public chatId: string,
     public clientRequestId: string,
     public reason: PendingUserInputClearReason,
-  ) {}
-}
-
-export class ChatSessionsRunningMessage {
-  readonly type = 'chat-sessions-running' as const;
-  constructor(
-    public sessions: Record<string, Array<{ id: string }>>,
-    public clientRequestId?: string,
   ) {}
 }
 
@@ -175,6 +214,8 @@ export class WsPongMessage {
     public clientRequestId: string,
     public sentAt: number,
     public serverTime: string,
+    public processing: ChatProcessingSnapshotResult,
+    public serverInstanceId: string,
   ) {}
 }
 
@@ -203,8 +244,8 @@ export const CHAT_LIST_INVALIDATION_REASONS = [
   'chat-added',
   'pinned-toggled',
   'archive-toggled',
+  'tags-updated',
   'chats-reordered',
-  'chats-reordered-quick',
 ] as const;
 
 export type ChatListInvalidationReason =
@@ -237,7 +278,13 @@ export class ScheduledPromptsInvalidatedMessage {
   constructor(public reason: ScheduledPromptsInvalidationReason) {}
 }
 
-export type ClientRequestErrorCode =
+export class SnippetsInvalidatedMessage {
+  readonly type = 'snippets-invalidated' as const;
+  constructor(public reason: SnippetsInvalidationReason) {}
+}
+
+export type ClientRequestErrorCode = Extract<
+  ErrorCode,
   | 'MISSING_CHAT_ID'
   | 'REQUEST_VALIDATION_FAILED'
   | 'SESSION_NOT_FOUND'
@@ -245,7 +292,24 @@ export type ClientRequestErrorCode =
   | 'NATIVE_PATH_UNRESOLVED'
   | 'HISTORY_LOAD_FAILED'
   | 'REQUEST_TIMEOUT'
-  | 'INTERNAL_ERROR';
+  | 'INTERNAL_ERROR'
+>;
+
+const CLIENT_REQUEST_ERROR_CODES: readonly ClientRequestErrorCode[] = [
+  'MISSING_CHAT_ID',
+  'REQUEST_VALIDATION_FAILED',
+  'SESSION_NOT_FOUND',
+  'CHAT_RUNNING',
+  'NATIVE_PATH_UNRESOLVED',
+  'HISTORY_LOAD_FAILED',
+  'REQUEST_TIMEOUT',
+  'INTERNAL_ERROR',
+];
+
+function isClientRequestErrorCode(value: unknown): value is ClientRequestErrorCode {
+  return typeof value === 'string'
+    && (CLIENT_REQUEST_ERROR_CODES as readonly string[]).includes(value);
+}
 
 export class ClientRequestErrorMessage {
   readonly type = 'client-request-error' as const;
@@ -270,11 +334,12 @@ export type ServerWsMessage =
   | ChatProjectPathUpdatedMessage
   | ChatSessionStoppedMessage
   | ChatProcessingUpdatedMessage
-  | QueueStateUpdatedMessage
+  | ChatExecutionControlUpdatedMessage
   | QueueDispatchingMessage
+  | ReconnectStateMessage
   | PendingUserInputUpdatedMessage
+  | PendingUserInputStatusUpdatedMessage
   | PendingUserInputClearedMessage
-  | ChatSessionsRunningMessage
   | WsFaultMessage
   | WsPongMessage
   | ChatTitleUpdatedMessage
@@ -283,6 +348,7 @@ export type ServerWsMessage =
   | ChatListRefreshRequestedMessage
   | SettingsChangedMessage
   | ScheduledPromptsInvalidatedMessage
+  | SnippetsInvalidatedMessage
   | ClientRequestErrorMessage;
 
 export type EventKey = ServerWsMessage['type'];
@@ -299,6 +365,53 @@ function requiredStr(v: unknown): string | null {
 
 function nonNegativeInt(v: unknown): number | null {
   return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null;
+}
+
+function reconnectControlResults(value: unknown): ReconnectControlResult[] | null {
+  if (!Array.isArray(value)) return null;
+  const results: ReconnectControlResult[] = [];
+  const seen = new Set<string>();
+  for (const valueResult of value) {
+    if (!valueResult || typeof valueResult !== 'object') return null;
+    const result = valueResult as Record<string, unknown>;
+    const chatId = requiredStr(result.chatId);
+    if (!chatId || seen.has(chatId)) return null;
+    seen.add(chatId);
+    if (result.outcome === 'snapshot') {
+      const control = parseChatExecutionControlState(result.control);
+      if (!control) return null;
+      results.push({ chatId, outcome: 'snapshot', control });
+      continue;
+    }
+    if (result.outcome === 'not-found' || result.outcome === 'unavailable') {
+      results.push({ chatId, outcome: result.outcome });
+      continue;
+    }
+    return null;
+  }
+  return results;
+}
+
+function chatProcessingSnapshotResult(value: unknown): ChatProcessingSnapshotResult | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+
+  const result = value as Record<string, unknown>;
+  if (result.outcome === 'unavailable') return { outcome: 'unavailable' };
+  if (result.outcome !== 'snapshot' || !Array.isArray(result.chats)) return null;
+
+  const chats: ChatProcessingEntry[] = [];
+  const seen = new Set<string>();
+  for (const valueEntry of result.chats) {
+    if (!valueEntry || typeof valueEntry !== 'object' || Array.isArray(valueEntry)) return null;
+    const entry = valueEntry as Record<string, unknown>;
+    const chatId = requiredStr(entry.chatId);
+    const phase = CHAT_PROCESSING_PHASES.find((valuePhase) => valuePhase === entry.phase);
+    if (!chatId || !phase || seen.has(chatId)) return null;
+    seen.add(chatId);
+    chats.push({ chatId, phase });
+  }
+
+  return { outcome: 'snapshot', chats };
 }
 
 function hasField(data: Record<string, unknown>, key: string): boolean {
@@ -320,7 +433,17 @@ function parseChatListInvalidationReason(
 }
 
 function parseResetReason(value: unknown): ChatGenerationResetReason | null {
-  return value === 'manual-reload' || value === 'process-error' ? value : null;
+  return value === 'manual-reload' || value === 'process-error' || value === 'idle-reconcile'
+    ? value
+    : null;
+}
+
+function parsePendingUserInputs(value: unknown): PendingUserInput[] | null {
+  if (!Array.isArray(value)) return null;
+  const inputs = value.map(normalizePendingUserInput);
+  return inputs.every((input): input is PendingUserInput => input !== null)
+    ? inputs
+    : null;
 }
 
 export function parseServerWsMessage(
@@ -365,7 +488,8 @@ export function parseServerWsMessage(
         return null;
       if (mode === 'delta' && generationId === null) return null;
       const messages = parseChatViewMessages(data.messages);
-      if (messages === null) return null;
+      const pendingUserInputs = parsePendingUserInputs(data.pendingUserInputs);
+      if (messages === null || pendingUserInputs === null) return null;
       return new ChatSubscribedMessage(
         clientRequestId,
         chatId,
@@ -373,6 +497,7 @@ export function parseServerWsMessage(
         mode,
         messages,
         lastSeq,
+        pendingUserInputs,
       );
     }
     case 'chat-generation-reset': {
@@ -416,10 +541,14 @@ export function parseServerWsMessage(
     }
     case 'agent-run-finished': {
       const chatId = requiredStr(data.chatId);
-      if (!chatId) return null;
+      const exitCode = data.exitCode;
+      if (
+        !chatId
+        || (exitCode !== undefined && (typeof exitCode !== 'number' || !Number.isInteger(exitCode)))
+      ) return null;
       return new AgentRunFinishedMessage(
         chatId,
-        data.exitCode as number | undefined,
+        exitCode,
         typeof data.turnId === 'string' ? data.turnId : undefined,
         typeof data.clientRequestId === 'string'
           ? data.clientRequestId
@@ -472,20 +601,30 @@ export function parseServerWsMessage(
     }
     case 'chat-session-stopped': {
       const chatId = requiredStr(data.chatId);
-      return chatId
-        ? new ChatSessionStoppedMessage(chatId, Boolean(data.success))
+      const intent = data.intent;
+      const outcome = CHAT_STOP_OUTCOMES.find((entry) => entry === data.outcome);
+      return chatId && (
+        intent === 'stop'
+        || intent === 'interrupt-and-send'
+        || intent === 'chat-deletion'
+      ) && outcome
+        ? new ChatSessionStoppedMessage(chatId, outcome, intent)
         : null;
     }
     case 'chat-processing-updated': {
       const chatId = requiredStr(data.chatId);
-      return chatId
-        ? new ChatProcessingUpdatedMessage(chatId, Boolean(data.isProcessing))
+      const phase = data.phase === null
+        ? null
+        : CHAT_PROCESSING_PHASES.find((entry) => entry === data.phase);
+      return chatId && phase !== undefined
+        ? new ChatProcessingUpdatedMessage(chatId, phase)
         : null;
     }
-    case 'queue-state-updated': {
+    case 'chat-execution-control-updated': {
       const chatId = requiredStr(data.chatId);
-      return chatId
-        ? new QueueStateUpdatedMessage(chatId, normalizeQueueState(data.queue))
+      const control = parseChatExecutionControlState(data.control);
+      return chatId && control
+        ? new ChatExecutionControlUpdatedMessage(chatId, control)
         : null;
     }
     case 'queue-dispatching': {
@@ -499,25 +638,59 @@ export function parseServerWsMessage(
           )
         : null;
     }
-    case 'pending-user-input-updated': {
-      const input = normalizePendingUserInput(data.input);
-      return input ? new PendingUserInputUpdatedMessage(input) : null;
-    }
-    case 'pending-user-input-cleared': {
-      const chatId = requiredStr(data.chatId);
-      const clientRequestId = requiredStr(data.clientRequestId);
-      const reason = data.reason === 'chat-removed' ? data.reason : null;
-      return chatId && clientRequestId && reason
-        ? new PendingUserInputClearedMessage(chatId, clientRequestId, reason)
-        : null;
-    }
-    case 'chat-sessions-running':
-      return new ChatSessionsRunningMessage(
-        data.sessions as ChatSessionsRunningMessage['sessions'],
+    case 'reconnect-state': {
+      const processing = chatProcessingSnapshotResult(data.processing);
+      const controlResults = reconnectControlResults(data.controlResults);
+      const serverInstanceId = parseExecutionControlServerInstanceId(data.serverInstanceId);
+      if (
+        !processing ||
+        !controlResults ||
+        !serverInstanceId ||
+        controlResults.some(
+          (result) =>
+            result.outcome === 'snapshot' &&
+            result.control.serverInstanceId !== serverInstanceId,
+        )
+      ) {
+        return null;
+      }
+      return new ReconnectStateMessage(
+        processing,
+        controlResults,
+        serverInstanceId,
         typeof data.clientRequestId === 'string'
           ? data.clientRequestId
           : undefined,
       );
+    }
+    case 'pending-user-input-updated': {
+      const input = normalizePendingUserInput(data.input);
+      return input ? new PendingUserInputUpdatedMessage(input) : null;
+    }
+    case 'pending-user-input-status-updated': {
+      const chatId = requiredStr(data.chatId);
+      const clientRequestId = requiredStr(data.clientRequestId);
+      const deliveryStatus = data.deliveryStatus === 'submitting'
+        || data.deliveryStatus === 'accepted'
+        || data.deliveryStatus === 'unconfirmed'
+        || data.deliveryStatus === 'failed'
+        ? data.deliveryStatus
+        : null;
+      return chatId && clientRequestId && deliveryStatus
+        ? new PendingUserInputStatusUpdatedMessage(chatId, clientRequestId, deliveryStatus)
+        : null;
+    }
+    case 'pending-user-input-cleared': {
+      const chatId = requiredStr(data.chatId);
+      const clientRequestId = requiredStr(data.clientRequestId);
+      const reason = data.reason === 'chat-removed'
+        || data.reason === 'persisted'
+        ? data.reason
+        : null;
+      return chatId && clientRequestId && reason
+        ? new PendingUserInputClearedMessage(chatId, clientRequestId, reason)
+        : null;
+    }
     case 'ws-fault':
       return new WsFaultMessage(str(data.error));
     case 'ws-pong': {
@@ -527,8 +700,16 @@ export function parseServerWsMessage(
           ? data.sentAt
           : null;
       const serverTime = requiredStr(data.serverTime);
-      return clientRequestId && sentAt !== null && serverTime
-        ? new WsPongMessage(clientRequestId, sentAt, serverTime)
+      const processing = chatProcessingSnapshotResult(data.processing);
+      const serverInstanceId = parseExecutionControlServerInstanceId(data.serverInstanceId);
+      return clientRequestId && sentAt !== null && serverTime && processing && serverInstanceId
+        ? new WsPongMessage(
+            clientRequestId,
+            sentAt,
+            serverTime,
+            processing,
+            serverInstanceId,
+          )
         : null;
     }
     case 'chat-title-updated': {
@@ -564,17 +745,33 @@ export function parseServerWsMessage(
         ? new ScheduledPromptsInvalidatedMessage(data.reason)
         : null;
     }
+    case 'snippets-invalidated': {
+      return isSnippetsInvalidationReason(data.reason)
+        ? new SnippetsInvalidatedMessage(data.reason)
+        : null;
+    }
     case 'client-request-error': {
       const clientRequestId = requiredStr(data.clientRequestId);
       const requestType = requiredStr(data.requestType);
-      if (!clientRequestId || !requestType) return null;
+      const code = data.code;
+      const message = data.message;
+      const retryable = data.retryable;
+      const chatId = data.chatId === undefined ? undefined : requiredStr(data.chatId);
+      if (
+        !clientRequestId
+        || !requestType
+        || !isClientRequestErrorCode(code)
+        || typeof message !== 'string'
+        || typeof retryable !== 'boolean'
+        || (data.chatId !== undefined && !chatId)
+      ) return null;
       return new ClientRequestErrorMessage(
         clientRequestId,
         requestType,
-        data.code as ClientRequestErrorCode,
-        str(data.message),
-        Boolean(data.retryable),
-        data.chatId as string | undefined,
+        code,
+        message,
+        retryable,
+        chatId ?? undefined,
       );
     }
     default:

@@ -1,16 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-	enqueueChatMessage,
+	createQueuedInput,
+	deleteQueuedInput,
 	forkChat,
 	forkRunChat,
-	getChatQueue,
+	getChatExecutionControl,
+	interruptAndSendChat,
+	pauseChatQueue,
+	resumeChatQueue,
 	runChat,
+	replaceQueuedInput,
+	steerChat,
+	steerQueuedEntry,
+	submitGoalControl,
 	startChat,
 	stopChat,
 	updateChatAgentModel,
 	updateChatModel,
 } from '$lib/api/chats.js';
+import { ApiError } from '$lib/api/client.js';
 import { scheduleChatPrompt } from '$lib/api/scheduled-prompts.js';
 import {
 	ConversationSessionController,
@@ -18,24 +27,38 @@ import {
 } from '../conversation-session-controller.svelte';
 import type { ChatRestoreResult } from '$lib/chat/transcript/active-transcript-state.svelte.js';
 import { AssistantMessage, type ChatMessage } from '$shared/chat-types';
+import type { ChatViewMessage } from '$shared/chat-view';
 import type { PendingUserInput } from '$shared/pending-user-input';
 import type { LocalNoticeRow, LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
-import type { ClaudeThinkingMode, PendingPermissionRequest, PermissionMode } from '$lib/types/chat';
-import type { LoadingStatus } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
+import type {
+	ChatQueueState,
+	PendingPermissionRequest,
+	PermissionMode,
+	ChatExecutionControlState,
+} from '$lib/types/chat';
+import {
+	ConversationLifecycleState,
+	type LoadingStatus,
+} from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
 import type { ChatSessionRecord } from '$lib/types/chat-session.js';
 
 vi.mock('$lib/api/chats.js', () => ({
-	dequeueChatMessage: vi.fn(),
-	enqueueChatMessage: vi.fn(),
+	createQueuedInput: vi.fn(),
+	deleteQueuedInput: vi.fn(),
 	forkChat: vi.fn(),
 	forkRunChat: vi.fn(),
-	getChatQueue: vi.fn(),
+	getChatExecutionControl: vi.fn(),
+	interruptAndSendChat: vi.fn(),
 	pauseChatQueue: vi.fn(),
 	resumeChatQueue: vi.fn(),
 	runChat: vi.fn(),
+	steerChat: vi.fn(),
+	steerQueuedEntry: vi.fn(),
+	submitGoalControl: vi.fn(),
 	sendPermissionDecision: vi.fn(),
 	startChat: vi.fn(),
 	stopChat: vi.fn(),
+	replaceQueuedInput: vi.fn(),
 	updateChatAgentModel: vi.fn(),
 	updateChatModel: vi.fn(),
 	updateExecutionSettings: vi.fn(),
@@ -47,10 +70,18 @@ vi.mock('$lib/api/scheduled-prompts.js', () => ({
 
 const mockForkChat = vi.mocked(forkChat);
 const mockForkRunChat = vi.mocked(forkRunChat);
-const mockGetChatQueue = vi.mocked(getChatQueue);
+const mockGetChatExecutionControl = vi.mocked(getChatExecutionControl);
+const mockInterruptAndSendChat = vi.mocked(interruptAndSendChat);
+const mockPauseChatQueue = vi.mocked(pauseChatQueue);
+const mockResumeChatQueue = vi.mocked(resumeChatQueue);
 const mockRunChat = vi.mocked(runChat);
 const mockStartChat = vi.mocked(startChat);
-const mockEnqueueChatMessage = vi.mocked(enqueueChatMessage);
+const mockCreateQueuedInput = vi.mocked(createQueuedInput);
+const mockDeleteQueuedInput = vi.mocked(deleteQueuedInput);
+const mockReplaceQueuedInput = vi.mocked(replaceQueuedInput);
+const mockSteerChat = vi.mocked(steerChat);
+const mockSteerQueuedEntry = vi.mocked(steerQueuedEntry);
+const mockSubmitGoalControl = vi.mocked(submitGoalControl);
 const mockStopChat = vi.mocked(stopChat);
 const mockUpdateChatAgentModel = vi.mocked(updateChatAgentModel);
 const mockUpdateChatModel = vi.mocked(updateChatModel);
@@ -71,7 +102,23 @@ async function flushPromises(): Promise<void> {
 	await Promise.resolve();
 }
 
+function captureAnimationFrames() {
+	const original = globalThis.requestAnimationFrame;
+	const callbacks: FrameRequestCallback[] = [];
+	globalThis.requestAnimationFrame = ((callback: FrameRequestCallback) => {
+		callbacks.push(callback);
+		return callbacks.length;
+	}) as typeof requestAnimationFrame;
+	return {
+		callbacks,
+		restore() {
+			globalThis.requestAnimationFrame = original;
+		},
+	};
+}
+
 function createRunningChat(overrides: Partial<ChatSessionRecord> = {}): ChatSessionRecord {
+	const isProcessing = overrides.isProcessing ?? false;
 	return {
 		id: 'chat-1',
 		projectPath: '/workspace/project',
@@ -86,18 +133,46 @@ function createRunningChat(overrides: Partial<ChatSessionRecord> = {}): ChatSess
 		modelProtocol: null,
 		permissionMode: 'default',
 		thinkingMode: 'none',
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: { thinkingMode: 'auto' } },
 		createdAt: null,
 		lastActivityAt: '2026-03-27T08:00:00.000Z',
 		lastReadAt: null,
 		isPinned: false,
 		isArchived: false,
-		isProcessing: false,
+		isProcessing,
+		processingPhase: isProcessing ? 'running' : null,
 		isUnread: true,
 		status: 'running',
 		tags: [],
 		...overrides,
+	};
+}
+
+function emptyControl(): ChatExecutionControlState {
+	return {
+		serverInstanceId: 'server-instance-test',
+		queue: {
+			entries: [],
+			dispatchingEntryId: null,
+			steeringEntryId: null,
+			recentlyDispatched: [],
+			pause: null,
+			reorderRevision: 0,
+		},
+		version: 0,
+		updatedAt: null,
+	};
+}
+
+function controlWithQueue(
+	queue: Partial<ChatQueueState> = {},
+	control: Partial<Omit<ChatExecutionControlState, 'queue'>> = {},
+): ChatExecutionControlState {
+	const empty = emptyControl();
+	return {
+		...empty,
+		...control,
+		queue: { ...empty.queue, ...queue },
 	};
 }
 
@@ -108,8 +183,7 @@ function createServerEntry(id: string) {
 		model: 'sonnet',
 		permissionMode: 'default' as const,
 		thinkingMode: 'none' as const,
-		claudeThinkingMode: 'auto' as const,
-		ampAgentMode: 'smart' as const,
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		title: 'Forked chat',
 		projectPath: '/workspace/project',
 		effectiveProjectKey: '/workspace/project',
@@ -120,6 +194,8 @@ function createServerEntry(id: string) {
 		isPinned: false,
 		isArchived: false,
 		isActive: false,
+		isProcessing: false,
+		processingPhase: null,
 		isUnread: false,
 	};
 }
@@ -128,10 +204,15 @@ function createDeps(chat = createRunningChat()) {
 	const waitForConnection = vi.fn(() => new Promise<void>(() => {}));
 	const chatState = {
 		activeChatId: chat.id,
+		entries: [] as ChatViewMessage[],
 		chatMessages: [] as ChatMessage[],
 		localNotices: [] as LocalNoticeRow[],
 		pendingUserInputs: [] as PendingUserInput[],
 		isUserScrolledUp: false,
+		getCursor: vi.fn(() => ({
+			generationId: 'generation-1',
+			lastSeq: chatState.entries.at(-1)?.seq ?? 0,
+		})),
 		clearMessages: vi.fn(),
 		resetForNewChat: vi.fn(() => {
 			chatState.chatMessages = [];
@@ -139,7 +220,9 @@ function createDeps(chat = createRunningChat()) {
 			chatState.pendingUserInputs = [];
 		}),
 		activateChat: vi.fn<() => ChatRestoreResult | null>(() => null),
-		loadMessages: vi.fn(() => new Promise<never>(() => {})),
+		loadMessages: vi.fn<SessionControllerDeps['chatState']['loadMessages']>(
+			() => new Promise<ChatMessage[]>(() => {}),
+		),
 		setPendingUserInputs: vi.fn((inputs: PendingUserInput[]) => {
 			chatState.pendingUserInputs = inputs;
 		}),
@@ -166,8 +249,16 @@ function createDeps(chat = createRunningChat()) {
 			}
 			chatState.pendingUserInputs = [...chatState.pendingUserInputs, input];
 		}),
+		clearPendingUserInput: vi.fn((clientRequestId: string) => {
+			chatState.pendingUserInputs = chatState.pendingUserInputs.filter(
+				(input) => input.clientRequestId !== clientRequestId,
+			);
+		}),
 		updatePendingUserInputDeliveryStatus: vi.fn(
-			(clientRequestId: string, deliveryStatus: 'submitting' | 'accepted' | 'failed') => {
+			(
+				clientRequestId: string,
+				deliveryStatus: 'submitting' | 'accepted' | 'unconfirmed' | 'failed',
+			) => {
 				chatState.pendingUserInputs = chatState.pendingUserInputs.map((input) =>
 					input.clientRequestId === clientRequestId ? { ...input, deliveryStatus } : input,
 				);
@@ -196,8 +287,10 @@ function createDeps(chat = createRunningChat()) {
 		setPreviousPermissionMode: vi.fn((mode: PermissionMode | null) => {
 			conversationUi.previousPermissionMode = mode;
 		}),
-		setMessageQueue: vi.fn(),
-		setMessageQueueFromRefresh: vi.fn(),
+		getExecutionControl: vi.fn((): ChatExecutionControlState | null => null),
+		setExecutionControlFromLiveUpdate: vi.fn(() => true),
+		setExecutionControlFromRefresh: vi.fn(() => true),
+		isExecutionControlSocketInstanceConfirmed: vi.fn(() => true),
 	};
 	const deps = {
 		sessions: {
@@ -210,38 +303,62 @@ function createDeps(chat = createRunningChat()) {
 			patchChat: vi.fn(),
 			patchLastReadAt: vi.fn(),
 			applyStartEntry: vi.fn(),
+			applyProcessingEvent: vi.fn(),
+			processingPhase: vi.fn((chatId: string) =>
+				chatId === chat.id ? chat.processingPhase : null,
+			),
 			upsertServerChat: vi.fn(),
-			setChatProcessing: vi.fn(),
 			setSelectedChatId: vi.fn(),
 			renameChat: vi.fn().mockResolvedValue(true),
+			moveChatToBoundary: vi.fn().mockResolvedValue({
+				success: true,
+				chatId: chat.id,
+				orderGroup: 'normal',
+				changed: true,
+			}),
+			setChatTags: vi.fn().mockResolvedValue(true),
 		},
 		chatState,
 		composerState: {
 			inputText: '',
 			images: [] as File[],
-			isSubmitting: false,
+			contentRevision: 0,
+			isSubmitting: false as boolean,
 			clearImages: vi.fn(),
 			clearAfterSubmit: vi.fn(),
 			saveDraft: vi.fn(),
 			restoreDraft: vi.fn(),
 		},
 		agentState: {
-			setAgentId: vi.fn(),
+			setAgentId: vi.fn(function (this: { agentId: string }, agentId: string) {
+				this.agentId = agentId;
+			}),
+			setAgentSettings: vi.fn(function (
+				this: { agentSettings: { ownerId: string; schemaVersion: number; values: object } },
+				agentSettings,
+			) {
+				this.agentSettings = agentSettings;
+			}),
 			setModelSelection: vi.fn(),
 			agentId: 'claude',
 			model: '',
-			apiProviderId: null,
-			modelEndpointId: null,
-			modelProtocol: null,
+			apiProviderId: null as string | null,
+			modelEndpointId: null as string | null,
+			modelProtocol: null as SessionControllerDeps['agentState']['modelProtocol'],
 			permissionMode: 'default',
 			thinkingMode: 'none',
-			claudeThinkingMode: 'auto' as ClaudeThinkingMode,
-			ampAgentMode: 'smart',
+			agentSettings: { ownerId: 'claude', schemaVersion: 1, values: { thinkingMode: 'auto' } },
 		},
 		lifecycle: {
-			currentChatId: null as string | null,
+			currentChatId: chat.id as string | null,
 			loadingStatus: null as LoadingStatus | null,
 			clearTurnStatus: vi.fn(),
+			beginStopping: vi.fn(() => ({
+				turnStatus: 'running' as const,
+				loadingStatusStack: [],
+			})),
+			restoreStopping: vi.fn(),
+			applyProcessingPhase: vi.fn(),
 			markTurnRunning: vi.fn(),
 			setCurrentChatId: vi.fn(),
 			setLoadingStatus: vi.fn(),
@@ -256,6 +373,10 @@ function createDeps(chat = createRunningChat()) {
 			sendMessage: vi.fn(),
 			waitForConnection,
 		},
+		requestProcessingSnapshot: vi.fn().mockResolvedValue({
+			outcome: 'snapshot',
+			chats: [],
+		}),
 		appShell: {
 			openNewChatDialog: vi.fn(),
 		},
@@ -269,8 +390,31 @@ function createDeps(chat = createRunningChat()) {
 			})),
 			selectionValueFor: vi.fn((_provider, model) => model),
 			getAgentLabel: vi.fn((agentId: string) => agentId),
+			getDefaultAgentSettings: vi.fn((agentId: string) => ({
+				ownerId: agentId,
+				schemaVersion: 1,
+				values: {},
+			})),
+			getPermissionModes: vi.fn(() => [
+				'default' as const,
+				'acceptEdits' as const,
+				'manualBypass' as const,
+				'bypassPermissions' as const,
+				'plan' as const,
+			]),
+			getThinkingModes: vi.fn(() => [
+				'none' as const,
+				'low' as const,
+				'medium' as const,
+				'high' as const,
+				'xhigh' as const,
+				'max' as const,
+				'ultra' as const,
+			]),
 			supportsFork: vi.fn(() => true),
-			supportsForkWhileRunning: vi.fn(() => true),
+			supportsForkWhileRunning: vi.fn(() => false),
+			supportsSteering: vi.fn((agentId: string) => agentId === 'claude' || agentId === 'codex'),
+			supportsGoals: vi.fn((agentId: string) => agentId === 'codex'),
 		},
 		readReceiptOutbox: {
 			enqueue: vi.fn(),
@@ -295,10 +439,18 @@ describe('ConversationSessionController', () => {
 	beforeEach(() => {
 		mockForkChat.mockReset();
 		mockForkRunChat.mockReset();
-		mockGetChatQueue.mockReset();
+		mockGetChatExecutionControl.mockReset();
+		mockInterruptAndSendChat.mockReset();
+		mockPauseChatQueue.mockReset();
+		mockResumeChatQueue.mockReset();
 		mockRunChat.mockReset();
 		mockStartChat.mockReset();
-		mockEnqueueChatMessage.mockReset();
+		mockCreateQueuedInput.mockReset();
+		mockDeleteQueuedInput.mockReset();
+		mockReplaceQueuedInput.mockReset();
+		mockSteerChat.mockReset();
+		mockSteerQueuedEntry.mockReset();
+		mockSubmitGoalControl.mockReset();
 		mockStopChat.mockReset();
 		mockUpdateChatAgentModel.mockReset();
 		mockUpdateChatAgentModel.mockResolvedValue({
@@ -311,8 +463,7 @@ describe('ConversationSessionController', () => {
 			modelProtocol: null,
 			permissionMode: 'default',
 			thinkingMode: 'none',
-			claudeThinkingMode: 'auto',
-			ampAgentMode: 'smart',
+			agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		});
 		mockUpdateChatModel.mockReset();
 		mockUpdateChatModel.mockResolvedValue({
@@ -324,10 +475,10 @@ describe('ConversationSessionController', () => {
 			modelProtocol: null,
 		});
 		mockScheduleChatPrompt.mockReset();
-		mockGetChatQueue.mockResolvedValue({
+		mockGetChatExecutionControl.mockResolvedValue({
 			success: true,
 			chatId: 'chat-1',
-			queue: { entries: [], paused: false },
+			control: emptyControl(),
 		});
 	});
 
@@ -340,8 +491,59 @@ describe('ConversationSessionController', () => {
 
 		expect(deps.sessions.renameChat).toHaveBeenCalledWith('chat-1', 'Migration plan');
 		expect(mockRunChat).not.toHaveBeenCalled();
-		expect(mockEnqueueChatMessage).not.toHaveBeenCalled();
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
 		expect(deps.composerState.clearAfterSubmit).toHaveBeenCalledWith('chat-1');
+	});
+
+	it('moves the current chat in Manual order without sending or queueing the command', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		deps.composerState.inputText = '/move top';
+		const controller = new ConversationSessionController(deps);
+
+		await expect(controller.submitForChat('chat-1')).resolves.toBe('accepted');
+
+		expect(deps.sessions.moveChatToBoundary).toHaveBeenCalledWith('chat-1', 'top');
+		expect(mockRunChat).not.toHaveBeenCalled();
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
+		expect(deps.composerState.clearAfterSubmit).toHaveBeenCalledWith('chat-1');
+	});
+
+	it('updates current-chat tags without sending or queueing the command', async () => {
+		const { deps } = createDeps(createRunningChat({ tags: ['existing'] }));
+		deps.composerState.inputText = '/tag add existing urgent';
+		const controller = new ConversationSessionController(deps);
+
+		await expect(controller.submitForChat('chat-1')).resolves.toBe('accepted');
+
+		expect(deps.sessions.setChatTags).toHaveBeenCalledWith('chat-1', ['existing', 'urgent']);
+		expect(mockRunChat).not.toHaveBeenCalled();
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
+		expect(deps.composerState.clearAfterSubmit).toHaveBeenCalledWith('chat-1');
+	});
+
+	it('updates tags on an idle draft without starting an agent turn', async () => {
+		const { deps } = createDeps(createRunningChat({ status: 'draft', orderGroup: null }));
+		deps.composerState.inputText = '/tag add urgent';
+		const controller = new ConversationSessionController(deps);
+
+		await expect(controller.submitForChat('chat-1')).resolves.toBe('accepted');
+
+		expect(deps.sessions.setChatTags).toHaveBeenCalledWith('chat-1', ['urgent']);
+		expect(mockStartChat).not.toHaveBeenCalled();
+		expect(mockRunChat).not.toHaveBeenCalled();
+	});
+
+	it('does not accept a tag mutation while a draft start is in flight', async () => {
+		const { deps } = createDeps(createRunningChat({ status: 'draft', orderGroup: null }));
+		deps.composerState.inputText = '/tag add urgent';
+		deps.composerState.isSubmitting = true;
+		const controller = new ConversationSessionController(deps);
+
+		await expect(controller.submitForChat('chat-1')).resolves.toBe('no-op');
+
+		expect(deps.sessions.setChatTags).not.toHaveBeenCalled();
+		expect(deps.composerState.clearAfterSubmit).not.toHaveBeenCalled();
+		expect(mockStartChat).not.toHaveBeenCalled();
 	});
 
 	it('rejects rename commands without a title, on drafts, or with attachments', async () => {
@@ -372,7 +574,7 @@ describe('ConversationSessionController', () => {
 		);
 		expect(deps.sessions.renameChat).not.toHaveBeenCalled();
 		expect(mockRunChat).not.toHaveBeenCalled();
-		expect(mockEnqueueChatMessage).not.toHaveBeenCalled();
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
 	});
 
 	it('creates a one-off scheduled prompt for /in without sending or queueing the command', async () => {
@@ -400,7 +602,7 @@ describe('ConversationSessionController', () => {
 			prompt: 'Continue the migration',
 		});
 		expect(mockRunChat).not.toHaveBeenCalled();
-		expect(mockEnqueueChatMessage).not.toHaveBeenCalled();
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
 		expect(deps.composerState.clearAfterSubmit).toHaveBeenCalledWith('chat-1');
 		expect(deps.chatState.appendLocalNotice).toHaveBeenCalledWith(
 			'info',
@@ -535,6 +737,42 @@ describe('ConversationSessionController', () => {
 		expect(deps.sessions.patchLastReadAt).not.toHaveBeenCalled();
 	});
 
+	it('does not restore the bottom after the user navigates during transcript revalidation', async () => {
+		const snapshot = deferred<ChatMessage[]>();
+		const { deps } = createDeps();
+		deps.chatState.loadMessages = vi.fn(() => snapshot.promise);
+		const frames = captureAnimationFrames();
+		try {
+			const controller = new ConversationSessionController(deps);
+			const load = controller.loadChat('chat-1');
+			deps.chatState.isUserScrolledUp = true;
+
+			snapshot.resolve([]);
+			await load;
+			for (const callback of frames.callbacks) callback(0);
+
+			expect(deps.scrollToBottom).not.toHaveBeenCalled();
+		} finally {
+			frames.restore();
+		}
+	});
+
+	it('restores the bottom after transcript loading when the viewport remains pinned', async () => {
+		const { deps } = createDeps();
+		deps.chatState.loadMessages = vi.fn().mockResolvedValue([]);
+		const frames = captureAnimationFrames();
+		try {
+			const controller = new ConversationSessionController(deps);
+
+			await controller.loadChat('chat-1');
+			for (const callback of frames.callbacks) callback(0);
+
+			expect(deps.scrollToBottom).toHaveBeenCalledOnce();
+		} finally {
+			frames.restore();
+		}
+	});
+
 	it('validates restored transcripts with a matching message limit on chat switch', () => {
 		const { deps } = createDeps();
 		deps.chatState.activateChat = vi.fn(() => {
@@ -591,33 +829,183 @@ describe('ConversationSessionController', () => {
 		expect(deps.conversationUi.clearPendingPermissionRequests).toHaveBeenCalled();
 		expect(deps.setIsViewportPinnedToBottom).toHaveBeenCalledWith(true);
 		expect(deps.setInitialBottomRestorePending).toHaveBeenCalledWith(null);
-		expect(mockGetChatQueue).not.toHaveBeenCalled();
+		expect(mockGetChatExecutionControl).not.toHaveBeenCalled();
 		expect(deps.readReceiptOutbox.enqueue).not.toHaveBeenCalled();
 	});
 
-	it('restores the previous loading status when abort fails', async () => {
+	it('applies the paused queue snapshot returned by Stop', async () => {
 		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
-		const previousStatus: LoadingStatus = { text: 'Processing', tokens: 12, can_interrupt: true };
-		let loadingStatus: LoadingStatus | null = previousStatus;
-		Object.defineProperty(deps.lifecycle, 'loadingStatus', {
-			get: () => loadingStatus,
+		const control: ChatExecutionControlState = {
+			serverInstanceId: 'server-instance-test',
+			queue: {
+				entries: [
+					{
+						id: 'entry-1',
+						content: 'queued',
+						revision: 1,
+						createdAt: '2026-07-17T00:00:00.000Z',
+						updatedAt: '2026-07-17T00:00:00.000Z',
+					},
+				],
+				dispatchingEntryId: null,
+				steeringEntryId: null,
+				recentlyDispatched: [],
+				reorderRevision: 0,
+				pause: {
+					id: 'pause-1',
+					kind: 'manual' as const,
+					pausedAt: '2026-07-17T00:00:00.000Z',
+				},
+			},
+			version: 2,
+			updatedAt: '2026-07-17T00:00:00.000Z',
+		};
+		mockStopChat.mockResolvedValue({
+			success: true,
+			commandType: 'agent-stop',
+			clientRequestId: 'req-stop',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'interrupt-requested',
+			control,
 		});
-		deps.lifecycle.setLoadingStatus = vi.fn((status: LoadingStatus | null) => {
-			loadingStatus = status;
+		const controller = new ConversationSessionController(deps);
+
+		await controller.handleAbort();
+
+		expect(deps.conversationUi.setExecutionControlFromLiveUpdate).toHaveBeenCalledWith(
+			'chat-1',
+			control,
+		);
+		expect(deps.lifecycle.beginStopping).toHaveBeenCalledWith('chat-1', expect.any(String));
+		expect(deps.requestProcessingSnapshot).toHaveBeenCalledWith('stop-probe');
+		expect(deps.lifecycle.clearTurnStatus).not.toHaveBeenCalled();
+	});
+
+	it('uses the distinct interrupt command without invoking Stop', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		mockInterruptAndSendChat.mockResolvedValue({
+			success: true,
+			commandType: 'agent-interrupt-and-send',
+			clientRequestId: 'req-interrupt',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'interrupt-requested',
+			control: emptyControl(),
 		});
+		const controller = new ConversationSessionController(deps);
+
+		await controller.handleInterruptAndSend();
+
+		expect(mockInterruptAndSendChat).toHaveBeenCalledWith(
+			expect.objectContaining({
+				chatId: 'chat-1',
+				agentId: 'claude',
+			}),
+		);
+		expect(mockStopChat).not.toHaveBeenCalled();
+		expect(deps.requestProcessingSnapshot).toHaveBeenCalledWith('stop-probe');
+		expect(deps.lifecycle.clearTurnStatus).not.toHaveBeenCalled();
+	});
+
+	it('treats an already-idle Stop as satisfied and requests reconciliation', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		mockStopChat.mockResolvedValue({
+			success: true,
+			commandType: 'agent-stop',
+			clientRequestId: 'req-stop-false',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'already-idle',
+			control: emptyControl(),
+		});
+		const controller = new ConversationSessionController(deps);
+
+		await controller.handleAbort();
+
+		expect(deps.requestProcessingSnapshot).toHaveBeenCalledWith('stop-probe');
+		expect(deps.lifecycle.restoreStopping).not.toHaveBeenCalled();
+		expect(deps.chatState.localNotices).toEqual([]);
+	});
+
+	it('keeps a satisfied Stop successful when its immediate reconciliation fails', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		mockStopChat.mockResolvedValue({
+			success: true,
+			commandType: 'agent-stop',
+			clientRequestId: 'req-stop-idle',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'already-idle',
+			control: emptyControl(),
+		});
+		deps.requestProcessingSnapshot.mockRejectedValue(new Error('probe unavailable'));
+		const controller = new ConversationSessionController(deps);
+
+		await controller.handleAbort();
+
+		expect(deps.lifecycle.restoreStopping).not.toHaveBeenCalled();
+		expect(deps.chatState.localNotices).toEqual([]);
+	});
+
+	it('does not issue a second Stop while the first request owns noninterruptible Stopping', async () => {
+		const result = deferred<Awaited<ReturnType<typeof stopChat>>>();
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		const lifecycle = new ConversationLifecycleState();
+		lifecycle.beginTurn('chat-1');
+		Object.defineProperty(deps, 'lifecycle', { value: lifecycle });
+		mockStopChat.mockReturnValue(result.promise);
+		const controller = new ConversationSessionController(deps);
+
+		const first = controller.handleAbort();
+		await controller.handleAbort();
+
+		expect(mockStopChat).toHaveBeenCalledOnce();
+		result.resolve({
+			success: true,
+			commandType: 'agent-stop',
+			clientRequestId: 'req-stop',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'already-idle',
+			control: emptyControl(),
+		});
+		await first;
+	});
+
+	it('treats an already-idle Interrupt and Send as satisfied', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		mockInterruptAndSendChat.mockResolvedValue({
+			success: true,
+			commandType: 'agent-interrupt-and-send',
+			clientRequestId: 'req-interrupt-false',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'already-idle',
+			control: emptyControl(),
+		});
+		const controller = new ConversationSessionController(deps);
+
+		await controller.handleInterruptAndSend();
+
+		expect(deps.lifecycle.restoreStopping).not.toHaveBeenCalled();
+		expect(deps.chatState.localNotices).toEqual([]);
+	});
+
+	it('restores the request-scoped status when abort transport fails', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
 		mockStopChat.mockRejectedValueOnce(new Error('network failed'));
 		const controller = new ConversationSessionController(deps);
 
 		controller.handleAbort();
 		await flushPromises();
 
-		expect(deps.lifecycle.setLoadingStatus).toHaveBeenNthCalledWith(1, {
-			text: 'Stopping',
-			tokens: 0,
-			can_interrupt: false,
-		});
-		expect(deps.lifecycle.setLoadingStatus).toHaveBeenNthCalledWith(2, previousStatus);
-		expect(loadingStatus).toEqual(previousStatus);
+		expect(deps.lifecycle.beginStopping).toHaveBeenCalledWith('chat-1', expect.any(String));
+		expect(deps.lifecycle.restoreStopping).toHaveBeenCalledWith(
+			'chat-1',
+			expect.any(String),
+			expect.any(Object),
+		);
 		expect(deps.chatState.localNotices).toEqual([
 			expect.objectContaining({
 				noticeType: 'error',
@@ -626,34 +1014,87 @@ describe('ConversationSessionController', () => {
 		]);
 	});
 
-	it('keeps newer loading status when abort fails after another lifecycle update', async () => {
-		const failedStop = deferred<never>();
+	it('restores status and reports an explicit provider stop failure', async () => {
 		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
-		const previousStatus: LoadingStatus = { text: 'Processing', tokens: 12, can_interrupt: true };
-		const newerStatus: LoadingStatus = { text: 'Processing', tokens: 13, can_interrupt: true };
-		let loadingStatus: LoadingStatus | null = previousStatus;
-		Object.defineProperty(deps.lifecycle, 'loadingStatus', {
-			get: () => loadingStatus,
+		mockStopChat.mockResolvedValue({
+			success: true,
+			commandType: 'agent-stop',
+			clientRequestId: 'req-stop-failed',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'failed',
+			control: emptyControl(),
 		});
-		deps.lifecycle.setLoadingStatus = vi.fn((status: LoadingStatus | null) => {
-			loadingStatus = status;
-		});
-		mockStopChat.mockReturnValueOnce(failedStop.promise);
 		const controller = new ConversationSessionController(deps);
 
-		controller.handleAbort();
-		loadingStatus = newerStatus;
-		failedStop.reject(new Error('network failed'));
-		await flushPromises();
+		await controller.handleAbort();
 
-		expect(deps.lifecycle.setLoadingStatus).toHaveBeenCalledTimes(1);
-		expect(loadingStatus).toEqual(newerStatus);
+		expect(deps.lifecycle.restoreStopping).toHaveBeenCalledOnce();
 		expect(deps.chatState.localNotices).toEqual([
 			expect.objectContaining({
 				noticeType: 'error',
-				content: 'Failed to stop chat: network failed',
+				content: 'Failed to stop chat: Stop request failed. The chat is still running.',
 			}),
 		]);
+	});
+
+	it('does not let a failed Stop restore over a newer processing phase', async () => {
+		const result = deferred<Awaited<ReturnType<typeof stopChat>>>();
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		const lifecycle = new ConversationLifecycleState();
+		lifecycle.beginTurn('chat-1');
+		Object.defineProperty(deps, 'lifecycle', { value: lifecycle });
+		mockStopChat.mockReturnValue(result.promise);
+		const controller = new ConversationSessionController(deps);
+
+		const stop = controller.handleAbort();
+		lifecycle.applyProcessingPhase('chat-1', 'running');
+		result.resolve({
+			success: true,
+			commandType: 'agent-stop',
+			clientRequestId: 'req-stop-failed',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'failed',
+			control: emptyControl(),
+		});
+		await stop;
+
+		expect(lifecycle.turnStatus).toBe('running');
+		expect(lifecycle.loadingStatus).toMatchObject({
+			text: 'Processing',
+			can_interrupt: true,
+		});
+	});
+
+	it('does not let a delayed failed Stop mutate the newly selected chat', async () => {
+		const result = deferred<Awaited<ReturnType<typeof stopChat>>>();
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		const lifecycle = new ConversationLifecycleState();
+		lifecycle.beginTurn('chat-1');
+		Object.defineProperty(deps, 'lifecycle', { value: lifecycle });
+		mockStopChat.mockReturnValue(result.promise);
+		const controller = new ConversationSessionController(deps);
+
+		const stop = controller.handleAbort();
+		deps.sessions.selectedChatId = 'chat-2';
+		deps.chatState.activeChatId = 'chat-2';
+		lifecycle.beginTurn('chat-2');
+		result.resolve({
+			success: true,
+			commandType: 'agent-stop',
+			clientRequestId: 'req-stop-failed',
+			status: 'accepted',
+			acceptedAt: '2026-07-17T00:00:00.000Z',
+			outcome: 'failed',
+			control: emptyControl(),
+		});
+		await stop;
+
+		expect(lifecycle.currentChatId).toBe('chat-2');
+		expect(lifecycle.turnStatus).toBe('running');
+		expect(lifecycle.loadingStatus).toMatchObject({ text: 'Processing', can_interrupt: true });
+		expect(deps.chatState.localNotices).toEqual([]);
 	});
 
 	it('submits /fork with a message as a fork-run request after appending the status message', async () => {
@@ -666,6 +1107,7 @@ describe('ConversationSessionController', () => {
 			commandType: 'fork-run',
 			clientRequestId: 'req-1',
 			chatId: '456',
+			turnId: 'turn-1',
 			status: 'accepted',
 			acceptedAt: '2026-03-27T08:00:00.000Z',
 			chat: createServerEntry('456'),
@@ -752,11 +1194,10 @@ describe('ConversationSessionController', () => {
 		);
 	});
 
-	it('rejects /fork when processing and agent does not support fork-while-running', async () => {
+	it('rejects /fork while processing', async () => {
 		const chat = createRunningChat({ id: '123', isProcessing: true });
 		const { deps } = createDeps(chat);
 		deps.composerState.inputText = '/fork continue from here';
-		deps.modelCatalog.supportsForkWhileRunning = vi.fn(() => false);
 		const controller = new ConversationSessionController(deps);
 
 		await controller.submitForChat('123');
@@ -770,31 +1211,13 @@ describe('ConversationSessionController', () => {
 		});
 	});
 
-	it('allows /fork when processing and agent supports fork-while-running', async () => {
-		const chat = createRunningChat({ id: '123', isProcessing: true });
-		const { deps } = createDeps(chat);
-		deps.composerState.inputText = '/fork continue from here';
-		deps.modelCatalog.supportsForkWhileRunning = vi.fn(() => true);
-		deps.ws.sendMessage = vi.fn(() => true);
-		mockForkRunChat.mockResolvedValue({
-			success: true,
-			commandType: 'fork-run',
-			clientRequestId: 'req-1',
-			chatId: '456',
-			status: 'accepted',
-			acceptedAt: '2026-03-27T08:00:00.000Z',
-			chat: createServerEntry('456'),
-		});
-		const controller = new ConversationSessionController(deps);
-
-		await controller.submitForChat('123');
-
-		expect(mockForkRunChat).toHaveBeenCalled();
-	});
-
 	it('submits in-chat fork actions with the clicked message sequence', async () => {
 		const chat = createRunningChat({ id: '123' });
 		const { deps } = createDeps(chat);
+		deps.chatState.entries = [{
+			seq: 9,
+			message: new AssistantMessage('2026-07-17T00:00:00.000Z', 'Fork here'),
+		}];
 		mockForkChat.mockResolvedValue({
 			success: true,
 			chat: createServerEntry('456'),
@@ -807,6 +1230,7 @@ describe('ConversationSessionController', () => {
 			sourceChatId: '123',
 			chatId: expect.stringMatching(/^\d+$/),
 			upToSeq: 9,
+			generationId: 'generation-1',
 		});
 		expect(deps.sessions.setSelectedChatId).toHaveBeenCalledWith('456');
 	});
@@ -836,6 +1260,7 @@ describe('ConversationSessionController', () => {
 		expect(pending.clientRequestId).toEqual(expect.any(String));
 		expect(pending.clientMessageId).toEqual(expect.any(String));
 		expect(pending.deliveryStatus).toBe('submitting');
+		expect(deps.scrollToBottom).toHaveBeenCalledOnce();
 		expect(mockRunChat).toHaveBeenCalledWith(
 			expect.objectContaining({
 				clientRequestId: pending.clientRequestId,
@@ -856,15 +1281,175 @@ describe('ConversationSessionController', () => {
 			status: 'accepted',
 			acceptedAt: '2026-05-14T00:00:00.000Z',
 		});
-		await submit;
+		await expect(submit).resolves.toBe('accepted');
 
 		const acceptedInput = deps.chatState.pendingUserInputs[0];
 		expect(acceptedInput.deliveryStatus).toBe('accepted');
 		expect(deps.lifecycle.beginTurn).toHaveBeenCalledWith('chat-1');
-		expect(deps.sessions.setChatProcessing).toHaveBeenCalledWith('chat-1', true);
 	});
 
-	it('submits follow-up messages with the current Claude thinking mode', async () => {
+	it('blocks a second direct submission until the first admission can enter queue mode', async () => {
+		const firstRequest = deferred<Awaited<ReturnType<typeof runChat>>>();
+		const processingSnapshot = deferred<unknown>();
+		const processingSnapshotRequested = deferred<void>();
+		mockRunChat.mockReturnValueOnce(firstRequest.promise);
+		const { deps } = createDeps();
+		deps.requestProcessingSnapshot.mockImplementationOnce(() => {
+			processingSnapshotRequested.resolve(undefined);
+			return processingSnapshot.promise;
+		});
+		deps.composerState.inputText = 'first message';
+		const controller = new ConversationSessionController(deps);
+
+		const firstSubmission = controller.submitForChat('chat-1');
+		await flushPromises();
+		expect(controller.isDirectAdmissionPending('chat-1')).toBe(true);
+
+		deps.composerState.inputText = 'second message';
+		await expect(controller.submitForChat('chat-1')).resolves.toBe('no-op');
+		expect(mockRunChat).toHaveBeenCalledTimes(1);
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
+		expect(deps.composerState.inputText).toBe('second message');
+
+		firstRequest.resolve({
+			success: true,
+			commandType: 'agent-run',
+			clientRequestId: 'req-first',
+			chatId: 'chat-1',
+			turnId: 'turn-first',
+			status: 'accepted',
+			acceptedAt: '2026-08-04T00:00:00.000Z',
+		});
+		await processingSnapshotRequested.promise;
+		expect(controller.isDirectAdmissionPending('chat-1')).toBe(true);
+		expect(deps.requestProcessingSnapshot).toHaveBeenCalledWith('admission');
+
+		processingSnapshot.resolve({ outcome: 'snapshot', chats: [] });
+		await expect(firstSubmission).resolves.toBe('accepted');
+		expect(controller.isDirectAdmissionPending('chat-1')).toBe(false);
+
+		deps.sessions.byId['chat-1'].isProcessing = true;
+		deps.sessions.byId['chat-1'].processingPhase = 'running';
+		mockCreateQueuedInput.mockResolvedValueOnce({
+			success: true,
+			commandType: 'queue-entry-create',
+			clientRequestId: 'req-second',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-08-04T00:00:01.000Z',
+			entryId: 'entry-second',
+			control: emptyControl(),
+		});
+
+		await expect(controller.submitForChat('chat-1')).resolves.toBe('accepted');
+		expect(mockRunChat).toHaveBeenCalledTimes(1);
+		expect(mockCreateQueuedInput).toHaveBeenCalledWith(
+			expect.objectContaining({ chatId: 'chat-1', content: 'second message' }),
+		);
+	});
+
+	it('claims direct admission before a pending control refresh settles', async () => {
+		const controlRefresh = deferred<Awaited<ReturnType<typeof getChatExecutionControl>>>();
+		mockGetChatExecutionControl.mockReturnValueOnce(controlRefresh.promise);
+		mockRunChat.mockResolvedValueOnce({
+			success: true,
+			commandType: 'agent-run',
+			clientRequestId: 'req-first',
+			chatId: 'chat-1',
+			turnId: 'turn-first',
+			status: 'accepted',
+			acceptedAt: '2026-08-04T00:00:00.000Z',
+		});
+		const { deps } = createDeps();
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+			deps.composerState.images = [];
+			deps.composerState.contentRevision += 2;
+		});
+		const controller = new ConversationSessionController(deps);
+		controller.handleChatSwitch('chat-1');
+		deps.composerState.inputText = 'first message';
+		deps.composerState.contentRevision = 1;
+
+		const firstSubmission = controller.submitForChat('chat-1');
+		expect(controller.isDirectAdmissionPending('chat-1')).toBe(true);
+		expect(deps.composerState.clearAfterSubmit).toHaveBeenCalledOnce();
+		expect(deps.composerState.inputText).toBe('');
+		deps.composerState.inputText = 'second message';
+		deps.composerState.contentRevision += 1;
+
+		await expect(controller.submitForChat('chat-1')).resolves.toBe('no-op');
+		controlRefresh.resolve({
+			success: true,
+			chatId: 'chat-1',
+			control: emptyControl(),
+		});
+		await expect(firstSubmission).resolves.toBe('accepted');
+
+		expect(mockRunChat).toHaveBeenCalledOnce();
+		expect(mockRunChat).toHaveBeenCalledWith(
+			expect.objectContaining({ chatId: 'chat-1', command: 'first message' }),
+		);
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
+		expect(deps.composerState.clearAfterSubmit).toHaveBeenCalledOnce();
+		expect(deps.composerState.inputText).toBe('second message');
+		expect(controller.isDirectAdmissionPending('chat-1')).toBe(false);
+	});
+
+	it('waits programmatic submissions for direct admission instead of dropping them', async () => {
+		const firstRequest = deferred<Awaited<ReturnType<typeof runChat>>>();
+		mockRunChat.mockReturnValueOnce(firstRequest.promise);
+		mockCreateQueuedInput.mockResolvedValueOnce({
+			success: true,
+			commandType: 'queue-entry-create',
+			clientRequestId: 'req-review',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-08-04T00:00:01.000Z',
+			entryId: 'entry-review',
+			control: emptyControl(),
+		});
+		const { deps } = createDeps();
+		deps.composerState.inputText = 'first message';
+		deps.requestProcessingSnapshot.mockImplementationOnce(async () => {
+			deps.sessions.byId['chat-1'].isProcessing = true;
+			deps.sessions.byId['chat-1'].processingPhase = 'running';
+			return { outcome: 'snapshot', chats: [] };
+		});
+		const controller = new ConversationSessionController(deps);
+
+		const firstSubmission = controller.submitForChat('chat-1');
+		await flushPromises();
+		const reviewSubmission = controller.submitForChat('chat-1', 'review this pull request');
+		let reviewSettled = false;
+		void reviewSubmission.then(() => {
+			reviewSettled = true;
+		});
+		await flushPromises();
+
+		expect(reviewSettled).toBe(false);
+		expect(mockRunChat).toHaveBeenCalledOnce();
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
+
+		firstRequest.resolve({
+			success: true,
+			commandType: 'agent-run',
+			clientRequestId: 'req-first',
+			chatId: 'chat-1',
+			turnId: 'turn-first',
+			status: 'accepted',
+			acceptedAt: '2026-08-04T00:00:00.000Z',
+		});
+		await expect(firstSubmission).resolves.toBe('accepted');
+		await expect(reviewSubmission).resolves.toBe('accepted');
+
+		expect(mockRunChat).toHaveBeenCalledOnce();
+		expect(mockCreateQueuedInput).toHaveBeenCalledWith(
+			expect.objectContaining({ chatId: 'chat-1', content: 'review this pull request' }),
+		);
+	});
+
+	it('submits follow-up messages with the current integration settings', async () => {
 		mockRunChat.mockResolvedValueOnce({
 			success: true,
 			commandType: 'agent-run',
@@ -876,7 +1461,11 @@ describe('ConversationSessionController', () => {
 		});
 		const { deps } = createDeps();
 		deps.agentState.model = 'opus';
-		deps.agentState.claudeThinkingMode = 'on';
+		deps.agentState.agentSettings = {
+			ownerId: 'claude',
+			schemaVersion: 1,
+			values: { thinkingMode: 'on' },
+		};
 		deps.composerState.inputText = 'hello over REST';
 		const controller = new ConversationSessionController(deps);
 
@@ -886,17 +1475,51 @@ describe('ConversationSessionController', () => {
 			expect.objectContaining({
 				chatId: 'chat-1',
 				command: 'hello over REST',
-				claudeThinkingMode: 'on',
+				agentSettings: {
+					ownerId: 'claude',
+					schemaVersion: 1,
+					values: { thinkingMode: 'on' },
+				},
 			}),
 		);
 	});
 
-	it('starts draft chats with the draft Claude thinking mode', async () => {
+	it('retains the loaded endpoint when catalog lookup is incomplete after restart', async () => {
+		mockRunChat.mockResolvedValueOnce({
+			success: true,
+			commandType: 'agent-run',
+			clientRequestId: 'req-1',
+			chatId: 'chat-1',
+			turnId: 'turn-1',
+			status: 'accepted',
+			acceptedAt: '2026-05-14T00:00:00.000Z',
+		});
+		const { deps } = createDeps();
+		deps.agentState.agentId = 'direct-openai-compatible';
+		deps.agentState.model = 'integration-echo';
+		deps.agentState.apiProviderId = 'provider-1';
+		deps.agentState.modelEndpointId = 'endpoint-1';
+		deps.agentState.modelProtocol = 'openai-compatible';
+		deps.composerState.inputText = 'continue recovered chat';
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(mockRunChat).toHaveBeenCalledWith(
+			expect.objectContaining({
+				model: 'integration-echo',
+				apiProviderId: 'provider-1',
+				modelEndpointId: 'endpoint-1',
+				modelProtocol: 'openai-compatible',
+			}),
+		);
+	});
+
+	it('starts draft chats with the draft integration settings', async () => {
 		const draft = createRunningChat({
 			id: 'draft-1',
 			status: 'draft',
 			model: 'opus',
-			claudeThinkingMode: 'off',
+			agentSettings: { ownerId: 'claude', schemaVersion: 1, values: { thinkingMode: 'off' } },
 		});
 		const { deps } = createDeps(draft);
 		deps.sessions.isDraft = vi.fn(() => true);
@@ -909,8 +1532,12 @@ describe('ConversationSessionController', () => {
 				modelProtocol: null,
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'on',
-				ampAgentMode: 'smart',
+				agentSettings: {
+					ownerId: 'claude',
+					schemaVersion: 1,
+					values: { thinkingMode: 'on' },
+				},
+				firstMessage: 'start from draft',
 				tags: ['draft'],
 			},
 		};
@@ -933,8 +1560,7 @@ describe('ConversationSessionController', () => {
 			expect.objectContaining({
 				chatId: 'draft-1',
 				command: 'start from draft',
-				claudeThinkingMode: 'on',
-				ampAgentMode: 'smart',
+				agentSettings: expect.objectContaining({ values: { thinkingMode: 'on' } }),
 			}),
 		);
 		const startPayload = mockStartChat.mock.calls[0][0];
@@ -956,7 +1582,9 @@ describe('ConversationSessionController', () => {
 		deps.composerState.clearAfterSubmit.mockImplementation(() => {
 			deps.composerState.inputText = '';
 		});
-		mockStartChat.mockRejectedValueOnce(new Error('startup unavailable'));
+		mockStartChat.mockRejectedValueOnce(
+			new ApiError(400, 'startup unavailable', 'VALIDATION_FAILED'),
+		);
 
 		await new ConversationSessionController(deps).submitForChat('draft-1');
 
@@ -979,6 +1607,12 @@ describe('ConversationSessionController', () => {
 		deps.sessions.isDraft = vi.fn(() => true);
 		deps.composerState.inputText = 'start from draft';
 		deps.composerState.images = [new File(['hello'], 'hello.txt', { type: 'text/plain' })];
+		deps.composerState.contentRevision = 1;
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+			deps.composerState.images = [];
+			deps.composerState.contentRevision += 2;
+		});
 		mockStartChat.mockResolvedValueOnce({
 			success: true,
 			commandType: 'chat-start',
@@ -1012,6 +1646,9 @@ describe('ConversationSessionController', () => {
 
 			expect(readers).toHaveLength(1);
 			expect(deps.composerState.isSubmitting).toBe(true);
+			expect(deps.composerState.inputText).toBe('');
+			deps.composerState.inputText = 'next message';
+			deps.composerState.contentRevision += 1;
 
 			await controller.submitForChat('draft-1');
 
@@ -1032,13 +1669,15 @@ describe('ConversationSessionController', () => {
 				}),
 			);
 			expect(mockStartChat.mock.calls[0][0]).not.toHaveProperty('options');
+			expect(deps.composerState.clearAfterSubmit).toHaveBeenCalledOnce();
+			expect(deps.composerState.inputText).toBe('next message');
 			expect(deps.composerState.isSubmitting).toBe(false);
 		} finally {
 			vi.stubGlobal('FileReader', originalFileReader);
 		}
 	});
 
-	it('resumes approved plans with the current Claude thinking mode', async () => {
+	it('resumes approved plans with the current integration settings', async () => {
 		mockRunChat.mockResolvedValueOnce({
 			success: true,
 			commandType: 'agent-run',
@@ -1050,7 +1689,11 @@ describe('ConversationSessionController', () => {
 		});
 		const { deps } = createDeps();
 		deps.agentState.model = 'opus';
-		deps.agentState.claudeThinkingMode = 'off';
+		deps.agentState.agentSettings = {
+			ownerId: 'claude',
+			schemaVersion: 1,
+			values: { thinkingMode: 'off' },
+		};
 		const controller = new ConversationSessionController(deps);
 
 		controller.handleExitPlanMode('perm-1', 'bypass', 'Use the approved design.');
@@ -1060,7 +1703,7 @@ describe('ConversationSessionController', () => {
 			expect.objectContaining({
 				chatId: 'chat-1',
 				permissionMode: 'bypassPermissions',
-				claudeThinkingMode: 'off',
+				agentSettings: expect.objectContaining({ values: { thinkingMode: 'off' } }),
 			}),
 		);
 	});
@@ -1093,71 +1736,747 @@ describe('ConversationSessionController', () => {
 	});
 
 	it('marks the pending user message failed and restores composer input on REST rejection', async () => {
-		mockRunChat.mockRejectedValueOnce(new Error('network down'));
+		mockRunChat.mockRejectedValueOnce(new ApiError(400, 'request rejected', 'VALIDATION_FAILED'));
 		const { deps } = createDeps();
 		deps.agentState.model = 'opus';
 		deps.composerState.inputText = 'please send';
 		const controller = new ConversationSessionController(deps);
 
-		await controller.submitForChat('chat-1');
+		const outcome = await controller.submitForChat('chat-1');
 
+		expect(outcome).toBe('rejected');
 		expect(deps.chatState.pendingUserInputs[0]?.deliveryStatus).toBe('failed');
 		expect(deps.chatState.localNotices[0]).toMatchObject({
 			noticeType: 'error',
-			content: 'Failed to send message: network down',
+			content: 'Failed to send message: request rejected',
 		});
 		expect(deps.composerState.inputText).toBe('please send');
 		expect(deps.composerState.saveDraft).toHaveBeenCalledWith('chat-1');
-		expect(deps.sessions.setChatProcessing).toHaveBeenCalledWith('chat-1', false);
+		expect(deps.lifecycle.clearTurnStatus).not.toHaveBeenCalled();
+		expect(deps.sessions.applyProcessingEvent).not.toHaveBeenCalledWith('chat-1', false);
+	});
+
+	it('retries an ambiguous direct response once with the same identity', async () => {
+		mockRunChat.mockRejectedValueOnce(new TypeError('connection closed')).mockResolvedValueOnce({
+			success: true,
+			commandType: 'agent-run',
+			clientRequestId: 'req-retry',
+			chatId: 'chat-1',
+			turnId: 'turn-1',
+			status: 'duplicate',
+			acceptedAt: '2026-07-19T00:00:00.000Z',
+		});
+		const { deps } = createDeps();
+		deps.agentState.model = 'opus';
+		deps.composerState.inputText = 'send exactly once';
+
+		const outcome = await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(outcome).toBe('accepted');
+		expect(mockRunChat).toHaveBeenCalledTimes(2);
+		expect(mockRunChat.mock.calls[1][0]).toEqual(mockRunChat.mock.calls[0][0]);
+		expect(deps.chatState.pendingUserInputs[0]?.deliveryStatus).toBe('accepted');
+		expect(deps.chatState.appendLocalNotice).not.toHaveBeenCalled();
+	});
+
+	it('keeps an ambiguous direct outcome unconfirmed without restoring the composer', async () => {
+		mockRunChat.mockRejectedValue(new TypeError('connection closed'));
+		const { deps } = createDeps();
+		deps.agentState.model = 'opus';
+		deps.composerState.inputText = 'possibly delivered';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+		});
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(mockRunChat).toHaveBeenCalledTimes(2);
+		expect(mockRunChat.mock.calls[1][0]).toEqual(mockRunChat.mock.calls[0][0]);
+		expect(deps.chatState.pendingUserInputs[0]?.deliveryStatus).toBe('unconfirmed');
+		expect(deps.composerState.inputText).toBe('');
+		expect(deps.sessions.applyProcessingEvent).not.toHaveBeenCalledWith('chat-1', false);
+		expect(deps.chatState.localNotices[0]).toMatchObject({
+			noticeType: 'error',
+			content:
+				'Message delivery could not be confirmed. Check the conversation before sending it again.',
+		});
+	});
+
+	it('removes the optimistic row and refreshes control once on direct admission conflict', async () => {
+		mockRunChat.mockRejectedValueOnce(
+			new ApiError(409, 'Another turn acquired execution first', 'SESSION_BUSY', undefined, true),
+		);
+		const { deps } = createDeps();
+		deps.agentState.model = 'opus';
+		deps.composerState.inputText = 'preserve this message';
+
+		const outcome = await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(outcome).toBe('rejected');
+		expect(deps.chatState.clearPendingUserInput).toHaveBeenCalledOnce();
+		expect(deps.chatState.pendingUserInputs).toEqual([]);
+		expect(mockGetChatExecutionControl).toHaveBeenCalledTimes(1);
+		expect(deps.conversationUi.setExecutionControlFromRefresh).toHaveBeenCalledWith(
+			'chat-1',
+			emptyControl(),
+		);
+		expect(deps.composerState.inputText).toBe('preserve this message');
+		expect(deps.lifecycle.clearTurnStatus).not.toHaveBeenCalled();
+		expect(deps.sessions.applyProcessingEvent).not.toHaveBeenCalledWith('chat-1', false);
 	});
 
 	it('queues text while a turn is processing without adding a transcript user message', async () => {
 		const chat = createRunningChat({ isProcessing: true, status: 'running' });
 		const { deps } = createDeps(chat);
 		deps.composerState.inputText = 'queue this';
-		mockEnqueueChatMessage.mockResolvedValueOnce({
+		mockCreateQueuedInput.mockResolvedValueOnce({
 			success: true,
-			commandType: 'queue-enqueue',
+			commandType: 'queue-entry-create',
 			clientRequestId: 'req-queue',
 			chatId: 'chat-1',
 			status: 'accepted',
 			acceptedAt: '2026-05-14T00:00:00.000Z',
 			entryId: 'entry-1',
-			merged: false,
-			queue: {
-				entries: [
-					{
-						id: 'entry-1',
-						content: 'queue this',
-						status: 'queued',
-						createdAt: '2026-05-14T00:00:00.000Z',
-					},
-				],
-				paused: false,
-			},
+			control: controlWithQueue(
+				{
+					entries: [
+						{
+							id: 'entry-1',
+							content: 'queue this',
+							revision: 1,
+							createdAt: '2026-05-14T00:00:00.000Z',
+							updatedAt: '2026-05-14T00:00:00.000Z',
+						},
+					],
+					dispatchingEntryId: null,
+					recentlyDispatched: [],
+				},
+				{
+					version: 1,
+					updatedAt: '2026-05-14T00:00:00.000Z',
+				},
+			),
 		});
 		const controller = new ConversationSessionController(deps);
 
 		await controller.submitForChat('chat-1');
 
-		expect(mockEnqueueChatMessage).toHaveBeenCalledWith({
+		expect(mockCreateQueuedInput).toHaveBeenCalledWith({
 			clientRequestId: expect.any(String),
 			chatId: 'chat-1',
 			content: 'queue this',
-			delivery: 'queue',
 		});
 		expect(mockRunChat).not.toHaveBeenCalled();
 		expect(deps.chatState.chatMessages).toHaveLength(0);
 		expect(deps.chatState.clearLocalNotices).toHaveBeenCalledOnce();
-		expect(deps.conversationUi.setMessageQueue).toHaveBeenCalledWith(
+		expect(deps.conversationUi.setExecutionControlFromLiveUpdate).toHaveBeenCalledWith(
 			'chat-1',
 			expect.objectContaining({
-				entries: expect.arrayContaining([expect.objectContaining({ id: 'entry-1' })]),
+				queue: expect.objectContaining({
+					entries: expect.arrayContaining([expect.objectContaining({ id: 'entry-1' })]),
+				}),
 			}),
 		);
 	});
 
-	it('steers an active Codex turn without queuing the slash command', async () => {
+	it('does not restore a queued draft when both same-ID attempts have ambiguous outcomes', async () => {
+		const chat = createRunningChat({ isProcessing: true, status: 'running' });
+		const { deps } = createDeps(chat);
+		deps.composerState.inputText = 'possibly queued';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+		});
+		mockCreateQueuedInput.mockRejectedValue(new TypeError('connection closed'));
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(mockCreateQueuedInput).toHaveBeenCalledTimes(2);
+		expect(mockCreateQueuedInput.mock.calls[1][0]).toEqual(mockCreateQueuedInput.mock.calls[0][0]);
+		expect(deps.composerState.inputText).toBe('');
+		expect(deps.composerState.saveDraft).not.toHaveBeenCalled();
+		expect(deps.chatState.localNotices[0]).toMatchObject({
+			noticeType: 'error',
+			content:
+				'Could not confirm whether the message was added to the queue. Check the queue before sending it again.',
+		});
+	});
+
+	it('creates a distinct entry when an idle chat already has queued input', async () => {
+		const chat = createRunningChat({ isProcessing: false, status: 'running' });
+		const { deps } = createDeps(chat);
+		deps.composerState.inputText = 'second queued message';
+		deps.conversationUi.getExecutionControl.mockReturnValue(
+			controlWithQueue(
+				{
+					entries: [
+						{
+							id: 'entry-1',
+							content: 'first queued message',
+							revision: 1,
+							createdAt: '2026-05-14T00:00:00.000Z',
+							updatedAt: '2026-05-14T00:00:00.000Z',
+						},
+					],
+					dispatchingEntryId: null,
+					recentlyDispatched: [],
+					pause: { id: 'pause-1', kind: 'manual', pausedAt: '2026-05-14T00:00:00.000Z' },
+				},
+				{
+					version: 1,
+					updatedAt: '2026-05-14T00:00:00.000Z',
+				},
+			),
+		);
+		mockCreateQueuedInput.mockResolvedValueOnce({
+			success: true,
+			commandType: 'queue-entry-create',
+			clientRequestId: 'req-queue-2',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-05-14T00:00:01.000Z',
+			entryId: 'entry-2',
+			control: controlWithQueue(
+				{
+					entries: [
+						{
+							id: 'entry-1',
+							content: 'first queued message',
+							revision: 1,
+							createdAt: '2026-05-14T00:00:00.000Z',
+							updatedAt: '2026-05-14T00:00:00.000Z',
+						},
+						{
+							id: 'entry-2',
+							content: 'second queued message',
+							revision: 1,
+							createdAt: '2026-05-14T00:00:01.000Z',
+							updatedAt: '2026-05-14T00:00:01.000Z',
+						},
+					],
+					dispatchingEntryId: null,
+					recentlyDispatched: [],
+					pause: null,
+				},
+				{
+					version: 2,
+					updatedAt: '2026-05-14T00:00:01.000Z',
+				},
+			),
+		});
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(mockCreateQueuedInput).toHaveBeenCalledWith({
+			clientRequestId: expect.any(String),
+			chatId: 'chat-1',
+			content: 'second queued message',
+		});
+		expect(mockRunChat).not.toHaveBeenCalled();
+	});
+
+	it('explains that attachments are unsupported when an idle chat has queued input', async () => {
+		const chat = createRunningChat({ isProcessing: false, status: 'running' });
+		const { deps } = createDeps(chat);
+		deps.composerState.inputText = 'queue with attachment';
+		deps.composerState.images = [new File(['image'], 'test.png', { type: 'image/png' })];
+		deps.conversationUi.getExecutionControl.mockReturnValue(
+			controlWithQueue(
+				{
+					entries: [
+						{
+							id: 'entry-1',
+							content: 'first queued message',
+							revision: 1,
+							createdAt: '2026-05-14T00:00:00.000Z',
+							updatedAt: '2026-05-14T00:00:00.000Z',
+						},
+					],
+					dispatchingEntryId: null,
+					recentlyDispatched: [],
+					pause: { id: 'pause-1', kind: 'manual', pausedAt: '2026-05-14T00:00:00.000Z' },
+				},
+				{
+					version: 1,
+					updatedAt: '2026-05-14T00:00:00.000Z',
+				},
+			),
+		);
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(deps.chatState.localNotices[0]).toMatchObject({
+			noticeType: 'error',
+			content: 'Attachments are not supported in queued messages.',
+		});
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
+		expect(mockRunChat).not.toHaveBeenCalled();
+	});
+
+	it('queues behind a dispatching entry even when the visible queue is empty', async () => {
+		const chat = createRunningChat({ isProcessing: false, status: 'running' });
+		const { deps } = createDeps(chat);
+		deps.composerState.inputText = 'wait behind the in-flight entry';
+		const dispatchingControl: ChatExecutionControlState = controlWithQueue(
+			{
+				entries: [],
+				dispatchingEntryId: 'entry-sending',
+				recentlyDispatched: [
+					{
+						entryId: 'entry-sending',
+						revision: 1,
+						dispatchedAt: '2026-05-14T00:00:00.000Z',
+					},
+				],
+				pause: null,
+			},
+			{
+				version: 2,
+				updatedAt: '2026-05-14T00:00:00.000Z',
+			},
+		);
+		deps.conversationUi.getExecutionControl.mockReturnValue(dispatchingControl);
+		mockCreateQueuedInput.mockResolvedValueOnce({
+			success: true,
+			commandType: 'queue-entry-create',
+			clientRequestId: 'req-after-dispatching',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-05-14T00:00:01.000Z',
+			entryId: 'entry-next',
+			control: dispatchingControl,
+		});
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(mockCreateQueuedInput).toHaveBeenCalledWith(
+			expect.objectContaining({ content: 'wait behind the in-flight entry' }),
+		);
+		expect(mockRunChat).not.toHaveBeenCalled();
+	});
+
+	it('waits for chat-switch queue reconciliation before choosing run or queue', async () => {
+		const queueRefresh = deferred<Awaited<ReturnType<typeof getChatExecutionControl>>>();
+		mockGetChatExecutionControl.mockReturnValueOnce(queueRefresh.promise);
+		const { deps } = createDeps(createRunningChat({ isProcessing: false, status: 'running' }));
+		const controller = new ConversationSessionController(deps);
+		controller.handleChatSwitch('chat-1');
+		deps.composerState.inputText = 'preserve FIFO';
+
+		const submission = controller.submitForChat('chat-1');
+		await flushPromises();
+		expect(mockRunChat).not.toHaveBeenCalled();
+		expect(mockCreateQueuedInput).not.toHaveBeenCalled();
+
+		const pausedControl: ChatExecutionControlState = controlWithQueue(
+			{
+				entries: [
+					{
+						id: 'entry-1',
+						content: 'first',
+						revision: 1,
+						createdAt: '2026-05-14T00:00:00.000Z',
+						updatedAt: '2026-05-14T00:00:00.000Z',
+					},
+				],
+				dispatchingEntryId: null,
+				recentlyDispatched: [],
+				pause: { id: 'pause-1', kind: 'manual', pausedAt: '2026-05-14T00:00:00.000Z' },
+			},
+			{
+				version: 1,
+				updatedAt: '2026-05-14T00:00:00.000Z',
+			},
+		);
+		queueRefresh.resolve({ success: true, chatId: 'chat-1', control: pausedControl });
+		deps.conversationUi.getExecutionControl.mockReturnValue(pausedControl);
+		mockCreateQueuedInput.mockResolvedValueOnce({
+			success: true,
+			commandType: 'queue-entry-create',
+			clientRequestId: 'req-queued',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-05-14T00:00:01.000Z',
+			entryId: 'entry-2',
+			control: pausedControl,
+		});
+		await submission;
+
+		expect(mockCreateQueuedInput).toHaveBeenCalledWith(
+			expect.objectContaining({ chatId: 'chat-1', content: 'preserve FIFO' }),
+		);
+		expect(mockRunChat).not.toHaveBeenCalled();
+	});
+
+	it('does not let out-of-order queue failures overwrite newer composer text', async () => {
+		const firstRequest = deferred<Awaited<ReturnType<typeof createQueuedInput>>>();
+		const secondRequest = deferred<Awaited<ReturnType<typeof createQueuedInput>>>();
+		mockCreateQueuedInput
+			.mockReturnValueOnce(firstRequest.promise)
+			.mockReturnValueOnce(secondRequest.promise);
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+			deps.composerState.images = [];
+		});
+		const controller = new ConversationSessionController(deps);
+
+		deps.composerState.inputText = 'first queued message';
+		const firstSubmission = controller.submitForChat('chat-1');
+		await flushPromises();
+		deps.composerState.inputText = 'second queued message';
+		const secondSubmission = controller.submitForChat('chat-1');
+		await flushPromises();
+		deps.composerState.inputText = 'newer unsent draft';
+
+		firstRequest.reject(new Error('first failed'));
+		await firstSubmission;
+		secondRequest.reject(new Error('second failed'));
+		await secondSubmission;
+
+		expect(deps.composerState.inputText).toBe('newer unsent draft');
+	});
+
+	it('restores an earlier failed rapid submission after a later submission succeeds', async () => {
+		const firstRequest = deferred<Awaited<ReturnType<typeof createQueuedInput>>>();
+		const secondRequest = deferred<Awaited<ReturnType<typeof createQueuedInput>>>();
+		mockCreateQueuedInput
+			.mockReturnValueOnce(firstRequest.promise)
+			.mockReturnValueOnce(secondRequest.promise);
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+			deps.composerState.images = [];
+		});
+		const controller = new ConversationSessionController(deps);
+
+		deps.composerState.inputText = 'first queued message';
+		const firstSubmission = controller.submitForChat('chat-1');
+		await flushPromises();
+		deps.composerState.inputText = 'second queued message';
+		const secondSubmission = controller.submitForChat('chat-1');
+		await flushPromises();
+
+		firstRequest.reject(new Error('first failed'));
+		await firstSubmission;
+		secondRequest.resolve({
+			success: true,
+			commandType: 'queue-entry-create',
+			clientRequestId: 'req-second',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-05-14T00:00:01.000Z',
+			entryId: 'entry-second',
+			control: controlWithQueue(
+				{},
+				{
+					version: 2,
+					updatedAt: '2026-05-14T00:00:01.000Z',
+				},
+			),
+		});
+		await secondSubmission;
+
+		expect(deps.composerState.inputText).toBe('first queued message');
+		expect(deps.composerState.saveDraft).toHaveBeenCalledWith('chat-1');
+		expect(deps.chatState.appendLocalNotice).toHaveBeenCalledWith(
+			'error',
+			expect.stringContaining('first queued message'),
+		);
+		expect(deps.chatState.clearLocalNotices).toHaveBeenCalledOnce();
+	});
+
+	it('retries queue creation with the same command identity', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		const nextControl = controlWithQueue(
+			{},
+			{
+				version: 3,
+				updatedAt: '2026-05-14T00:00:02.000Z',
+			},
+		);
+		mockCreateQueuedInput
+			.mockRejectedValueOnce(new TypeError('connection closed'))
+			.mockResolvedValueOnce({
+				success: true,
+				commandType: 'queue-entry-create',
+				clientRequestId: 'req-create',
+				chatId: 'chat-1',
+				status: 'duplicate',
+				acceptedAt: '2026-05-14T00:00:02.000Z',
+				entryId: 'entry-2',
+				control: nextControl,
+			});
+
+		await new ConversationSessionController(deps).createQueueEntryForChat(
+			'chat-1',
+			'recovered draft',
+		);
+
+		expect(mockCreateQueuedInput).toHaveBeenCalledTimes(2);
+		expect(mockCreateQueuedInput.mock.calls[1][0]).toEqual(mockCreateQueuedInput.mock.calls[0][0]);
+		expect(deps.conversationUi.setExecutionControlFromLiveUpdate).toHaveBeenCalledWith(
+			'chat-1',
+			nextControl,
+		);
+	});
+
+	it('replaces and deletes queued entries by ID through separate commands', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		const nextControl = controlWithQueue(
+			{},
+			{
+				version: 3,
+				updatedAt: '2026-05-14T00:00:02.000Z',
+			},
+		);
+		mockReplaceQueuedInput.mockResolvedValueOnce({
+			success: true,
+			commandType: 'queue-entry-replace',
+			clientRequestId: 'req-replace',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-05-14T00:00:02.000Z',
+			entryId: 'entry-2',
+			control: nextControl,
+		});
+		mockDeleteQueuedInput.mockResolvedValueOnce({
+			success: true,
+			commandType: 'queue-entry-delete',
+			clientRequestId: 'req-delete',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-05-14T00:00:03.000Z',
+			entryId: 'entry-3',
+			control: nextControl,
+		});
+		const controller = new ConversationSessionController(deps);
+
+		await controller.replaceQueueEntryForChat('chat-1', 'entry-2', 'edited', 4);
+		await controller.deleteQueueEntryForChat('chat-1', 'entry-3');
+
+		expect(mockReplaceQueuedInput).toHaveBeenCalledWith({
+			clientRequestId: expect.any(String),
+			chatId: 'chat-1',
+			entryId: 'entry-2',
+			content: 'edited',
+			expectedRevision: 4,
+		});
+		expect(mockDeleteQueuedInput).toHaveBeenCalledWith({
+			clientRequestId: expect.any(String),
+			chatId: 'chat-1',
+			entryId: 'entry-3',
+		});
+		expect(deps.conversationUi.setExecutionControlFromLiveUpdate).toHaveBeenCalledTimes(2);
+	});
+
+	it('applies a conflict queue snapshot before rethrowing the edit error', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		const conflictControl = controlWithQueue(
+			{
+				entries: [
+					{
+						id: 'entry-1',
+						content: 'edited elsewhere',
+						revision: 2,
+						createdAt: '2026-05-14T00:00:00.000Z',
+						updatedAt: '2026-05-14T00:00:01.000Z',
+					},
+				],
+				dispatchingEntryId: null,
+				recentlyDispatched: [],
+				pause: null,
+			},
+			{
+				version: 2,
+				updatedAt: '2026-05-14T00:00:01.000Z',
+			},
+		);
+		const error = new ApiError(
+			409,
+			'This queued message changed before it could be saved',
+			'QUEUE_ENTRY_REVISION_CONFLICT',
+			undefined,
+			false,
+			{
+				success: false,
+				error: 'This queued message changed before it could be saved',
+				errorCode: 'QUEUE_ENTRY_REVISION_CONFLICT',
+				retryable: false,
+				control: conflictControl,
+			},
+		);
+		mockReplaceQueuedInput.mockRejectedValueOnce(error);
+		const controller = new ConversationSessionController(deps);
+
+		await expect(
+			controller.replaceQueueEntryForChat('chat-1', 'entry-1', 'local draft', 1),
+		).rejects.toBe(error);
+		expect(deps.conversationUi.setExecutionControlFromRefresh).toHaveBeenCalledWith(
+			'chat-1',
+			conflictControl,
+		);
+	});
+
+	it('reconciles a departed inline delete without showing a failure notice', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		const latestControl: ChatExecutionControlState = controlWithQueue(
+			{
+				entries: [],
+				dispatchingEntryId: null,
+				recentlyDispatched: [
+					{
+						entryId: 'entry-1',
+						revision: 1,
+						dispatchedAt: '2026-07-16T00:00:00.000Z',
+					},
+				],
+				pause: null,
+			},
+			{
+				version: 2,
+				updatedAt: '2026-07-16T00:00:00.000Z',
+			},
+		);
+		mockDeleteQueuedInput.mockRejectedValueOnce(
+			new ApiError(
+				409,
+				'This queued message has already been sent',
+				'QUEUE_ENTRY_ALREADY_SENT',
+				undefined,
+				false,
+				{
+					success: false,
+					error: 'This queued message has already been sent',
+					errorCode: 'QUEUE_ENTRY_ALREADY_SENT',
+					retryable: false,
+					control: latestControl,
+				},
+			),
+		);
+		const controller = new ConversationSessionController(deps);
+
+		await controller.handleDeleteQueuedInput('entry-1');
+
+		expect(deps.conversationUi.setExecutionControlFromRefresh).toHaveBeenCalledWith(
+			'chat-1',
+			latestControl,
+		);
+		expect(deps.chatState.appendLocalNotice).not.toHaveBeenCalled();
+	});
+
+	it('steers a rendered queue observation without touching composer turn state', async () => {
+		const { deps } = createDeps(createRunningChat({ isProcessing: true }));
+		deps.composerState.inputText = 'draft stays here';
+		const control = emptyControl();
+		mockSteerQueuedEntry.mockResolvedValueOnce({
+			success: true,
+			commandType: 'steer',
+			clientRequestId: 'request-steer',
+			chatId: 'chat-1',
+			status: 'accepted',
+			acceptedAt: '2026-08-02T00:00:00.000Z',
+			turnId: 'turn-active',
+			serverInstanceId: control.serverInstanceId,
+			control,
+		});
+		const controller = new ConversationSessionController(deps);
+		const queued = {
+			id: 'entry-1',
+			content: 'queued guidance',
+			revision: 3,
+			createdAt: '2026-08-02T00:00:00.000Z',
+			updatedAt: '2026-08-02T00:00:00.000Z',
+		};
+
+		await controller.handleSteerQueuedInput(queued, 7);
+
+		expect(mockSteerQueuedEntry).toHaveBeenCalledWith(
+			expect.objectContaining({
+				chatId: 'chat-1',
+				entryId: 'entry-1',
+				expectedRevision: 3,
+				expectedReorderRevision: 7,
+			}),
+		);
+		expect(deps.composerState.inputText).toBe('draft stays here');
+		expect(deps.composerState.clearAfterSubmit).not.toHaveBeenCalled();
+		expect(deps.lifecycle.beginTurn).not.toHaveBeenCalled();
+		expect(deps.chatState.upsertPendingUserInput).not.toHaveBeenCalled();
+	});
+
+	it('applies authoritative pause and resume snapshots using the rendered pause ID', async () => {
+		const { deps } = createDeps();
+		const pausedControl: ChatExecutionControlState = controlWithQueue(
+			{},
+			{
+				version: 2,
+				updatedAt: '2026-07-16T00:00:00.000Z',
+			},
+		);
+		mockPauseChatQueue.mockResolvedValueOnce({
+			success: true,
+			chatId: 'chat-1',
+			control: pausedControl,
+		});
+		mockResumeChatQueue.mockResolvedValueOnce({
+			success: true,
+			chatId: 'chat-1',
+			control: { ...pausedControl, version: 3 },
+		});
+		const controller = new ConversationSessionController(deps);
+
+		await controller.handleQueuePause();
+		await controller.handleQueueResume('pause-rendered');
+
+		expect(mockPauseChatQueue).toHaveBeenCalledWith('chat-1');
+		expect(mockResumeChatQueue).toHaveBeenCalledWith('chat-1', 'pause-rendered');
+		expect(deps.conversationUi.setExecutionControlFromLiveUpdate).toHaveBeenNthCalledWith(
+			1,
+			'chat-1',
+			pausedControl,
+		);
+		expect(deps.conversationUi.setExecutionControlFromLiveUpdate).toHaveBeenNthCalledWith(
+			2,
+			'chat-1',
+			expect.objectContaining({ version: 3 }),
+		);
+	});
+
+	it('applies the latest queue snapshot before rethrowing a pause conflict', async () => {
+		const { deps } = createDeps();
+		const latestControl: ChatExecutionControlState = controlWithQueue(
+			{},
+			{
+				version: 4,
+				updatedAt: '2026-07-16T00:00:00.000Z',
+			},
+		);
+		const error = new ApiError(
+			409,
+			'The queue pause changed before it could be resumed',
+			'QUEUE_PAUSE_CHANGED',
+			undefined,
+			false,
+			{
+				success: false,
+				error: 'The queue pause changed before it could be resumed',
+				errorCode: 'QUEUE_PAUSE_CHANGED',
+				retryable: false,
+				control: latestControl,
+			},
+		);
+		mockResumeChatQueue.mockRejectedValueOnce(error);
+		const controller = new ConversationSessionController(deps);
+
+		await expect(controller.handleQueueResume('pause-stale')).rejects.toBe(error);
+
+		expect(deps.conversationUi.setExecutionControlFromRefresh).toHaveBeenCalledWith(
+			'chat-1',
+			latestControl,
+		);
+	});
+
+	it('steers through the capability without reading or mutating a paused queue', async () => {
 		const chat = createRunningChat({
 			agentId: 'codex',
 			model: 'gpt-5.5',
@@ -1165,29 +2484,234 @@ describe('ConversationSessionController', () => {
 		});
 		const { deps } = createDeps(chat);
 		deps.composerState.inputText = '/steer Focus on the failing contract test';
-		mockEnqueueChatMessage.mockResolvedValueOnce({
+		deps.conversationUi.getExecutionControl.mockReturnValue(controlWithQueue(
+			{
+				entries: [{
+					id: 'future-entry',
+					content: 'Run this later',
+					revision: 1,
+					createdAt: '2026-07-11T00:00:00.000Z',
+					updatedAt: '2026-07-11T00:00:00.000Z',
+				}],
+				pause: {
+					id: 'pause-1',
+					kind: 'manual',
+					pausedAt: '2026-07-11T00:00:00.000Z',
+				},
+			},
+		));
+		mockSteerChat.mockResolvedValueOnce({
 			success: true,
-			commandType: 'queue-enqueue',
+			commandType: 'steer',
 			clientRequestId: 'req-steer',
 			chatId: 'chat-1',
+			turnId: 'turn-1',
 			status: 'accepted',
 			acceptedAt: '2026-07-11T00:00:00.000Z',
-			entryId: 'req-steer',
-			merged: false,
-			queue: { entries: [], paused: false },
 		});
 
 		await new ConversationSessionController(deps).submitForChat('chat-1');
 
-		expect(mockEnqueueChatMessage).toHaveBeenCalledWith({
+		expect(mockSteerChat).toHaveBeenCalledWith({
 			clientRequestId: expect.any(String),
+			clientMessageId: expect.any(String),
 			chatId: 'chat-1',
 			content: 'Focus on the failing contract test',
-			delivery: 'active',
+		});
+		const steerRequest = mockSteerChat.mock.calls[0][0];
+		expect(deps.chatState.pendingUserInputs[0]).toMatchObject({
+			clientRequestId: steerRequest.clientRequestId,
+			clientMessageId: steerRequest.clientMessageId,
+			content: 'Focus on the failing contract test',
+			deliveryStatus: 'accepted',
+		});
+		expect(deps.lifecycle.beginTurn).not.toHaveBeenCalled();
+		expect(deps.conversationUi.getExecutionControl).not.toHaveBeenCalled();
+		expect(deps.conversationUi.setExecutionControlFromLiveUpdate).not.toHaveBeenCalled();
+	});
+
+	it('restores untouched steering text after a definitive turn-state failure', async () => {
+		const { deps } = createDeps(createRunningChat({ agentId: 'codex', isProcessing: true }));
+		deps.composerState.inputText = '/steer Keep the current turn';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+		});
+		mockSteerChat.mockRejectedValueOnce(new ApiError(
+			409,
+			'The active turn changed before steering could be applied',
+			'STEER_TURN_CHANGED',
+		));
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(deps.composerState.inputText).toBe('/steer Keep the current turn');
+		expect(deps.composerState.saveDraft).toHaveBeenCalledWith('chat-1');
+		expect(deps.chatState.pendingUserInputs[0]?.deliveryStatus).toBe('failed');
+		expect(deps.chatState.localNotices[0]).toMatchObject({
+			noticeType: 'error',
+			content: 'The active turn changed before steering could be applied.',
 		});
 	});
 
-	it('rejects steer without guidance or an active Codex turn', async () => {
+	it('uses a provider-neutral notice when a turn is not ready for steering', async () => {
+		const { deps } = createDeps(createRunningChat({ agentId: 'claude', isProcessing: true }));
+		deps.composerState.inputText = '/steer Keep the current turn';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+		});
+		mockSteerChat.mockRejectedValueOnce(new ApiError(
+			409,
+			'No active turn',
+			'STEER_TURN_UNAVAILABLE',
+		));
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(deps.chatState.localNotices[0]).toMatchObject({
+			noticeType: 'error',
+			content: "There isn't a turn ready for steering.",
+		});
+	});
+
+	it('explains when the server has exhausted retained steering identities', async () => {
+		const { deps } = createDeps(createRunningChat({ agentId: 'codex', isProcessing: true }));
+		deps.composerState.inputText = '/steer Keep the current turn';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+		});
+		mockSteerChat.mockRejectedValueOnce(new ApiError(
+			503,
+			'Steering capacity exhausted',
+			'STEER_CAPACITY_EXHAUSTED',
+		));
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(deps.composerState.inputText).toBe('/steer Keep the current turn');
+		expect(deps.chatState.pendingUserInputs[0]?.deliveryStatus).toBe('failed');
+		expect(deps.chatState.localNotices[0]).toMatchObject({
+			noticeType: 'error',
+			content: 'Steering is temporarily unavailable until the server restarts.',
+		});
+	});
+
+	it('does not overwrite newer composer text after a definitive steering failure', async () => {
+		const { deps } = createDeps(createRunningChat({ agentId: 'codex', isProcessing: true }));
+		const pending = deferred<Awaited<ReturnType<typeof steerChat>>>();
+		deps.composerState.inputText = '/steer Keep the current turn';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+		});
+		mockSteerChat.mockReturnValueOnce(pending.promise);
+		const submission = new ConversationSessionController(deps).submitForChat('chat-1');
+		await flushPromises();
+		deps.composerState.inputText = 'newer draft';
+		pending.reject(new ApiError(409, 'No active turn', 'STEER_TURN_UNAVAILABLE'));
+
+		await submission;
+
+		expect(deps.composerState.inputText).toBe('newer draft');
+		expect(deps.composerState.saveDraft).not.toHaveBeenCalled();
+	});
+
+	it('does not restore an older failed steer after a newer steer succeeds', async () => {
+		const { deps } = createDeps(createRunningChat({ agentId: 'codex', isProcessing: true }));
+		const first = deferred<Awaited<ReturnType<typeof steerChat>>>();
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+			deps.composerState.contentRevision += 1;
+		});
+		mockSteerChat
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce({
+				success: true,
+				commandType: 'steer',
+				clientRequestId: 'request-second',
+				chatId: 'chat-1',
+				turnId: 'turn-1',
+				status: 'accepted',
+				acceptedAt: '2026-07-11T00:00:00.000Z',
+			});
+		const controller = new ConversationSessionController(deps);
+
+		deps.composerState.inputText = '/steer first';
+		const firstSubmission = controller.submitForChat('chat-1');
+		await flushPromises();
+		deps.composerState.inputText = '/steer second';
+		await controller.submitForChat('chat-1');
+		first.reject(new ApiError(409, 'No active turn', 'STEER_TURN_UNAVAILABLE'));
+		await firstSubmission;
+
+		expect(deps.composerState.inputText).toBe('');
+		expect(deps.composerState.saveDraft).not.toHaveBeenCalled();
+	});
+
+	it('does not restore steering after the user types and deletes newer text', async () => {
+		const { deps } = createDeps(createRunningChat({ agentId: 'codex', isProcessing: true }));
+		const pending = deferred<Awaited<ReturnType<typeof steerChat>>>();
+		deps.composerState.inputText = '/steer first';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+			deps.composerState.contentRevision += 1;
+		});
+		mockSteerChat.mockReturnValueOnce(pending.promise);
+		const submission = new ConversationSessionController(deps).submitForChat('chat-1');
+		await flushPromises();
+		deps.composerState.inputText = 'new text';
+		deps.composerState.contentRevision += 1;
+		deps.composerState.inputText = '';
+		deps.composerState.contentRevision += 1;
+		pending.reject(new ApiError(409, 'No active turn', 'STEER_TURN_UNAVAILABLE'));
+
+		await submission;
+
+		expect(deps.composerState.inputText).toBe('');
+		expect(deps.composerState.saveDraft).not.toHaveBeenCalled();
+	});
+
+	it('does not append a failed steer notice to a newly selected chat', async () => {
+		const { deps } = createDeps(createRunningChat({ agentId: 'codex', isProcessing: true }));
+		const pending = deferred<Awaited<ReturnType<typeof steerChat>>>();
+		deps.composerState.inputText = '/steer first';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+		});
+		mockSteerChat.mockReturnValueOnce(pending.promise);
+		const submission = new ConversationSessionController(deps).submitForChat('chat-1');
+		await flushPromises();
+		deps.sessions.selectedChatId = 'chat-2';
+		pending.reject(new ApiError(409, 'No active turn', 'STEER_TURN_UNAVAILABLE'));
+
+		await submission;
+
+		expect(deps.chatState.appendLocalNotice).not.toHaveBeenCalled();
+	});
+
+	it('keeps ambiguous steering unconfirmed without restoring the composer', async () => {
+		const { deps } = createDeps(createRunningChat({ agentId: 'codex', isProcessing: true }));
+		deps.composerState.inputText = '/steer Keep the current turn';
+		deps.composerState.clearAfterSubmit.mockImplementation(() => {
+			deps.composerState.inputText = '';
+		});
+		mockSteerChat.mockRejectedValue(new ApiError(
+			500,
+			'Steering delivery could not be confirmed',
+			'STEER_OUTCOME_UNKNOWN',
+		));
+
+		await new ConversationSessionController(deps).submitForChat('chat-1');
+
+		expect(mockSteerChat).toHaveBeenCalledTimes(2);
+		expect(deps.composerState.inputText).toBe('');
+		expect(deps.composerState.saveDraft).not.toHaveBeenCalled();
+		expect(deps.chatState.pendingUserInputs[0]?.deliveryStatus).toBe('unconfirmed');
+		expect(deps.chatState.localNotices[0]).toMatchObject({
+			noticeType: 'error',
+			content: 'Steering could not be confirmed. Check the conversation before sending it again.',
+		});
+	});
+
+	it('rejects steer without guidance but lets the endpoint decide stale processing state', async () => {
 		const { deps } = createDeps(createRunningChat({ agentId: 'codex', model: 'gpt-5.5' }));
 		const controller = new ConversationSessionController(deps);
 
@@ -1199,12 +2723,17 @@ describe('ConversationSessionController', () => {
 		);
 
 		deps.composerState.inputText = '/steer Continue now';
+		mockSteerChat.mockResolvedValueOnce({
+			success: true,
+			commandType: 'steer',
+			clientRequestId: 'req-steer',
+			chatId: 'chat-1',
+			turnId: 'turn-1',
+			status: 'accepted',
+			acceptedAt: '2026-07-11T00:00:00.000Z',
+		});
 		await controller.submitForChat('chat-1');
-		expect(deps.chatState.appendLocalNotice).toHaveBeenLastCalledWith(
-			'error',
-			'/steer requires an active Codex turn.',
-		);
-		expect(mockEnqueueChatMessage).not.toHaveBeenCalled();
+		expect(mockSteerChat).toHaveBeenCalledOnce();
 	});
 
 	it('keeps local pending command messages when a REST history load returns an older snapshot', async () => {
@@ -1258,8 +2787,7 @@ describe('ConversationSessionController', () => {
 				modelProtocol: null,
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'codex', schemaVersion: 1, values: {} },
 			});
 			const controller = new ConversationSessionController(deps);
 

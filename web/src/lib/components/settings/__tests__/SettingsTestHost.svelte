@@ -10,14 +10,27 @@
 	import type { AppShellStore } from '$lib/stores/app-shell.svelte';
 	import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 	import type { UpdateRemoteSettingsInput } from '$shared/settings';
+	import {
+		normalizeDesktopLayoutOrder,
+		type DesktopLayoutOrder,
+	} from '$lib/layout/desktop-layout.js';
+	import type { GlobalShortcutOverrides } from '$lib/workspace/global-shortcuts.js';
 
 	interface SettingsTestHostProps {
 		appShell: AppShellStore;
 		remoteSettings: RemoteSettingsStore;
 		onLocalSet?: (key: string, value: unknown) => void;
+		onLocalToggle?: (key: string) => void;
 	}
 
-	let { appShell, remoteSettings, onLocalSet = () => undefined }: SettingsTestHostProps = $props();
+	let {
+		appShell,
+		remoteSettings,
+		onLocalSet = () => undefined,
+		onLocalToggle = () => undefined,
+	}: SettingsTestHostProps = $props();
+	let desktopLayoutOrder = $state<DesktopLayoutOrder>(['chat-list', 'main', 'workspace-sidebar']);
+	let globalShortcuts = $state<GlobalShortcutOverrides>({});
 	const agentIds = ['claude', 'codex', 'amp', 'cursor', 'factory', 'opencode', 'pi'];
 	const agentLabels: Record<string, string> = {
 		claude: 'Claude',
@@ -174,21 +187,34 @@
 	setLocalSettings({
 		theme: 'system',
 		colorblindMode: false,
+		overlayBackdropEffects: true,
 		hideChatListWhenGitInMain: false,
+		get desktopLayoutOrder() {
+			return desktopLayoutOrder;
+		},
 		autoExpandTools: false,
 		showThinking: true,
+		allowDirectChats: false,
+		reduceMotion: false,
 		hiddenToolTypes: [],
 		showQuickCommitTray: true,
 		autoScrollToBottom: true,
 		sendByShiftEnter: false,
+		get globalShortcuts() {
+			return globalShortcuts;
+		},
 		chatMaxWidth: 'none',
-		textEditorOpenPlacement: 'dialog',
-		imageViewerOpenPlacement: 'dialog',
-		markdownViewerOpenPlacement: 'dialog',
+		textEditorOpenPlacement: 'source',
+		imageViewerOpenPlacement: 'source',
+		markdownViewerOpenPlacement: 'source',
 		set(key: string, value: unknown) {
+			if (key === 'desktopLayoutOrder') desktopLayoutOrder = normalizeDesktopLayoutOrder(value);
+			if (key === 'globalShortcuts') globalShortcuts = value as GlobalShortcutOverrides;
 			onLocalSet(key, value);
 		},
-		toggle() {},
+		toggle(key: string) {
+			onLocalToggle(key);
+		},
 		areToolTypesHidden() {
 			return false;
 		},

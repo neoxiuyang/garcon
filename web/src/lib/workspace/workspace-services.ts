@@ -1,7 +1,5 @@
-import { getAuthToken } from '$lib/api/client.js';
 import * as m from '$lib/paraglide/messages.js';
 import type { AppShellStore } from '$lib/stores/app-shell.svelte.js';
-import type { AuthStore } from '$lib/stores/auth.svelte.js';
 import type { ChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 import { FileSessionRegistry } from '$lib/files/sessions/file-session-registry.svelte.js';
 import type { FileRendererMode } from '$lib/files/sessions/file-session.svelte.js';
@@ -10,14 +8,20 @@ import { GitQuickSummaryStore } from '$lib/git/surface/git-quick-summary.svelte.
 import { gitProjectInvalidations } from '$lib/git/surface/git-project-invalidation.svelte.js';
 import { GitMutationCoordinator } from '$lib/git/surface/git-mutations.svelte.js';
 import { GitBranchSelectorState } from '$lib/git/targets/git-branch-selector-state.svelte.js';
-import type { LocalSettingsStore } from '$lib/stores/local-settings.svelte.js';
-import type { ModelCatalogStore } from '$lib/stores/model-catalog.svelte.js';
+import { GitReviewDisplaySettingsStore } from '$lib/git/review/git-review-display-settings.svelte.js';
+import { GitViewLauncher } from '$lib/git/surface/git-view-launcher.svelte.js';
+import type {
+	FileOpenPlacementPreference,
+	LocalSettingsStore,
+} from '$lib/stores/local-settings.svelte.js';
+import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte.js';
 import type { NavigationStore } from '$lib/stores/navigation.svelte.js';
 import type { NotificationsStore } from '$lib/stores/notifications.svelte.js';
-import { createPullRequestsStore } from '$lib/stores/pull-requests.svelte.js';
+import { createPullRequestsStore } from '$lib/git/pull-requests/pull-requests-store.svelte.js';
 import { CommitController } from '$lib/git/commit/commit-controller.svelte.js';
 import { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
 import { TerminalRegistry } from '$lib/terminal/sessions/terminal-registry.svelte.js';
+import type { PrimaryWsConnectionPort } from '$lib/ws/connection.svelte.js';
 import { createWorkspaceLayoutStore } from './workspace-layout.svelte.js';
 import { getLocalStorageItem, LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence.js';
 import { ChatInteractionGate } from './chat-interaction-gate.svelte.js';
@@ -34,25 +38,32 @@ import { WorkspaceTransitionArbiter } from './workspace-transition-arbiter.js';
 import {
 	singletonSurfaceId,
 	type DesktopPlacement,
+	type PresentationHostId,
 	type WorkspaceLayoutReader,
 } from './surface-types.js';
 
-export function configuredFilePlacement(
+export function resolveConfiguredFilePlacement(
 	settings: LocalSettingsStore,
 	mode: FileRendererMode,
+	origin: PresentationHostId,
 ): DesktopPlacement {
-	switch (mode) {
-		case 'code':
-			return settings.textEditorOpenPlacement;
-		case 'image':
-			return settings.imageViewerOpenPlacement;
-		case 'markdown':
-			return settings.markdownViewerOpenPlacement;
-	}
+	const preference: FileOpenPlacementPreference = (() => {
+		switch (mode) {
+			case 'code':
+				return settings.textEditorOpenPlacement;
+			case 'image':
+				return settings.imageViewerOpenPlacement;
+			case 'markdown':
+				return settings.markdownViewerOpenPlacement;
+		}
+	})();
+
+	if (preference === 'source') return origin === 'mobile' ? 'main' : origin;
+	if (preference === 'other') return origin === 'main' ? 'sidebar' : 'main';
+	return preference;
 }
 
 export interface WorkspaceRootDependencies {
-	auth: AuthStore;
 	appShell: AppShellStore;
 	chatSessions: ChatSessionsStore;
 	ghCapability: GhCapabilityStore;
@@ -61,6 +72,7 @@ export interface WorkspaceRootDependencies {
 	navigation: NavigationStore;
 	notifications: NotificationsStore;
 	terminalIdentity: { readonly clientId: string | null };
+	ws: PrimaryWsConnectionPort;
 	getRouteIdentity(): string;
 	onTerminalLauncherDismissed(): void;
 	isTerminalLauncherDismissed(): boolean;
@@ -78,6 +90,8 @@ export interface WorkspaceServices {
 	gitQuickSummary: GitQuickSummaryStore;
 	gitMutations: GitMutationCoordinator;
 	gitBranchActions: GitBranchSelectorState;
+	gitReviewDisplay: GitReviewDisplaySettingsStore;
+	gitViews: GitViewLauncher;
 	singletonSurfaces: SingletonSurfaceRegistry;
 	files: FileSessionRegistry;
 	coordinator: WorkspaceCoordinator;
@@ -105,8 +119,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 	let placement: WorkspaceCoordinator | null = null;
 	let terminalLayoutBinding: TerminalLayoutBinding | null = null;
 	const terminals = new TerminalRegistry({
-		getToken: getAuthToken,
-		getAuthDisabled: () => deps.auth.authDisabled,
+		connection: deps.ws,
 		getClientId: () => {
 			if (!deps.terminalIdentity.clientId) {
 				throw new Error('Terminal client identity is not ready');
@@ -142,7 +155,8 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			);
 		},
 	});
-	const gitBranchActions = new GitBranchSelectorState({
+	const createGitBranchSelector = () =>
+		new GitBranchSelectorState({
 		openMainInert: (commitOpen) => transientLayers.open('main-inert', commitOpen),
 		runMutation: (surfaceId, projectPath, effectiveProjectKey, execute) =>
 			gitMutations.run({
@@ -152,10 +166,17 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 				execute,
 				didMutate: (result) => result.success,
 			}),
-	});
+		});
+	const gitBranchActions = createGitBranchSelector();
+	const gitReviewDisplay = new GitReviewDisplaySettingsStore();
 	const singletonSurfaces = new SingletonSurfaceRegistry({
 		createCommit: () =>
 			new CommitController({
+				createGitBranchSelector,
+				gitMutations,
+				invalidationVersion: (effectiveProjectKey) =>
+					gitProjectInvalidations.version(effectiveProjectKey),
+				reviewDisplay: gitReviewDisplay,
 				runMutation: (request) =>
 					gitMutations.run({
 						surfaceId: singletonSurfaceId('commit'),
@@ -166,9 +187,11 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			createPullRequestsStore({
 				notifyError: (message) => deps.notifications.error(message),
 			}),
-		gitBranchActions,
+		createGitBranchSelector,
 		gitMutations,
-		getCurrentEffectiveProjectKey: () => context.currentProject?.effectiveProjectKey ?? null,
+		invalidationVersion: (effectiveProjectKey) =>
+			gitProjectInvalidations.version(effectiveProjectKey),
+		reviewDisplay: gitReviewDisplay,
 	});
 	const domainBindings = new WorkspaceDomainBindings({
 		workspaceContext: context,
@@ -182,7 +205,8 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 
 	const files: FileSessionRegistry = new FileSessionRegistry({
 		getIsMobile: () => deps.appShell.isMobile,
-		getDefaultPlacement: (mode) => configuredFilePlacement(deps.localSettings, mode),
+		getDefaultPlacement: (mode, origin) =>
+			resolveConfiguredFilePlacement(deps.localSettings, mode, origin),
 		getEditorSettings: () => ({
 			get wordWrap() {
 				return deps.localSettings.codeEditorWordWrap;
@@ -224,6 +248,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		onTerminalLauncherDismissed: deps.onTerminalLauncherDismissed,
 		getRouteIdentity: deps.getRouteIdentity,
 	});
+	const gitViews = new GitViewLauncher(coordinator, singletonSurfaces);
 	placement = coordinator;
 	terminalLayoutBinding = new TerminalLayoutBinding({
 		restoreSource: restore.source,
@@ -242,6 +267,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		appShell: deps.appShell,
 		navigation: deps.navigation,
 		files,
+		localSettings: deps.localSettings,
 	});
 
 	return {
@@ -255,6 +281,8 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		gitQuickSummary,
 		gitMutations,
 		gitBranchActions,
+		gitReviewDisplay,
+		gitViews,
 		singletonSurfaces,
 		files,
 		coordinator,

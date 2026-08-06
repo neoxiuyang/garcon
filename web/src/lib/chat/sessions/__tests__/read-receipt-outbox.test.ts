@@ -8,6 +8,7 @@ vi.mock('$lib/api/chats', () => ({
 import { ReadReceiptOutboxStore } from '../read-receipt-outbox.svelte';
 import { ChatSessionsStore } from '../chat-sessions.svelte';
 import { markChatsReadBatch } from '$lib/api/chats';
+import type { MarkChatsReadResponse } from '$shared/chat-list';
 
 const mockMarkBatch = vi.mocked(markChatsReadBatch);
 
@@ -82,10 +83,7 @@ describe('ReadReceiptOutboxStore', () => {
 	it('flushes pending receipts that arrive while a batch is already in flight', async () => {
 		const { outbox } = createTestStore();
 		let resolveFirstBatch:
-			| ((value: {
-					success: boolean;
-					results: Array<{ chatId: string; lastReadAt: string }>;
-			  }) => void)
+			| ((value: MarkChatsReadResponse) => void)
 			| undefined;
 
 		mockMarkBatch.mockImplementationOnce(
@@ -143,13 +141,14 @@ describe('ReadReceiptOutboxStore', () => {
 				tags: [],
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				activity: { createdAt: null, lastActivityAt: null, lastReadAt: null },
 				preview: { lastMessage: '' },
 				isPinned: false,
 				isArchived: false,
 				isActive: false,
+				isProcessing: false,
+				processingPhase: null,
 				isUnread: true,
 			},
 		]);
@@ -181,8 +180,7 @@ describe('ReadReceiptOutboxStore', () => {
 				tags: [],
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				activity: {
 					createdAt: null,
 					lastActivityAt: '2026-02-25T12:00:00.000Z',
@@ -192,6 +190,8 @@ describe('ReadReceiptOutboxStore', () => {
 				isPinned: false,
 				isArchived: false,
 				isActive: false,
+				isProcessing: false,
+				processingPhase: null,
 				isUnread: true,
 			},
 			{
@@ -205,8 +205,7 @@ describe('ReadReceiptOutboxStore', () => {
 				tags: [],
 				permissionMode: 'default',
 				thinkingMode: 'none',
-				claudeThinkingMode: 'auto',
-				ampAgentMode: 'smart',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 				activity: {
 					createdAt: null,
 					lastActivityAt: '2026-02-25T12:00:00.000Z',
@@ -216,6 +215,8 @@ describe('ReadReceiptOutboxStore', () => {
 				isPinned: false,
 				isArchived: false,
 				isActive: false,
+				isProcessing: false,
+				processingPhase: null,
 				isUnread: false,
 			},
 		]);

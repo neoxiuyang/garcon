@@ -15,6 +15,7 @@ import {
 import { assertWorkspaceLayoutInvariants } from './workspace-layout.svelte.js';
 import { canonicalWorkspaceSnapshot } from './canonical-layout.js';
 import { clampDesiredSidebarWidth } from './sidebar-sizing';
+import { isRecord } from '$shared/json';
 
 export type WorkspaceLayoutRestoreSource = 'absent' | 'valid' | 'fallback';
 
@@ -23,15 +24,13 @@ export interface WorkspaceLayoutParseResult {
 	snapshot: WorkspaceLayoutSnapshot;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 function parseRef(value: unknown): PersistedWorkspaceSurfaceRef | null {
 	if (!isRecord(value)) return null;
 	if (
 		value.type === 'singleton' &&
 		(value.kind === 'git' ||
+			value.kind === 'git-history' ||
+			value.kind === 'git-compare' ||
 			value.kind === 'pull-requests' ||
 			value.kind === 'files' ||
 			value.kind === 'commit')
@@ -130,7 +129,7 @@ export function parsePersistedWorkspaceLayout(raw: string | null): WorkspaceLayo
 					: mainBase.desiredSidebarWidth,
 			),
 			dialogFileSurfaceId: null,
-			manualFullscreen: false,
+			fullscreenHost: null,
 			mobileActiveSurfaceId: CHAT_SURFACE_ID,
 			mobileOnlySurfaceIds: [],
 			mobileReturnStack: [],

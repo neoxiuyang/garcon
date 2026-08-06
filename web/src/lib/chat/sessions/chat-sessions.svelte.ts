@@ -3,16 +3,17 @@
 // AppShell's local chats array and NavigationStore's selectedChat snapshot.
 
 import {
-	normalizeAmpAgentMode,
-	normalizeClaudeThinkingMode,
 	normalizePermissionMode,
 	normalizeThinkingMode,
 } from '$shared/chat-modes';
+import type { AgentSettingsEnvelope } from '$shared/agent-integration';
+import { createEmptyAgentSettings, normalizeAgentSettings } from '$shared/agent-settings';
 import {
 	deleteChat as deleteChatApi,
 	generateChatTitle,
-	getRunningChats,
 	listChats,
+	reorderChat as reorderChatApi,
+	setChatTags as setChatTagsApi,
 	setLastSelectedChat,
 } from '$lib/api/chats.js';
 import { updateSessionName } from '$lib/api/settings.js';
@@ -20,39 +21,83 @@ import type { ChatSession } from '$lib/types/session';
 import type { ChatSessionRecord, ChatStartupConfig } from '$lib/types/chat-session';
 import * as m from '$lib/paraglide/messages.js';
 import type { ChatListEntry, ChatOrderGroup } from '$shared/chat-list';
+import type { ChatProcessingEntry, ChatProcessingPhase } from '$shared/chat-types';
+import type {
+	ChatOrderBoundary,
+	ReorderChatResponse,
+} from '$shared/chat-order-contracts';
+
+export interface ChatProcessingTransition {
+	chatId: string;
+	previousPhase: ChatProcessingPhase | null;
+	phase: ChatProcessingPhase | null;
+}
 
 export interface ChatSessionsStoreDeps {
 	listChats?: typeof listChats;
-	getRunningChats?: typeof getRunningChats;
 	deleteChat?: typeof deleteChatApi;
 	setLastSelectedChat?: typeof setLastSelectedChat;
 	generateChatTitle?: typeof generateChatTitle;
 	updateSessionName?: typeof updateSessionName;
+	reorderChat?: typeof reorderChatApi;
+	setChatTags?: typeof setChatTagsApi;
 	notifyError?: (message: string) => void;
 }
 
-function normalizeModeFields<
+export interface ChatSessionsPort {
+	byId: Record<string, ChatSessionRecord>;
+	order: string[];
+	selectedChatId: string | null;
+	startupByChatId: Record<string, ChatStartupConfig>;
+	readonly selectedChat: ChatSessionRecord | null;
+	setSelectedChatId(chatId: string | null): void;
+	quietRefreshChats(): Promise<void>;
+	renameChat(chatId: string, newTitle: string): Promise<boolean>;
+	moveChatToBoundary(
+		chatId: string,
+		boundary: ChatOrderBoundary,
+	): Promise<ReorderChatResponse | null>;
+	setChatTags(chatId: string, tags: string[]): Promise<boolean>;
+	hasChat(chatId: string): boolean;
+	isDraft(chatId: string): boolean;
+	patchDraftStartup(chatId: string, patch: Partial<ChatStartupConfig>): void;
+	applyStartEntry(entry: ChatListEntry): void;
+	upsertServerChat(entry: ChatListEntry): void;
+	removeChat(chatId: string): void;
+	patchPreview(chatId: string, content: string, timestamp?: string): void;
+	patchChat(chatId: string, patch: Partial<ChatSessionRecord>): void;
+	patchLastReadAt(chatId: string, lastReadAt: string): void;
+	isChatProcessing(chatId: string): boolean;
+	processingPhase(chatId: string): ChatProcessingPhase | null;
+	applyProcessingEvent(chatId: string, phase: ChatProcessingPhase | null): ChatProcessingTransition;
+	reconcileProcessing(entries: readonly ChatProcessingEntry[]): ChatProcessingTransition[];
+}
+
+function normalizeExecutionFields<
 	T extends {
+		agentId: string;
 		permissionMode?: unknown;
 		thinkingMode?: unknown;
-		claudeThinkingMode?: unknown;
-		ampAgentMode?: unknown;
+		agentSettings?: AgentSettingsEnvelope;
 	},
 >(
 	value: T,
-): Pick<
-	ChatSessionRecord,
-	'permissionMode' | 'thinkingMode' | 'claudeThinkingMode' | 'ampAgentMode'
-> {
+): Pick<ChatSessionRecord, 'permissionMode' | 'thinkingMode' | 'agentSettings'> {
 	return {
 		permissionMode: normalizePermissionMode(value.permissionMode),
 		thinkingMode: normalizeThinkingMode(value.thinkingMode),
-		claudeThinkingMode: normalizeClaudeThinkingMode(value.claudeThinkingMode),
-		ampAgentMode: normalizeAmpAgentMode(value.ampAgentMode),
+		agentSettings: normalizeAgentSettings(
+			value.agentId,
+			value.agentSettings,
+			createEmptyAgentSettings(value.agentId),
+		),
 	};
 }
 
 function toRecord(session: ChatSession): ChatSessionRecord {
+	if (session.isProcessing !== (session.processingPhase !== null)) {
+		throw new Error(`Invalid processing projection for chat ${session.id}`);
+	}
 	return {
 		id: session.id,
 		projectPath: session.projectPath,
@@ -65,13 +110,14 @@ function toRecord(session: ChatSession): ChatSessionRecord {
 		apiProviderId: session.apiProviderId ?? null,
 		modelEndpointId: session.modelEndpointId ?? null,
 		modelProtocol: session.modelProtocol ?? null,
-		...normalizeModeFields(session),
+		...normalizeExecutionFields(session),
 		createdAt: session.activity?.createdAt ?? null,
 		lastActivityAt: session.activity?.lastActivityAt ?? null,
 		lastReadAt: session.activity?.lastReadAt ?? null,
 		isPinned: session.isPinned,
 		isArchived: session.isArchived ?? false,
-		isProcessing: session.isActive,
+		isProcessing: session.processingPhase !== null,
+		processingPhase: session.processingPhase,
 		isUnread: session.isUnread ?? false,
 		status: 'running',
 		lastMessage: session.preview?.lastMessage || undefined,
@@ -103,13 +149,14 @@ function sameRecord(a: ChatSessionRecord, b: ChatSessionRecord): boolean {
 		a.modelProtocol === b.modelProtocol &&
 		a.permissionMode === b.permissionMode &&
 		a.thinkingMode === b.thinkingMode &&
-		a.claudeThinkingMode === b.claudeThinkingMode &&
-		a.ampAgentMode === b.ampAgentMode &&
+		JSON.stringify(a.agentSettings) === JSON.stringify(b.agentSettings) &&
 		a.createdAt === b.createdAt &&
 		a.lastActivityAt === b.lastActivityAt &&
 		a.lastReadAt === b.lastReadAt &&
 		a.isPinned === b.isPinned &&
 		a.isArchived === b.isArchived &&
+		a.isProcessing === b.isProcessing &&
+		a.processingPhase === b.processingPhase &&
 		a.isUnread === b.isUnread &&
 		a.status === b.status &&
 		a.lastMessage === b.lastMessage &&
@@ -118,9 +165,30 @@ function sameRecord(a: ChatSessionRecord, b: ChatSessionRecord): boolean {
 	);
 }
 
-function preserveLocalPreview(prev: ChatSessionRecord | undefined, next: ChatSessionRecord): void {
-	if (prev?.lastMessage && !next.lastMessage) {
-		next.lastMessage = prev.lastMessage;
+function reconcileActivityProjection(
+	previous: ChatSessionRecord | undefined,
+	next: ChatSessionRecord,
+): void {
+	if (!previous) return;
+	let preservedLocalTimestamp = false;
+
+	if (previous.lastActivityAt && (!next.lastActivityAt || previous.lastActivityAt > next.lastActivityAt)) {
+		next.lastActivityAt = previous.lastActivityAt;
+		next.lastMessage = previous.lastMessage;
+		preservedLocalTimestamp = true;
+	} else if (previous.lastMessage && !next.lastMessage) {
+		next.lastMessage = previous.lastMessage;
+	}
+
+	if (previous.lastReadAt && (!next.lastReadAt || previous.lastReadAt > next.lastReadAt)) {
+		next.lastReadAt = previous.lastReadAt;
+		preservedLocalTimestamp = true;
+	}
+
+	if (preservedLocalTimestamp) {
+		next.isUnread = Boolean(
+			next.lastActivityAt && (!next.lastReadAt || next.lastActivityAt > next.lastReadAt),
+		);
 	}
 }
 
@@ -186,7 +254,7 @@ function insertServerEntry(
 	);
 }
 
-export class ChatSessionsStore {
+export class ChatSessionsStore implements ChatSessionsPort {
 	byId = $state<Record<string, ChatSessionRecord>>({});
 	order = $state<string[]>([]);
 	selectedChatId = $state<string | null>(null);
@@ -200,7 +268,8 @@ export class ChatSessionsStore {
 	#selectionWriteInFlight = false;
 	#selectionWritePending: string | null | undefined = undefined;
 	#selectionWriteAcked: string | null = null;
-	readonly #pendingProcessingChatIds = new Set<string>();
+	#processingSnapshot: Map<string, ChatProcessingPhase> | null = null;
+	readonly #processingOverrides = new Map<string, ChatProcessingPhase | null>();
 
 	#selectedChat = $derived.by(() => {
 		if (!this.selectedChatId) return null;
@@ -277,20 +346,6 @@ export class ChatSessionsStore {
 		return this.#refresh(false);
 	}
 
-	/** Refreshes sessions before reconciling the real-time processing snapshot. */
-	async refreshChatsAndReconcileProcessing(): Promise<void> {
-		await this.quietRefreshChats();
-		const fetchRunningChats = this.#deps.getRunningChats ?? getRunningChats;
-		const running = await fetchRunningChats();
-		const activeChatIds = new Set<string>();
-		for (const sessionsForProvider of Object.values(running.sessions)) {
-			for (const session of sessionsForProvider) {
-				if (session.id) activeChatIds.add(session.id);
-			}
-		}
-		this.reconcileProcessing(activeChatIds);
-	}
-
 	/** Deletes a chat server-side after callers apply any optimistic local removal. */
 	async deleteRemoteChat(chatId: string): Promise<void> {
 		try {
@@ -311,6 +366,48 @@ export class ChatSessionsStore {
 		} catch (err) {
 			console.error('[ChatSessionsStore] Rename failed:', err);
 			this.#deps.notifyError?.(m.notifications_rename_chat_failed());
+			return false;
+		}
+	}
+
+	async moveChatToBoundary(
+		chatId: string,
+		boundary: ChatOrderBoundary,
+	): Promise<ReorderChatResponse | null> {
+		try {
+			const reorderRemoteChat = this.#deps.reorderChat ?? reorderChatApi;
+			const result = await reorderRemoteChat({
+				chatId,
+				placement: { kind: 'boundary', boundary },
+			});
+			await this.quietRefreshChats();
+			return result;
+		} catch (err) {
+			console.error('[ChatSessionsStore] Reorder failed:', err);
+			this.#deps.notifyError?.(m.notifications_reorder_chats_failed());
+			return null;
+		}
+	}
+
+	async setChatTags(chatId: string, tags: string[]): Promise<boolean> {
+		const chat = this.byId[chatId];
+		if (!chat) return false;
+		if (chat.status === 'draft') {
+			this.patchDraftStartup(chatId, { tags });
+			this.patchChat(chatId, { tags });
+			return true;
+		}
+
+		try {
+			const setRemoteTags = this.#deps.setChatTags ?? setChatTagsApi;
+			const result = await setRemoteTags(chatId, tags);
+			if (!result.success) return false;
+			this.patchChat(chatId, { tags: result.tags });
+			await this.quietRefreshChats();
+			return true;
+		} catch (err) {
+			console.error('[ChatSessionsStore] Tag update failed:', err);
+			this.#deps.notifyError?.(m.notifications_update_chat_tags_failed());
 			return false;
 		}
 	}
@@ -381,6 +478,11 @@ export class ChatSessionsStore {
 	upsertFromServer(sessions: ChatSession[]): void {
 		const nextById: Record<string, ChatSessionRecord> = {};
 		const nextOrder: string[] = [];
+		const previousServerChatIds = new Set(
+			Object.values(this.byId)
+				.filter((record) => record.status !== 'draft')
+				.map((record) => record.id),
+		);
 
 		// Preserve drafts that the server doesn't know about yet.
 		for (const [id, record] of Object.entries(this.byId)) {
@@ -393,19 +495,13 @@ export class ChatSessionsStore {
 
 		for (const session of sessions) {
 			const next = toRecord(session);
-			if (this.#pendingProcessingChatIds.delete(next.id)) {
-				next.isProcessing = true;
-			}
+			next.processingPhase = this.#resolveProcessing(next.id, next.processingPhase);
+			next.isProcessing = next.processingPhase !== null;
 			const prev = this.byId[next.id];
-			preserveLocalPreview(prev, next);
+			reconcileActivityProjection(prev, next);
 			if (prev && sameRecord(prev, next)) {
 				nextById[next.id] = prev;
 			} else {
-				// Preserve WS-authoritative isProcessing flag; the REST
-				// isActive snapshot can lag behind real-time WS events.
-				if (prev?.isProcessing && !next.isProcessing) {
-					next.isProcessing = true;
-				}
 				nextById[next.id] = next;
 			}
 			nextOrder.push(next.id);
@@ -426,6 +522,11 @@ export class ChatSessionsStore {
 
 		// Prepend draft IDs that aren't in the server order.
 		const serverIdSet = new Set(nextOrder);
+		for (const chatId of previousServerChatIds) {
+			if (serverIdSet.has(chatId)) continue;
+			this.#processingOverrides.delete(chatId);
+			this.#processingSnapshot?.delete(chatId);
+		}
 		const draftOrder: string[] = [];
 		for (const id of this.order) {
 			if (nextById[id]?.status === 'draft' && !serverIdSet.has(id)) {
@@ -441,7 +542,7 @@ export class ChatSessionsStore {
 		const { id, projectPath, startup } = params;
 		const normalizedStartup = {
 			...startup,
-			...normalizeModeFields(startup),
+			...normalizeExecutionFields(startup),
 		};
 
 		const draft: ChatSessionRecord = {
@@ -456,13 +557,14 @@ export class ChatSessionsStore {
 			apiProviderId: normalizedStartup.apiProviderId ?? null,
 			modelEndpointId: normalizedStartup.modelEndpointId ?? null,
 			modelProtocol: normalizedStartup.modelProtocol ?? null,
-			...normalizeModeFields(normalizedStartup),
+			...normalizeExecutionFields(normalizedStartup),
 			createdAt: null,
 			lastActivityAt: null,
 			lastReadAt: null,
 			isPinned: false,
 			isArchived: false,
 			isProcessing: false,
+			processingPhase: null,
 			isUnread: false,
 			status: 'draft',
 			tags: normalizedStartup.tags ?? [],
@@ -484,7 +586,7 @@ export class ChatSessionsStore {
 		const nextStartup = {
 			...startup,
 			...patch,
-			...normalizeModeFields({ ...startup, ...patch }),
+			...normalizeExecutionFields({ ...startup, ...patch }),
 		};
 		this.startupByChatId = {
 			...this.startupByChatId,
@@ -503,10 +605,9 @@ export class ChatSessionsStore {
 	#mergeServerEntry(entry: ChatListEntry, clearStartup: boolean): void {
 		const next = toRecord(entry);
 		const previous = this.byId[entry.id];
-		preserveLocalPreview(previous, next);
-		if (this.#pendingProcessingChatIds.delete(entry.id) || previous?.isProcessing) {
-			next.isProcessing = true;
-		}
+		reconcileActivityProjection(previous, next);
+		next.processingPhase = this.#resolveProcessing(entry.id, next.processingPhase);
+		next.isProcessing = next.processingPhase !== null;
 		const nextById = { ...this.byId, [entry.id]: next };
 		const nextOrder = insertServerEntry(this.order, nextById, entry.id, entry.orderGroup, previous);
 		this.byId = nextById;
@@ -519,7 +620,8 @@ export class ChatSessionsStore {
 	}
 
 	removeChat(chatId: string): void {
-		this.#pendingProcessingChatIds.delete(chatId);
+		this.#processingOverrides.delete(chatId);
+		this.#processingSnapshot?.delete(chatId);
 		if (!this.byId[chatId]) return;
 
 		const nextById = { ...this.byId };
@@ -541,11 +643,19 @@ export class ChatSessionsStore {
 	patchPreview(chatId: string, content: string, timestamp?: string): void {
 		const chat = this.byId[chatId];
 		if (!chat) return;
+		if (timestamp && chat.lastActivityAt && timestamp < chat.lastActivityAt) return;
 		const lastActivityAt = timestamp ?? chat.lastActivityAt;
-		if ((chat.lastMessage || '') === content && chat.lastActivityAt === lastActivityAt) return;
+		const isUnread = timestamp
+			? Boolean(lastActivityAt && (!chat.lastReadAt || lastActivityAt > chat.lastReadAt))
+			: chat.isUnread;
+		if (
+			(chat.lastMessage || '') === content
+			&& chat.lastActivityAt === lastActivityAt
+			&& chat.isUnread === isUnread
+		) return;
 		this.byId = {
 			...this.byId,
-			[chatId]: { ...chat, lastMessage: content, lastActivityAt },
+			[chatId]: { ...chat, lastMessage: content, lastActivityAt, isUnread },
 		};
 	}
 
@@ -556,7 +666,7 @@ export class ChatSessionsStore {
 		const nextChat = {
 			...chat,
 			...patch,
-			...normalizeModeFields({ ...chat, ...patch }),
+			...normalizeExecutionFields({ ...chat, ...patch }),
 		};
 		this.byId = {
 			...this.byId,
@@ -570,53 +680,72 @@ export class ChatSessionsStore {
 	patchLastReadAt(chatId: string, lastReadAt: string): void {
 		const chat = this.byId[chatId];
 		if (!chat) return;
-		const isUnread = Boolean(chat.lastActivityAt && chat.lastActivityAt > lastReadAt);
-		if (chat.lastReadAt === lastReadAt && chat.isUnread === isUnread) return;
+		const reconciledLastReadAt = chat.lastReadAt && chat.lastReadAt > lastReadAt
+			? chat.lastReadAt
+			: lastReadAt;
+		const isUnread = Boolean(
+			chat.lastActivityAt && chat.lastActivityAt > reconciledLastReadAt,
+		);
+		if (chat.lastReadAt === reconciledLastReadAt && chat.isUnread === isUnread) return;
 		this.byId = {
 			...this.byId,
-			[chatId]: { ...chat, lastReadAt, isUnread },
+			[chatId]: { ...chat, lastReadAt: reconciledLastReadAt, isUnread },
 		};
 	}
 
-	/** Sets the processing flag for a single chat. Processing events can arrive
-	 *  before an external chat appears in the latest server snapshot. */
-	setChatProcessing(chatId: string, isProcessing: boolean): void {
+	/** Returns WebSocket-authoritative processing state before or after list hydration. */
+	isChatProcessing(chatId: string): boolean {
+		return this.processingPhase(chatId) !== null;
+	}
+
+	processingPhase(chatId: string): ChatProcessingPhase | null {
+		return this.#resolveProcessing(chatId, this.byId[chatId]?.processingPhase ?? null);
+	}
+
+	/** Applies a WebSocket-authoritative processing event for one chat. */
+	applyProcessingEvent(
+		chatId: string,
+		phase: ChatProcessingPhase | null,
+	): ChatProcessingTransition {
+		const previousPhase = this.processingPhase(chatId);
+		this.#processingOverrides.set(chatId, phase);
 		const chat = this.byId[chatId];
-		if (!chat) {
-			if (isProcessing) this.#pendingProcessingChatIds.add(chatId);
-			else this.#pendingProcessingChatIds.delete(chatId);
-			return;
-		}
+		if (!chat) return { chatId, previousPhase, phase };
 
-		this.#pendingProcessingChatIds.delete(chatId);
-		if (chat.isProcessing === isProcessing) return;
-		this.byId = {
-			...this.byId,
-			[chatId]: { ...chat, isProcessing },
-		};
+		if (chat.processingPhase !== phase || chat.isProcessing !== (phase !== null)) {
+			this.byId = {
+				...this.byId,
+				[chatId]: { ...chat, isProcessing: phase !== null, processingPhase: phase },
+			};
+		}
+		return { chatId, previousPhase, phase };
 	}
 
-	/** Reconciles processing state from a server-authoritative snapshot.
-	 *  Only mutates records whose isProcessing value actually differs
-	 *  from the snapshot to avoid unnecessary Svelte reactivity triggers.
-	 *
-	 *  NOTE: A narrow race exists where a snapshot arrives slightly after
-	 *  a turn_complete event, briefly re-setting isProcessing=true for a
-	 *  just-finished chat. This is self-healing -- the next lifecycle
-	 *  event corrects it. */
-	reconcileProcessing(activeChatIds: Set<string>): void {
-		this.#pendingProcessingChatIds.clear();
-		for (const chatId of activeChatIds) {
-			if (!this.byId[chatId]) this.#pendingProcessingChatIds.add(chatId);
-		}
+	/** Replaces processing state from a correlated snapshot. Later WebSocket
+	 *  events override this baseline; REST list responses never do. */
+	reconcileProcessing(entries: readonly ChatProcessingEntry[]): ChatProcessingTransition[] {
+		const snapshot = new Map(entries.map((entry) => [entry.chatId, entry.phase]));
+		const chatIds = new Set([
+			...Object.keys(this.byId),
+			...(this.#processingSnapshot?.keys() ?? []),
+			...this.#processingOverrides.keys(),
+			...snapshot.keys(),
+		]);
+		const transitions = [...chatIds].map((chatId) => ({
+			chatId,
+			previousPhase: this.processingPhase(chatId),
+			phase: snapshot.get(chatId) ?? null,
+		}));
+		this.#processingSnapshot = snapshot;
+		this.#processingOverrides.clear();
 
 		let changed = false;
 		const nextById = { ...this.byId };
 
 		for (const [id, record] of Object.entries(nextById)) {
-			const shouldBeProcessing = activeChatIds.has(id);
-			if (record.isProcessing !== shouldBeProcessing) {
-				nextById[id] = { ...record, isProcessing: shouldBeProcessing };
+			const phase = snapshot.get(id) ?? null;
+			if (record.processingPhase !== phase || record.isProcessing !== (phase !== null)) {
+				nextById[id] = { ...record, isProcessing: phase !== null, processingPhase: phase };
 				changed = true;
 			}
 		}
@@ -624,6 +753,17 @@ export class ChatSessionsStore {
 		if (changed) {
 			this.byId = nextById;
 		}
+		return transitions.filter((transition) => transition.previousPhase !== transition.phase);
+	}
+
+	#resolveProcessing(
+		chatId: string,
+		restValue: ChatProcessingPhase | null,
+	): ChatProcessingPhase | null {
+		const override = this.#processingOverrides.get(chatId);
+		if (override !== undefined || this.#processingOverrides.has(chatId)) return override ?? null;
+		if (this.#processingSnapshot) return this.#processingSnapshot.get(chatId) ?? null;
+		return restValue;
 	}
 }
 

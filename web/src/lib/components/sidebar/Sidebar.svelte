@@ -13,14 +13,19 @@
 		getReadReceiptOutbox,
 		getSidebarProjectCollapse,
 		getSidebarSearch,
+		getRemoteSettings,
 	} from '$lib/context';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
-	import type { ChatOrderList, ReorderQuickTarget } from '$lib/api/chats.js';
+	import type {
+		PersistedChatOrderGroup,
+		RelativeChatOrderPlacement,
+	} from '$shared/chat-order-contracts';
 	import { createPerListWriteQueue } from './reorder-write-queue';
 	import { SidebarController, type SidebarBulkAction } from './sidebar-controller.svelte';
 	import { SidebarBulkDeleteState } from './sidebar-bulk-delete-state.svelte';
 	import { SidebarChatSelectionState } from '$lib/components/sidebar/sidebar-chat-selection-state.svelte.js';
 	import { addTagToQuery } from '$lib/sidebar/search/sidebar-search.js';
+	import { transcriptSearchFacetSignature } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 	import { buildSidebarDisplayChatIds, buildSidebarProjectKeys } from './sidebar-row-model';
 	import type { SidebarDisplayOptions } from './sidebar-display-options';
 	import type { SavedChatSearch } from '$lib/api/settings';
@@ -29,9 +34,9 @@
 	import * as m from '$lib/paraglide/messages.js';
 
 	interface QuickMoveWrite {
-		list: ChatOrderList;
+		list: PersistedChatOrderGroup;
 		chatId: string;
-		target: ReorderQuickTarget;
+		placement: RelativeChatOrderPlacement;
 		onSuccess?: () => void;
 		onFailure?: () => void;
 	}
@@ -86,6 +91,7 @@
 	const readReceiptOutbox = getReadReceiptOutbox();
 	const projectCollapse = getSidebarProjectCollapse();
 	const sidebarSearch = getSidebarSearch();
+	const remoteSettings = getRemoteSettings();
 	const controller = new SidebarController({
 		get onQuietRefresh() {
 			return onQuietRefresh;
@@ -100,12 +106,20 @@
 	let isBulkOperating = $state(false);
 	let currentTime = $state(new Date());
 	let isMarkingAllRead = $state(false);
+	let transcriptSearchRetryVersion = $state(0);
 	let displayOptions = $derived<SidebarDisplayOptions>({
 		groupByProject: localSettings.sidebarGroupByProject,
 		groupNestedProjectPaths: localSettings.sidebarGroupNestedProjectPaths,
 		compactChatItems: localSettings.sidebarCompactChatItems,
 		sortMode: localSettings.sidebarSortMode,
 	});
+	let transcriptSearchTarget = $derived(
+		sidebarSearch.searchDialogOpen ? sidebarSearch.draftQuery : sidebarSearch.activeQuery,
+	);
+	let transcriptSearchChatSignature = $derived(transcriptSearchFacetSignature(chats));
+	let transcriptSearchEnabled = $derived(
+		remoteSettings.snapshot?.features?.transcriptSearch.enabled === true,
+	);
 
 	let visibleUnreadChatIds = $derived.by(() =>
 		sidebarSearch.filteredChats
@@ -159,6 +173,27 @@
 		};
 	});
 
+	$effect(() => {
+		const query = transcriptSearchTarget;
+		const enabled = transcriptSearchEnabled;
+		transcriptSearchChatSignature;
+		transcriptSearchRetryVersion;
+		if (!enabled || !query.trim()) {
+			sidebarSearch.clearTranscriptSearch();
+			return;
+		}
+
+		const controller = new AbortController();
+		const timeoutId = setTimeout(() => {
+			void sidebarSearch.refreshTranscriptSearch(query, { signal: controller.signal });
+		}, 150);
+
+		return () => {
+			clearTimeout(timeoutId);
+			controller.abort();
+		};
+	});
+
 	function handleChatClick(chatId: string) {
 		onChatSelect(chatId);
 	}
@@ -177,9 +212,9 @@
 		onNewChat();
 	}
 
-	const quickMoveQueue = createPerListWriteQueue<ChatOrderList, QuickMoveWrite>(
-		async ({ chatId, target }) => {
-			await controller.quickMove(chatId, target);
+	const quickMoveQueue = createPerListWriteQueue<PersistedChatOrderGroup, QuickMoveWrite>(
+		async ({ chatId, placement }) => {
+			await controller.reorderChat(chatId, placement);
 		},
 		(error, task) => {
 			reportActionFailure(
@@ -191,13 +226,13 @@
 	);
 
 	function handleQuickMove(
-		list: ChatOrderList,
+		list: PersistedChatOrderGroup,
 		chatId: string,
-		target: ReorderQuickTarget,
+		placement: RelativeChatOrderPlacement,
 		onSuccess?: () => void,
 		onFailure?: () => void,
 	) {
-		quickMoveQueue.enqueue({ list, chatId, target, onSuccess, onFailure });
+		quickMoveQueue.enqueue({ list, chatId, placement, onSuccess, onFailure });
 	}
 
 	// Multi-select mode handlers.
@@ -385,8 +420,15 @@
 	);
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -- keydown on container for Escape handling -->
-<div class="h-full flex flex-col bg-card md:select-none relative" onkeydown={handleSidebarKeydown}>
+<!-- svelte-ignore a11y_no_static_element_interactions -- container delegates bubbled Escape handling for the sidebar subtree; follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register -->
+<div
+	data-slot="sidebar"
+	class={[
+		'h-full flex flex-col bg-card md:select-none relative',
+		localSettings.reduceMotion && 'sidebar-reduce-motion',
+	]}
+	onkeydown={handleSidebarKeydown}
+>
 	<div class="order-1 flex-shrink-0">
 		<SidebarSearchDock
 			{isLoading}
@@ -544,8 +586,14 @@
 <SidebarSearchDialog
 	open={sidebarSearch.searchDialogOpen}
 	query={sidebarSearch.draftQuery}
-	filteredChats={sidebarSearch.dialogFilteredChats}
+	filteredChats={sidebarSearch.dialogDisplayChats}
 	savedSearches={sidebarSearch.searchDialogSavedSearches}
+	transcriptMatchesByChatId={sidebarSearch.transcriptSearchResultsByChatId}
+	{transcriptSearchEnabled}
+	transcriptSearchLoading={sidebarSearch.transcriptSearchLoading}
+	transcriptSearchIndexing={sidebarSearch.transcriptSearchIndexing}
+	transcriptSearchIndex={sidebarSearch.transcriptSearchIndex}
+	transcriptSearchError={sidebarSearch.transcriptSearchError}
 	{currentTime}
 	highlightedIndex={sidebarSearch.highlightedResultIndex}
 	onQueryChange={(q) => sidebarSearch.updateDraftQuery(q)}
@@ -556,6 +604,10 @@
 	onHighlightChange={(i) => {
 		sidebarSearch.highlightedResultIndex = i;
 	}}
+	onRetryTranscriptSearch={() => {
+		transcriptSearchRetryVersion += 1;
+	}}
+	reduceMotion={localSettings.reduceMotion}
 	onClose={() => sidebarSearch.closeSearchDialog()}
 />
 

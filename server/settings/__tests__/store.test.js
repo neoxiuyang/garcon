@@ -21,8 +21,7 @@ function defaultExecutionDefaults() {
   return {
     permissionMode: 'default',
     thinkingMode: 'none',
-    claudeThinkingMode: 'auto',
-    ampAgentMode: 'smart',
+    agentSettingsById: {},
   };
 }
 
@@ -117,6 +116,20 @@ describe('settings store', () => {
       expect(name).toBe('Trimmed Title');
     });
 
+    it('setSessionNameIfAbsent preserves an explicit title queued first', async () => {
+      const explicitWrite = store.setSessionName('abc', 'Explicit Title');
+      const generatedWrite = store.setSessionNameIfAbsent('abc', 'Generated Title');
+
+      await expect(generatedWrite).resolves.toBe(false);
+      await explicitWrite;
+      expect(store.getChatName('abc')).toBe('Explicit Title');
+    });
+
+    it('setSessionNameIfAbsent persists when no title exists', async () => {
+      await expect(store.setSessionNameIfAbsent('abc', 'Generated Title')).resolves.toBe(true);
+      expect(store.getChatName('abc')).toBe('Generated Title');
+    });
+
     it('removeSessionName deletes the entry', async () => {
       await store.setSessionName('abc', 'My Title');
       await store.removeSessionName('abc');
@@ -157,6 +170,45 @@ describe('settings store', () => {
       const ui = await store.getUiSettings();
       expect(ui.theme).toBe('dark');
       expect(ui.fontSize).toBe(14);
+    });
+
+    it('strips commit-only fields from title settings while preserving commit settings', async () => {
+      await store.setUiSettings({
+        chatTitle: {
+          enabled: true,
+          agentId: 'codex',
+          model: 'gpt-5.5',
+          customPrompt: 'Unsupported title prompt',
+          useCommonDirPrefix: true,
+        },
+        commitMessage: {
+          enabled: false,
+          agentId: 'codex',
+          model: 'gpt-5.5',
+          customPrompt: 'Summarize the diff',
+          useCommonDirPrefix: true,
+        },
+      });
+
+      expect(store.getUiSettings()).toMatchObject({
+        chatTitle: {
+          enabled: true,
+          agentId: 'codex',
+          model: 'gpt-5.5',
+        },
+        commitMessage: {
+          agentId: 'codex',
+          model: 'gpt-5.5',
+          customPrompt: 'Summarize the diff',
+          useCommonDirPrefix: true,
+        },
+      });
+      expect(store.getUiSettings().chatTitle).not.toHaveProperty('customPrompt');
+      expect(store.getUiSettings().chatTitle).not.toHaveProperty('useCommonDirPrefix');
+      expect(store.getUiSettings().commitMessage).not.toHaveProperty('enabled');
+
+      const persisted = JSON.parse(await fs.readFile(settingsFile(), 'utf8'));
+      expect(persisted.ui).toEqual(store.getUiSettings());
     });
 
     it('trims and persists app identity title settings', async () => {
@@ -559,6 +611,7 @@ describe('settings store', () => {
     it('returns empty settings for missing file', async () => {
       const settings = await store.loadSettings();
       expect(settings).toEqual({
+        features: { transcriptSearch: { enabled: false } },
         ui: {}, paths: {}, chatNames: {}, remoteSettingsVersion: 0,
         pinnedChatIds: [], normalChatIds: [], archivedChatIds: [],
         ...startupSettings(),
@@ -571,52 +624,13 @@ describe('settings store', () => {
       await fs.writeFile(settingsFile(), 'not json{{{', 'utf8');
       const settings = await store.loadSettings();
       expect(settings).toEqual({
+        features: { transcriptSearch: { enabled: false } },
         ui: {}, paths: {}, chatNames: {}, remoteSettingsVersion: 0,
         pinnedChatIds: [], normalChatIds: [], archivedChatIds: [],
         ...startupSettings(),
         chatFolders: [],
         savedChatSearches: [],
       });
-    });
-
-    it('migrates legacy startup settings on load', async () => {
-      await writeRaw({
-        ui: {}, paths: {}, chatNames: {},
-        pinnedChatIds: [], normalChatIds: [], archivedChatIds: [],
-        chatFolders: [],
-        lastAgentId: 'codex',
-        lastProjectPath: '/workspace/project',
-        lastModel: 'gpt-5.4',
-        lastApiProviderId: null,
-        lastModelEndpointId: null,
-        lastModelProtocol: null,
-        lastPermissionMode: 'acceptEdits',
-        lastThinkingMode: 'medium',
-        lastClaudeThinkingMode: 'off',
-        lastAmpAgentMode: 'deep',
-      });
-
-      const settings = await store.loadSettings();
-      expect(settings.recentAgentSettings).toEqual([{
-        agentId: 'codex',
-        model: 'gpt-5.4',
-        apiProviderId: null,
-        modelEndpointId: null,
-        modelProtocol: null,
-      }]);
-      expect(settings.paths.recentProjectPaths).toEqual(['/workspace/project']);
-      expect(settings.executionDefaults.global).toEqual({
-        permissionMode: 'acceptEdits',
-        thinkingMode: 'medium',
-        claudeThinkingMode: 'off',
-        ampAgentMode: 'deep',
-      });
-      expect(settings.executionDefaults.byAgent.codex).toEqual(settings.executionDefaults.global);
-
-      const persisted = JSON.parse(await fs.readFile(settingsFile(), 'utf8'));
-      for (const key of ['last' + 'AgentId', 'last' + 'ProjectPath', 'last' + 'Model', 'last' + 'PermissionMode']) {
-        expect(persisted[key]).toBeUndefined();
-      }
     });
 
     it('normalizes invalid execution defaults on load', async () => {
@@ -627,14 +641,13 @@ describe('settings store', () => {
           global: {
             permissionMode: 'bogus',
             thinkingMode: 'very-hard',
-            claudeThinkingMode: 'sometimes',
-            ampAgentMode: 'unreal',
+            agentSettingsById: { invalid: true },
           },
           byAgent: {
             codex: {
               permissionMode: 'manualBypass',
               thinkingMode: 'medium',
-              claudeThinkingMode: 'sometimes',
+              agentSettingsById: { codex: { ownerId: 'wrong', schemaVersion: 1, values: {} } },
             },
           },
         },
@@ -645,7 +658,6 @@ describe('settings store', () => {
       expect(settings.executionDefaults.byAgent.codex).toEqual({
         permissionMode: 'manualBypass',
         thinkingMode: 'medium',
-        claudeThinkingMode: 'auto',
       });
     });
 
@@ -806,74 +818,44 @@ describe('settings store', () => {
     });
   });
 
-  describe('reorderWindow', () => {
-    it('reorders a contiguous window within a list', async () => {
-      await writeRaw({ ui: {}, paths: {}, chatNames: {}, pinnedChatIds: [], normalChatIds: ['a', 'b', 'c', 'd'], archivedChatIds: [] });
+  describe('reorderChat', () => {
+    const isKnownChat = (chatId) => ['a', 'b', 'c'].includes(chatId);
+
+    it('persists a placement and emits the generic list invalidation', async () => {
+      await writeRaw({ ui: {}, paths: {}, chatNames: {}, pinnedChatIds: [], normalChatIds: ['a', 'b', 'c'], archivedChatIds: [] });
       const events = [];
       store.onListChanged((reason, chatId) => events.push({ reason, chatId }));
 
-      const result = await store.reorderWindow('normal', ['b', 'c'], ['c', 'b']);
+      const result = await store.reorderChat({
+        chatId: 'c',
+        placement: { kind: 'relative', referenceChatId: 'a', position: 'before' },
+      }, isKnownChat);
 
-      expect(result).toEqual({ success: true });
-      const settings = await store.loadSettings();
-      expect(settings.normalChatIds).toEqual(['a', 'c', 'b', 'd']);
-      expect(events[0].reason).toBe('chats-reordered');
+      expect(result).toEqual({
+        success: true,
+        response: { success: true, chatId: 'c', orderGroup: 'normal', changed: true },
+      });
+      expect((await store.loadSettings()).normalChatIds).toEqual(['c', 'a', 'b']);
+      expect(events).toEqual([{ reason: 'chats-reordered', chatId: 'c' }]);
     });
 
-    it('bumps remote settings version when reordering pinned chats', async () => {
-      await writeRaw({ ui: {}, paths: {}, chatNames: {}, pinnedChatIds: ['a', 'b', 'c'], normalChatIds: [], archivedChatIds: [] });
-      const remoteEvents = [];
-      store.onRemoteSettingsChanged(() => remoteEvents.push('changed'));
-
-      const result = await store.reorderWindow('pinned', ['a', 'b'], ['b', 'a']);
-
-      expect(result).toEqual({ success: true });
-      expect(await store.getPinnedChatIds()).toEqual(['b', 'a', 'c']);
-      expect(await store.getRemoteSettingsVersion()).toBe(1);
-      expect(remoteEvents).toEqual(['changed']);
-    });
-
-    it('rejects empty oldOrder', async () => {
-      const result = await store.reorderWindow('normal', [], []);
-      expect(result.success).toBe(false);
-    });
-
-    it('rejects mismatched IDs between oldOrder and newOrder', async () => {
-      const result = await store.reorderWindow('normal', ['a', 'b'], ['a', 'c']);
-      expect(result.success).toBe(false);
-    });
-  });
-
-  describe('reorderRelative', () => {
-    it('moves a chat above another in the same group', async () => {
+    it('resolves the section after an earlier queued group mutation', async () => {
       await writeRaw({ ui: {}, paths: {}, chatNames: {}, pinnedChatIds: [], normalChatIds: ['a', 'b', 'c'], archivedChatIds: [] });
 
-      const result = await store.reorderRelative('c', 'a', 'above');
+      const archive = store.toggleArchive('a');
+      const reorder = store.reorderChat({
+        chatId: 'a',
+        placement: { kind: 'boundary', boundary: 'bottom' },
+      }, isKnownChat);
 
-      expect(result).toEqual({ success: true });
+      await archive;
+      expect(await reorder).toEqual({
+        success: true,
+        response: { success: true, chatId: 'a', orderGroup: 'archived', changed: false },
+      });
       const settings = await store.loadSettings();
-      expect(settings.normalChatIds).toEqual(['c', 'a', 'b']);
-    });
-
-    it('bumps remote settings version when quickly reordering pinned chats', async () => {
-      await writeRaw({ ui: {}, paths: {}, chatNames: {}, pinnedChatIds: ['a', 'b', 'c'], normalChatIds: [], archivedChatIds: [] });
-      const remoteEvents = [];
-      store.onRemoteSettingsChanged(() => remoteEvents.push('changed'));
-
-      const result = await store.reorderRelative('c', 'a', 'above');
-
-      expect(result).toEqual({ success: true });
-      expect(await store.getPinnedChatIds()).toEqual(['c', 'a', 'b']);
-      expect(await store.getRemoteSettingsVersion()).toBe(1);
-      expect(remoteEvents).toEqual(['changed']);
-    });
-
-    it('rejects cross-group reorder', async () => {
-      await writeRaw({ ui: {}, paths: {}, chatNames: {}, pinnedChatIds: ['a'], normalChatIds: ['b'], archivedChatIds: [] });
-
-      const result = await store.reorderRelative('a', 'b', 'above');
-      expect(result.success).toBe(false);
-      expect(result.error).toContain('Cross-group');
+      expect(settings.normalChatIds).toEqual(['b', 'c']);
+      expect(settings.archivedChatIds).toEqual(['a']);
     });
   });
 
@@ -914,7 +896,7 @@ describe('settings store', () => {
           model: 'gpt-5.4',
           permissionMode: 'bypassPermissions',
           thinkingMode: 'medium',
-          claudeThinkingMode: 'off',
+          agentSettingsById: {},
         }),
         store.ensureInNormal('chat-2'),
       ]);
@@ -933,8 +915,7 @@ describe('settings store', () => {
       expect(settings.executionDefaults.byAgent.codex).toEqual({
         permissionMode: 'bypassPermissions',
         thinkingMode: 'medium',
-        claudeThinkingMode: 'off',
-        ampAgentMode: 'smart',
+        agentSettingsById: {},
       });
     });
   });
@@ -956,8 +937,7 @@ describe('settings store', () => {
         model: 'gpt-5.4',
         permissionMode: 'bypassPermissions',
         thinkingMode: 'medium',
-        claudeThinkingMode: 'on',
-        ampAgentMode: 'deep',
+        agentSettingsById: {},
       });
 
       expect(store.getRecentAgentSettings()).toEqual([{
@@ -971,8 +951,7 @@ describe('settings store', () => {
       expect(store.getExecutionDefaults().byAgent.codex).toEqual({
         permissionMode: 'bypassPermissions',
         thinkingMode: 'medium',
-        claudeThinkingMode: 'on',
-        ampAgentMode: 'deep',
+        agentSettingsById: {},
       });
       expect(await store.getRemoteSettingsVersion()).toBe(1);
     });
@@ -1026,8 +1005,7 @@ describe('settings store', () => {
         model: 'opus',
         permissionMode: 'bogus',
         thinkingMode: 'very-hard',
-        claudeThinkingMode: 'sometimes',
-        ampAgentMode: 'bogus',
+        agentSettingsById: { invalid: true },
       });
 
       expect(store.getExecutionDefaults().byAgent.claude).toEqual(defaultExecutionDefaults());
@@ -1048,9 +1026,30 @@ describe('settings store', () => {
       expect(store.getExecutionDefaults().byAgent.codex).toEqual({
         permissionMode: 'manualBypass',
         thinkingMode: 'medium',
-        claudeThinkingMode: 'auto',
-        ampAgentMode: 'smart',
+        agentSettingsById: {},
       });
+    });
+  });
+
+  describe('transcript search feature settings', () => {
+    it('defaults missing and malformed persisted values to disabled', async () => {
+      await writeRaw({ features: { transcriptSearch: { enabled: 'yes' } } });
+      expect(store.getFeatureSettings()).toEqual({ transcriptSearch: { enabled: false } });
+      const persisted = JSON.parse(await fs.readFile(settingsFile(), 'utf8'));
+      expect(persisted.features).toEqual({ transcriptSearch: { enabled: false } });
+    });
+
+    it('persists enabled and increments the remote settings version once', async () => {
+      const events = [];
+      store.onRemoteSettingsChanged(() => events.push('changed'));
+      await store.setTranscriptSearchEnabled(true);
+      expect(store.getFeatureSettings()).toEqual({ transcriptSearch: { enabled: true } });
+      expect(store.getRemoteSettingsVersion()).toBe(1);
+      expect(events).toEqual(['changed']);
+
+      const reloaded = new SettingsStore(tmpDir);
+      await reloaded.init();
+      expect(reloaded.getFeatureSettings()).toEqual({ transcriptSearch: { enabled: true } });
     });
   });
 });

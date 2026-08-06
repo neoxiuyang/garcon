@@ -6,6 +6,7 @@
 		setModelCatalog,
 		setNotifications,
 		setReadReceiptOutbox,
+		setRemoteSettings,
 		setSidebarProjectCollapse,
 		setChatSessions,
 		setSidebarSearch,
@@ -27,6 +28,7 @@
 		sidebarGroupByProject?: boolean;
 		sidebarGroupNestedProjectPaths?: boolean;
 		sidebarCompactChatItems?: boolean;
+		reduceMotion?: boolean;
 		collapsedProjectKeys?: Set<string>;
 	}
 
@@ -40,6 +42,7 @@
 		sidebarGroupByProject = true,
 		sidebarGroupNestedProjectPaths = false,
 		sidebarCompactChatItems = false,
+		reduceMotion = false,
 		collapsedProjectKeys = new Set<string>(),
 	}: SidebarHostProps = $props();
 
@@ -77,6 +80,9 @@
 	}
 
 	setNotifications(getNotificationsContext() as never);
+	setRemoteSettings({
+		snapshot: { features: { transcriptSearch: { enabled: true } } },
+	} as never);
 	setLocalSettings({
 		get sidebarGroupByProject() {
 			return sidebarGroupByProject;
@@ -86,6 +92,9 @@
 		},
 		get sidebarCompactChatItems() {
 			return sidebarCompactChatItems;
+		},
+		get reduceMotion() {
+			return reduceMotion;
 		},
 		toggle(
 			key: 'sidebarGroupByProject' | 'sidebarGroupNestedProjectPaths' | 'sidebarCompactChatItems',
@@ -126,6 +135,7 @@
 
 	function createDefaultSidebarSearchContext(): SidebarSearchStore {
 		return createSidebarSearchStore({
+			getTranscriptSearchEnabled: () => true,
 			getChats: () => chats,
 			getSelectedChatId: () => selectedChatId,
 			notifyError: (message) => {

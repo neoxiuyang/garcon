@@ -5,11 +5,18 @@
 		setChatSessions,
 		setLocalSettings,
 		setModelCatalog,
+		setNotifications,
 		setRemoteSettings,
+		setSnippets,
+		setTransientLayers,
 		setWorkspaceCoordinator,
 	} from '$lib/context';
+	import { ChatInteractionGate } from '$lib/workspace/chat-interaction-gate.svelte.js';
+	import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte.js';
 	import { createAppShellStore } from '$lib/stores/app-shell.svelte';
 	import { createRemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
+	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
+	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
 
 	const appShell = createAppShellStore();
 	appShell.projectBasePath = '/workspace';
@@ -21,6 +28,13 @@
 		showQuickCommitTray: true,
 	} as never);
 	setRemoteSettings(createRemoteSettingsStore());
+	setNotifications(createNotificationsStore());
+	setTransientLayers(new TransientLayerRegistry(new ChatInteractionGate()));
+	setSnippets(
+		createSnippetsStore({
+			get: async () => ({ revision: 0, snippets: [] }),
+		}),
+	);
 	setChatSessions({
 		orderedChats: [],
 		createDraft() {},
@@ -43,10 +57,10 @@
 			return {
 				id: agentId,
 				label: 'Claude',
-					description: '',
-					supportsFork: true,
-					supportsUpdateProjectPath: true,
-					supportsImages: true,
+				description: '',
+				supportsFork: true,
+				supportsUpdateProjectPath: true,
+				supportsImages: true,
 				acceptsApiProviderEndpoints: true,
 				supportedProtocols: ['anthropic-messages'],
 				defaultModel: 'opus',
@@ -57,6 +71,18 @@
 		},
 		getDefaultModel() {
 			return 'opus';
+		},
+		getPermissionModes() {
+			return ['default', 'acceptEdits', 'manualBypass', 'bypassPermissions', 'plan'];
+		},
+		getThinkingModes() {
+			return ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+		},
+		getAgentSettingsDescriptors() {
+			return [];
+		},
+		getDefaultAgentSettings() {
+			return { ownerId: 'claude', schemaVersion: 1, values: {} };
 		},
 		getModels() {
 			return [{ value: 'opus', label: 'Opus' }];

@@ -1,16 +1,16 @@
-// Handles chat-session-created, chat-session-stopped, chat-processing-updated, and error events.
+// Handles chat creation, stop acknowledgements, and WebSocket faults.
 
 import type {
 	ChatSessionCreatedMessage,
 	ChatSessionStoppedMessage,
-	ChatProcessingUpdatedMessage,
 	WsFaultMessage,
 } from '$shared/ws-events';
 import type { LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
 import type { ChatSessionRouterView } from '$lib/types/chat-session';
 import type { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
-import type { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
+import type { ConversationUiPort } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
 import * as m from '$lib/paraglide/messages.js';
+import { isAbortAcknowledged } from '$shared/chat-types';
 
 export interface ChatEventContext {
 	getSelectedChat: () => ChatSessionRouterView | null;
@@ -18,17 +18,11 @@ export interface ChatEventContext {
 	setCurrentChatId: (id: string | null) => void;
 	appendLocalNotice: (noticeType: LocalNoticeType, content: string) => void;
 	conversationUi: Pick<
-		ConversationUiState,
+		ConversationUiPort,
 		| 'pendingViewChat'
 		| 'setPendingViewChat'
 		| 'setPendingPermissionRequests'
-		| 'clearPendingPermissionRequests'
 	>;
-	markTurnRunning: (chatId?: string | null) => void;
-	clearTurnStatus: (chatId?: string | null) => void;
-	markChatsAsCompleted: (...ids: Array<string | null | undefined>) => void;
-	onChatProcessing: (chatId?: string | null) => void;
-	onChatNotProcessing: (chatId?: string | null) => void;
 	// Startup ownership callbacks.
 	startupCoordinator: StartupCoordinator;
 	onExternalChatCreated: (chatId: string) => void;
@@ -66,42 +60,13 @@ export function handleChatCreated(msg: ChatSessionCreatedMessage, ctx: ChatEvent
 export function handleChatAborted(msg: ChatSessionStoppedMessage, ctx: ChatEventContext) {
 	const pendingChatId = ctx.getPendingChatId();
 	const abortedChatId = msg.chatId || ctx.getCurrentChatId();
-	const abortSucceeded = msg.success !== false;
+	if (!isAbortAcknowledged(msg.outcome)) return;
 
-	if (abortSucceeded) {
-		ctx.clearTurnStatus(abortedChatId);
-		ctx.markChatsAsCompleted(abortedChatId);
-		if (pendingChatId && (!abortedChatId || pendingChatId === abortedChatId)) {
-			ctx.clearPendingChatId();
-		}
-		ctx.conversationUi.clearPendingPermissionRequests();
+	if (pendingChatId && (!abortedChatId || pendingChatId === abortedChatId)) {
+		ctx.clearPendingChatId();
+	}
+	if (msg.intent === 'stop' && abortedChatId === ctx.getCurrentChatId()) {
 		ctx.appendLocalNotice('warning', m.chat_notice_interrupted_by_user());
-	} else {
-		ctx.appendLocalNotice('error', m.chat_notice_stop_request_failed());
-	}
-}
-
-export function handleChatStatus(msg: ChatProcessingUpdatedMessage, ctx: ChatEventContext) {
-	const statusChatId = msg.chatId;
-	const currentChatId = ctx.getCurrentChatId();
-	const selectedChat = ctx.getSelectedChat();
-	const isCurrentChat =
-		statusChatId === currentChatId || (selectedChat && statusChatId === selectedChat.id);
-
-	if (statusChatId) {
-		if (msg.isProcessing) {
-			ctx.onChatProcessing(statusChatId);
-		} else {
-			ctx.onChatNotProcessing(statusChatId);
-		}
-	}
-
-	if (!isCurrentChat) return;
-
-	if (msg.isProcessing) {
-		ctx.markTurnRunning(statusChatId);
-	} else {
-		ctx.clearTurnStatus(statusChatId);
 	}
 }
 

@@ -109,8 +109,10 @@ describe('chat-carryover-store', () => {
     await store.flush();
 
     const raw = JSON.parse(await fs.readFile(filePath, 'utf8'));
-    expect(raw.version).toBe(1);
-    expect(raw.chats['chat-1'][0].agentId).toBe('codex');
+    expect(raw.version).toBe(4);
+    expect(raw.chats['chat-1'].revision).toBe(1);
+    expect(raw.chats['chat-1'].segments[0].agentId).toBe('codex');
+    expect(store.getSearchDescriptor('chat-1')).toEqual({ filePath, chatRevision: 1 });
 
     const reloaded = new ChatCarryOverStore({ filePath });
     await reloaded.init();
@@ -118,5 +120,181 @@ describe('chat-carryover-store', () => {
     expect(messages.length).toBe(1);
     expect(messages[0].content).toBe('persisted question');
     expect(messages[0].type).toBe('user-message');
+  });
+
+  it('migrates v1 entries and advances only the changed chat revision', async () => {
+    const filePath = path.join(tmpDir, 'chat-carryover.json');
+    await fs.writeFile(filePath, JSON.stringify({
+      version: 1,
+      chats: {
+        first: [segment('codex', 'gpt-5', new UserMessage(ts, 'first'))],
+        second: [segment('claude', 'sonnet', new UserMessage(ts, 'second'))],
+      },
+    }));
+    const store = new ChatCarryOverStore({ filePath, saveDelayMs: 0 });
+    await store.init();
+    expect(store.getSearchDescriptor('first')?.chatRevision).toBe(1);
+    expect(store.getSearchDescriptor('second')?.chatRevision).toBe(1);
+
+    store.appendSegment('first', segment('codex', 'gpt-5', new UserMessage(ts, 'next')));
+    await store.flush();
+    expect(store.getSearchDescriptor('first')?.chatRevision).toBe(2);
+    expect(store.getSearchDescriptor('second')?.chatRevision).toBe(1);
+    const raw = JSON.parse(await fs.readFile(filePath, 'utf8'));
+    expect(raw.version).toBe(4);
+  });
+
+  it('keeps staged fork carry-over hidden until the target ownership epoch commits', async () => {
+    const store = new ChatCarryOverStore({ filePath: null });
+    await store.init();
+    const chats = new Map();
+    store.bindRegistry({
+      getChat: (chatId) => chats.get(chatId) ?? null,
+      onChatRemoved() {},
+    });
+    store.appendSegment('source', segment(
+      'alpha',
+      'model-a',
+      new UserMessage(ts, 'first'),
+      new AssistantMessage(ts, 'second'),
+    ));
+    store.appendSegment('source', segment('beta', 'model-b', new UserMessage(ts, 'third')));
+
+    const stage = await store.stageFork({
+      sourceChatId: 'source',
+      targetChatId: 'target',
+      targetEpoch: 'target-epoch',
+      ownerId: 'gamma',
+      ownerModel: 'model-c',
+      upToSequence: 3,
+    });
+    expect(stage).toEqual({
+      sourceRenderedMessageCount: 5,
+      selectedRenderedMessageCount: 3,
+      staged: true,
+    });
+    expect(store.getMessages('target')).toEqual([]);
+
+    chats.set('target', { agentId: 'gamma', agentOwnershipEpoch: 'target-epoch' });
+    const stagedRendered = renderCarriedTranscript(store.getSegments('target'), {
+      agentId: 'gamma',
+      model: 'model-c',
+    });
+    expect(stagedRendered.map((message) => message.type)).toEqual([
+      'user-message',
+      'assistant-message',
+      'agent-switch',
+    ]);
+    expect(stagedRendered[2]).toMatchObject({ fromAgentId: 'alpha', toAgentId: 'beta' });
+
+    await store.promoteStaged('target', 'target-epoch');
+    chats.delete('target');
+    expect(store.getMessages('target').map((message) => message.content)).toEqual(['first', 'second']);
+  });
+
+  it('preserves an exact message cutoff inside carry-over and discards abandoned staging', async () => {
+    const store = new ChatCarryOverStore({ filePath: null });
+    await store.init();
+    const chats = new Map();
+    store.bindRegistry({
+      getChat: (chatId) => chats.get(chatId) ?? null,
+      onChatRemoved() {},
+    });
+    store.appendSegment('source', segment(
+      'alpha',
+      'model-a',
+      new UserMessage(ts, 'first'),
+      new AssistantMessage(ts, 'second'),
+    ));
+
+    const stage = await store.stageFork({
+      sourceChatId: 'source',
+      targetChatId: 'target',
+      targetEpoch: 'target-epoch',
+      ownerId: 'alpha',
+      ownerModel: 'model-a',
+      upToSequence: 1,
+    });
+    expect(stage).toEqual({
+      sourceRenderedMessageCount: 3,
+      selectedRenderedMessageCount: 1,
+      staged: true,
+    });
+    chats.set('target', { agentId: 'alpha', agentOwnershipEpoch: 'target-epoch' });
+    expect(renderCarriedTranscript(store.getSegments('target'), {
+      agentId: 'alpha',
+      model: 'model-a',
+    }).map((message) => message.type)).toEqual(['user-message']);
+
+    await store.discardStaged('target', 'target-epoch');
+    expect(store.getMessages('target')).toEqual([]);
+  });
+
+  it('promotes committed staged forks during recovery', async () => {
+    const filePath = path.join(tmpDir, 'chat-carryover.json');
+    const store = new ChatCarryOverStore({ filePath, saveDelayMs: 0 });
+    await store.init();
+    store.appendSegment('source', segment('alpha', 'model-a', new UserMessage(ts, 'first')));
+    await store.stageFork({
+      sourceChatId: 'source',
+      targetChatId: 'target',
+      targetEpoch: 'target-epoch',
+      ownerId: 'alpha',
+      ownerModel: 'model-a',
+    });
+    store.bindRegistry({
+      getChat: (chatId) => chatId === 'target'
+        ? { agentId: 'alpha', agentOwnershipEpoch: 'target-epoch' }
+        : null,
+      onChatRemoved() {},
+    });
+
+    await store.promoteCommittedStaged();
+    const persisted = JSON.parse(await fs.readFile(filePath, 'utf8'));
+    expect(persisted.chats.target.staged).toBeUndefined();
+    expect(store.getMessages('target')).toHaveLength(1);
+  });
+
+  it('opens a revision-fenced bounded search stream over an immutable snapshot', async () => {
+    const store = new ChatCarryOverStore({ filePath: null });
+    await store.init();
+    store.appendSegment('chat-1', segment(
+      'alpha',
+      'model-a',
+      ...Array.from({ length: 251 }, (_, index) => new UserMessage(ts, `message ${index}`)),
+    ));
+    const stream = await store.openSearchStream({
+      chatId: 'chat-1',
+      expectedRevision: 'carry-v1:1',
+      currentAgentId: 'beta',
+      currentModel: 'model-b',
+      signal: new AbortController().signal,
+      limits: { maxMessagesPerBatch: 250, maxBatchBytes: 8 * 1024 * 1024 },
+    });
+    store.appendSegment('chat-1', segment('beta', 'model-b', new UserMessage(ts, 'newer')));
+
+    const batches = [];
+    for await (const batch of stream.batches) batches.push(batch);
+    const messages = batches.flat();
+
+    expect(batches.every((batch) => batch.length <= 250)).toBe(true);
+    expect(messages).toHaveLength(252);
+    expect(messages.at(-1)?.type).toBe('agent-switch');
+    expect(messages.some((message) => message.content === 'newer')).toBe(false);
+  });
+
+  it('rejects a search stream after its requested revision changes', async () => {
+    const store = new ChatCarryOverStore({ filePath: null });
+    await store.init();
+    store.appendSegment('chat-1', segment('alpha', 'model-a', new UserMessage(ts, 'first')));
+
+    await expect(store.openSearchStream({
+      chatId: 'chat-1',
+      expectedRevision: 'carry-v1:0',
+      currentAgentId: 'beta',
+      currentModel: 'model-b',
+      signal: new AbortController().signal,
+      limits: { maxMessagesPerBatch: 250, maxBatchBytes: 8 * 1024 * 1024 },
+    })).rejects.toMatchObject({ failure: { code: 'CARRY_OVER_REVISION_CHANGED', retryable: true } });
   });
 });

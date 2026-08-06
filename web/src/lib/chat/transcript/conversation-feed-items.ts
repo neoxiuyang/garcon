@@ -8,9 +8,10 @@ import {
 	ToolResultMessage,
 } from '$shared/chat-types';
 import type { ChatMessage } from '$shared/chat-types';
-import type { ChatDisplayRow, ChatTranscriptRow } from './active-transcript-state.svelte.js';
+import type { ChatDisplayRow } from './active-transcript-state.svelte.js';
 import type { LocalNoticeRow } from '$lib/chat/transcript/local-notice.js';
 import type { PendingPermissionRequest } from '$lib/types/chat';
+import { isRecord } from '$shared/json';
 
 export interface PermissionTerminalState {
 	state: 'resolved' | 'cancelled';
@@ -19,10 +20,17 @@ export interface PermissionTerminalState {
 	selectedQuestionOptions?: Record<string, string[]>;
 }
 
+export interface GroupedTranscriptRow<TMessage extends ChatMessage> {
+	id: string;
+	message: TMessage;
+	seq?: number;
+}
+
 export type ConversationFeedRenderItem =
 	| {
 			kind: 'message';
 			id: string;
+			rowIds: readonly [string];
 			message: ChatMessage;
 			index: number;
 			seq?: number;
@@ -31,20 +39,23 @@ export type ConversationFeedRenderItem =
 	| {
 			kind: 'bash-group';
 			id: string;
-			messages: BashToolUseMessage[];
+			rowIds: readonly string[];
+			rows: GroupedTranscriptRow<BashToolUseMessage>[];
 			index: number;
 			prevMessage: ChatMessage | null;
 	  }
 	| {
 			kind: 'read-group';
 			id: string;
-			messages: ReadToolUseMessage[];
+			rowIds: readonly string[];
+			rows: GroupedTranscriptRow<ReadToolUseMessage>[];
 			index: number;
 			prevMessage: ChatMessage | null;
 	  }
 	| {
 			kind: 'local-notice';
 			id: string;
+			rowIds: readonly [string];
 			notice: LocalNoticeRow;
 			index: number;
 			prevMessage: ChatMessage | null;
@@ -56,10 +67,10 @@ export interface ConversationFeedRenderModel {
 	permissionTerminalById: Map<string, PermissionTerminalState>;
 }
 
-export function filterHiddenToolRenderItems(
-	items: ConversationFeedRenderItem[],
+export function filterHiddenToolRenderItems<T extends ConversationFeedRenderItem>(
+	items: T[],
 	hiddenToolTypes: readonly string[],
-): ConversationFeedRenderItem[] {
+): T[] {
 	if (hiddenToolTypes.length === 0) return items;
 	const hidden = new Set(hiddenToolTypes);
 	return items.filter((item) => {
@@ -67,10 +78,6 @@ export function filterHiddenToolRenderItems(
 		if (item.kind === 'read-group') return !hidden.has('read-tool-use');
 		return item.kind !== 'message' || !hidden.has(item.message.type);
 	});
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
 function rawToolResultText(content: Record<string, unknown>): string {
@@ -218,11 +225,11 @@ function shouldSkipStandaloneMessage(
 	);
 }
 
-function bashGroupId(rows: ChatTranscriptRow[]): string {
+function bashGroupId(rows: Array<{ id: string }>): string {
 	return `bash-group-${rows[0]?.id ?? 'empty'}`;
 }
 
-function readGroupId(rows: ChatTranscriptRow[]): string {
+function readGroupId(rows: Array<{ id: string }>): string {
 	return `read-group-${rows[0]?.id ?? 'empty'}`;
 }
 
@@ -242,6 +249,7 @@ export function buildConversationFeedRenderModel(
 			items.push({
 				kind: 'local-notice',
 				id: row.id,
+				rowIds: [row.id],
 				notice: row,
 				index,
 				prevMessage: previousRenderable,
@@ -273,8 +281,7 @@ export function buildConversationFeedRenderModel(
 		}
 
 		if (message instanceof BashToolUseMessage) {
-			const groupRows: ChatTranscriptRow[] = [];
-			const group: BashToolUseMessage[] = [];
+			const groupRows: GroupedTranscriptRow<BashToolUseMessage>[] = [];
 			const prevMessage = previousRenderable;
 			const firstIndex = index;
 
@@ -288,17 +295,17 @@ export function buildConversationFeedRenderModel(
 					continue;
 				}
 				if (!(candidate instanceof BashToolUseMessage)) break;
-				groupRows.push(candidateRow);
-				group.push(candidate);
+				groupRows.push({ id: candidateRow.id, message: candidate, seq: candidateRow.seq });
 				previousRenderable = candidate;
 				index += 1;
 			}
 
-			if (group.length > 1) {
+			if (groupRows.length > 1) {
 				items.push({
 					kind: 'bash-group',
 					id: bashGroupId(groupRows),
-					messages: group,
+					rowIds: groupRows.map((groupRow) => groupRow.id),
+					rows: groupRows,
 					index: firstIndex,
 					prevMessage,
 				});
@@ -306,7 +313,8 @@ export function buildConversationFeedRenderModel(
 				items.push({
 					kind: 'message',
 					id: groupRows[0].id,
-					message: group[0],
+					rowIds: [groupRows[0].id],
+					message: groupRows[0].message,
 					index: firstIndex,
 					seq: groupRows[0].seq,
 					prevMessage,
@@ -316,8 +324,7 @@ export function buildConversationFeedRenderModel(
 		}
 
 		if (message instanceof ReadToolUseMessage) {
-			const groupRows: ChatTranscriptRow[] = [];
-			const group: ReadToolUseMessage[] = [];
+			const groupRows: GroupedTranscriptRow<ReadToolUseMessage>[] = [];
 			const prevMessage = previousRenderable;
 			const firstIndex = index;
 
@@ -331,17 +338,17 @@ export function buildConversationFeedRenderModel(
 					continue;
 				}
 				if (!(candidate instanceof ReadToolUseMessage)) break;
-				groupRows.push(candidateRow);
-				group.push(candidate);
+				groupRows.push({ id: candidateRow.id, message: candidate, seq: candidateRow.seq });
 				previousRenderable = candidate;
 				index += 1;
 			}
 
-			if (group.length > 1) {
+			if (groupRows.length > 1) {
 				items.push({
 					kind: 'read-group',
 					id: readGroupId(groupRows),
-					messages: group,
+					rowIds: groupRows.map((groupRow) => groupRow.id),
+					rows: groupRows,
 					index: firstIndex,
 					prevMessage,
 				});
@@ -349,7 +356,8 @@ export function buildConversationFeedRenderModel(
 				items.push({
 					kind: 'message',
 					id: groupRows[0].id,
-					message: group[0],
+					rowIds: [groupRows[0].id],
+					message: groupRows[0].message,
 					index: firstIndex,
 					seq: groupRows[0].seq,
 					prevMessage,
@@ -361,6 +369,7 @@ export function buildConversationFeedRenderModel(
 		items.push({
 			kind: 'message',
 			id: row.id,
+			rowIds: [row.id],
 			message,
 			index,
 			seq: row.seq,
@@ -399,9 +408,13 @@ export function visiblePendingPermissionRequests(
 		}
 	}
 
+	const visiblePermissionIds = new Set<string>();
 	return pendingPermissionRequests.filter((request) => {
-		if (renderedPermissionIds.has(request.permissionRequestId)) return false;
-		if (terminalPermissionIds.has(request.permissionRequestId)) return false;
+		const id = request.permissionRequestId;
+		if (renderedPermissionIds.has(id)) return false;
+		if (terminalPermissionIds.has(id)) return false;
+		if (visiblePermissionIds.has(id)) return false;
+		visiblePermissionIds.add(id);
 		return true;
 	});
 }

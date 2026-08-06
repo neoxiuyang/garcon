@@ -4,10 +4,6 @@
 
 import path from 'path';
 import os from 'os';
-import { existsSync } from 'fs';
-import { fileURLToPath } from 'url';
-
-const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const CLI_VALUE_FLAGS = {
   '--config-dir': '<directory>',
@@ -23,31 +19,16 @@ type CliValueFlag = keyof typeof CLI_VALUE_FLAGS;
 export interface ServerConfig {
   configDir: string;
   workspaceDir: string;
+  workspaceName: string | null;
   port: number;
   bindAddress: string;
-  claudeBinary: string;
-  ampBinary: string;
-  factoryBinary: string;
-  piBinary: string;
-  cursorBinary: string;
   jwtTokenExpiry: string;
-  anthropicApiKey: string | null;
-  anthropicBaseUrl: string | null;
-  openAiApiKey: string | null;
-  openAiBaseUrl: string | null;
-  codexHome: string;
-  cursorApiKey: string | null;
-  factoryApiKey: string | null;
-  piSessionDirOverride: string | null;
-  homeDir: string;
-  packageVersion: string;
   testEnvironment: boolean;
   projectBasePath: string;
   userShell: string;
   maxRequestBodySize: number;
   maxConnections: number;
   maxWsClients: number;
-  reservedChatWsSlots: number;
   wsIdleTimeoutSeconds: number;
   wsBackpressureLimit: number;
   wsMaxPayloadLength: number;
@@ -73,27 +54,9 @@ function currentConfig(): Readonly<ServerConfig> {
   return activeConfig ?? parseServerConfig();
 }
 
-function localServerBinary(name: string): string | null {
-  const suffix = process.platform === 'win32' ? '.cmd' : '';
-  const candidate = path.join(
-    SERVER_DIR,
-    'node_modules',
-    '.bin',
-    `${name}${suffix}`,
-  );
-  return existsSync(candidate) ? candidate : null;
-}
-
 function envValue(name: string): string | null {
   const value = process.env[name];
   return value === undefined || value === '' ? null : value;
-}
-
-function trimmedEnvValue(name: string): string | null {
-  const value = envValue(name);
-  if (value === null) return null;
-  const trimmed = value.trim();
-  return trimmed === '' ? null : trimmed;
 }
 
 function cliValue(flag: CliValueFlag): string | null {
@@ -135,47 +98,24 @@ function parsePort(value: string, source: string): number {
 
 function parseServerConfig(): ServerConfig {
   const configDir = parseConfigDir();
+  const workspace = parseWorkspace(configDir);
   const maxWsClients = envInt('MAX_WS_CLIENTS', 128);
   if (maxWsClients < 1) {
     throw new Error('Invalid GARCON_MAX_WS_CLIENTS value: must be at least 1.');
   }
   return {
     configDir,
-    workspaceDir: parseWorkspaceDir(configDir),
+    workspaceDir: workspace.workspaceDir,
+    workspaceName: workspace.workspaceName,
     port: parsePortConfig(),
     bindAddress: parseBindAddress(),
-    claudeBinary: envValue('CLAUDE_BINARY') ?? 'claude',
-    ampBinary: envValue('AMP_BINARY') ?? 'amp',
-    factoryBinary: envValue('FACTORY_BINARY') ?? 'droid',
-    piBinary:
-      envValue('GARCON_PI_BINARY') ??
-      envValue('PI_BINARY') ??
-      localServerBinary('pi') ??
-      'pi',
-    cursorBinary:
-      envValue('GARCON_CURSOR_BINARY') ??
-      envValue('CURSOR_BINARY') ??
-      localServerBinary('cursor-agent') ??
-      localServerBinary('agent') ??
-      'cursor-agent',
     jwtTokenExpiry: envValue('GARCON_JWT_TOKEN_EXPIRY') ?? '30d',
-    anthropicApiKey: trimmedEnvValue('ANTHROPIC_API_KEY'),
-    anthropicBaseUrl: trimmedEnvValue('ANTHROPIC_BASE_URL'),
-    openAiApiKey: trimmedEnvValue('OPENAI_API_KEY'),
-    openAiBaseUrl: trimmedEnvValue('OPENAI_BASE_URL'),
-    codexHome: envValue('CODEX_HOME') ?? path.join(os.homedir(), '.codex'),
-    cursorApiKey: trimmedEnvValue('CURSOR_API_KEY'),
-    factoryApiKey: trimmedEnvValue('FACTORY_API_KEY'),
-    piSessionDirOverride: trimmedEnvValue('PI_CODING_AGENT_SESSION_DIR'),
-    homeDir: envValue('HOME') ?? os.homedir(),
-    packageVersion: envValue('npm_package_version') ?? '0.1.0',
     testEnvironment: envValue('NODE_ENV') === 'test',
     projectBasePath: parseProjectBasePath(),
     userShell: parseUserShell(),
     maxRequestBodySize: envInt('MAX_REQUEST_BODY_SIZE', 50 * 1024 * 1024),
     maxConnections: envInt('MAX_CONNECTIONS', 1024),
     maxWsClients,
-    reservedChatWsSlots: parseReservedChatWsSlots(maxWsClients),
     wsIdleTimeoutSeconds: envInt('WS_IDLE_TIMEOUT_SECONDS', 60 * 16),
     wsBackpressureLimit: envInt('WS_BACKPRESSURE_LIMIT', 2 * 1024 * 1024),
     wsMaxPayloadLength: envInt('WS_MAX_PAYLOAD_LENGTH', 16 * 1024 * 1024),
@@ -197,29 +137,31 @@ function parseConfigDir(): string {
   return path.join(os.homedir(), '.garcon');
 }
 
-function parseWorkspaceDir(configDir: string): string {
+function parseWorkspace(configDir: string): Pick<ServerConfig, 'workspaceDir' | 'workspaceName'> {
   const workspaceDir = nonEmptyValue(
     envValue('GARCON_WORKSPACE_DIR') ?? cliValue('--workspace-dir'),
     'Invalid --workspace-dir value: must be a non-empty directory path.',
   );
-  if (workspaceDir !== null) return workspaceDir;
+  if (workspaceDir !== null) return { workspaceDir, workspaceName: null };
 
-  let workspace: string;
+  let workspaceName: string;
   const envWorkspace = envValue('GARCON_WORKSPACE');
   if (envWorkspace !== null) {
-    workspace = 'workspace-' + envWorkspace;
+    workspaceName = envWorkspace;
   } else {
-    const workspaceName = nonEmptyValue(
+    const cliWorkspaceName = nonEmptyValue(
       cliValue('--workspace'),
       'Invalid --workspace value: must be a non-empty name.',
     );
-    if (workspaceName !== null) {
-      workspace = 'workspace-' + workspaceName;
-    } else {
-      workspace = 'workspace-default';
-    }
+    workspaceName = cliWorkspaceName ?? 'default';
   }
-  return path.join(configDir, workspace);
+  if (workspaceName === '.' || workspaceName === '..' || /[\\/\0]/.test(workspaceName)) {
+    throw new Error('Invalid workspace name: must not contain path separators.');
+  }
+  return {
+    workspaceDir: path.join(configDir, `workspace-${workspaceName}`),
+    workspaceName,
+  };
 }
 
 function parsePortConfig(): number {
@@ -284,74 +226,9 @@ export function getBindAddress(): string {
   return currentConfig().bindAddress;
 }
 
-// Claude CLI binary path
-export function getClaudeBinary(): string {
-  return currentConfig().claudeBinary;
-}
-
-// Amp CLI binary path
-export function getAmpBinary(): string {
-  return currentConfig().ampBinary;
-}
-
-// Factory Droid CLI binary path
-export function getFactoryBinary(): string {
-  return currentConfig().factoryBinary;
-}
-
-// Pi CLI binary path
-export function getPiBinary(): string {
-  return currentConfig().piBinary;
-}
-
-// Cursor Agent CLI binary path
-export function getCursorBinary(): string {
-  return currentConfig().cursorBinary;
-}
-
 // JWT token expiry (secret is managed by auth/store).
 export function getJwtTokenExpiry(): string {
   return currentConfig().jwtTokenExpiry;
-}
-
-export function getAnthropicApiKey(): string | null {
-  return currentConfig().anthropicApiKey;
-}
-
-export function getAnthropicBaseUrl(): string | null {
-  return currentConfig().anthropicBaseUrl;
-}
-
-export function getOpenAiApiKey(): string | null {
-  return currentConfig().openAiApiKey;
-}
-
-export function getOpenAiBaseUrl(): string | null {
-  return currentConfig().openAiBaseUrl;
-}
-
-export function getCodexHome(): string {
-  return currentConfig().codexHome;
-}
-
-export function getCursorApiKey(): string | null {
-  return currentConfig().cursorApiKey;
-}
-
-export function getFactoryApiKey(): string | null {
-  return currentConfig().factoryApiKey;
-}
-
-export function getPiSessionDirOverride(): string | null {
-  return currentConfig().piSessionDirOverride;
-}
-
-export function getHomeDir(): string {
-  return currentConfig().homeDir;
-}
-
-export function getPackageVersion(): string {
-  return currentConfig().packageVersion;
 }
 
 export function isTestEnvironment(): boolean {
@@ -379,10 +256,6 @@ export function getMaxConnections(): number {
 
 export function getMaxWsClients(): number {
   return currentConfig().maxWsClients;
-}
-
-export function getReservedChatWsSlots(): number {
-  return currentConfig().reservedChatWsSlots;
 }
 
 export function getWsIdleTimeoutSeconds(): number {
@@ -431,26 +304,6 @@ function envInt(name: string, fallback: number): number {
     );
   }
   const parsed = Number(normalized);
-  return parsed;
-}
-
-function parseReservedChatWsSlots(maxWsClients: number): number {
-  const raw = process.env.GARCON_RESERVED_CHAT_WS_SLOTS;
-  if (raw === undefined || raw === '') {
-    return Math.min(8, Math.max(1, Math.floor(maxWsClients / 4)));
-  }
-  const normalized = raw.trim();
-  if (!/^\d+$/.test(normalized)) {
-    throw new Error(
-      'Invalid GARCON_RESERVED_CHAT_WS_SLOTS value: must be an integer.',
-    );
-  }
-  const parsed = Number(normalized);
-  if (maxWsClients === 1 || parsed < 1 || parsed > maxWsClients - 1) {
-    throw new Error(
-      `Invalid GARCON_RESERVED_CHAT_WS_SLOTS value: must be between 1 and ${maxWsClients - 1}.`,
-    );
-  }
   return parsed;
 }
 

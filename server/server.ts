@@ -15,31 +15,54 @@ import {
 } from './lib/websocket-auth.js';
 import { init as initAuthStore } from './auth/store.js';
 import { forkChatFileCopy } from './chats/fork-chat.js';
+import { resolveFileMentionsInCommand } from './chats/file-mentions.js';
 import { wireServerEvents } from './server-event-wiring.js';
+import { startExecutionControlPlane } from './execution-control-plane.js';
 
 // Classes
 import { ChatRegistry } from './chats/store.js';
 import { ChatIdAllocator } from './chats/chat-id-allocator.js';
 import { migrateWorkspaceChatIds } from './chats/chat-id-migration.js';
 import { InMemoryLastSelectedChatState } from './chats/last-selected-chat-state.js';
+import { RecentTitleIconStore } from './chats/recent-title-icons.js';
 import { ShareStore } from './chats/share-store.js';
 import { SettingsStore } from './settings/store.js';
-import { QueueManager, queueDrainOptions } from './queue.js';
+import {
+  ChatExecutionCoordinator,
+} from './chat-execution/chat-execution-coordinator.js';
+import { InMemoryChatExecutionControlRepository } from './chat-execution/chat-execution-control-repository.js';
+import { queueDrainOptions } from './chats/chat-execution-options.js';
 import { PathCache } from './chats/path-cache.js';
 import { TerminalManager } from './terminals/terminal-manager.js';
 import { TerminalStreamHandler } from './ws/terminal-stream.js';
+import { PrimaryWsHandler } from './ws/primary.js';
+import {
+  PRIMARY_WEBSOCKET_TRANSPORT_OPTIONS,
+  publishWebSocketPayload,
+  type WebSocketMessagePublisher,
+} from './ws/transport.js';
 import { MetadataIndex } from './chats/metadata-store.js';
 import { ChatViewStore } from './chats/chat-view-store.js';
+import { IdleNativeReconciler } from './chats/idle-native-reconciler.js';
+import { ChatProcessingActivity } from './chats/chat-processing-activity.js';
 import { ChatNativeReloader } from './chats/chat-native-reload.js';
+import { TranscriptSearchController } from './chats/search/controller.js';
+import { TranscriptSearchSettingsCoordinator } from './chats/search/settings-coordinator.js';
 import { PendingUserInputService } from './chats/pending-user-input-service.js';
 import {
   ChatCarryOverStore,
   renderCarriedTranscript,
 } from './chats/chat-carryover-store.js';
-import { AgentRegistry, createDefaultAgentSuite } from './agents/index.js';
+import { AgentRegistry } from './agents/index.js';
 import { AgentDirectory } from './agents/directory.js';
 import { AgentSwitchService } from './agents/agent-switch-service.js';
-import { stripFirstUserSeed } from './agents/shared/transcript-seed.js';
+import { stripFirstUserSeed } from '@garcon/common/transcript-seed';
+import { defaultAgentIntegrations } from './agents/default-agent-integrations.js';
+import { IntegrationHostFactory } from './agents/integration-host.js';
+import { IntegrationRegistry } from './agents/integration-registry.js';
+import { FileAgentMigrationStore } from './agents/integration-migration-store.js';
+import { migrateAgentIntegrationCoreRecords } from './agents/core-record-migration.js';
+import { toAgentChatReference } from './agents/integration-chat-reference.js';
 import { ApiProviderStore } from './api-providers/store.js';
 import { ApiProviderEndpointResolver } from './api-providers/endpoint-resolver.js';
 import { ApiProviderService } from './api-providers/service.js';
@@ -53,21 +76,41 @@ import { AttentionTracker } from './notifications/attention-tracker.js';
 import {
   abortRunningSessionsWithTimeout,
   shutdownExitCode,
+  waitForShutdownPhasesWithTimeout,
 } from './lib/shutdown.js';
 import { WebSocketAdmissionController } from './lib/websocket-capacity.js';
-import { migrateCursorStreamJsonSessionsToAcp } from './agents/cursor/cursor-acp-migration.js';
-import { WsFaultMessage } from '../common/ws-events.ts';
+import { ChatGenerationResetMessage, WsFaultMessage } from '../common/ws-events.ts';
+import { AgentIntegrationError } from '@garcon/server-agent-interface';
+import { TranscriptSearchService } from '@garcon/server-agent-common/search/transcript-search-service';
 import { ScheduledPromptStore } from './scheduled-prompts/store.js';
 import { ScheduledPromptRunLog } from './scheduled-prompts/run-log.js';
 import { ScheduledPromptDispatcher } from './scheduled-prompts/dispatcher.js';
 import { ScheduledPromptScheduler } from './scheduled-prompts/scheduler.js';
 import { ChatListProjector } from './chats/chat-list-projector.js';
+import { AgentOwnershipJournal } from './chats/agent-ownership-journal.js';
+import { SnippetStore } from './snippets/store.js';
+import {
+  SnippetProjectPathService,
+  SnippetService,
+} from './snippets/service.js';
 
 // Route factory
 import createAllRoutes from './routes/index.js';
 import { ModelCatalogResponseCache } from './routes/model-catalog-cache.js';
 import { createLogger } from './lib/log.js';
 import { errorMessage } from './lib/errors.js';
+import { acquireWorkspaceLease, type WorkspaceLease } from './lib/workspace-lease.js';
+import {
+  advertisedServerUrl,
+  createServerRuntimeState,
+  listeningServerUrl,
+  publishServerRuntime,
+  removeServerRuntime,
+} from './lib/server-runtime.js';
+import {
+  cleanupLegacyQueueState,
+  WorkspaceMigrationRunner,
+} from './migrations/index.js';
 import {
   LOCAL_SERVER_PRINCIPAL,
   type ServerPrincipal,
@@ -75,13 +118,9 @@ import {
 
 const logger = createLogger('server');
 
-type WsPath = '/shell' | '/ws';
-
 interface WsConnectionData {
-  pathname: WsPath;
   connectionId: string;
   principal: ServerPrincipal;
-  expiresAtMs: number | null;
 }
 
 type ServeOptionsWithConnectionLimit = Parameters<
@@ -90,57 +129,119 @@ type ServeOptionsWithConnectionLimit = Parameters<
   maxConnections?: number;
 };
 
-function isWsPath(value: unknown): value is WsPath {
-  return value === '/shell' || value === '/ws';
-}
-
 export async function startServer(): Promise<void> {
   process.on('unhandledRejection', (err: unknown) => {
     logger.error('unhandled rejection (non-fatal):', errorMessage(err));
   });
 
+  let workspaceLease: WorkspaceLease | null = null;
   try {
     const config = initializeServerConfig();
-    const workspaceDir = config.workspaceDir;
-    const chatIdMigration = await migrateWorkspaceChatIds(workspaceDir);
-    const migratedChatIdCount = Object.keys(
-      chatIdMigration.migratedChatIds,
-    ).length;
-    if (migratedChatIdCount > 0) {
-      logger.info(
-        `migrated ${migratedChatIdCount} legacy chat ID(s) across ${chatIdMigration.changedFiles.length} persisted file(s)`,
-      );
-    }
+    workspaceLease = await acquireWorkspaceLease(config.workspaceDir, {
+      onCompromised(error) {
+        logger.error('Workspace lease was compromised:', errorMessage(error));
+        process.kill(process.pid, 'SIGTERM');
+      },
+    });
+    const workspaceDir = workspaceLease.workspaceDir;
+    const runtimeState = createServerRuntimeState(workspaceDir);
+    const workspaceMigrations = await WorkspaceMigrationRunner.open(workspaceDir);
+    await workspaceMigrations.run('chat-id-migration', async () => {
+      const result = await migrateWorkspaceChatIds(workspaceDir);
+      const migratedChatIdCount = Object.keys(result.migratedChatIds).length;
+      if (migratedChatIdCount > 0) {
+        logger.info(
+          `migrated ${migratedChatIdCount} legacy chat ID(s) across ${result.changedFiles.length} persisted file(s)`,
+        );
+      }
+    });
 
     // Leaf modules with no inter-service dependencies.
     const chatRegistry = new ChatRegistry(workspaceDir);
     const settings = new SettingsStore(workspaceDir);
+    const recentTitleIcons = new RecentTitleIconStore();
+    settings.onSessionNameChanged((_chatId, title) => {
+      try {
+        recentTitleIcons.recordTitle(title);
+      } catch (error) {
+        logger.warn('chat-title: failed to record recent icons:', errorMessage(error));
+      }
+    });
     const pathCache = new PathCache();
     const terminalManager = new TerminalManager();
     const terminalStream = new TerminalStreamHandler(terminalManager);
-    const wsAdmission = new WebSocketAdmissionController(
-      config.maxWsClients,
-      config.reservedChatWsSlots,
-    );
+    const wsAdmission = new WebSocketAdmissionController(config.maxWsClients);
 
     await initAuthStore();
-    await chatRegistry.init();
-    await migrateCursorStreamJsonSessionsToAcp(chatRegistry);
-    await settings.init();
 
     // User-managed API provider store and resolver.
     const apiProviderStore = new ApiProviderStore();
     await apiProviderStore.init();
 
-    const endpointResolver = new ApiProviderEndpointResolver(() =>
-      apiProviderStore.list(),
-    );
-
-    const agentSuite = createDefaultAgentSuite({
-      workspaceDir,
-      apiProviderReader: apiProviderStore,
+    const carryOver = new ChatCarryOverStore({
+      filePath: path.join(workspaceDir, 'chat-carryover.json'),
     });
+    await carryOver.init();
 
+    const integrationHostFactory = new IntegrationHostFactory({
+      workspaceDir,
+      async resolveCredential({ reference, signal }) {
+        signal.throwIfAborted();
+        const resolved = apiProviderStore.getEndpoint(reference.endpointId);
+        if (!resolved || resolved.apiProvider.id !== reference.apiProviderId) return null;
+        return { kind: 'api-key', value: resolved.endpoint.apiKey };
+      },
+      async loadCarryOver(request) {
+        request.signal.throwIfAborted();
+        const revision = carryOver.getRevision(request.chatId);
+        if (revision !== request.expectedRevision) {
+          throw new AgentIntegrationError(
+            'SOURCE_REVISION_CHANGED',
+            `Carry-over revision changed for chat ${request.chatId}`,
+            true,
+          );
+        }
+        return {
+          revision,
+          messages: renderCarriedTranscript(carryOver.getSegments(request.chatId), {
+            agentId: request.currentAgentId,
+            model: request.currentModel,
+          }),
+        };
+      },
+    });
+    const integrationRegistry = new IntegrationRegistry({
+      integrations: defaultAgentIntegrations,
+      hostFactory: integrationHostFactory,
+      migrationStoreFor: (agentId) => new FileAgentMigrationStore(workspaceDir, agentId),
+    });
+    const endpointResolver = new ApiProviderEndpointResolver(
+      () => apiProviderStore.list(),
+      (agentId) => integrationRegistry.get(agentId)?.descriptor.supportedEndpointProtocols ?? [],
+    );
+    await workspaceMigrations.run('core-record-migration', () => (
+      migrateAgentIntegrationCoreRecords({ workspaceDir, integrations: integrationRegistry })
+    ));
+    await chatRegistry.init();
+    await settings.init();
+    carryOver.bindRegistry(chatRegistry);
+    await integrationRegistry.start();
+    const agentOwnership = new AgentOwnershipJournal({
+      workspaceDir,
+      registry: chatRegistry,
+      carryOver,
+      integrations: integrationRegistry,
+    });
+    let ownershipInitialized = false;
+    await workspaceMigrations.run('ephemeral-queue-state-cleanup', () => cleanupLegacyQueueState({
+      workspaceDir,
+      async settleOwnershipIntents() {
+        await agentOwnership.initialize();
+        ownershipInitialized = true;
+      },
+    }));
+    if (!ownershipInitialized) await agentOwnership.initialize();
+    await workspaceMigrations.finish();
     const apiProviders = new ApiProviderService({
       store: apiProviderStore,
       isApiProviderReferenced(apiProviderId) {
@@ -151,15 +252,24 @@ export async function startServer(): Promise<void> {
     });
     const modelCatalogResponseCache = new ModelCatalogResponseCache();
 
+    // Every chat mutation shares one lock, including live settings changes.
+    const chatMutationLock = new KeyedPromiseLock();
+
     // Agent registry wraps runtimes, persisted chat state, and endpoint selection.
     const agentRegistry = new AgentRegistry({
       registry: chatRegistry,
-      agents: agentSuite.agents,
+      integrations: integrationRegistry,
       endpointResolver,
+      getCarryOverRevision: (chatId) => carryOver.getRevision(chatId),
+      loadCarryOver: (chatId, entry) => renderCarriedTranscript(carryOver.getSegments(chatId), {
+        agentId: entry.agentId,
+        model: entry.model ?? '',
+      }),
+      chatMutationLock,
     });
 
-    await chatRegistry.reconcileSessions((session) =>
-      agentRegistry.resolveNativePath(session),
+    await chatRegistry.reconcileSessions((session, chatId) =>
+      agentRegistry.resolveNativeSession(session, chatId),
     );
     await settings.reconcileWithRegistry(chatRegistry);
 
@@ -169,33 +279,31 @@ export async function startServer(): Promise<void> {
     });
     await metadata.init();
 
-    // Durable prior-agent transcript snapshots for cross-agent continuation.
-    const carryOver = new ChatCarryOverStore({
-      filePath: path.join(workspaceDir, 'chat-carryover.json'),
-    });
-    await carryOver.init();
-    carryOver.bindRegistry(chatRegistry);
-
-    // Single per-chat mutation lock shared by every chat mutator so send/fork/
-    // compaction/delete and agent switches serialize on the same `chat:<id>` key
-    // and cannot race one another.
-    const chatMutationLock = new KeyedPromiseLock();
-
     // Agent-switch coordinator: snapshots the outgoing transcript and stages a
     // fresh session under the new agent. Uses a directory built from the same
     // agent suite the registry wraps.
-    const agentDirectory = new AgentDirectory(agentSuite.agents);
+    const agentDirectory = new AgentDirectory(integrationRegistry);
     const agentSwitch = new AgentSwitchService({
       registry: chatRegistry,
       directory: agentDirectory,
       endpointResolver,
       carryOver,
+      ownership: agentOwnership,
       chatMutationLock,
     });
 
-    const chatViews = new ChatViewStore((chatId) =>
-      agentRegistry.isChatRunning(chatId),
+    // Bound once the coordinator exists. Until then nothing can own execution beyond a running
+    // provider session, so transcript retention and reload gating consult the same question the
+    // coordinator answers rather than assembling their own union of ownership state.
+    let executionCoordinator: ChatExecutionCoordinator | null = null;
+    const ownsExecution = (chatId: string): boolean => (
+      executionCoordinator === null
+        ? agentRegistry.isChatRunning(chatId)
+        : executionCoordinator.ownsExecution(chatId)
     );
+    const chatViews = new ChatViewStore(ownsExecution);
+    const chatViewPruneTimer = setInterval(() => chatViews.prune(), 60_000);
+    chatViewPruneTimer.unref();
     // Prepends carried-over segments, interleaved with agent-switch boundary
     // markers, and strips the seed from the new session's first user turn so a
     // switched chat shows its full history once and only once.
@@ -211,29 +319,95 @@ export async function startServer(): Promise<void> {
       });
       return [...carried, ...stripFirstUserSeed(native)];
     };
+    const loadNativeMessagePage = async (chatId: string, limit: number, offset: number) => {
+      const session = chatRegistry.getChat(chatId);
+      // Falls back to the composite full loader because carried segments and the
+      // stripped continuation seed do not share the native transcript's offsets.
+      if (!session || carryOver.getSegments(chatId).length > 0) return null;
+      return agentRegistry.loadMessagePage(session, limit, offset, chatId);
+    };
     const chatNativeReloader = new ChatNativeReloader(
       chatViews,
       { loadNativeMessages },
-      (chatId) => agentRegistry.isChatRunning(chatId),
+      ownsExecution,
     );
-    const chatMessageReader = {
-      async ensureLoaded(chatId: string) {
-        return chatViews.getOrCreateMessages(chatId, () =>
-          loadNativeMessages(chatId),
-        );
+    const transcriptSearchService = new TranscriptSearchService({
+      workspaceDirectory: workspaceDir,
+      logger,
+      openCarryOverStream: (request) => carryOver.openSearchStream(request),
+    });
+    const chatSearch = new TranscriptSearchController({
+      integrations: integrationRegistry,
+      service: transcriptSearchService,
+      listChats: () => Object.entries(chatRegistry.listAllChats()).flatMap(([chatId, session]) => {
+        const integration = integrationRegistry.get(session.agentId);
+        if (!integration) return [];
+        return [{
+          agentId: session.agentId,
+          reference: toAgentChatReference(
+            integration,
+            chatId,
+            session,
+            carryOver.getRevision(chatId),
+          ),
+          updatedAt: metadata.getChatMetadata(chatId)?.lastActivity ?? null,
+        }];
+      }),
+    });
+    try {
+      await chatSearch.initialize(
+        settings.getFeatureSettings().transcriptSearch.enabled,
+      );
+    } catch (error) {
+      logger.warn('Transcript search admission failed; server startup will continue.', {
+        code: 'SEARCH_INDEX_ADMISSION_FAILED',
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+    const transcriptSearchSettings = new TranscriptSearchSettingsCoordinator(
+      settings,
+      chatSearch,
+    );
+
+    const indexedNativeReloader: Pick<ChatNativeReloader, 'reloadFromNative'> = {
+      async reloadFromNative(chatId, mode, processErrorReason) {
+        const reload = await chatNativeReloader.reloadFromNative(chatId, mode, processErrorReason);
+        chatSearch.markDirty(chatId);
+        return reload;
       },
+    };
+    const chatMessageReader = {
+      loadNativeMessages,
       getMessages(chatId: string) {
         return chatViews.getLoadedMessages(chatId);
       },
+      getRetainedHistoryMessages(chatId: string) {
+        return chatViews.getRetainedHistoryMessages(chatId);
+      },
+      hasCompleteHistory(chatId: string) {
+        return chatViews.getLoadedMessages(chatId) !== null;
+      },
     };
     const chatViewPages = {
+      isChatActive(chatId: string) {
+        return ownsExecution(chatId);
+      },
       async getOrCreatePage(chatId: string, limit: number, beforeSeq?: number) {
         return chatViews.getOrCreatePage(
           chatId,
-          () => loadNativeMessages(chatId),
+          {
+            loadAll: () => loadNativeMessages(chatId),
+            loadPage: (limit, offset) => loadNativeMessagePage(chatId, limit, offset),
+          },
           limit,
           beforeSeq,
         );
+      },
+      async reconcileNativeSnapshot(
+        chatId: string,
+        messages: Parameters<ChatViewStore['reconcileNativeSnapshot']>[1],
+      ) {
+        await chatViews.reconcileNativeSnapshot(chatId, messages);
       },
     };
     const chatMessageAppender = {
@@ -253,37 +427,64 @@ export async function startServer(): Promise<void> {
     const shareStore = new ShareStore(workspaceDir);
     await shareStore.init();
 
-    const queue = new QueueManager(
+    const commandLedger = new CommandLedger(workspaceDir);
+    const queue = new ChatExecutionCoordinator(
       workspaceDir,
       agentRegistry,
       pendingInputs,
       chatMessageAppender,
       (chatId) => queueDrainOptions(chatId, chatRegistry),
+      (chatId) => Boolean(chatRegistry.getChat(chatId)),
+      new InMemoryChatExecutionControlRepository(runtimeState.identity.instanceId),
+      (chatId) => commandLedger.unsettledQueueReceiptKeys(chatId),
     );
-    const commandLedger = new CommandLedger(workspaceDir);
+    executionCoordinator = queue;
+    const idleReconciler = new IdleNativeReconciler({
+      views: chatViews,
+      source: { loadNativeMessages },
+      ownsExecution,
+      onGenerationReset: (chatId, generationId, lastSeq) => {
+        if (!webSocketPublisher) return;
+        publishWebSocketPayload(
+          webSocketPublisher,
+          'chat',
+          JSON.stringify(new ChatGenerationResetMessage(
+            chatId,
+            generationId,
+            'idle-reconcile',
+            lastSeq,
+          )),
+        );
+      },
+    });
+    const chatProcessingActivity = new ChatProcessingActivity(agentRegistry, queue);
     const lastSelectedChat = new InMemoryLastSelectedChatState();
     const chatIds = new ChatIdAllocator(chatRegistry);
     const chatListProjector = new ChatListProjector({
       registry: chatRegistry,
       settings,
       metadata,
-      agents: agentRegistry,
+      processing: chatProcessingActivity,
       pathCache,
     });
     const chatCommands = new ChatCommandService({
       chats: chatRegistry,
       queue,
+      chatViews,
+      idleReconciler,
       ledger: commandLedger,
       settings,
+      recentTitleIcons,
       metadata,
       agents: agentRegistry,
       pendingInputs,
-      nativeMessages: { loadNativeMessages },
+      fileMentions: { resolve: resolveFileMentionsInCommand },
       forkChatFileCopy,
       carryOver,
       chatIds,
       chatListProjector,
       pathCache,
+      ownership: agentOwnership,
       chatMutationLock,
     });
 
@@ -297,6 +498,14 @@ export async function startServer(): Promise<void> {
       }),
       chats: chatRegistry,
       agents: agentRegistry,
+    });
+
+    const snippetStore = new SnippetStore(workspaceDir);
+    await snippetStore.init();
+    const snippets = new SnippetService({
+      store: snippetStore,
+      chats: chatRegistry,
+      projectPaths: new SnippetProjectPathService(),
     });
 
     // Telegram notifications wire themselves to agent and queue events.
@@ -316,22 +525,42 @@ export async function startServer(): Promise<void> {
       telegramSettings,
     );
 
-    // Start agent runtime purge timers.
-    agentRegistry.startPurgeTimers();
-
-    // Recover stale chat queues from previous server runs.
-    try {
-      await queue.recoverStaleChatQueues();
-    } catch (err) {
-      logger.warn('queue: recovery error:', errorMessage(err));
-    }
-
-    await scheduledPrompts.start();
+    let webSocketPublisher: WebSocketMessagePublisher | null = null;
+    const eventWiring = await startExecutionControlPlane({
+      wireEvents: () => wireServerEvents({
+        server: {
+          publish(topic, payload) {
+            if (!webSocketPublisher) return;
+            return publishWebSocketPayload(webSocketPublisher, topic, payload);
+          },
+        },
+        agentRegistry,
+        chatRegistry,
+        settings,
+        queue,
+        processing: chatProcessingActivity,
+        metadata,
+        chatViews,
+        idleReconciler,
+        chatNativeReloader: indexedNativeReloader,
+        pendingInputs,
+        commandLedger,
+        shareStore,
+        telegramNotifier,
+        telegramSettings,
+        scheduledPrompts,
+        snippets,
+        loadNativeMessages,
+        searchIndex: chatSearch,
+      }),
+      startScheduledPrompts: () => scheduledPrompts.start(),
+    });
 
     // Build route and WS handler tables
     const routes = createAllRoutes({
       registry: chatRegistry,
       settings,
+      recentTitleIcons,
       queue,
       pathCache,
       metadata,
@@ -348,23 +577,28 @@ export async function startServer(): Promise<void> {
       modelCatalogResponseCache,
       lastSelectedChat,
       scheduledPrompts,
+      snippets,
       terminals: terminalManager,
+      searchIndex: chatSearch,
+      transcriptSearchSettings,
+      runtimeState,
+      commandLedger,
     });
 
     const chatHandler = new ChatHandler({
-      agents: agentRegistry,
+      serverInstanceId: runtimeState.identity.instanceId,
+      processing: chatProcessingActivity,
       chatViews: {
         ...chatViewPages,
         readReplay: (chatId, generationId, afterSeq) =>
           chatViews.readReplay(chatId, generationId, afterSeq),
       },
-      nativeReloader: chatNativeReloader,
+      nativeReloader: indexedNativeReloader,
+      queue,
+      pendingInputs,
       registry: chatRegistry,
     });
-    const wsHandlers = {
-      '/shell': terminalStream.createHandler(),
-      '/ws': chatHandler.createHandler(),
-    };
+    const primaryWs = new PrimaryWsHandler(chatHandler, terminalStream);
 
     const listenPort = config.port;
     const bindAddress = config.bindAddress;
@@ -376,7 +610,7 @@ export async function startServer(): Promise<void> {
       idleTimeout: config.httpIdleTimeoutSeconds,
       maxConnections: config.maxConnections,
       maxRequestBodySize: config.maxRequestBodySize,
-      routes: wrapRoutes(routes),
+      routes: wrapRoutes(routes, { localCapability: runtimeState.localCapability }),
       error(error) {
         if (error instanceof MalformedJsonError) {
           return malformedJsonResponse();
@@ -388,9 +622,7 @@ export async function startServer(): Promise<void> {
         const url = new URL(request.url);
 
         if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-          const { pathname } = url;
-
-          if (!isWsPath(pathname)) {
+          if (url.pathname !== '/ws') {
             return new Response('Not found', { status: 404 });
           }
 
@@ -413,7 +645,7 @@ export async function startServer(): Promise<void> {
           }
 
           const connectionId = crypto.randomUUID();
-          const admission = wsAdmission.tryReserve(connectionId, pathname);
+          const admission = wsAdmission.tryReserve(connectionId);
           if (!admission.ok)
             return new Response(admission.reason, { status: 503 });
 
@@ -422,10 +654,8 @@ export async function startServer(): Promise<void> {
             headers?: HeadersInit;
           } = {
             data: {
-              pathname,
               connectionId,
               principal,
-              expiresAtMs: principal.expiresAtMs,
             },
           };
           const headers = webSocketUpgradeHeaders(request);
@@ -448,86 +678,66 @@ export async function startServer(): Promise<void> {
         return new Response('Not found', { status: 404 });
       },
       websocket: {
+        ...PRIMARY_WEBSOCKET_TRANSPORT_OPTIONS,
         idleTimeout: config.wsIdleTimeoutSeconds,
         sendPings: true,
         backpressureLimit: config.wsBackpressureLimit,
         closeOnBackpressureLimit: true,
         maxPayloadLength: config.wsMaxPayloadLength,
-        perMessageDeflate: true,
         open(ws) {
-          const admission = wsAdmission.confirm(
-            ws.data.connectionId,
-            ws.data.pathname,
-          );
+          const admission = wsAdmission.confirm(ws.data.connectionId);
           if (!admission.ok) {
             ws.close(1013, admission.reason);
             return;
           }
-          const handler = isWsPath(ws.data?.pathname)
-            ? wsHandlers[ws.data.pathname]
-            : null;
-          if (handler) {
-            handler.open(ws);
-          } else {
-            ws.close();
-          }
+          primaryWs.open(ws);
         },
         async message(ws, message) {
-          const handler = isWsPath(ws.data?.pathname)
-            ? wsHandlers[ws.data.pathname]
-            : null;
-          if (!handler) return;
           const text = decodeWebSocketMessage(message);
           let data;
           try {
             data = JSON.parse(text);
           } catch {
-            if (ws.data.pathname === '/shell') {
-              sendWebSocketJson(ws, {
-                type: 'terminal-error',
-                code: 'terminal-validation',
-                message: 'Malformed terminal stream JSON.',
-              });
-            } else {
-              sendWebSocketJson(ws, new WsFaultMessage('Malformed JSON'));
-            }
+            sendWebSocketJson(ws, new WsFaultMessage('Malformed JSON'));
             return;
           }
-          await handler.message(ws, data);
+          try {
+            await primaryWs.message(ws, data);
+          } catch (error) {
+            logger.error('primary WebSocket message failed:', error);
+            sendWebSocketJson(ws, new WsFaultMessage('WebSocket operation failed'));
+          }
         },
         drain(ws) {
-          if (ws.data.pathname === '/shell') terminalStream.drain(ws);
+          primaryWs.drain(ws);
         },
-        close(ws) {
-          wsAdmission.release(ws.data.connectionId);
-          const handler = isWsPath(ws.data?.pathname)
-            ? wsHandlers[ws.data.pathname]
-            : null;
-          if (!handler) return;
-          handler.close(ws);
+        close(ws, code, reason) {
+          try {
+            primaryWs.close(ws, code, reason);
+          } finally {
+            wsAdmission.release(ws.data.connectionId);
+          }
         },
       },
     } satisfies ServeOptionsWithConnectionLimit;
 
     const server = Bun.serve<WsConnectionData>(serveOptions);
-
-    wireServerEvents({
-      server,
-      agentRegistry,
-      chatRegistry,
-      settings,
-      queue,
-      metadata,
-      chatViews,
-      chatNativeReloader,
-      pendingInputs,
-      commandLedger,
-      shareStore,
-      telegramNotifier,
-      telegramSettings,
-      scheduledPrompts,
-      loadNativeMessages,
-    });
+    webSocketPublisher = server;
+    const actualPort = server.port ?? listenPort;
+    const runtimeBaseUrl = advertisedServerUrl(bindAddress, actualPort);
+    let runtimeFilePath: string | null = null;
+    if (config.workspaceName !== null) {
+      try {
+        const publishedRuntime = await publishServerRuntime(runtimeState, runtimeBaseUrl);
+        runtimeFilePath = publishedRuntime.filePath;
+        logger.info(
+          `Published workspace ${config.workspaceName} runtime at ${runtimeFilePath} (${runtimeBaseUrl})`,
+        );
+      } catch (error) {
+        await server.stop(true);
+        throw error;
+      }
+    }
 
     // Graceful shutdown: flush pending writes and clean up timers.
     let shuttingDown = false;
@@ -535,13 +745,18 @@ export async function startServer(): Promise<void> {
       if (shuttingDown) return;
       shuttingDown = true;
       logger.info('server: shutting down...');
+      const reservedChatIds = queue.beginShutdown();
       let abortTimedOut = false;
       let cleanupFailed = false;
       try {
+        await server.stop(true);
+        clearInterval(chatViewPruneTimer);
+        idleReconciler.stop();
         scheduledPrompts.stop();
         const abortResult = await abortRunningSessionsWithTimeout({
           runningSessions: agentRegistry.getRunningSessions(),
-          abortSession: (chatId) => agentRegistry.abortSession(chatId),
+          additionalChatIds: reservedChatIds,
+          abortSession: (chatId) => queue.abortForShutdown(chatId),
           onAbortError: (chatId, abortError) => {
             logger.warn(
               `server: abort during shutdown failed for ${chatId}:`,
@@ -555,7 +770,21 @@ export async function startServer(): Promise<void> {
             `server: shutdown abort wait timed out after ${abortResult.attempted} session(s)`,
           );
         }
-        agentRegistry.shutdown();
+        const backgroundTasks = await waitForShutdownPhasesWithTimeout([
+          () => chatCommands.waitForBackgroundTasks(),
+          () => queue.waitForExecutionOwners(),
+          () => eventWiring.waitForIdle(),
+        ]);
+        if (!backgroundTasks.completed) {
+          cleanupFailed = true;
+          logger.warn('server: shutdown background phases timed out');
+        }
+        for (const backgroundError of backgroundTasks.errors) {
+          cleanupFailed = true;
+          logger.warn('server: shutdown background-task error:', errorMessage(backgroundError));
+        }
+        await chatSearch.close();
+        await integrationRegistry.stop();
         terminalManager.shutdown();
         await metadata.flush();
         await carryOver.flush();
@@ -563,6 +792,22 @@ export async function startServer(): Promise<void> {
       } catch (err) {
         cleanupFailed = true;
         logger.warn('server: shutdown cleanup error:', errorMessage(err));
+      } finally {
+        if (runtimeFilePath) {
+          try {
+            await removeServerRuntime(runtimeFilePath, runtimeState.identity.instanceId);
+          } catch (err) {
+            cleanupFailed = true;
+            logger.warn('server: runtime descriptor cleanup error:', errorMessage(err));
+          }
+        }
+        try {
+          await workspaceLease?.release();
+        } catch (err) {
+          cleanupFailed = true;
+          logger.warn('server: workspace lease release error:', errorMessage(err));
+        }
+        workspaceLease = null;
       }
       process.exit(shutdownExitCode({ abortTimedOut, cleanupFailed }));
     };
@@ -570,7 +815,7 @@ export async function startServer(): Promise<void> {
     process.on('SIGINT', shutdown);
 
     logger.info(
-      `Started at http://${bindAddress}:${server.port ?? listenPort}`,
+      `Started at ${listeningServerUrl(bindAddress, actualPort)}`,
     );
     logger.info(`Authentication: ${authDisabled ? 'DISABLED' : 'ENABLED'}`);
     if (
@@ -583,6 +828,9 @@ export async function startServer(): Promise<void> {
       );
     }
   } catch (error) {
+    await workspaceLease?.release().catch((releaseError) => {
+      logger.warn('Failed to release workspace lease:', errorMessage(releaseError));
+    });
     logger.error('Failed to start server:', error);
     process.exit(1);
   }

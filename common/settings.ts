@@ -2,26 +2,16 @@
 // returned by GET /api/v1/app/settings and broadcast via the
 // settings-changed WebSocket message.
 
-import type {
-  AmpAgentMode,
-  ClaudeThinkingMode,
-  PermissionMode,
-  ThinkingMode,
-} from './chat-modes';
+import type { PermissionMode, ThinkingMode } from './chat-modes';
 import {
-  DEFAULT_AMP_AGENT_MODE,
-  DEFAULT_CLAUDE_THINKING_MODE,
   DEFAULT_PERMISSION_MODE,
   DEFAULT_THINKING_MODE,
   coerceThinkingMode,
-  isAmpAgentMode,
-  isClaudeThinkingMode,
   isPermissionMode,
-  normalizeAmpAgentMode,
-  normalizeClaudeThinkingMode,
   normalizePermissionMode,
   normalizeThinkingMode,
 } from './chat-modes';
+import { parseAgentSettingsById, type AgentSettingsEnvelope } from './agent-integration';
 import type { AgentId } from './agents';
 import { isAgentId } from './agents';
 import type { ApiProtocol } from './api-providers';
@@ -30,18 +20,23 @@ export type PinnedInsertPosition = 'top' | 'bottom';
 export const DEFAULT_APP_TITLE = 'Garcon';
 export const APP_TITLE_MAX_LENGTH = 120;
 
-export interface GenerationUiSettings {
-  enabled?: boolean;
+export interface GenerationSelectionUiSettings {
   agentId?: AgentId;
   model?: string;
   apiProviderId?: string | null;
   modelEndpointId?: string | null;
   modelProtocol?: ApiProtocol | null;
+  thinkingMode?: ThinkingMode;
+}
+
+export interface ChatTitleUiSettings extends GenerationSelectionUiSettings {
+  enabled?: boolean;
+}
+
+export interface CommitMessageUiSettings extends GenerationSelectionUiSettings {
   customPrompt?: string;
   useCommonDirPrefix?: boolean;
 }
-
-export type CommitMessageUiSettings = Omit<GenerationUiSettings, 'enabled'>;
 
 export interface TelegramNotificationSettings {
   enabled?: boolean;
@@ -64,7 +59,7 @@ export interface RemoteTelegramStatus {
 
 export interface RemoteUiSettings {
   pinnedInsertPosition?: PinnedInsertPosition;
-  chatTitle?: GenerationUiSettings;
+  chatTitle?: ChatTitleUiSettings;
   commitMessage?: CommitMessageUiSettings;
   appIdentity?: AppIdentityUiSettings;
   notifications?: {
@@ -72,19 +67,22 @@ export interface RemoteUiSettings {
   };
 }
 
-type EffectiveGenerationExtras = {
+type EffectiveGenerationSelection = {
   apiProviderId?: string | null;
   modelEndpointId?: string | null;
   modelProtocol?: ApiProtocol | null;
+};
+
+type EffectiveCommitMessageExtras = EffectiveGenerationSelection & {
   customPrompt?: string;
   useCommonDirPrefix?: boolean;
 };
 
 export interface RemoteUiEffectiveSettings {
-  chatTitle?: Required<Pick<GenerationUiSettings, 'enabled' | 'agentId' | 'model'>> &
-    EffectiveGenerationExtras;
-  commitMessage?: Required<Pick<CommitMessageUiSettings, 'agentId' | 'model'>> &
-    EffectiveGenerationExtras;
+  chatTitle?: Required<Pick<ChatTitleUiSettings, 'enabled' | 'agentId' | 'model' | 'thinkingMode'>> &
+    EffectiveGenerationSelection;
+  commitMessage?: Required<Pick<CommitMessageUiSettings, 'agentId' | 'model' | 'thinkingMode'>> &
+    EffectiveCommitMessageExtras;
 }
 
 export interface RemotePathSettings {
@@ -92,6 +90,18 @@ export interface RemotePathSettings {
   browseStartPath: string;
   recentProjectPaths: string[];
 }
+
+export interface TranscriptSearchFeatureSettings {
+  enabled: boolean;
+}
+
+export interface RemoteFeatureSettings {
+  transcriptSearch: TranscriptSearchFeatureSettings;
+}
+
+export const DEFAULT_REMOTE_FEATURE_SETTINGS: RemoteFeatureSettings = {
+  transcriptSearch: { enabled: false },
+};
 
 export interface RecentAgentSetting {
   agentId: AgentId;
@@ -104,8 +114,7 @@ export interface RecentAgentSetting {
 export interface ExecutionDefaults {
   permissionMode: PermissionMode;
   thinkingMode: ThinkingMode;
-  claudeThinkingMode: ClaudeThinkingMode;
-  ampAgentMode: AmpAgentMode;
+  agentSettingsById: Record<string, AgentSettingsEnvelope>;
 }
 
 export interface RemoteExecutionDefaults {
@@ -115,6 +124,7 @@ export interface RemoteExecutionDefaults {
 
 export interface RemoteSettingsSnapshot {
   version: number;
+  features: RemoteFeatureSettings;
   ui: RemoteUiSettings;
   uiEffective: RemoteUiEffectiveSettings;
   paths: RemotePathSettings;
@@ -126,6 +136,9 @@ export interface RemoteSettingsSnapshot {
 }
 
 export interface UpdateRemoteSettingsInput {
+  features?: {
+    transcriptSearch?: Partial<TranscriptSearchFeatureSettings>;
+  };
   ui?: Partial<RemoteUiSettings>;
   paths?: Partial<RemotePathSettings>;
 }
@@ -157,21 +170,43 @@ function safeOptionalProtocol(value: unknown): ApiProtocol | null {
   return null;
 }
 
-function normalizeGenerationUiSettings(
+function normalizeGenerationSelection(
   value: unknown,
-  options: { includeEnabled?: boolean } = {},
-): GenerationUiSettings | undefined {
+): GenerationSelectionUiSettings | undefined {
   const raw = asRecord(value);
   if (!raw) return undefined;
 
-  const includeEnabled = options.includeEnabled ?? true;
-  const normalized: GenerationUiSettings = {};
-  if (includeEnabled && typeof raw.enabled === 'boolean') normalized.enabled = raw.enabled;
+  const normalized: GenerationSelectionUiSettings = {};
   if (isAgentId(raw.agentId)) normalized.agentId = raw.agentId;
   if (typeof raw.model === 'string') normalized.model = raw.model;
   if (raw.apiProviderId !== undefined) normalized.apiProviderId = safeOptionalId(raw.apiProviderId);
   if (raw.modelEndpointId !== undefined) normalized.modelEndpointId = safeOptionalId(raw.modelEndpointId);
   if (raw.modelProtocol !== undefined) normalized.modelProtocol = safeOptionalProtocol(raw.modelProtocol);
+  const thinkingMode = coerceThinkingMode(raw.thinkingMode);
+  if (thinkingMode) normalized.thinkingMode = thinkingMode;
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+export function normalizeChatTitleUiSettings(value: unknown): ChatTitleUiSettings | undefined {
+  const raw = asRecord(value);
+  if (!raw) return undefined;
+
+  const normalized: ChatTitleUiSettings = {
+    ...normalizeGenerationSelection(raw),
+  };
+  if (typeof raw.enabled === 'boolean') normalized.enabled = raw.enabled;
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+export function normalizeCommitMessageUiSettings(
+  value: unknown,
+): CommitMessageUiSettings | undefined {
+  const raw = asRecord(value);
+  if (!raw) return undefined;
+
+  const normalized: CommitMessageUiSettings = {
+    ...normalizeGenerationSelection(raw),
+  };
   if (typeof raw.customPrompt === 'string') normalized.customPrompt = raw.customPrompt;
   if (typeof raw.useCommonDirPrefix === 'boolean') {
     normalized.useCommonDirPrefix = raw.useCommonDirPrefix;
@@ -188,13 +223,20 @@ function normalizeAppIdentityUiSettings(value: unknown): AppIdentityUiSettings |
   return { title };
 }
 
-function normalizeEffectiveGenerationExtras(
+function normalizeEffectiveGenerationSelection(
   raw: Record<string, unknown>,
-  normalized: EffectiveGenerationExtras,
+  normalized: EffectiveGenerationSelection,
 ): void {
   if (raw.apiProviderId !== undefined) normalized.apiProviderId = safeOptionalId(raw.apiProviderId);
   if (raw.modelEndpointId !== undefined) normalized.modelEndpointId = safeOptionalId(raw.modelEndpointId);
   if (raw.modelProtocol !== undefined) normalized.modelProtocol = safeOptionalProtocol(raw.modelProtocol);
+}
+
+function normalizeEffectiveCommitMessageExtras(
+  raw: Record<string, unknown>,
+  normalized: EffectiveCommitMessageExtras,
+): void {
+  normalizeEffectiveGenerationSelection(raw, normalized);
   if (typeof raw.customPrompt === 'string') normalized.customPrompt = raw.customPrompt;
   if (typeof raw.useCommonDirPrefix === 'boolean') {
     normalized.useCommonDirPrefix = raw.useCommonDirPrefix;
@@ -214,8 +256,9 @@ function normalizeChatTitleUiEffectiveSettings(
     enabled: raw.enabled,
     agentId: raw.agentId,
     model: raw.model,
+    thinkingMode: normalizeThinkingMode(raw.thinkingMode),
   };
-  normalizeEffectiveGenerationExtras(raw, normalized);
+  normalizeEffectiveGenerationSelection(raw, normalized);
   return normalized;
 }
 
@@ -230,8 +273,9 @@ function normalizeCommitMessageUiEffectiveSettings(
   const normalized: NonNullable<RemoteUiEffectiveSettings['commitMessage']> = {
     agentId: raw.agentId,
     model: raw.model,
+    thinkingMode: normalizeThinkingMode(raw.thinkingMode),
   };
-  normalizeEffectiveGenerationExtras(raw, normalized);
+  normalizeEffectiveCommitMessageExtras(raw, normalized);
   return normalized;
 }
 
@@ -244,10 +288,10 @@ function normalizeRemoteUiSettings(value: unknown): RemoteUiSettings | null {
     normalized.pinnedInsertPosition = raw.pinnedInsertPosition;
   }
 
-  const chatTitle = normalizeGenerationUiSettings(raw.chatTitle);
+  const chatTitle = normalizeChatTitleUiSettings(raw.chatTitle);
   if (chatTitle) normalized.chatTitle = chatTitle;
 
-  const commitMessage = normalizeGenerationUiSettings(raw.commitMessage, { includeEnabled: false });
+  const commitMessage = normalizeCommitMessageUiSettings(raw.commitMessage);
   if (commitMessage) normalized.commitMessage = commitMessage;
 
   const appIdentity = normalizeAppIdentityUiSettings(raw.appIdentity);
@@ -294,6 +338,18 @@ function normalizeRemotePathSettings(value: unknown): RemotePathSettings | null 
   return { pinnedProjectPaths, browseStartPath, recentProjectPaths };
 }
 
+export function normalizeRemoteFeatureSettings(value: unknown): RemoteFeatureSettings {
+  const raw = asRecord(value);
+  const transcriptSearch = asRecord(raw?.transcriptSearch);
+  return {
+    transcriptSearch: {
+      enabled: typeof transcriptSearch?.enabled === 'boolean'
+        ? transcriptSearch.enabled
+        : false,
+    },
+  };
+}
+
 function normalizeRemoteSettingsVersion(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? value
@@ -335,13 +391,12 @@ function normalizeExecutionDefaults(value: unknown): ExecutionDefaults | null {
   if (!isPermissionMode(raw.permissionMode)) return null;
   const thinkingMode = coerceThinkingMode(raw.thinkingMode);
   if (!thinkingMode) return null;
-  if (!isClaudeThinkingMode(raw.claudeThinkingMode)) return null;
-  if (!isAmpAgentMode(raw.ampAgentMode)) return null;
+  const agentSettingsById = normalizeAgentSettingsById(raw.agentSettingsById);
+  if (!agentSettingsById) return null;
   return {
     permissionMode: raw.permissionMode,
     thinkingMode,
-    claudeThinkingMode: raw.claudeThinkingMode,
-    ampAgentMode: raw.ampAgentMode,
+    agentSettingsById,
   };
 }
 
@@ -358,13 +413,10 @@ function normalizeExecutionDefaultsPatch(value: unknown): Partial<ExecutionDefau
     if (!thinkingMode) return null;
     patch.thinkingMode = thinkingMode;
   }
-  if (raw.claudeThinkingMode !== undefined) {
-    if (!isClaudeThinkingMode(raw.claudeThinkingMode)) return null;
-    patch.claudeThinkingMode = raw.claudeThinkingMode;
-  }
-  if (raw.ampAgentMode !== undefined) {
-    if (!isAmpAgentMode(raw.ampAgentMode)) return null;
-    patch.ampAgentMode = raw.ampAgentMode;
+  if (raw.agentSettingsById !== undefined) {
+    const agentSettingsById = normalizeAgentSettingsById(raw.agentSettingsById);
+    if (!agentSettingsById) return null;
+    patch.agentSettingsById = agentSettingsById;
   }
   return patch;
 }
@@ -391,9 +443,12 @@ export function defaultExecutionDefaults(): ExecutionDefaults {
   return {
     permissionMode: normalizePermissionMode(DEFAULT_PERMISSION_MODE),
     thinkingMode: normalizeThinkingMode(DEFAULT_THINKING_MODE),
-    claudeThinkingMode: normalizeClaudeThinkingMode(DEFAULT_CLAUDE_THINKING_MODE),
-    ampAgentMode: normalizeAmpAgentMode(DEFAULT_AMP_AGENT_MODE),
+    agentSettingsById: {},
   };
+}
+
+function normalizeAgentSettingsById(value: unknown): Record<string, AgentSettingsEnvelope> | null {
+  return parseAgentSettingsById(value);
 }
 
 function normalizeRemoteTelegramStatus(value: unknown): RemoteTelegramStatus | null {
@@ -432,6 +487,7 @@ export function normalizeRemoteSettingsSnapshot(value: unknown): RemoteSettingsS
   if (!raw) return null;
 
   const version = normalizeRemoteSettingsVersion(raw.version);
+  const features = normalizeRemoteFeatureSettings(raw.features);
   const ui = normalizeRemoteUiSettings(raw.ui);
   const uiEffective = normalizeRemoteUiEffectiveSettings(raw.uiEffective);
   const paths = normalizeRemotePathSettings(raw.paths);
@@ -448,6 +504,7 @@ export function normalizeRemoteSettingsSnapshot(value: unknown): RemoteSettingsS
 
   return {
     version,
+    features,
     ui,
     uiEffective,
     paths,

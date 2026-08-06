@@ -2,22 +2,27 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ConversationWorkspaceEscapeHost from './ConversationWorkspaceEscapeHost.svelte';
-import { getChatMessages, getChatQueue, stopChat } from '$lib/api/chats.js';
+import { getChatExecutionControl, getChatMessages, stopChat } from '$lib/api/chats.js';
 
 vi.mock('$lib/api/chats.js', () => ({
 	compactChat: vi.fn(),
-	dequeueChatMessage: vi.fn(),
-	enqueueChatMessage: vi.fn(),
+	createQueuedInput: vi.fn(),
+	deleteQueuedInput: vi.fn(),
 	forkChat: vi.fn(),
 	forkRunChat: vi.fn(),
 	getChatMessages: vi.fn(),
-	getChatQueue: vi.fn(),
+	getChatExecutionControl: vi.fn(),
+	interruptAndSendChat: vi.fn(),
 	pauseChatQueue: vi.fn(),
 	resumeChatQueue: vi.fn(),
 	runChat: vi.fn(),
+	steerChat: vi.fn(),
+	steerQueuedEntry: vi.fn(),
+	submitGoalControl: vi.fn(),
 	sendPermissionDecision: vi.fn(),
 	startChat: vi.fn(),
 	stopChat: vi.fn(),
+	replaceQueuedInput: vi.fn(),
 	updateChatModel: vi.fn(),
 	updateExecutionSettings: vi.fn(),
 }));
@@ -45,15 +50,15 @@ vi.mock('$lib/components/git/NewBranchModal.svelte', async () => ({
 }));
 
 vi.mock('$lib/components/chat/QueueControls.svelte', async () => ({
-	default: (await import('./GenericStub.svelte')).default,
+	default: (await import('./QueueControlsCapabilityStub.svelte')).default,
 }));
 
-vi.mock('$lib/components/chat/SubagentManagementBar.svelte', async () => ({
+vi.mock('$lib/components/chat/QueuedInputsDialog.svelte', async () => ({
 	default: (await import('./GenericStub.svelte')).default,
 }));
 
 const mockGetChatMessages = vi.mocked(getChatMessages);
-const mockGetChatQueue = vi.mocked(getChatQueue);
+const mockGetChatExecutionControl = vi.mocked(getChatExecutionControl);
 const mockStopChat = vi.mocked(stopChat);
 
 describe('ConversationWorkspace Escape abort handling', () => {
@@ -68,21 +73,43 @@ describe('ConversationWorkspace Escape abort handling', () => {
 			limit: 50,
 			pendingUserInputs: [],
 		});
-		mockGetChatQueue.mockResolvedValue({
+		mockGetChatExecutionControl.mockResolvedValue({
 			success: true,
 			chatId: 'chat-1',
-			queue: {
-				entries: [],
-				paused: false,
+			control: {
+				serverInstanceId: 'server-instance-test',
+				queue: {
+					entries: [],
+					dispatchingEntryId: null,
+					steeringEntryId: null,
+					recentlyDispatched: [],
+					pause: null,
+					reorderRevision: 0,
+				},
+				version: 0,
+				updatedAt: null,
 			},
 		});
 		mockStopChat.mockResolvedValue({
 			success: true,
-			stopped: true,
+			outcome: 'interrupt-requested',
 			commandType: 'stop',
 			clientRequestId: 'cmd-stop',
 			status: 'accepted',
 			acceptedAt: '2026-01-01T00:00:00.000Z',
+			control: {
+				serverInstanceId: 'server-instance-test',
+				queue: {
+					entries: [],
+					dispatchingEntryId: null,
+					steeringEntryId: null,
+					recentlyDispatched: [],
+					pause: null,
+					reorderRevision: 0,
+				},
+				version: 0,
+				updatedAt: null,
+			},
 		});
 	});
 
@@ -109,6 +136,22 @@ describe('ConversationWorkspace Escape abort handling', () => {
 			chatId: 'chat-1',
 			agentId: 'claude',
 		});
+	});
+
+	it('derives queued steering from the selected agent capability and processing state', async () => {
+		render(ConversationWorkspaceEscapeHost);
+
+		expect(screen.getByTestId('queue-can-steer').textContent).toBe('true');
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle processing' }));
+		await waitFor(() => expect(screen.getByTestId('queue-can-steer').textContent).toBe('false'));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Use Codex' }));
+		expect(screen.getByTestId('queue-can-steer').textContent).toBe('false');
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle processing' }));
+		await waitFor(() => expect(screen.getByTestId('queue-can-steer').textContent).toBe('true'));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Use unsupported agent' }));
+		await waitFor(() => expect(screen.getByTestId('queue-can-steer').textContent).toBe('false'));
 	});
 
 	it('does not abort when an Escape handler already prevented default', async () => {

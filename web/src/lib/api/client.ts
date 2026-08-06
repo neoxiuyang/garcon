@@ -1,6 +1,7 @@
 // Core HTTP client with auth token injection and typed request helpers.
 
 import type { HttpErrorResponse } from '$shared/http-error';
+import { isRecord } from '$shared/json';
 import {
 	getLocalStorageItem,
 	LOCAL_STORAGE_KEYS,
@@ -48,7 +49,7 @@ export function apiFetch(url: string, options: ApiFetchOptions = {}): Promise<Re
 		defaultHeaders['Authorization'] = `Bearer ${token}`;
 	}
 
-	return fetch(
+	return globalThis.fetch(
 		url,
 		withTimeout(
 			{
@@ -68,12 +69,14 @@ export class ApiError extends Error {
 	errorCode?: string;
 	details?: string;
 	retryable: boolean;
+	payload?: unknown;
 	constructor(
 		status: number,
 		message: string,
 		errorCode?: string,
 		details?: string,
 		retryable = false,
+		payload?: unknown,
 	) {
 		super(message);
 		this.name = 'ApiError';
@@ -81,11 +84,8 @@ export class ApiError extends Error {
 		this.errorCode = errorCode;
 		this.details = details;
 		this.retryable = retryable;
+		this.payload = payload;
 	}
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null;
 }
 
 function isHttpErrorResponse(value: unknown): value is HttpErrorResponse {
@@ -106,8 +106,10 @@ export async function parseApiResponse<T>(response: Response): Promise<T> {
 		let errorCode: string | undefined;
 		let details: string | undefined;
 		let retryable = false;
+		let payload: unknown;
 		try {
 			const body = (await response.json()) as unknown;
+			payload = body;
 			if (isHttpErrorResponse(body)) {
 				message = body.error;
 				errorCode = body.errorCode;
@@ -121,7 +123,7 @@ export async function parseApiResponse<T>(response: Response): Promise<T> {
 		} catch {
 			// Uses statusText as fallback.
 		}
-		throw new ApiError(response.status, message, errorCode, details, retryable);
+		throw new ApiError(response.status, message, errorCode, details, retryable, payload);
 	}
 	return response.json() as Promise<T>;
 }

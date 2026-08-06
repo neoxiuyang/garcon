@@ -12,12 +12,11 @@ import {
 	AgentRunFailedMessage,
 	ChatSessionCreatedMessage,
 	ChatSessionStoppedMessage,
-	ChatProcessingUpdatedMessage,
-	QueueStateUpdatedMessage,
+	ChatExecutionControlUpdatedMessage,
 	QueueDispatchingMessage,
 	PendingUserInputUpdatedMessage,
+	PendingUserInputStatusUpdatedMessage,
 	PendingUserInputClearedMessage,
-	ChatSessionsRunningMessage,
 	WsFaultMessage,
 	ChatTitleUpdatedMessage,
 	ChatProjectPathUpdatedMessage,
@@ -27,17 +26,16 @@ import {
 } from '$shared/ws-events';
 import type { ChatViewMessage } from '$shared/chat-view';
 import { AssistantMessage, UserMessage, ThinkingMessage } from '$shared/chat-types';
-import type { PendingUserInput } from '$shared/pending-user-input';
 import type { ChatMessage, PermissionMode } from '$lib/types/chat';
-import type { LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
-import type { ChatSessionRouterView } from '$lib/types/chat-session';
+import type { ActiveTranscriptPort } from '$lib/chat/transcript/active-transcript-state.svelte.js';
 import type { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
 import {
 	clearPendingChatId,
 	getPendingChatId,
 	setPendingChatId,
 } from '$lib/chat/conversation/pending-chat-handoff.js';
-import type { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
+import type { ConversationUiPort } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
+import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions.svelte.js';
 
 import { untrack } from 'svelte';
 import { normalizeEvent } from '$lib/ws/normalize';
@@ -49,15 +47,16 @@ import {
 	handlePermissionLifecycleFromBatch,
 	type PermissionLifecycleContext,
 } from './handlers/permissions';
-import { handleQueueUpdated, handleQueueSending, type QueueContext } from './handlers/queue';
+import {
+	handleExecutionControlUpdated,
+	type QueueContext,
+} from './handlers/queue';
 import {
 	handleChatCreated,
 	handleChatAborted,
-	handleChatStatus,
 	handleWsError,
 	type ChatEventContext,
 } from './handlers/chat';
-import { handleRunningChats, type RunningChatsContext } from './handlers/chat-sessions-running';
 import {
 	handleChatTitle,
 	handleChatDeleted,
@@ -72,26 +71,34 @@ export interface EventRouterAgentSettings {
 	setPermissionMode: (mode: PermissionMode) => void;
 }
 
-export interface EventRouterSessionsStore {
-	selectedChat: () => ChatSessionRouterView | null;
-	setSelectedChatId: (chatId: string | null) => void;
-	patchChatPreview: (chatId: string, content: string, timestamp: string) => void;
-	refreshChats: () => void;
+export type EventRouterSessionsStore = Pick<
+	ChatSessionsPort,
+	| 'selectedChat'
+	| 'setSelectedChatId'
+	| 'patchPreview'
+	| 'quietRefreshChats'
+	| 'removeChat'
+	| 'patchChat'
+	| 'reconcileProcessing'
+	| 'isChatProcessing'
+	| 'applyProcessingEvent'
+	| 'patchLastReadAt'
+>;
+
+export interface EventRouterNavigation {
 	navigateToChat: (chatId: string) => void;
-	removeChat: (chatId: string) => void;
-	patchChatTitle: (chatId: string, title: string) => void;
-	patchChatProjectPath: (
-		chatId: string,
-		patch: { projectPath: string; effectiveProjectKey: string },
-	) => void;
 	navigateAwayFromChat: (chatId: string) => void;
-	reconcileProcessing: (runningChatIds: Set<string>) => void;
-	setChatProcessing: (chatId: string, isProcessing: boolean) => void;
-	patchLastReadAt: (chatId: string, lastReadAt: string) => void;
 }
 
-export interface EventRouterChatStateStore {
-	getCursor: () => { generationId: string; lastSeq: number };
+export type EventRouterChatStateStore = Pick<
+	ActiveTranscriptPort,
+	| 'getCursor'
+	| 'appendLocalNotice'
+	| 'upsertPendingUserInput'
+	| 'clearPendingUserInput'
+	| 'updatePendingUserInputDeliveryStatus'
+	| 'loadMessages'
+> & {
 	applyChatMessages: (
 		chatId: string,
 		generationId: string,
@@ -111,24 +118,16 @@ export interface EventRouterChatStateStore {
 	) => boolean | void;
 	loadVisibleChatPreview: (chatId: string) => Promise<void> | void;
 	markVisibleChatPreviewStale: (chatId: string) => void;
-	appendLocalNotice: (noticeType: LocalNoticeType, content: string) => void;
-	upsertPendingUserInput: (input: PendingUserInput) => void;
-	clearPendingUserInput: (clientRequestId: string) => void;
-	updatePendingUserInputDeliveryStatus: (
-		clientRequestId: string,
-		deliveryStatus: 'submitting' | 'accepted' | 'failed',
-	) => void;
-	loadMessages: (chatId: string, options?: { minimumLimit?: number }) => Promise<ChatMessage[]>;
 	removeChatTranscript: (chatId: string) => void;
 	markChatTranscriptStale: (chatId: string) => void;
 	markChatTranscriptValidated: (chatId: string) => void;
-}
+};
 
 export interface EventRouterLifecycleStore {
 	currentChatId: () => string | null;
 	setCurrentChatId: (id: string | null) => void;
 	markTurnRunning: (chatId?: string | null) => void;
-	clearTurnStatus: () => void;
+	clearTurnStatus: (chatId: string) => void;
 	setLoadingStatus: (
 		status: { text: string; tokens: number; can_interrupt: boolean } | null,
 	) => void;
@@ -152,9 +151,10 @@ export interface EventRouterReadStateStore {
 export interface EventRouterStores {
 	agentSettings: EventRouterAgentSettings;
 	sessions: EventRouterSessionsStore;
+	navigation: EventRouterNavigation;
 	chatState: EventRouterChatStateStore;
 	lifecycle: EventRouterLifecycleStore;
-	conversationUi: ConversationUiState;
+	conversationUi: ConversationUiPort;
 	startup: EventRouterStartupStore;
 	readState: EventRouterReadStateStore;
 }
@@ -225,35 +225,19 @@ export function createChatMessagesAccumulator(
 	};
 }
 
-function markPendingUserInputDelivery(
-	clientRequestId: string | undefined,
-	stores: EventRouterStores,
-	deliveryStatus: 'accepted' | 'failed',
-) {
-	if (!clientRequestId) return;
-	stores.chatState.updatePendingUserInputDeliveryStatus(clientRequestId, deliveryStatus);
-}
-
 // Creates helper functions used by multiple handler contexts.
 function createHelpers(stores: EventRouterStores) {
 	const markTurnRunning = (chatId?: string | null) => {
 		stores.lifecycle.markTurnRunning(chatId);
 	};
 
-	const clearTurnStatus = (_chatId?: string | null) => {
-		stores.lifecycle.clearTurnStatus();
+	const clearTurnStatus = (chatId?: string | null) => {
+		if (chatId) stores.lifecycle.clearTurnStatus(chatId);
 	};
+	const isChatProcessing = (chatId?: string | null) =>
+		Boolean(chatId && stores.sessions.isChatProcessing(chatId));
 
-	const markChatsAsCompleted = (...chatIds: Array<string | null | undefined>) => {
-		const unique = new Set(
-			chatIds.filter((id): id is string => typeof id === 'string' && id.length > 0),
-		);
-		for (const id of unique) {
-			stores.sessions.setChatProcessing(id, false);
-		}
-	};
-
-	return { markTurnRunning, clearTurnStatus, markChatsAsCompleted };
+	return { markTurnRunning, clearTurnStatus, isChatProcessing };
 }
 
 // Builds the dispatch table mapping EventKey to handler functions.
@@ -261,16 +245,9 @@ function buildDispatch(
 	stores: EventRouterStores,
 	messagesAccumulator: ReturnType<typeof createChatMessagesAccumulator>,
 ): Partial<Record<EventKey, (msg: ServerWsMessage) => void>> {
-	const { markTurnRunning, clearTurnStatus, markChatsAsCompleted } = createHelpers(stores);
+	const { markTurnRunning, clearTurnStatus, isChatProcessing } = createHelpers(stores);
 
-	const onNavigateToChat = (chatId: string) => stores.sessions.navigateToChat(chatId);
-	const onChatProcessing = (chatId?: string | null) => {
-		if (chatId) stores.sessions.setChatProcessing(chatId, true);
-	};
-	const onChatNotProcessing = (chatId?: string | null) => {
-		if (chatId) stores.sessions.setChatProcessing(chatId, false);
-	};
-
+	const onNavigateToChat = (chatId: string) => stores.navigation.navigateToChat(chatId);
 	const lifecycleCtx: LifecycleContext = {
 		getCurrentChatId: stores.lifecycle.currentChatId,
 		setCurrentChatId: stores.lifecycle.setCurrentChatId,
@@ -278,7 +255,7 @@ function buildDispatch(
 		setIsSystemChatChange: stores.lifecycle.setIsSystemChatChange,
 		conversationUi: stores.conversationUi,
 		clearTurnStatus,
-		markChatsAsCompleted,
+		isChatProcessing,
 		onNavigateToChat,
 		getPendingChatId,
 		clearPendingChatId,
@@ -286,16 +263,11 @@ function buildDispatch(
 	};
 
 	const chatEventCtx: ChatEventContext = {
-		getSelectedChat: stores.sessions.selectedChat,
+		getSelectedChat: () => stores.sessions.selectedChat,
 		getCurrentChatId: stores.lifecycle.currentChatId,
 		setCurrentChatId: stores.lifecycle.setCurrentChatId,
 		appendLocalNotice: stores.chatState.appendLocalNotice,
 		conversationUi: stores.conversationUi,
-		markTurnRunning,
-		clearTurnStatus,
-		markChatsAsCompleted,
-		onChatProcessing,
-		onChatNotProcessing,
 		startupCoordinator: stores.startup.startupCoordinator,
 		onExternalChatCreated: stores.startup.onExternalChatCreated,
 		getPendingChatId,
@@ -312,11 +284,7 @@ function buildDispatch(
 	};
 
 	const queueCtx: QueueContext = {
-		getCurrentChatId: stores.lifecycle.currentChatId,
-		getSelectedChatId: () => stores.sessions.selectedChat()?.id || null,
 		conversationUi: stores.conversationUi,
-		markTurnRunning,
-		onChatProcessing,
 	};
 
 	const planModeCtx: PlanModeContext = {
@@ -326,24 +294,19 @@ function buildDispatch(
 		conversationUi: stores.conversationUi,
 	};
 
-	const runningCtx: RunningChatsContext = {
-		reconcileProcessing: stores.sessions.reconcileProcessing,
-	};
-
 	const sidebarCtx: SidebarContext = {
-		removeChat: stores.sessions.removeChat,
-		navigateAwayFromChat: stores.sessions.navigateAwayFromChat,
-		patchChatTitle: stores.sessions.patchChatTitle,
-		patchChatProjectPath: stores.sessions.patchChatProjectPath,
-		patchLastReadAt: stores.sessions.patchLastReadAt,
-		refreshChats: stores.sessions.refreshChats,
+		removeChat: (chatId) => stores.sessions.removeChat(chatId),
+		navigateAwayFromChat: stores.navigation.navigateAwayFromChat,
+		patchChatTitle: (chatId, title) => stores.sessions.patchChat(chatId, { title }),
+		patchChatProjectPath: (chatId, patch) => stores.sessions.patchChat(chatId, patch),
+		patchLastReadAt: (chatId, lastReadAt) => stores.sessions.patchLastReadAt(chatId, lastReadAt),
+		refreshChats: () => { void stores.sessions.quietRefreshChats(); },
 		removeChatTranscript: stores.chatState.removeChatTranscript,
 	};
 
 	return {
 		'chat-messages': (msg) => {
 			if (!(msg instanceof ChatMessagesMessage)) return;
-			markPendingUserInputDelivery(msg.clientRequestId, stores, 'accepted');
 			messagesAccumulator.enqueue(msg);
 			const batch = messagesOf(msg);
 			handlePlanModeMessages(batch, planModeCtx);
@@ -352,7 +315,7 @@ function buildDispatch(
 		'chat-generation-reset': (msg) => {
 			if (!(msg instanceof ChatGenerationResetMessage)) return;
 			messagesAccumulator.flush();
-			const selectedChatId = stores.sessions.selectedChat()?.id ?? null;
+			const selectedChatId = stores.sessions.selectedChat?.id ?? null;
 			if (selectedChatId === msg.chatId) {
 				const cursor = stores.chatState.getCursor();
 				if (cursor.generationId !== msg.generationId) {
@@ -371,14 +334,12 @@ function buildDispatch(
 		'agent-run-finished': (msg) => {
 			if (msg instanceof AgentRunFinishedMessage) {
 				messagesAccumulator.flush();
-				markPendingUserInputDelivery(msg.clientRequestId, stores, 'accepted');
 				handleAgentComplete(msg, lifecycleCtx);
 			}
 		},
 		'agent-run-failed': (msg) => {
 			if (msg instanceof AgentRunFailedMessage) {
 				messagesAccumulator.flush();
-				markPendingUserInputDelivery(msg.clientRequestId, stores, 'failed');
 				handleAgentError(msg, lifecycleCtx);
 			}
 		},
@@ -392,22 +353,19 @@ function buildDispatch(
 				handleChatAborted(msg, chatEventCtx);
 			}
 		},
-		'chat-processing-updated': (msg) => {
-			if (msg instanceof ChatProcessingUpdatedMessage) handleChatStatus(msg, chatEventCtx);
-		},
 
-		'queue-state-updated': (msg) => {
-			if (msg instanceof QueueStateUpdatedMessage) handleQueueUpdated(msg, queueCtx);
+		'chat-execution-control-updated': (msg) => {
+			if (msg instanceof ChatExecutionControlUpdatedMessage) {
+				handleExecutionControlUpdated(msg, queueCtx);
+			}
 		},
 		'queue-dispatching': (msg) => {
 			if (!(msg instanceof QueueDispatchingMessage)) return;
-			handleQueueSending(msg, queueCtx);
 			const sendChatId = msg.chatId || stores.lifecycle.currentChatId();
 			if (sendChatId && msg.content) {
-				stores.sessions.patchChatPreview(
+				stores.sessions.patchPreview(
 					sendChatId,
 					String(msg.content).slice(0, 200),
-					new Date().toISOString(),
 				);
 			}
 		},
@@ -415,13 +373,17 @@ function buildDispatch(
 			if (!(msg instanceof PendingUserInputUpdatedMessage)) return;
 			stores.chatState.upsertPendingUserInput(msg.input);
 		},
+		'pending-user-input-status-updated': (msg) => {
+			if (!(msg instanceof PendingUserInputStatusUpdatedMessage)) return;
+			stores.chatState.updatePendingUserInputDeliveryStatus(
+				msg.clientRequestId,
+				msg.deliveryStatus,
+			);
+		},
 		'pending-user-input-cleared': (msg) => {
 			if (!(msg instanceof PendingUserInputClearedMessage)) return;
 			messagesAccumulator.flush();
 			stores.chatState.clearPendingUserInput(msg.clientRequestId);
-		},
-		'chat-sessions-running': (msg) => {
-			if (msg instanceof ChatSessionsRunningMessage) handleRunningChats(msg, runningCtx);
 		},
 		'ws-fault': (msg) => {
 			if (msg instanceof WsFaultMessage) {
@@ -476,7 +438,7 @@ export function createEventRouter(
 				const event = normalizeEvent(wsMsg.data);
 				if (!event) continue;
 
-				const selectedChat = stores.sessions.selectedChat();
+				const selectedChat = stores.sessions.selectedChat;
 				const currentChatId = stores.lifecycle.currentChatId();
 				const pendingViewChatId = stores.conversationUi.pendingViewChat?.chatId || null;
 				const activeViewChatId = selectedChat?.id || currentChatId || pendingViewChatId;
@@ -507,7 +469,7 @@ export function createEventRouter(
 						}
 						const preview = selectPreviewFromBatch(agentMsg.messages.map((entry) => entry.message));
 						if (preview) {
-							stores.sessions.patchChatPreview(agentMsg.chatId, preview.content, preview.timestamp);
+							stores.sessions.patchPreview(agentMsg.chatId, preview.content, preview.timestamp);
 
 							// Enqueue read receipt for the active chat when visible.
 							const isActiveChat = agentMsg.chatId === (selectedChat?.id || null);

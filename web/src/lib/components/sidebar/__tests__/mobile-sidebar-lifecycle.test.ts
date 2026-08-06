@@ -26,14 +26,14 @@ function createChat(overrides: Partial<ChatSessionRecord>): ChatSessionRecord {
 		model: 'sonnet',
 		permissionMode: 'default',
 		thinkingMode: 'low',
-		claudeThinkingMode: 'auto',
-		ampAgentMode: 'smart',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
 		createdAt: '2025-01-01T00:00:00.000Z',
 		lastActivityAt: '2025-01-01T00:00:00.000Z',
 		lastReadAt: '2025-01-01T00:00:00.000Z',
 		isPinned: false,
 		isArchived: false,
 		isProcessing: false,
+		processingPhase: null,
 		isUnread: false,
 		status: 'draft',
 		lastMessage: 'Preview',
@@ -101,6 +101,7 @@ describe('mobile sidebar lifecycle', () => {
 		const injectedGetSavedSearches = vi.fn().mockResolvedValue({ savedSearches: [] });
 		const chats = [createChat({ id: 'unread-chat', title: 'Unread chat', isUnread: true })];
 		const sidebarSearch = createSidebarSearchStore({
+			getTranscriptSearchEnabled: () => true,
 			getChats: () => chats,
 			getSelectedChatId: () => null,
 			notifyError: vi.fn(),

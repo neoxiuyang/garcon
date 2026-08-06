@@ -59,14 +59,41 @@ const settings = {
   getPinnedChatIds: mock(() => []),
   getNormalChatIds: mock(() => [...normalChatIds]),
   getArchivedChatIds: mock(() => []),
-  reorderWindow: mock(() => Promise.resolve({ success: true })),
-  reorderRelative: mock(() => Promise.resolve({ success: true })),
+  reorderChat: mock(() => Promise.resolve({
+    success: true,
+    response: { success: true, chatId: 'chat', orderGroup: 'normal', changed: true },
+  })),
 };
 
 const queue = {
   deleteChatQueueFile: mock(() => Promise.resolve(undefined)),
   registerPendingUserInput: mock(() => Promise.resolve(undefined)),
-  discardPendingUserInput: mock(() => true),
+  reserveDirectTurn: mock((chatId) => ({
+    chatId,
+    reservationId: `reservation-${chatId}`,
+    executionAdmission: {
+      signal: new AbortController().signal,
+      markStarted() {},
+    },
+  })),
+  releaseDirectTurn: mock(() => Promise.resolve(undefined)),
+  completeDirectTurn: mock(() => Promise.resolve(undefined)),
+  failDirectTurn: mock(() => Promise.resolve(undefined)),
+  runInitialInput: mock(async (input) => {
+    const reservation = queue.reserveDirectTurn(input.command.chatId, input.options);
+    try {
+      await input.preparation?.prepare();
+      await queue.registerPendingUserInput(input.command.chatId, input.content, input.options);
+      await input.settlement.markScheduled(input.command, input.options.turnId, true);
+      await input.dispatch?.(reservation.executionAdmission);
+      await queue.completeDirectTurn(reservation);
+    } catch (error) {
+      await input.preparation?.compensate();
+      await queue.failDirectTurn(reservation);
+      await input.settlement.settleOperationFailure(input.command, error);
+      throw error;
+    }
+  }),
 };
 const pathCache = createRoutePathCache();
 const metadata = {
@@ -131,6 +158,11 @@ describe('POST /api/v1/chats/start', () => {
     metadata.addNewChatMetadata.mockClear();
     chatViews.getOrCreatePage.mockClear();
     queue.registerPendingUserInput.mockClear();
+    queue.reserveDirectTurn.mockClear();
+    queue.releaseDirectTurn.mockClear();
+    queue.completeDirectTurn.mockClear();
+    queue.failDirectTurn.mockClear();
+    queue.runInitialInput.mockClear();
     agents.startSession.mockClear();
     agents.getModels.mockClear();
     agents.hasAgent.mockClear();
@@ -154,7 +186,7 @@ describe('POST /api/v1/chats/start', () => {
       model: 'gpt-5.4',
       permissionMode: 'acceptEdits',
       thinkingMode: 'medium',
-      claudeThinkingMode: 'off',
+      agentSettings: { ownerId: 'codex', schemaVersion: 1, values: {} },
       command: 'hello',
     }));
 
@@ -173,8 +205,9 @@ describe('POST /api/v1/chats/start', () => {
       modelProtocol: null,
       permissionMode: 'acceptEdits',
       thinkingMode: 'medium',
-      claudeThinkingMode: 'off',
-      ampAgentMode: 'smart',
+      agentSettingsById: {
+        codex: { ownerId: 'codex', schemaVersion: 1, values: {} },
+      },
     });
 	    expect(agents.startSession).toHaveBeenCalledWith(CHAT_ID, 'hello', expect.objectContaining({
 	      projectPath,
@@ -182,6 +215,15 @@ describe('POST /api/v1/chats/start', () => {
 	      clientMessageId: 'msg-start-a',
 	      turnId: expect.any(String),
 	    }));
+    expect(queue.reserveDirectTurn).toHaveBeenCalledWith(
+      CHAT_ID,
+      expect.objectContaining({
+        clientRequestId: 'req-start-a',
+        turnId: expect.any(String),
+      }),
+    );
+    expect(queue.completeDirectTurn).toHaveBeenCalledTimes(1);
+    expect(queue.releaseDirectTurn).not.toHaveBeenCalled();
   });
 
   it('keeps the attempted defaults even when agent startup fails', async () => {
@@ -196,7 +238,7 @@ describe('POST /api/v1/chats/start', () => {
       model: 'opus',
       permissionMode: 'default',
       thinkingMode: 'none',
-      claudeThinkingMode: 'on',
+      agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
       command: 'hello again',
     }));
     agents.startSession.mockImplementationOnce(() => Promise.reject(new Error('boom')));
@@ -215,10 +257,12 @@ describe('POST /api/v1/chats/start', () => {
       modelProtocol: null,
       permissionMode: 'default',
       thinkingMode: 'none',
-      claudeThinkingMode: 'on',
-      ampAgentMode: 'smart',
+      agentSettingsById: {
+        claude: { ownerId: 'claude', schemaVersion: 1, values: {} },
+      },
     });
     expect(settings.removeFromAllOrderLists).toHaveBeenCalledWith('1783725900000101');
+    expect(queue.failDirectTurn).toHaveBeenCalledTimes(1);
   });
 
   it('rejects image attachments when the selected factory model does not support images', async () => {
@@ -233,6 +277,7 @@ describe('POST /api/v1/chats/start', () => {
       model: 'glm-5',
       permissionMode: 'default',
       thinkingMode: 'none',
+      agentSettings: { ownerId: 'factory', schemaVersion: 1, values: {} },
       command: 'review the diagram',
       images: [{ data: 'data:image/png;base64,abc', name: 'diagram.png' }],
     }));
@@ -248,7 +293,7 @@ describe('POST /api/v1/chats/start', () => {
     expect(agents.startSession).not.toHaveBeenCalled();
   });
 
-  it('normalizes invalid mode values from the REST payload before persisting them', async () => {
+  it('normalizes invalid universal modes without altering integration settings', async () => {
     const projectPath = path.join(testBasePath, 'project-d');
     await fs.mkdir(projectPath, { recursive: true });
     parseJsonBody.mockImplementation(() => Promise.resolve({
@@ -260,7 +305,11 @@ describe('POST /api/v1/chats/start', () => {
       model: 'opus',
       permissionMode: 'bogus',
       thinkingMode: 'very-hard',
-      claudeThinkingMode: 'sometimes',
+      agentSettings: {
+        ownerId: 'claude',
+        schemaVersion: 1,
+        values: { vendorOption: 'sometimes' },
+      },
       command: 'normalize this',
     }));
 
@@ -273,12 +322,24 @@ describe('POST /api/v1/chats/start', () => {
     expect(registry.addChat).toHaveBeenCalledWith(expect.objectContaining({
       permissionMode: 'default',
       thinkingMode: 'none',
-      claudeThinkingMode: 'auto',
+      agentSettingsById: {
+        claude: {
+          ownerId: 'claude',
+          schemaVersion: 1,
+          values: { vendorOption: 'sometimes' },
+        },
+      },
     }));
     expect(settings.recordChatStartup).toHaveBeenCalledWith(expect.objectContaining({
       permissionMode: 'default',
       thinkingMode: 'none',
-      claudeThinkingMode: 'auto',
+      agentSettingsById: {
+        claude: {
+          ownerId: 'claude',
+          schemaVersion: 1,
+          values: { vendorOption: 'sometimes' },
+        },
+      },
     }));
   });
 
@@ -314,6 +375,7 @@ describe('POST /api/v1/chats/start', () => {
       agentId: 'unknown-provider',
       projectPath,
       model: 'opus',
+      agentSettings: { ownerId: 'unknown-provider', schemaVersion: 1, values: {} },
       command: 'hello',
     }));
 

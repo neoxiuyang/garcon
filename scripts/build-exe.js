@@ -3,29 +3,21 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { collectAgentBuildContributions } from './agent-build-metadata.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const repoRoot = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.resolve(repoRoot, 'web', 'build');
 const executableDir = path.resolve(repoRoot, 'dist');
-const piPackageJsonPath = path.resolve(
-  repoRoot,
-  'server',
-  'node_modules',
-  '@earendil-works',
-  'pi-coding-agent',
-  'package.json',
-);
-
 const executableTargets = {
   'linux-x64': {
     bunTarget: 'bun-linux-x64-baseline',
     outputName: 'garcon-linux-x64',
+    cliOutputName: 'garcon-cli-linux-x64',
   },
   'darwin-arm64': {
     bunTarget: 'bun-darwin-arm64',
     outputName: 'garcon-darwin-arm64',
+    cliOutputName: 'garcon-cli-darwin-arm64',
   },
   'windows-x64': {
     bunTarget: 'bun-windows-x64-baseline',
@@ -34,15 +26,11 @@ const executableTargets = {
 };
 
 async function listFilesRecursive(directory) {
-  const entries = await fs.readdir(directory, { withFileTypes: true });
   const files = [];
-  for (const entry of entries) {
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
     const fullPath = path.join(directory, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...await listFilesRecursive(fullPath));
-      continue;
-    }
-    if (entry.isFile()) files.push(fullPath);
+    if (entry.isDirectory()) files.push(...await listFilesRecursive(fullPath));
+    else if (entry.isFile()) files.push(fullPath);
   }
   return files;
 }
@@ -54,18 +42,16 @@ function toPosixPath(filePath) {
 function parseRequestedTargets(argv) {
   const targetArgs = argv.filter((argument) => argument.startsWith('--target='));
   if (targetArgs.length === 0) return Object.keys(executableTargets);
-
-  const requestedTargets = targetArgs.flatMap((argument) => {
-    return argument.slice('--target='.length).split(',').map((value) => value.trim()).filter(Boolean);
-  });
-
-  const invalidTarget = requestedTargets.find((target) => !executableTargets[target]);
-  if (invalidTarget) {
-    const supportedTargets = Object.keys(executableTargets).join(', ');
-    throw new Error(`Unsupported executable target "${invalidTarget}". Supported targets: ${supportedTargets}.`);
+  const requested = targetArgs.flatMap((argument) => (
+    argument.slice('--target='.length).split(',').map((value) => value.trim()).filter(Boolean)
+  ));
+  const invalid = requested.find((target) => !executableTargets[target]);
+  if (invalid) {
+    throw new Error(
+      `Unsupported executable target "${invalid}". Supported targets: ${Object.keys(executableTargets).join(', ')}.`,
+    );
   }
-
-  return [...new Set(requestedTargets)];
+  return [...new Set(requested)];
 }
 
 async function collectEmbeddedAssetInputs() {
@@ -73,110 +59,179 @@ async function collectEmbeddedAssetInputs() {
   if (!distStat?.isDirectory()) {
     throw new Error(`Missing web build output directory: ${distDir}. Run "bun run build" first.`);
   }
-
-  const files = (await listFilesRecursive(distDir)).sort((a, b) => a.localeCompare(b));
-  if (files.length === 0) {
-    throw new Error(`web/build is empty: ${distDir}`);
-  }
-
+  const files = (await listFilesRecursive(distDir)).sort((left, right) => left.localeCompare(right));
+  if (files.length === 0) throw new Error(`web/build is empty: ${distDir}`);
   return files;
 }
 
-async function assertPiPackageMetadataExists() {
-  const stat = await fs.stat(piPackageJsonPath).catch(() => null);
-  if (!stat?.isFile()) {
-    throw new Error(`Missing Pi package metadata: ${piPackageJsonPath}. Run "bun install --cwd server" first.`);
-  }
-}
-
-/**
- * Generates a bootstrap entrypoint instead of a static server import.
- * Pi's SDK reads package metadata at module evaluation in Bun compiled-binary mode.
- */
-function createVirtualMainEntrypoint(virtualAssetsEntrypoint, serverMainPath) {
+function createVirtualMainEntrypoint(
+  assetsEntrypoint,
+  serverMainPath,
+  preMainModules,
+  searchAssets,
+) {
+  const entrypointUrl = (entry) => {
+    const relativePath = toPosixPath(path.relative(repoRoot, entry.filePath));
+    if (relativePath.startsWith('../')) {
+      throw new Error(`Standalone entrypoint is outside the compile root: ${entry.filePath}`);
+    }
+    return `new URL(${JSON.stringify(`./${relativePath}`)}, import.meta.url).href`;
+  };
+  const workerUrl = (name) => {
+    const entry = searchAssets.entries.find((candidate) => (
+      candidate.kind === 'worker' && candidate.name === name
+    ));
+    if (!entry) throw new Error(`Missing transcript search ${name} Worker entrypoint.`);
+    return entrypointUrl(entry);
+  };
+  const integrationEntries = searchAssets.entries
+    .filter((entry) => entry.kind === 'integration')
+    .reduce((byIntegration, entry) => {
+      byIntegration[entry.integrationId] ??= {};
+      byIntegration[entry.integrationId][entry.name] = entrypointUrl(entry);
+      return byIntegration;
+    }, {});
+  const manifestExpression = `{
+    mode: 'compiled',
+    apiVersion: 1,
+    workers: {
+      indexer: ${workerUrl('indexer')},
+      reader: ${workerUrl('reader')},
+    },
+    integrations: {${Object.entries(integrationEntries).map(([integrationId, entries]) => (
+      `${JSON.stringify(integrationId)}:{${Object.entries(entries).map(([name, variable]) => `${JSON.stringify(name)}:${variable}`).join(',')}}`
+    )).join(',')}}
+  }`;
   return [
-    `import '${virtualAssetsEntrypoint}';`,
-    "import { mkdir, writeFile } from 'node:fs/promises';",
-    "import { tmpdir } from 'node:os';",
-    "import { join } from 'node:path';",
-    '',
-    "const PI_PACKAGE_JSON_SUFFIX = 'server/node_modules/@earendil-works/pi-coding-agent/package.json';",
-    "const GARCON_EMBEDDED_PI_PACKAGE_DIR_ENV = 'GARCON_EMBEDDED_PI_PACKAGE_DIR';",
-    '',
-    'function normalizeEmbeddedFileName(name) {',
-    "  return name.replaceAll('\\\\', '/');",
-    '}',
-    '',
-    'async function prepareEmbeddedPiPackageDir() {',
-    '  if (process.env.PI_PACKAGE_DIR) return;',
-    '  const packageJsonBlob = Bun.embeddedFiles.find((blob) => {',
-    "    return blob instanceof Blob && normalizeEmbeddedFileName(blob.name).endsWith(PI_PACKAGE_JSON_SUFFIX);",
-    '  });',
-    '  if (!(packageJsonBlob instanceof Blob)) {',
-    "    throw new Error('Garcon executable is missing embedded Pi package metadata.');",
-    '  }',
-    '',
-    "  // Presents Pi's package metadata before SDK imports run in Bun compiled-binary mode.",
-    "  const packageDir = join(tmpdir(), 'garcon-pi-coding-agent', String(process.pid));",
-    '  await mkdir(packageDir, { recursive: true });',
-    "  await writeFile(join(packageDir, 'package.json'), await packageJsonBlob.text());",
-    '  process.env.PI_PACKAGE_DIR = packageDir;',
-    '  process.env[GARCON_EMBEDDED_PI_PACKAGE_DIR_ENV] = packageDir;',
-    '}',
-    '',
-    'await prepareEmbeddedPiPackageDir();',
+    `import '${assetsEntrypoint}';`,
+    ...preMainModules.map((modulePath) => `import '${toPosixPath(modulePath)}';`),
+    `const deepFreeze = (value) => { if (value && typeof value === 'object' && !Object.isFrozen(value)) { Object.freeze(value); for (const nested of Object.values(value)) deepFreeze(nested); } return value; };`,
+    `Object.defineProperty(globalThis, Symbol.for('garcon.compiled-mode'), { value: true, writable: false, configurable: false });`,
+    `Object.defineProperty(globalThis, Symbol.for('garcon.embedded-search-manifest.v1'), { value: deepFreeze(${manifestExpression}), writable: false, configurable: false });`,
     `await import('${serverMainPath}');`,
     '',
   ].join('\n');
 }
 
-async function buildExecutable(targetId, embeddedFiles) {
-  const virtualAssetsEntrypoint = '__garcon_embed_static_assets__.js';
-  const virtualMainEntrypoint = '__garcon_build_exe_main__.js';
-  const serverMainPath = toPosixPath(path.join(repoRoot, 'server', 'main.js'));
-  const filesToEmbed = [...embeddedFiles, piPackageJsonPath];
-  const assetsImports = filesToEmbed.map((filePath) => {
-    return `import '${toPosixPath(filePath)}' with { type: 'file' };`;
-  });
-  const target = executableTargets[targetId];
-  const outFile = path.resolve(executableDir, target.outputName);
-
-  await fs.mkdir(path.dirname(outFile), { recursive: true });
-  let result;
+async function bundleStandaloneEntrypoints(contributions) {
+  // Bun preserves paths relative to the compile root for standalone entrypoints.
+  const directory = await fs.mkdtemp(path.join(repoRoot, 'node_modules', '.garcon-agent-entrypoints-'));
+  const files = [];
+  const entries = [];
   try {
-    result = await Bun.build({
-      entrypoints: [virtualMainEntrypoint],
-      compile: {
-        target: target.bunTarget,
-        outfile: outFile,
-      },
-      naming: {
-        asset: '[dir]/[name].[ext]',
-      },
-      files: {
-        [virtualAssetsEntrypoint]: assetsImports.join('\n'),
-        [virtualMainEntrypoint]: createVirtualMainEntrypoint(virtualAssetsEntrypoint, serverMainPath),
-      },
-    });
+    for (const contribution of contributions) {
+      for (const [name, entrypoint] of Object.entries(contribution.standaloneEntrypoints)) {
+        const result = await Bun.build({
+          entrypoints: [entrypoint],
+          target: 'bun',
+          format: 'esm',
+          minify: true,
+        });
+        if (!result.success || result.outputs.length !== 1) {
+          for (const log of result.logs) console.error(log);
+          throw new Error(`Agent standalone entrypoint bundle failed: ${entrypoint}`);
+        }
+        const filePath = path.join(
+          directory,
+          `${contribution.integrationId}-${name}.js`,
+        );
+        await fs.writeFile(filePath, await result.outputs[0].arrayBuffer());
+        files.push(filePath);
+        entries.push({
+          kind: 'integration',
+          integrationId: contribution.integrationId,
+          name,
+          filePath,
+        });
+      }
+    }
+    for (const [name, entrypoint] of Object.entries({
+      indexer: path.join(repoRoot, 'server-agents/common/src/search/indexer-main.ts'),
+      reader: path.join(repoRoot, 'server-agents/common/src/search/reader-main.ts'),
+    })) {
+      const result = await Bun.build({ entrypoints: [entrypoint], target: 'bun', format: 'esm', minify: true });
+      if (!result.success || result.outputs.length !== 1) {
+        for (const log of result.logs) console.error(log);
+        throw new Error(`Transcript search Worker bundle failed: ${name}`);
+      }
+      const filePath = path.join(directory, `transcript-search-${name}.js`);
+      await fs.writeFile(filePath, await result.outputs[0].arrayBuffer());
+      files.push(filePath);
+      entries.push({ kind: 'worker', name, filePath });
+    }
+    return { directory, files, entries };
   } catch (error) {
-    console.error(error);
+    await fs.rm(directory, { recursive: true, force: true });
     throw error;
   }
+}
 
+async function buildExecutable(targetId, embeddedFiles, contributions, searchAssets) {
+  const assetsEntrypoint = '__garcon_embed_static_assets__.js';
+  const mainEntrypoint = '__garcon_build_exe_main__.js';
+  const serverMainPath = toPosixPath(path.join(repoRoot, 'server', 'main.js'));
+  const filesToEmbed = [
+    ...embeddedFiles,
+    ...contributions.flatMap((contribution) => contribution.embeddedDependencyMetadata),
+  ];
+  const assetImports = filesToEmbed.map((filePath) => (
+    `import '${toPosixPath(filePath)}' with { type: 'file' };`
+  ));
+  const target = executableTargets[targetId];
+  const outFile = path.resolve(executableDir, target.outputName);
+  await fs.mkdir(path.dirname(outFile), { recursive: true });
+
+  const result = await Bun.build({
+    entrypoints: [
+      mainEntrypoint,
+      ...searchAssets.entries.map((entry) => entry.filePath),
+    ],
+    compile: { target: target.bunTarget, outfile: outFile },
+    naming: { asset: '[dir]/[name].[ext]' },
+    files: {
+      [assetsEntrypoint]: assetImports.join('\n'),
+      [mainEntrypoint]: createVirtualMainEntrypoint(
+        assetsEntrypoint,
+        serverMainPath,
+        contributions.flatMap((contribution) => contribution.preMainModules),
+        searchAssets,
+      ),
+    },
+  });
   if (!result.success) {
     for (const log of result.logs) console.error(log);
     throw new Error('Executable build failed.');
   }
+  console.log(`Compiled ${target.outputName} with ${embeddedFiles.length} embedded assets.`);
+}
 
-  console.log(`Compiled ${target.outputName} with ${embeddedFiles.length} embedded static assets and Pi metadata.`);
+async function buildCliExecutable(targetId) {
+  const target = executableTargets[targetId];
+  if (!target.cliOutputName) return;
+  const outFile = path.resolve(executableDir, target.cliOutputName);
+  const result = await Bun.build({
+    entrypoints: [path.join(repoRoot, 'cli', 'main.ts')],
+    compile: { target: target.bunTarget, outfile: outFile },
+  });
+  if (!result.success) {
+    for (const log of result.logs) console.error(log);
+    throw new Error('CLI executable build failed.');
+  }
+  console.log(`Compiled ${target.cliOutputName}.`);
 }
 
 async function run() {
   const targetIds = parseRequestedTargets(Bun.argv.slice(2));
-  await assertPiPackageMetadataExists();
   const embeddedFiles = await collectEmbeddedAssetInputs();
-  for (const targetId of targetIds) {
-    await buildExecutable(targetId, embeddedFiles);
+  const contributions = await collectAgentBuildContributions({ repoRoot });
+  const agentAssets = await bundleStandaloneEntrypoints(contributions);
+  try {
+    for (const targetId of targetIds) {
+      await buildExecutable(targetId, embeddedFiles, contributions, agentAssets);
+      await buildCliExecutable(targetId);
+    }
+  } finally {
+    await fs.rm(agentAssets.directory, { recursive: true, force: true });
   }
 }
 

@@ -1,5 +1,6 @@
 import {
 	CHAT_SURFACE_ID,
+	isTransientMobileSingletonKind,
 	type HostId,
 	type WorkspaceLayoutMutation,
 	type WorkspaceLayoutSnapshot,
@@ -11,8 +12,9 @@ export function selectMobileEntrySurface(
 ): string {
 	if (layout.dialogFileSurfaceId) return layout.dialogFileSurfaceId;
 	const activeMainId = layout.main.activeId ?? CHAT_SURFACE_ID;
-	const activeSidebarId =
-		layout.sidebarOpen && !layout.manualFullscreen ? layout.sidebar.activeId : null;
+	const activeSidebarId = layout.sidebarOpen ? layout.sidebar.activeId : null;
+	if (layout.fullscreenHost === 'main') return activeMainId;
+	if (layout.fullscreenHost === 'sidebar') return activeSidebarId ?? activeMainId;
 	if (lastFocusedSurfaceId === activeMainId || lastFocusedSurfaceId === activeSidebarId) {
 		return lastFocusedSurfaceId;
 	}
@@ -46,7 +48,11 @@ export function planDesktopReturnMutations(
 			}
 			continue;
 		}
-		if (surface.type === 'singleton') {
+		if (surface.type === 'singleton' && surface.kind !== 'chat') {
+			if (isTransientMobileSingletonKind(surface.kind)) {
+				mutations.push({ type: 'remove-surface', surfaceId });
+				continue;
+			}
 			const destination: HostId =
 				surface.kind === 'files' || surface.kind === 'commit' ? 'sidebar' : 'main';
 			mutations.push({ type: 'assign-to-host', surfaceId, destination });

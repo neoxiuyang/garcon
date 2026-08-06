@@ -1,4 +1,5 @@
-import type { ModelCatalogStore } from '$lib/stores/model-catalog.svelte';
+import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
+import type { SessionAgentId } from '$lib/types/app';
 import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 import type { ChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 import { NewChatFormState } from '$lib/chat/new-chat/new-chat-form-state.svelte.js';
@@ -17,6 +18,10 @@ import {
 	type ScheduledPromptDefinitionInput,
 } from '$shared/scheduled-prompts';
 import * as m from '$lib/paraglide/messages.js';
+
+export interface ScheduledPromptFormStateOptions {
+	get selectableAgentIds(): readonly SessionAgentId[];
+}
 
 export class ScheduledPromptFormState {
 	readonly startup: NewChatFormState;
@@ -43,8 +48,15 @@ export class ScheduledPromptFormState {
 		private readonly modelCatalog: ModelCatalogStore,
 		remoteSettings: RemoteSettingsStore,
 		private readonly sessions: Pick<ChatSessionsStore, 'hasChat' | 'isDraft'>,
+		private readonly options: ScheduledPromptFormStateOptions,
 	) {
-		this.startup = new NewChatFormState(modelCatalog, remoteSettings);
+		this.startup = new NewChatFormState({
+			modelCatalog,
+			remoteSettings,
+			get selectableAgentIds() {
+				return options.selectableAgentIds;
+			},
+		});
 	}
 
 	get canSave(): boolean {
@@ -81,6 +93,7 @@ export class ScheduledPromptFormState {
 		}
 		return (
 			this.startup.settingsLoaded &&
+			this.options.selectableAgentIds.includes(this.startup.agentId) &&
 			this.startup.validationStatus === 'valid' &&
 			Boolean(this.startup.modelValue)
 		);
@@ -129,8 +142,7 @@ export class ScheduledPromptFormState {
 		this.startup.projectPath = scheduledPrompt.target.projectPath;
 		this.startup.setPermissionMode(scheduledPrompt.target.permissionMode);
 		this.startup.setThinkingMode(scheduledPrompt.target.thinkingMode);
-		this.startup.setClaudeThinkingMode(scheduledPrompt.target.claudeThinkingMode);
-		this.startup.setAmpAgentMode(scheduledPrompt.target.ampAgentMode);
+		this.startup.replaceAgentSettingsById(scheduledPrompt.target.agentSettingsById);
 		this.startup.chatTags = [...scheduledPrompt.target.tags];
 		this.startup.showTagInput = false;
 		this.startup.validatePath();
@@ -164,8 +176,7 @@ export class ScheduledPromptFormState {
 				modelProtocol: selection.modelProtocol,
 				permissionMode: this.startup.permissionMode,
 				thinkingMode: this.startup.thinkingMode,
-				claudeThinkingMode: this.startup.claudeThinkingMode,
-				ampAgentMode: this.startup.ampAgentMode,
+				agentSettingsById: this.startup.agentSettingsById,
 				tags: [...this.startup.chatTags],
 			},
 			prompt: this.prompt.trim(),

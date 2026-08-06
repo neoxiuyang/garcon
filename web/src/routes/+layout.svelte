@@ -4,20 +4,24 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import MessageSquare from '@lucide/svelte/icons/message-square';
+	import { Button } from '$lib/components/ui/button/index.js';
 
 	import { createAuthStore } from '$lib/stores/auth.svelte.js';
 	import { createLocalSettingsStore } from '$lib/stores/local-settings.svelte.js';
 	import { createRemoteSettingsStore } from '$lib/stores/remote-settings.svelte.js';
-	import { createScheduledPromptsStore } from '$lib/stores/scheduled-prompts.svelte.js';
+	import { createScheduledPromptsStore } from '$lib/scheduling/scheduled-prompts-store.svelte.js';
+	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
 	import { createAppTitleStore } from '$lib/stores/app-title.svelte.js';
 	import { createNavigationStore } from '$lib/stores/navigation.svelte.js';
 	import { createChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 	import { createAppShellStore } from '$lib/stores/app-shell.svelte.js';
 	import { createWsConnection } from '$lib/ws/connection.svelte.js';
+	import { ChatProcessingReconciler } from '$lib/ws/chat-processing-reconciler.svelte.js';
 	import { createReadReceiptOutbox } from '$lib/chat/sessions/read-receipt-outbox.svelte.js';
-	import { createModelCatalogStore } from '$lib/stores/model-catalog.svelte.js';
+	import { createModelCatalogStore } from '$lib/agents/model-catalog-store.svelte.js';
 	import { createSplitLayoutStore } from '$lib/chat/split/split-layout.svelte.js';
 	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
+	import { projectOverlayBackdropEffects } from '$lib/overlays/backdrop-effects.js';
 	import { createSidebarSearchStore } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 	import { createGhCapabilityStore } from '$lib/stores/gh-capability.svelte.js';
 	import { createSidebarProjectCollapseStore } from '$lib/sidebar/projects/sidebar-project-collapse.svelte.js';
@@ -27,6 +31,7 @@
 		setChatSessions,
 		setAppShell,
 		setWs,
+		setChatProcessingReconciler,
 		setFileSessions,
 		setReadReceiptOutbox,
 		setModelCatalog,
@@ -39,6 +44,7 @@
 		setAppTitle,
 		setGhCapability,
 		setScheduledPrompts,
+		setSnippets,
 		setWorkspaceLayout,
 		setWorkspaceContext,
 		setTerminalRegistry,
@@ -50,13 +56,17 @@
 		setGitQuickSummary,
 		setGitBranchActions,
 		setGitMutations,
+		setGitReviewDisplay,
+		setGitViewLauncher,
 		setSingletonSurfaces,
 	} from '$lib/context';
 	import { RemoteSettingsRouter } from '$lib/events/remote-settings-router.svelte.js';
 	import { ScheduledPromptsRouter } from '$lib/events/scheduled-prompts-router.svelte.js';
+	import { SnippetsRouter } from '$lib/events/snippets-router.svelte.js';
 	import AppShell from '$lib/components/layout/AppShell.svelte';
 	import CommandMenu from '$lib/components/shared/CommandMenu.svelte';
 	import KeyboardShortcuts from '$lib/components/shared/KeyboardShortcuts.svelte';
+	import { searchChatTranscripts } from '$lib/api/chats';
 	import * as m from '$lib/paraglide/messages.js';
 	import {
 		getLocalStorageItem,
@@ -80,6 +90,7 @@
 	const localSettings = createLocalSettingsStore();
 	const remoteSettings = createRemoteSettingsStore();
 	const scheduledPrompts = createScheduledPromptsStore();
+	const snippets = createSnippetsStore();
 	const appTitle = createAppTitleStore();
 	const navigation = createNavigationStore();
 	const notifications = createNotificationsStore();
@@ -88,11 +99,11 @@
 	});
 	const appShell = createAppShellStore();
 	const ws = createWsConnection();
+	const chatProcessingReconciler = new ChatProcessingReconciler(ws, chatSessions);
 	const readReceiptOutbox = createReadReceiptOutbox(chatSessions);
 	const modelCatalog = createModelCatalogStore();
 	const ghCapability = createGhCapabilityStore();
 	const workspaceServices = createWorkspaceServices({
-		auth,
 		appShell,
 		chatSessions,
 		ghCapability,
@@ -101,6 +112,7 @@
 		navigation,
 		notifications,
 		terminalIdentity,
+		ws,
 		getRouteIdentity: () => page.url.pathname,
 		onTerminalLauncherDismissed: () => {
 			if (!terminalIdentity.clientId) return;
@@ -125,6 +137,8 @@
 	const gitQuickSummary = workspaceServices.gitQuickSummary;
 	const gitMutations = workspaceServices.gitMutations;
 	const gitBranchActions = workspaceServices.gitBranchActions;
+	const gitReviewDisplay = workspaceServices.gitReviewDisplay;
+	const gitViews = workspaceServices.gitViews;
 	const singletonSurfaces = workspaceServices.singletonSurfaces;
 	const fileSessions = workspaceServices.files;
 	const workspace = workspaceServices.coordinator;
@@ -134,7 +148,10 @@
 	const sidebarSearch = createSidebarSearchStore({
 		getChats: () => chatSessions.orderedChats,
 		getSelectedChatId: () => chatSessions.selectedChatId,
+		getTranscriptSearchEnabled: () =>
+			remoteSettings.snapshot?.features?.transcriptSearch.enabled === true,
 		notifyError: (message) => notifications.error(message),
+		searchChatTranscripts,
 		logError: (message, error) => {
 			console.error(message, error);
 		},
@@ -143,6 +160,7 @@
 	setLocalSettings(localSettings);
 	setRemoteSettings(remoteSettings);
 	setScheduledPrompts(scheduledPrompts);
+	setSnippets(snippets);
 	setAppTitle(appTitle);
 	setNavigation(navigation);
 	setChatSessions(chatSessions);
@@ -158,8 +176,11 @@
 	setGitQuickSummary(gitQuickSummary);
 	setGitBranchActions(gitBranchActions);
 	setGitMutations(gitMutations);
+	setGitReviewDisplay(gitReviewDisplay);
+	setGitViewLauncher(gitViews);
 	setSingletonSurfaces(singletonSurfaces);
 	setWs(ws);
+	setChatProcessingReconciler(chatProcessingReconciler);
 	setFileSessions(fileSessions);
 	setReadReceiptOutbox(readReceiptOutbox);
 	setModelCatalog(modelCatalog);
@@ -223,6 +244,14 @@
 		document.documentElement.classList.toggle('colorblind', localSettings.colorblindMode);
 	});
 
+	// Projects the browser-local backdrop preference to portal-rendered overlays.
+	$effect(() => {
+		return projectOverlayBackdropEffects(
+			document.documentElement,
+			localSettings.overlayBackdropEffects,
+		);
+	});
+
 	// Connects WebSocket after authentication.
 	// Uses untrack to prevent the effect from re-running when connect() mutates
 	// internal $state fields (which would cause an infinite reconnect loop).
@@ -237,12 +266,10 @@
 	let terminalsInitialized = false;
 	$effect(() => {
 		const authenticated = auth.isAuthenticated;
-		const token = auth.token;
-		const authDisabled = auth.authDisabled;
 		untrack(() => {
 			void terminalIdentity.ready.then(async () => {
 				if (!authenticated) {
-					terminals.authChanged();
+					terminals.authChanged(false);
 					return;
 				}
 				if (!terminalsInitialized) {
@@ -250,9 +277,7 @@
 					await terminals.initialize();
 					return;
 				}
-				void token;
-				void authDisabled;
-				terminals.authChanged();
+				terminals.authChanged(true);
 			});
 		});
 	});
@@ -260,22 +285,46 @@
 	// Pushes settings-changed WebSocket messages into the remote store.
 	const settingsRouter = new RemoteSettingsRouter(ws, remoteSettings);
 	const scheduledPromptsRouter = new ScheduledPromptsRouter(ws, scheduledPrompts);
+	const snippetsRouter = new SnippetsRouter(ws, snippets);
 	settingsRouter.start();
 	scheduledPromptsRouter.start();
+	snippetsRouter.start();
 	$effect(() => {
 		ws.messageVersion;
 		settingsRouter.tick();
 		scheduledPromptsRouter.tick();
+		snippetsRouter.tick();
 	});
 
 	$effect(() => {
 		const connectedAt = ws.connectionStatus.lastConnectedAt;
 		if (!connectedAt) return;
 		untrack(() => void scheduledPrompts.refreshIfLoaded());
+		untrack(() => void snippets.refreshIfLoaded());
 	});
 
 	onMount(() => {
-		auth.checkAuthStatus();
+		void auth.checkAuthStatus();
+		const handleOnline = () => {
+			if (auth.isUnavailable) void auth.checkAuthStatus();
+		};
+		const handleVisibilityChange = () => {
+			if (document.visibilityState === 'visible' && auth.isUnavailable) {
+				void auth.checkAuthStatus();
+			}
+		};
+		const retryInterval = window.setInterval(() => {
+			if (document.visibilityState === 'visible' && auth.isUnavailable) {
+				void auth.checkAuthStatus();
+			}
+		}, 15_000);
+		window.addEventListener('online', handleOnline);
+		document.addEventListener('visibilitychange', handleVisibilityChange);
+		return () => {
+			window.clearInterval(retryInterval);
+			window.removeEventListener('online', handleOnline);
+			document.removeEventListener('visibilitychange', handleVisibilityChange);
+		};
 	});
 
 	function handlePageHide() {
@@ -335,9 +384,11 @@
 		window.removeEventListener('pagehide', handlePageHide);
 		settingsRouter.destroy();
 		scheduledPromptsRouter.destroy();
+		snippetsRouter.destroy();
 		localSettings.destroy();
 		sidebarProjectCollapse.destroy();
 		readReceiptOutbox.destroy();
+		chatProcessingReconciler.destroy();
 		ws.disconnect();
 		workspaceServices.destroy();
 		terminalIdentity.destroy();
@@ -348,6 +399,7 @@
 	$effect(() => {
 		if (auth.isLoading) return;
 		if (auth.authDisabled) return;
+		if (auth.isUnavailable) return;
 
 		if (page.url.pathname === '/setup' && !auth.needsSetup && !auth.isAuthenticated) {
 			goto('/login');
@@ -367,6 +419,7 @@
 	// Shared view routes are excluded -- they are public by design.
 	$effect(() => {
 		if (auth.isLoading) return;
+		if (auth.isUnavailable) return;
 		if (!isPublicRoute) return;
 		if (page.url.pathname.startsWith('/shared/')) return;
 		if (auth.authDisabled || (auth.isAuthenticated && !auth.needsSetup)) {
@@ -393,7 +446,7 @@
 	});
 </script>
 
-{#if auth.isLoading && !isPublicRoute}
+{#if auth.isLoading && (!isPublicRoute || auth.token)}
 	<div class="min-h-dvh bg-background flex items-center justify-center p-4">
 		<div class="text-center">
 			<div class="flex justify-center mb-4">
@@ -414,6 +467,23 @@
 				></div>
 			</div>
 			<p class="text-muted-foreground mt-2">{m.status_loading()}</p>
+		</div>
+	</div>
+{:else if auth.isUnavailable && (!isPublicRoute || auth.token)}
+	<div class="min-h-dvh bg-background flex items-center justify-center p-4">
+		<div class="max-w-md text-center">
+			<div class="flex justify-center mb-4">
+				<div class="w-16 h-16 bg-primary rounded-lg flex items-center justify-center shadow-sm">
+					<MessageSquare class="w-8 h-8 text-primary-foreground" />
+				</div>
+			</div>
+			<h1 class="text-2xl font-bold text-foreground mb-2">{m.auth_reconnecting_title()}</h1>
+			<p class="text-muted-foreground mb-4">
+				{auth.token ? m.auth_reconnecting_session_description() : m.auth_reconnecting_description()}
+			</p>
+			<Button onclick={() => auth.checkAuthStatus()} disabled={auth.isLoading}>
+				{m.common_retry()}
+			</Button>
 		</div>
 	</div>
 {:else if isPublicRoute}

@@ -103,7 +103,6 @@
 	--color-tag-orange: hsl(var(--tag-orange-bg));
 	--color-tag-orange-foreground: hsl(var(--tag-orange-foreground));
 	--color-tag-orange-border: hsl(var(--tag-orange-border));
-	--color-indicator-unread: hsl(var(--indicator-unread));
 	--color-indicator-attention: hsl(var(--indicator-attention));
 	--color-status-processing: hsl(var(--status-processing));
 	--color-status-processing-foreground: hsl(var(--status-processing-foreground));
@@ -114,6 +113,9 @@
 	--color-status-success: hsl(var(--status-success));
 	--color-status-success-foreground: hsl(var(--status-success-foreground));
 	--color-status-success-border: hsl(var(--status-success-border));
+	--color-composer-agent-setting: hsl(var(--composer-agent-setting));
+	--color-composer-agent-setting-foreground: hsl(var(--composer-agent-setting-foreground));
+	--color-composer-agent-setting-border: hsl(var(--composer-agent-setting-border));
 	--color-status-error: hsl(var(--status-error));
 	--color-status-error-foreground: hsl(var(--status-error-foreground));
 	--color-status-error-border: hsl(var(--status-error-border));
@@ -201,9 +203,14 @@
 	--destructive: 0 84.2% 60.2%;
 	--destructive-foreground: 0 0% 98%;
 	--border: 0 0% 90%;
+	--composer-thinking-static-start: 0 0% 85%;
+	--composer-thinking-pulse-emphasis: 0 0% 80%;
 	--input: 0 0% 90%;
 	--ring: 0 0% 40%;
 	--radius: 0.5rem;
+	--transient-backdrop-color: 0 0% 0%;
+	--transient-backdrop-opacity: 0.32;
+	--transient-backdrop-blur: 2px;
 	--chat-header-bg: 0 0% 97%;
 	--chat-header-border: 0 0% 88%;
 	--chat-thinking-bg: 0 0% 93%;
@@ -288,7 +295,6 @@
 	--tag-orange-bg: 28 92% 92% / 0.5;
 	--tag-orange-foreground: 24 82% 30%;
 	--tag-orange-border: 24 52% 74% / 0.5;
-	--indicator-unread: 214 90% 48%;
 	--indicator-attention: 0 78% 54%;
 	--status-processing: 214 90% 48%;
 	--status-processing-foreground: 214 85% 32%;
@@ -299,6 +305,9 @@
 	--status-success: 146 60% 95%;
 	--status-success-foreground: 146 65% 24%;
 	--status-success-border: 146 35% 76%;
+	--composer-agent-setting: 214 95% 93%;
+	--composer-agent-setting-foreground: 214 78% 30%;
+	--composer-agent-setting-border: 214 55% 72%;
 	--status-error: 0 86% 96%;
 	--status-error-foreground: 0 72% 34%;
 	--status-error-border: 0 50% 78%;
@@ -322,11 +331,11 @@
 	--user-bubble-selected: 214 22% 30%;
 	--user-bubble-foreground: 0 0% 98%;
 	--user-bubble-timestamp: 0 0% 82%;
-		--markdown-code-background: 220 23% 97%;
-		--markdown-code-foreground: 217 19% 18%;
-		--markdown-code-border: 220 16% 84%;
-		--markdown-code-keyword: 343 72% 40%;
-		--markdown-code-title: 266 48% 44%;
+	--markdown-code-background: 220 23% 97%;
+	--markdown-code-foreground: 217 19% 18%;
+	--markdown-code-border: 220 16% 84%;
+	--markdown-code-keyword: 343 72% 40%;
+	--markdown-code-title: 266 48% 44%;
 	--markdown-code-meta: 211 100% 35%;
 	--markdown-code-string: 210 94% 20%;
 	--markdown-code-symbol: 26 92% 42%;
@@ -349,7 +358,7 @@
 	--file-icon-doc: 214 82% 45%;
 	--file-icon-image: 271 76% 53%;
 	--file-icon-folder: 214 82% 45%;
-	--terminal-bg: 0 0% 96%;
+	--terminal-bg: 0 0% 100%;
 
 	--git-action-commit: 214 82% 51%;
 	--git-action-commit-hover: 214 82% 43%;
@@ -412,8 +421,12 @@
 	--destructive: 0 62.8% 30.6%;
 	--destructive-foreground: 0 0% 95%;
 	--border: 0 0% 20%;
+	--composer-thinking-static-start: 0 0% 25%;
+	--composer-thinking-pulse-emphasis: 0 0% 30%;
 	--input: 0 0% 40%;
 	--ring: 0 0% 60%;
+	--transient-backdrop-color: 0 0% 0%;
+	--transient-backdrop-opacity: 0.36;
 	--chat-header-bg: 0 0% 12%;
 	--chat-header-border: 0 0% 24%;
 	--chat-thinking-bg: 0 0% 5%;
@@ -498,7 +511,6 @@
 	--tag-orange-bg: 24 42% 22% / 0.3;
 	--tag-orange-foreground: 24 88% 86%;
 	--tag-orange-border: 24 34% 40% / 0.4;
-	--indicator-unread: 214 95% 68%;
 	--indicator-attention: 0 82% 66%;
 	--status-processing: 214 95% 68%;
 	--status-processing-foreground: 214 95% 86%;
@@ -509,6 +521,9 @@
 	--status-success: 146 36% 24%;
 	--status-success-foreground: 146 76% 86%;
 	--status-success-border: 146 30% 36%;
+	--composer-agent-setting: 214 48% 24%;
+	--composer-agent-setting-foreground: 214 88% 86%;
+	--composer-agent-setting-border: 214 42% 42%;
 	--status-error: 0 34% 24%;
 	--status-error-foreground: 0 82% 86%;
 	--status-error-border: 0 28% 36%;
@@ -543,7 +558,7 @@
 	--file-icon-doc: 214 92% 68%;
 	--file-icon-image: 271 81% 72%;
 	--file-icon-folder: 214 92% 68%;
-	--terminal-bg: 0 0% 12%;
+	--terminal-bg: 0 0% 11.76%;
 
 	--git-action-commit: 214 82% 55%;
 	--git-action-commit-hover: 214 82% 48%;
@@ -570,11 +585,11 @@
 	--diff-del-line-num: 9 50% 55%;
 	--diff-hunk-header-bg: 214 40% 18%;
 
-		--markdown-code-background: 0 0% 11%;
-		--markdown-code-foreground: 0 0% 84%;
-		--markdown-code-border: 0 0% 23%;
-		--markdown-code-keyword: 4 100% 72%;
-		--markdown-code-title: 273 79% 82%;
+	--markdown-code-background: 0 0% 11%;
+	--markdown-code-foreground: 0 0% 84%;
+	--markdown-code-border: 0 0% 23%;
+	--markdown-code-keyword: 4 100% 72%;
+	--markdown-code-title: 273 79% 82%;
 	--markdown-code-meta: 209 97% 72%;
 	--markdown-code-string: 206 90% 80%;
 	--markdown-code-symbol: 28 100% 68%;
@@ -657,6 +672,18 @@
 }
 
 @layer components {
+	.transient-backdrop {
+		background-color: hsl(var(--transient-backdrop-color) / var(--transient-backdrop-opacity));
+		-webkit-backdrop-filter: blur(var(--transient-backdrop-blur));
+		backdrop-filter: blur(var(--transient-backdrop-blur));
+	}
+
+	:root[data-overlay-backdrop-effects='disabled'] .transient-backdrop {
+		background-color: transparent;
+		-webkit-backdrop-filter: none;
+		backdrop-filter: none;
+	}
+
 	/* Prevent prose from overriding chat code-block styles */
 	.markdown-body pre {
 		background-color: transparent;
@@ -910,4 +937,75 @@
 
 .rainbow-ultra-surface:hover {
 	filter: brightness(1.08) saturate(1.08);
+}
+
+/* Thinking treatment defaults to static. The real 1px borders pulse only when
+   the system allows motion and the local Reduce motion setting is off. */
+@keyframes composer-thinking-border-pulse {
+	0%,
+	100% {
+		border-color: hsl(var(--border));
+	}
+
+	50% {
+		border-color: hsl(var(--composer-thinking-pulse-emphasis));
+	}
+}
+
+.composer-thinking-active {
+	--composer-thinking-animation: none;
+	--composer-thinking-composer-background:
+		linear-gradient(hsl(var(--card)) 0 0) padding-box,
+		linear-gradient(
+			to bottom,
+			hsl(var(--composer-thinking-static-start)) 0%,
+			hsl(var(--border)) 100%
+		)
+		border-box;
+	--composer-thinking-composer-border: transparent;
+	--composer-thinking-status-border: hsl(var(--composer-thinking-static-start));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.composer-thinking-active:not(.composer-reduce-motion) {
+		--composer-thinking-animation: composer-thinking-border-pulse 2.4s ease-in-out infinite;
+		--composer-thinking-composer-background: hsl(var(--card));
+		--composer-thinking-composer-border: hsl(var(--border));
+		--composer-thinking-status-border: hsl(var(--border));
+	}
+}
+
+@keyframes sidebar-processing-pulse {
+	0%,
+	100% {
+		opacity: 1;
+	}
+
+	50% {
+		opacity: 0.4;
+	}
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.sidebar-processing-indicator {
+		animation: sidebar-processing-pulse 1.6s ease-in-out infinite;
+	}
+
+	.sidebar-reduce-motion .sidebar-processing-indicator {
+		animation: none;
+	}
+}
+
+.composer-thinking-active [data-composer],
+.composer-thinking-active [data-slot='chat-processing-status'] {
+	animation: var(--composer-thinking-animation);
+}
+
+.composer-thinking-active [data-composer] {
+	border-color: var(--composer-thinking-composer-border);
+	background: var(--composer-thinking-composer-background);
+}
+
+.composer-thinking-active [data-slot='chat-processing-status'] {
+	border-color: var(--composer-thinking-status-border);
 }

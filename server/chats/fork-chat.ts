@@ -1,18 +1,15 @@
-import crypto from 'crypto';
-import path from 'path';
-import { promises as fs } from 'fs';
-import {
-  normalizeAmpAgentMode,
-  normalizeClaudeThinkingMode,
-  normalizePermissionMode,
-  normalizeThinkingMode,
-} from '../../common/chat-modes.ts';
+import crypto from 'node:crypto';
 import type { ChatRegistryEntry, IChatRegistry } from './store.js';
-import type { StartedAgentSession } from '../agents/session-types.js';
+import type {
+  ForkedAgentSessionOutcome,
+  StartedAgentSession,
+} from '../agents/session-types.js';
 import { extractFirstLine } from '../lib/text.js';
-import { errorMessage } from '../lib/errors.js';
-import { parseFirstJsonlValue } from '../lib/jsonl.js';
+import type { AgentOwnershipJournal } from './agent-ownership-journal.js';
+import type { CarryOverForkStage } from './chat-carryover-store.js';
+import { DomainError } from '../lib/domain-error.js';
 import { createLogger } from '../lib/log.js';
+import { CommandValidationError } from '../lib/command-validation-error.js';
 
 const logger = createLogger('chats:fork');
 
@@ -20,6 +17,8 @@ interface ForkChatSettings {
   getChatName(chatId: string): string | null | undefined;
   ensureInNormal(chatId: string): Promise<unknown>;
   setSessionName(chatId: string, title: string): Promise<unknown>;
+  removeFromAllOrderLists(chatId: string): Promise<unknown>;
+  removeSessionName(chatId: string): Promise<unknown>;
 }
 
 interface ForkChatMetadata {
@@ -28,168 +27,249 @@ interface ForkChatMetadata {
 }
 
 interface ForkChatCarryOver {
-  copy(sourceChatId: string, targetChatId: string): void;
+  stageFork(input: {
+    sourceChatId: string;
+    targetChatId: string;
+    targetEpoch: string;
+    ownerId: string;
+    ownerModel: string;
+    upToSequence?: number;
+  }): Promise<CarryOverForkStage>;
+  promoteStaged(chatId: string, targetEpoch: string): Promise<void>;
+  discardStaged(chatId: string, targetEpoch: string): Promise<void>;
 }
 
-interface ForkChatFileCopyInput {
+interface ForkChatInput {
   sourceSession: ChatRegistryEntry;
   sourceChatId: string;
   targetChatId: string;
-  truncateAfterEntryId?: string;
-  truncateAfterLine?: number;
+  upToSequence?: number;
   registry: IChatRegistry;
   settings: ForkChatSettings;
   metadata: ForkChatMetadata;
   carryOver?: ForkChatCarryOver;
-  forkAgentSession?: (args: {
+  ownership: Pick<AgentOwnershipJournal, 'delete'>;
+  getViewCursor(chatId: string): { lastSeq: number } | null;
+  forkAgentSession: (args: {
     sourceSession: ChatRegistryEntry;
     sourceChatId: string;
     targetChatId: string;
-  }) => Promise<StartedAgentSession | null>;
-  supportsFork?: (agentId: string) => boolean;
+    messageSequence?: number;
+  }) => Promise<ForkedAgentSessionOutcome | null>;
+  discardForkedAgentSession: (agentId: string, session: StartedAgentSession) => Promise<void>;
 }
 
 export interface ForkChatFileCopyResult {
   sourceChatId: string;
   chatId: string;
   agentId: string;
-  agentSessionId: string;
-  nativePath: string;
+  agentSessionId: string | null;
+  sourceNextForkOrdinal: number;
+  rollback(): Promise<void>;
 }
 
-export interface NormalizedForkJsonl {
-  content: string;
-  discardedSuffixLines: number;
-  droppedIncompleteTail: boolean;
+export interface ForkTargetRollbackInput {
+  sourceChatId: string;
+  targetChatId: string;
+  registry: IChatRegistry;
+  settings: ForkChatSettings;
+  ownership: Pick<AgentOwnershipJournal, 'delete'>;
+  sourceNextForkOrdinal?: number;
 }
 
-function escapeRegExp(input: string): string {
-  return String(input).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-export function replaceUuidBounded(line: string, oldUuid: string, newUuid: string): string {
-  const pattern = new RegExp(`\\b${escapeRegExp(oldUuid)}\\b`, 'g');
-  return line.replace(pattern, newUuid);
-}
-
-export function assertJsonlValid(content: string, targetPath: string): void {
-  const lines = content.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const parsed = parseFirstJsonlValue(lines[i]);
-    if (parsed.kind === 'empty') continue;
-    if (parsed.kind === 'value' && !parsed.discardedSuffix) continue;
-    const detail = parsed.kind === 'value'
-      ? 'Unexpected content after first JSON value'
-      : parsed.kind === 'incomplete'
-        ? 'Incomplete JSON value'
-        : errorMessage(parsed.error);
-    throw new Error(`Invalid JSONL at ${targetPath}:${i + 1}: ${detail}`);
+export async function rollbackForkTarget({
+  sourceChatId,
+  targetChatId,
+  registry,
+  settings,
+  ownership,
+  sourceNextForkOrdinal,
+}: ForkTargetRollbackInput): Promise<void> {
+  await Promise.all([
+    settings.removeFromAllOrderLists(targetChatId),
+    settings.removeSessionName(targetChatId),
+  ]);
+  await ownership.delete(targetChatId);
+  const source = registry.getChat(sourceChatId);
+  if (source && sourceNextForkOrdinal !== undefined) {
+    await registry.updateChat(sourceChatId, {
+      nextForkOrdinal: sourceNextForkOrdinal,
+    }, { flush: true });
   }
 }
 
-export function normalizeForkJsonl(content: string, targetPath: string): NormalizedForkJsonl {
-  const lines = content.split('\n');
-  const kept: string[] = [];
-  let lastContentLine = -1;
-  let discardedSuffixLines = 0;
-  let droppedIncompleteTail = false;
-
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    if (lines[index].trim()) {
-      lastContentLine = index;
-      break;
+export async function forkChatFileCopy({
+  sourceSession,
+  sourceChatId,
+  targetChatId,
+  upToSequence,
+  registry,
+  settings,
+  metadata,
+  carryOver,
+  ownership,
+  getViewCursor,
+  forkAgentSession,
+  discardForkedAgentSession,
+}: ForkChatInput): Promise<ForkChatFileCopyResult> {
+  const startedAt = Date.now();
+  const sourceAgentSessionId = sourceSession.agentSessionId;
+  const targetEpoch = crypto.randomUUID();
+  const carryOverStage = await carryOver?.stageFork({
+    sourceChatId,
+    targetChatId,
+    targetEpoch,
+    ownerId: sourceSession.agentId,
+    ownerModel: sourceSession.model,
+    ...(upToSequence ? { upToSequence } : {}),
+  }) ?? {
+    sourceRenderedMessageCount: 0,
+    selectedRenderedMessageCount: 0,
+    staged: false,
+  };
+  const selectedNativeCount = upToSequence === undefined
+    ? null
+    : upToSequence - carryOverStage.selectedRenderedMessageCount;
+  if (selectedNativeCount !== null && selectedNativeCount > 0 && !sourceAgentSessionId) {
+    await carryOver?.discardStaged(targetChatId, targetEpoch);
+    throw new DomainError(
+      'TRANSCRIPT_UNAVAILABLE',
+      'Fork message is outside the source transcript',
+      422,
+    );
+  }
+  const needsNativeFork = Boolean(sourceAgentSessionId)
+    && (selectedNativeCount === null || selectedNativeCount > 0);
+  let forkOutcome: ForkedAgentSessionOutcome | null = null;
+  try {
+    if (needsNativeFork) {
+      forkOutcome = await forkAgentSession({
+        sourceSession,
+        sourceChatId,
+        targetChatId,
+        ...(upToSequence ? { messageSequence: upToSequence } : {}),
+      });
     }
+  } catch (error) {
+    await carryOver?.discardStaged(targetChatId, targetEpoch);
+    throw error;
+  }
+  if (needsNativeFork && !forkOutcome) {
+    await carryOver?.discardStaged(targetChatId, targetEpoch);
+    throw new Error(`Failed to create fork target for chat ${targetChatId}`);
+  }
+  if (
+    forkOutcome?.kind === 'unmaterialized'
+    && (getViewCursor(sourceChatId)?.lastSeq ?? 0)
+      > carryOverStage.selectedRenderedMessageCount
+  ) {
+    await carryOver?.discardStaged(targetChatId, targetEpoch);
+    // Empty-snapshot forks succeed only when the user cannot see anything the child would lose;
+    // otherwise the provider transcript is still flushing and the fork is retryable.
+    throw new CommandValidationError(
+      'TRANSCRIPT_NOT_YET_PERSISTED',
+      "This chat's transcript hasn't been written yet. Try the fork again in a moment.",
+      409,
+      true,
+    );
+  }
+  const nativeFork = forkOutcome?.kind === 'materialized' ? forkOutcome.session : null;
+
+  const sourceTitle = resolveVisibleChatTitle(sourceChatId, settings, metadata);
+  const nextForkOrdinal = normalizeNextForkOrdinal(sourceSession.nextForkOrdinal) ?? 1;
+  const forkTitle = `${sourceTitle} (${nextForkOrdinal})`;
+  const created = registry.addChat({
+    id: targetChatId,
+    agentId: sourceSession.agentId,
+    model: sourceSession.model,
+    apiProviderId: sourceSession.apiProviderId ?? null,
+    modelEndpointId: sourceSession.modelEndpointId ?? null,
+    modelProtocol: sourceSession.modelProtocol ?? null,
+    projectPath: sourceSession.projectPath,
+    nativeSession: nativeFork?.nativeSession ?? null,
+    agentOwnershipEpoch: targetEpoch,
+    tags: [...sourceSession.tags],
+    agentSessionId: nativeFork?.agentSessionId ?? null,
+    nextForkOrdinal: 1,
+    permissionMode: sourceSession.permissionMode,
+    thinkingMode: sourceSession.thinkingMode,
+    agentSettingsById: { ...sourceSession.agentSettingsById },
+  });
+  if (!created) {
+    const error = new Error(`Chat ID collision: ${targetChatId}`);
+    const cleanups = [carryOver?.discardStaged(targetChatId, targetEpoch)];
+    if (nativeFork) cleanups.push(discardForkedAgentSession(sourceSession.agentId, nativeFork));
+    const failures = (await Promise.allSettled(cleanups)).filter(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (failures.length > 0) {
+      throw new AggregateError([error, ...failures.map((failure) => failure.reason)], error.message);
+    }
+    throw error;
   }
 
-  for (let i = 0; i < lines.length; i++) {
-    const parsed = parseFirstJsonlValue(lines[i]);
-    if (parsed.kind === 'empty') {
-      kept.push(lines[i]);
-      continue;
+  let rolledBack = false;
+  const rollback = async () => {
+    if (rolledBack) return;
+    const cleanups = [rollbackForkTarget({
+        sourceChatId,
+        targetChatId,
+        registry,
+        settings,
+        ownership,
+        sourceNextForkOrdinal: nextForkOrdinal,
+      }), carryOver?.discardStaged(targetChatId, targetEpoch)];
+    if (nativeFork) cleanups.push(discardForkedAgentSession(sourceSession.agentId, nativeFork));
+    const failures = (await Promise.allSettled(cleanups)).filter(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (failures.length > 0) {
+      throw new AggregateError(
+        failures.map((failure) => failure.reason),
+        `Failed to roll back fork ${targetChatId}`,
+      );
     }
+    rolledBack = true;
+  };
 
-    if (parsed.kind === 'value') {
-      kept.push(parsed.raw);
-      if (parsed.discardedSuffix) discardedSuffixLines += 1;
-      continue;
+  try {
+    await registry.flush();
+    await carryOver?.promoteStaged(targetChatId, targetEpoch);
+    await registry.updateChat(sourceChatId, {
+      nextForkOrdinal: nextForkOrdinal + 1,
+    }, { flush: true });
+    await settings.ensureInNormal(targetChatId);
+
+    const sourceMeta = metadata.getChatMetadata(sourceChatId);
+    if (sourceMeta?.firstMessage) metadata.addNewChatMetadata(targetChatId, sourceMeta.firstMessage);
+    await settings.setSessionName(targetChatId, forkTitle);
+  } catch (error) {
+    try {
+      await rollback();
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], `Failed to create and roll back fork ${targetChatId}`);
     }
-
-    if (parsed.kind === 'incomplete' && i === lastContentLine) {
-      droppedIncompleteTail = true;
-      break;
-    }
-
-    const detail = parsed.kind === 'incomplete'
-      ? 'Incomplete JSON value before end of file'
-      : errorMessage(parsed.error);
-    throw new Error(`Invalid JSONL at ${targetPath}:${i + 1}: ${detail}`);
+    throw error;
   }
+
+  logger.info('fork created', {
+    sourceChatId,
+    targetChatId,
+    agentId: sourceSession.agentId,
+    kind: nativeFork ? 'native' : 'lazy',
+    point: upToSequence ?? null,
+    carryOverMessages: carryOverStage.selectedRenderedMessageCount,
+    durationMs: Date.now() - startedAt,
+  });
 
   return {
-    content: kept.join('\n'),
-    discardedSuffixLines,
-    droppedIncompleteTail,
+    sourceChatId,
+    chatId: targetChatId,
+    agentId: sourceSession.agentId,
+    agentSessionId: nativeFork?.agentSessionId ?? null,
+    sourceNextForkOrdinal: nextForkOrdinal,
+    rollback,
   };
-}
-
-function buildForkDestination(sourcePath: string, newAgentSessionId: string): string {
-  const dir = path.dirname(sourcePath);
-  return path.join(dir, `${newAgentSessionId}.jsonl`);
-}
-
-function isPositiveInt(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value > 0;
-}
-
-function nonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function jsonlEntryId(line: string): string | null {
-  const parsed = parseFirstJsonlValue<Record<string, unknown>>(line);
-  if (parsed.kind !== 'value') return null;
-  if (nonEmptyString(parsed.value.uuid)) return parsed.value.uuid;
-  if (nonEmptyString(parsed.value.id)) return parsed.value.id;
-  if (nonEmptyString(parsed.value.messageId)) return parsed.value.messageId;
-  return null;
-}
-
-export function truncateJsonlAfterLine(content: string, lineNumber: number | null | undefined): string {
-  if (!isPositiveInt(lineNumber)) return content;
-  const lines = content.split('\n');
-  if (lineNumber >= lines.length) return content;
-  return lines.slice(0, lineNumber).join('\n');
-}
-
-export function truncateJsonlAfterEntryId(content: string, entryId: string | null | undefined): string | null {
-  if (!nonEmptyString(entryId)) return null;
-  const lines = content.split('\n');
-  for (let index = 0; index < lines.length; index++) {
-    if (jsonlEntryId(lines[index]) === entryId) {
-      return lines.slice(0, index + 1).join('\n');
-    }
-  }
-  return null;
-}
-
-function truncateJsonlForPoint(
-  content: string,
-  entryId: string | null | undefined,
-  lineNumber: number | null | undefined,
-): string {
-  const entrySnapshot = truncateJsonlAfterEntryId(content, entryId);
-  if (entrySnapshot !== null) return entrySnapshot;
-  if (isPositiveInt(lineNumber)) {
-    const lines = content.split('\n');
-    if (lineNumber > lines.length) {
-      throw new Error(`Cannot truncate JSONL after missing source line ${lineNumber}`);
-    }
-    return truncateJsonlAfterLine(content, lineNumber);
-  }
-  if (nonEmptyString(entryId)) {
-    throw new Error(`Cannot truncate JSONL after missing source entry ${entryId}`);
-  }
-  return content;
 }
 
 function normalizeNextForkOrdinal(value: unknown): number | null {
@@ -209,120 +289,4 @@ function resolveVisibleChatTitle(
   const overrideTitle = settings.getChatName(chatId);
   const fallbackTitle = metadata.getChatMetadata(chatId)?.firstMessage;
   return extractFirstLine(overrideTitle || fallbackTitle || 'New Session') || 'New Session';
-}
-
-export async function forkChatFileCopy({
-  sourceSession,
-  sourceChatId,
-  targetChatId,
-  truncateAfterEntryId,
-  truncateAfterLine,
-  registry,
-  settings,
-  metadata,
-  carryOver,
-  forkAgentSession,
-  supportsFork,
-}: ForkChatFileCopyInput): Promise<ForkChatFileCopyResult> {
-  const sourceAgentId = sourceSession.agentId;
-  if (supportsFork && !supportsFork(sourceAgentId)) {
-    throw new Error(`Agent does not support fork: ${sourceAgentId}`);
-  }
-
-  const sourceAgentSessionId = sourceSession.agentSessionId;
-  if (!sourceAgentSessionId) {
-    throw new Error(`Source agentSessionId missing for chat ${sourceChatId}`);
-  }
-
-  const sourceTitle = resolveVisibleChatTitle(sourceChatId, settings, metadata);
-  const nextForkOrdinal = normalizeNextForkOrdinal(sourceSession.nextForkOrdinal) ?? 1;
-  const forkTitle = `${sourceTitle} (${nextForkOrdinal})`;
-
-  const nativeFork = forkAgentSession && !truncateAfterEntryId && !truncateAfterLine
-    ? await forkAgentSession({ sourceSession, sourceChatId, targetChatId })
-    : null;
-
-  let newAgentSessionId = nativeFork?.agentSessionId || null;
-  let destinationNativePath = nativeFork?.nativePath || null;
-  let ownsDestinationFile = false;
-
-  if (!newAgentSessionId || !destinationNativePath) {
-    const sourceNativePath = sourceSession.nativePath || null;
-    if (!sourceNativePath) {
-      throw new Error(`Source native path unavailable for chat ${sourceChatId}`);
-    }
-
-    const generatedAgentSessionId = crypto.randomUUID();
-    newAgentSessionId = generatedAgentSessionId;
-    destinationNativePath = buildForkDestination(sourceNativePath, generatedAgentSessionId);
-
-    const raw = await fs.readFile(sourceNativePath, 'utf8');
-    const rawSnapshot = truncateJsonlForPoint(raw, truncateAfterEntryId, truncateAfterLine);
-    const normalized = normalizeForkJsonl(rawSnapshot, sourceNativePath);
-    if (normalized.discardedSuffixLines > 0) {
-      logger.warn(
-        `discarded JSONL suffixes after the first value on ${normalized.discardedSuffixLines} line(s) for chat ${sourceChatId}`,
-      );
-    }
-    const rewritten = normalized.content
-      .split('\n')
-      .map((line) => replaceUuidBounded(line, sourceAgentSessionId, generatedAgentSessionId))
-      .join('\n');
-    const destinationContent = rewritten && !rewritten.endsWith('\n')
-      ? `${rewritten}\n`
-      : rewritten;
-
-    assertJsonlValid(destinationContent, destinationNativePath);
-    await fs.writeFile(destinationNativePath, destinationContent, 'utf8');
-    ownsDestinationFile = true;
-  }
-
-  if (!newAgentSessionId || !destinationNativePath) {
-    throw new Error(`Failed to create fork target for chat ${targetChatId}`);
-  }
-
-  const created = registry.addChat({
-    id: targetChatId,
-    agentId: sourceAgentId,
-    model: sourceSession.model || '',
-    apiProviderId: sourceSession.apiProviderId ?? null,
-    modelEndpointId: sourceSession.modelEndpointId ?? null,
-    modelProtocol: sourceSession.modelProtocol ?? null,
-    projectPath: sourceSession.projectPath,
-    nativePath: destinationNativePath,
-    tags: Array.isArray(sourceSession.tags) ? [...sourceSession.tags] : [],
-    agentSessionId: newAgentSessionId,
-    nextForkOrdinal: 1,
-    permissionMode: normalizePermissionMode(sourceSession.permissionMode),
-    thinkingMode: normalizeThinkingMode(sourceSession.thinkingMode),
-    claudeThinkingMode: normalizeClaudeThinkingMode(sourceSession.claudeThinkingMode),
-    ampAgentMode: normalizeAmpAgentMode(sourceSession.ampAgentMode),
-  });
-
-  if (!created) {
-    if (ownsDestinationFile) await fs.unlink(destinationNativePath).catch(() => {});
-    throw new Error(`Chat ID collision: ${targetChatId}`);
-  }
-
-  // Carry-over segments hold prior-agent history for a switched chat; a fork must
-  // inherit them so the forked chat renders the same continuation.
-  carryOver?.copy(sourceChatId, targetChatId);
-
-  registry.updateChat(sourceChatId, { nextForkOrdinal: nextForkOrdinal + 1 });
-  await settings.ensureInNormal(targetChatId);
-
-  const sourceMeta = metadata.getChatMetadata(sourceChatId);
-  if (sourceMeta?.firstMessage) {
-    metadata.addNewChatMetadata(targetChatId, sourceMeta.firstMessage);
-  }
-
-  await settings.setSessionName(targetChatId, forkTitle);
-
-  return {
-    sourceChatId,
-    chatId: targetChatId,
-    agentId: sourceAgentId,
-    agentSessionId: newAgentSessionId,
-    nativePath: destinationNativePath,
-  };
 }

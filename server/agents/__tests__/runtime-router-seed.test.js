@@ -1,222 +1,385 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
-import { promises as fs } from 'fs';
-import os from 'os';
-import path from 'path';
-import { randomUUID } from 'crypto';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
+import { UserMessage } from '../../../common/chat-types.js';
 import { AgentRuntimeRouter } from '../runtime-router.ts';
-import { SEED_CONTEXT_OPEN } from '../shared/transcript-seed.ts';
 
-// Drives the real AgentRuntimeRouter with a mocked agent runtime so the
-// seed-composition path in runAgentTurn is exercised end to end. A real project
-// directory lets file-mention resolution run against actual files.
 let projectDir;
 
+const terminalHandoff = () => ({
+  validate: () => undefined,
+  commit: () => undefined,
+});
+
 function makeRouter(overrides = {}) {
+  const settings = { ownerId: 'test', schemaVersion: 1, values: {} };
   const entry = {
-    id: '1',
-    agentId: 'codex',
+    id: 'chat-1',
+    agentId: 'test',
     agentSessionId: null,
-    nativePath: null,
+    nativeSession: null,
+    agentOwnershipEpoch: 'epoch-1',
+    agentSettingsById: { test: settings },
     projectPath: projectDir,
-    model: 'gpt-5',
+    model: 'model-a',
     apiProviderId: null,
     modelEndpointId: null,
+    modelProtocol: null,
     permissionMode: 'default',
-    thinkingMode: 'off',
-    claudeThinkingMode: 'off',
-    ampAgentMode: 'default',
-    carryOverContext: overrides.carryOverContext,
+    thinkingMode: 'none',
+    tags: [],
     ...overrides.entry,
   };
-  const sessions = new Map([['1', entry]]);
+  const start = overrides.start ?? mock(async () => ({
+    agentSessionId: 'native-1',
+    nativeSession: { ownerId: 'test', schemaVersion: 1, value: { id: 'native-1' } },
+  }));
+  const resume = overrides.resume ?? mock(async () => undefined);
+  const submitGoalControl = overrides.submitGoalControl ?? mock(async () => true);
+  const steer = overrides.steer ?? mock(async () => ({ kind: 'accepted' }));
+  const providerTarget = overrides.providerTarget ?? {};
+  const captureTarget = overrides.captureTarget ?? mock(() => providerTarget);
+  const integration = {
+    descriptor: {
+      id: 'test',
+      supportedPermissionModes: ['default'],
+      supportedThinkingModes: ['none'],
+    },
+    execution: { start, resume, isRunning: () => false, runningSessions: () => [] },
+    steering: { captureTarget, steer },
+    goals: { submitControl: submitGoalControl },
+    settings: { defaults: () => settings, parse: (input) => input },
+  };
   const registry = {
-    getChat: mock((chatId) => sessions.get(chatId) ?? null),
-    updateChat: mock((chatId, patch) => {
-      const current = sessions.get(chatId);
-      if (!current) return null;
-      const next = { ...current, ...patch };
-      sessions.set(chatId, next);
-      return next;
-    }),
+    getChat: mock(() => entry),
+    updateChat: mock(async (_chatId, patch) => Object.assign(entry, patch)),
     getChatByAgentSessionId: mock(() => null),
   };
-
-  const startSession = overrides.startSession
-    ?? mock(() => Promise.resolve({ agentSessionId: 'agent-new', nativePath: '/tmp/agent-new.jsonl' }));
-  const runTurn = overrides.runTurn ?? mock(() => Promise.resolve(undefined));
-  const submitActiveInput = overrides.submitActiveInput ?? mock(() => Promise.resolve(true));
-  const agent = {
-    id: 'codex',
-    runtime: {
-      startSession,
-      runTurn,
-      submitActiveInput,
-      isRunning: mock(() => false),
-      abort: mock(() => Promise.resolve(true)),
-      getRunningSessions: mock(() => []),
-    },
-  };
-  const directory = {
-    require: mock((agentId) => {
-      if (agentId !== agent.id) throw new Error(`Unsupported agent: ${agentId}`);
-      return agent;
+  let activeTurn = overrides.activeTurn;
+  const events = {
+    trackTurn: mock((_chatId, turn) => {
+      if (activeTurn && activeTurn.turnId !== turn.turnId) throw new Error('active turn changed');
+      activeTurn = turn;
     }),
-    get: mock((agentId) => (agentId === agent.id ? agent : null)),
-    list: mock(() => [agent]),
+    handoffTurn: mock((_chatId, predecessor, successor, downstream) => {
+      const validate = () => {
+        if (activeTurn?.turnId !== predecessor?.turnId) throw new Error('active turn changed');
+      };
+      validate();
+      return {
+        validate: () => {
+          validate();
+          downstream.validate();
+        },
+        commit: () => {
+          activeTurn = successor;
+          downstream.commit();
+        },
+      };
+    }),
+    clearTurn: mock(() => { activeTurn = undefined; }),
+    getActiveTurn: mock(() => activeTurn),
+    markTurnAbortable: mock(() => undefined),
   };
-
+  const carryOver = overrides.carryOver ?? [
+    new UserMessage('2026-07-18T00:00:00.000Z', 'carried context'),
+  ];
   const endpointResolver = {
-    resolveSelection: mock((input) => ({
-      model: input.model,
-      apiProviderId: input.apiProviderId ?? null,
-      endpointId: input.modelEndpointId ?? null,
-      protocol: null,
+    resolveSelection: mock((request) => ({
+      model: request.model,
+      apiProviderId: request.apiProviderId ?? null,
+      endpointId: request.modelEndpointId ?? null,
+      protocol: request.apiProviderId ? 'openai-compatible' : null,
       isLocal: false,
     })),
     resolveEndpointReference: mock(() => null),
   };
-
-  const events = {
-    trackTurn: mock(() => undefined),
-    clearTurn: mock(() => undefined),
+  const router = new AgentRuntimeRouter({
+    registry,
+    directory: {
+      require: mock(() => integration),
+      get: mock(() => integration),
+      list: mock(() => [integration]),
+    },
+    endpointResolver,
+    events,
+    getCarryOverRevision: () => 'carry-1',
+    loadCarryOver: () => carryOver,
+  });
+  return {
+    router,
+    start,
+    resume,
+    captureTarget,
+    providerTarget,
+    steer,
+    submitGoalControl,
+    registry,
+    events,
+    carryOver,
+    endpointResolver,
   };
-
-  const router = new AgentRuntimeRouter({ registry, directory, endpointResolver, events });
-  return { router, registry, startSession, runTurn, submitActiveInput, sessions };
 }
 
-describe('AgentRuntimeRouter seed branch', () => {
+describe('AgentRuntimeRouter fresh-session boundary', () => {
   beforeEach(async () => {
-    projectDir = path.join(os.tmpdir(), `garcon-runtime-router-${randomUUID()}`);
-    await fs.mkdir(projectDir, { recursive: true });
-    // A real file so the user command's @-mention resolves to content.
-    await fs.writeFile(path.join(projectDir, 'notes.txt'), 'USER FILE BODY', 'utf8');
+    projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'garcon-runtime-router-'));
+    await fs.writeFile(path.join(projectDir, 'notes.txt'), 'USER FILE BODY');
   });
 
   afterEach(async () => {
     await fs.rm(projectDir, { recursive: true, force: true });
   });
 
-  it('seeds the fresh session with the carried context and keeps it opaque', async () => {
-    // The seed references a file that also exists on disk; it must NOT be
-    // expanded because the seed is historical text passed with skipFileMentions.
-    await fs.writeFile(path.join(projectDir, 'secret.txt'), 'SECRET FILE BODY', 'utf8');
-    const carryOverContext = `${SEED_CONTEXT_OPEN}\nUser: earlier turn mentioning @secret.txt\n</carried-context>`;
-    const { router, registry, startSession } = makeRouter({ carryOverContext });
+  it('passes canonical carry-over separately from the resolved user prompt', async () => {
+    const { router, start, carryOver } = makeRouter();
 
-    await router.runAgentTurn('1', 'please read @notes.txt', {
-      clientRequestId: 'req-1',
+    await router.runAgentTurn('chat-1', 'review @notes.txt', {
+      clientRequestId: 'request-1',
+      clientMessageId: 'message-1',
       turnId: 'turn-1',
     });
 
-    expect(startSession).toHaveBeenCalledTimes(1);
-    const request = startSession.mock.calls[0][0];
-
-    // Composed command starts with the carried seed context verbatim.
-    expect(request.command.startsWith(carryOverContext)).toBe(true);
-    expect(request.codexSeedContext).toBeUndefined();
-
-    // The user command's @-mention is resolved: file body is inlined.
-    expect(request.command).toContain('USER FILE BODY');
-
-    // The seed's @-mention stays opaque: its file body is never inlined.
-    expect(request.command).not.toContain('SECRET FILE BODY');
-    expect(request.command).toContain('@secret.txt');
-
-    // carryOverContext is cleared after seeding so the next turn resumes natively.
-    const clearingCall = registry.updateChat.mock.calls.find(
-      ([, patch]) => patch && 'carryOverContext' in patch && patch.carryOverContext === null,
-    );
-    expect(clearingCall).toBeDefined();
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({
+      prompt: expect.stringContaining('USER FILE BODY'),
+      carryOver,
+      operation: {
+        commandType: 'agent-run',
+        clientRequestId: 'request-1',
+        clientMessageId: 'message-1',
+        turnId: 'turn-1',
+      },
+    }));
   });
 
-  it('converts /goal into a native Codex goal on direct session start', async () => {
-    const { router, startSession } = makeRouter();
-
-    await router.startSession('1', '/goal ship direct work', { turnId: 'turn-1' });
-
-    expect(startSession).toHaveBeenCalledTimes(1);
-    const request = startSession.mock.calls[0][0];
-    expect(request.command).toBe('ship direct work');
-    expect(request.codexGoalCommand).toEqual({ kind: 'set', objective: 'ship direct work' });
-  });
-
-  it('resolves file mentions in a new goal objective before session start', async () => {
-    const { router, startSession } = makeRouter();
-
-    await router.startSession('1', '/goal incorporate @notes.txt', { turnId: 'turn-1' });
-
-    const request = startSession.mock.calls[0][0];
-    expect(request.command).toContain('USER FILE BODY');
-    expect(request.codexGoalCommand).toEqual({
-      kind: 'set',
-      objective: expect.stringContaining('USER FILE BODY'),
-    });
-  });
-
-  it('carries /goal metadata through a seeded fresh session', async () => {
-    const carryOverContext = `${SEED_CONTEXT_OPEN}\nUser: prior\n</carried-context>`;
-    const { router, startSession } = makeRouter({ carryOverContext });
-
-    await router.runAgentTurn('1', '/goal ship seeded work', { turnId: 'turn-1' });
-
-    expect(startSession).toHaveBeenCalledTimes(1);
-    const request = startSession.mock.calls[0][0];
-    expect(request.command).toBe('ship seeded work');
-    expect(request.command).not.toContain('/goal');
-    expect(request.codexGoalCommand).toEqual({ kind: 'set', objective: 'ship seeded work' });
-    expect(request.codexSeedContext).toBe(carryOverContext);
-  });
-
-  it('preserves Codex goal lifecycle controls as controls on resumed turns', async () => {
-    const { router, runTurn } = makeRouter({
-      entry: { agentSessionId: 'thread-1', nativePath: '/tmp/thread-1.jsonl' },
+  it('materializes a lazy session with one coherent routing tuple', async () => {
+    const { router, endpointResolver, registry, resume, events } = makeRouter({
+      entry: {
+        model: 'model-a',
+        apiProviderId: 'provider-a',
+        modelEndpointId: 'endpoint-a',
+      },
     });
 
-    await router.runAgentTurn('1', '/goal clear', { turnId: 'turn-1' });
+    await router.runAgentTurn('chat-1', 'resume with override', {
+      model: 'model-b',
+      apiProviderId: 'provider-b',
+      modelEndpointId: 'endpoint-b',
+    });
 
-    expect(runTurn).toHaveBeenCalledTimes(1);
-    const request = runTurn.mock.calls[0][0];
-    expect(request.command).toBe('/goal clear');
-    expect(request.codexGoalCommand).toEqual({ kind: 'clear' });
+    expect(registry.updateChat).toHaveBeenCalledWith('chat-1', expect.objectContaining({
+      model: 'model-b',
+      apiProviderId: 'provider-b',
+      modelEndpointId: 'endpoint-b',
+      modelProtocol: 'openai-compatible',
+    }), { flush: true });
+
+    events.clearTurn();
+    await router.runAgentTurn('chat-1', 'resume without override');
+
+    expect(endpointResolver.resolveSelection).toHaveBeenLastCalledWith({
+      agentId: 'test',
+      model: 'model-b',
+      apiProviderId: 'provider-b',
+      modelEndpointId: 'endpoint-b',
+    });
+    expect(resume).toHaveBeenCalledWith(expect.objectContaining({
+      model: 'model-b',
+      agentSessionId: 'native-1',
+    }));
   });
 
-  it('resolves file mentions inside active goal objectives before runtime delivery', async () => {
-    const { router, submitActiveInput } = makeRouter({
-      entry: { agentSessionId: 'thread-1', nativePath: '/tmp/thread-1.jsonl' },
+  it('uses an explicit model to complete a legacy lazy session configuration', async () => {
+    const { router, start, registry } = makeRouter({
+      entry: { model: undefined },
     });
 
-    await router.submitActiveInput('1', '/goal edit incorporate @notes.txt', {
-      clientRequestId: 'request-active',
-      clientMessageId: 'message-active',
-    });
+    await router.runAgentTurn('chat-1', 'resume with model', { model: 'model-b' });
 
-    const request = submitActiveInput.mock.calls[0][0];
-    expect(request.command).toContain('USER FILE BODY');
-    expect(request.codexGoalCommand).toEqual({
-      kind: 'edit',
-      objective: expect.stringContaining('USER FILE BODY'),
-    });
-    expect(request.clientMessageId).toBe('message-active');
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ model: 'model-b' }));
+    expect(registry.updateChat).toHaveBeenCalledWith('chat-1', expect.objectContaining({
+      model: 'model-b',
+    }), { flush: true });
   });
 
-  it('passes skipFileMentions so startSession does not re-resolve the seed', async () => {
-    // Spy on startSession at the router boundary to capture the flag the seed
-    // branch forwards. resolveFileMentions must have run on the user command
-    // before startSession, and startSession must be told to skip re-resolution.
-    const carryOverContext = `${SEED_CONTEXT_OPEN}\nUser: prior\n</carried-context>`;
-    const { router } = makeRouter({ carryOverContext });
-    const seen = [];
-    const original = router.startSession.bind(router);
-    router.startSession = (chatId, command, opts) => {
-      seen.push(opts);
-      return original(chatId, command, opts);
+  it('uses an explicit model to resume a legacy materialized session', async () => {
+    const { router, resume } = makeRouter({
+      entry: { agentSessionId: 'native-1', model: undefined },
+    });
+
+    await router.runAgentTurn('chat-1', 'resume with model', { model: 'model-b' });
+
+    expect(resume).toHaveBeenCalledWith(expect.objectContaining({
+      agentSessionId: 'native-1',
+      model: 'model-b',
+    }));
+  });
+
+  it('rejects a local-to-cloud override before materializing a lazy session', async () => {
+    const { router, start, endpointResolver } = makeRouter({
+      entry: {
+        model: 'local-model',
+        apiProviderId: 'local-provider',
+        modelEndpointId: 'local-endpoint',
+      },
+    });
+    endpointResolver.resolveSelection.mockImplementation((request) => ({
+      model: request.model,
+      apiProviderId: request.apiProviderId ?? null,
+      endpointId: request.modelEndpointId ?? null,
+      protocol: request.apiProviderId ? 'openai-compatible' : null,
+      isLocal: request.apiProviderId === 'local-provider',
+    }));
+
+    await expect(router.runAgentTurn('chat-1', 'do not disclose carry-over', {
+      model: 'cloud-model',
+      apiProviderId: 'cloud-provider',
+      modelEndpointId: 'cloud-endpoint',
+    })).rejects.toThrow('Cannot switch from local to cloud model mid-session');
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('binds only the opaque native session returned by the integration', async () => {
+    const { router, registry } = makeRouter();
+
+    await router.startSession('chat-1', 'start', { turnId: 'turn-1' });
+
+    expect(registry.updateChat).toHaveBeenCalledWith('chat-1', {
+      agentSessionId: 'native-1',
+      nativeSession: { ownerId: 'test', schemaVersion: 1, value: { id: 'native-1' } },
+      model: 'model-a',
+      apiProviderId: null,
+      modelEndpointId: null,
+      modelProtocol: null,
+    }, { flush: true });
+  });
+
+  it('does not invoke an integration after execution admission closes', async () => {
+    const admission = new AbortController();
+    admission.abort(new Error('server is shutting down'));
+    const { router, start } = makeRouter();
+
+    await expect(router.startSession('chat-1', 'do not start', {
+      executionAdmission: { signal: admission.signal, markStarted: mock(), markAbortable: mock() },
+    })).rejects.toThrow('server is shutting down');
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('keeps a pre-boundary decline from hiding the predecessor terminal or blocking a successor', async () => {
+    const predecessor = {
+      clientRequestId: 'request-predecessor',
+      commandType: 'chat-start',
+      turnId: 'turn-predecessor',
     };
+    const { router, events, submitGoalControl, resume } = makeRouter({
+      entry: { agentSessionId: 'native-1' },
+      activeTurn: predecessor,
+    });
+    submitGoalControl.mockImplementation(async () => {
+      events.clearTurn('chat-1');
+      return false;
+    });
 
-    await router.runAgentTurn('1', 'follow-up @notes.txt', { turnId: 'turn-1' });
+    await expect(router.submitGoalControl('chat-1', 'steer', {
+      clientRequestId: 'request-steer',
+      turnId: 'turn-steer',
+    }, async () => undefined)).resolves.toBe(false);
 
-    expect(seen).toHaveLength(1);
-    expect(seen[0].skipFileMentions).toBe(true);
+    expect(events.handoffTurn).not.toHaveBeenCalled();
+    await router.runAgentTurn('chat-1', 'successor', {
+      clientRequestId: 'request-successor',
+      turnId: 'turn-successor',
+    });
+    expect(resume).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a pre-boundary failure from hiding the predecessor terminal or blocking a successor', async () => {
+    const predecessor = {
+      clientRequestId: 'request-predecessor',
+      commandType: 'chat-start',
+      turnId: 'turn-predecessor',
+    };
+    const { router, events, submitGoalControl, resume } = makeRouter({
+      entry: { agentSessionId: 'native-1' },
+      activeTurn: predecessor,
+    });
+    submitGoalControl.mockImplementation(async () => {
+      events.clearTurn('chat-1');
+      throw new Error('delivery failed');
+    });
+
+    await expect(router.submitGoalControl('chat-1', 'steer', {
+      clientRequestId: 'request-steer',
+      turnId: 'turn-steer',
+    }, async () => undefined)).rejects.toThrow('delivery failed');
+
+    expect(events.handoffTurn).not.toHaveBeenCalled();
+    await router.runAgentTurn('chat-1', 'successor', {
+      clientRequestId: 'request-successor',
+      turnId: 'turn-successor',
+    });
+    expect(resume).toHaveBeenCalledOnce();
+  });
+
+  it('retains successor metadata after a post-boundary delivery failure', async () => {
+    const predecessor = {
+      clientRequestId: 'request-predecessor',
+      commandType: 'chat-start',
+      turnId: 'turn-predecessor',
+    };
+    const { router, events, submitGoalControl } = makeRouter({
+      entry: { agentSessionId: 'native-1' },
+      activeTurn: predecessor,
+    });
+    submitGoalControl.mockImplementation(async (request) => {
+      await request.beforeDelivery(terminalHandoff());
+      throw new Error('delivery outcome unknown');
+    });
+
+    await expect(router.submitGoalControl('chat-1', 'steer', {
+      clientRequestId: 'request-steer',
+      turnId: 'turn-steer',
+    }, async (handoff) => {
+      handoff.validate();
+      handoff.commit();
+    })).rejects.toThrow('delivery outcome unknown');
+
+    expect(events.getActiveTurn()).toMatchObject({ turnId: 'turn-steer' });
+  });
+
+  it('routes steering through its facet without handing off the active operation', async () => {
+    const activeTurn = {
+      clientRequestId: 'request-active',
+      commandType: 'agent-run',
+      turnId: 'turn-active',
+    };
+    const { router, events, captureTarget, providerTarget, steer } = makeRouter({
+      entry: { agentSessionId: 'native-1' },
+      activeTurn,
+    });
+    const prepareDelivery = mock(async () => undefined);
+    const target = router.captureSteerTarget('chat-1');
+
+    await expect(router.steerInput('chat-1', 'review @notes.txt', {
+      clientRequestId: 'request-steer',
+      clientMessageId: 'message-steer',
+    }, target, prepareDelivery)).resolves.toEqual({ kind: 'accepted' });
+
+    expect(captureTarget).toHaveBeenCalledWith(expect.objectContaining({
+      chatId: 'chat-1',
+      agentSessionId: 'native-1',
+    }));
+    expect(steer).toHaveBeenCalledWith(expect.objectContaining({
+      chatId: 'chat-1',
+      agentSessionId: 'native-1',
+      target: providerTarget,
+      input: 'review @notes.txt',
+      clientMessageId: 'message-steer',
+      prepareDelivery,
+    }));
+    expect(events.handoffTurn).not.toHaveBeenCalled();
+    expect(events.getActiveTurn()).toEqual(activeTurn);
   });
 });
