@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { parseCliArgs } from '../args.js';
+import { CLI_HELP, parseCliArgs } from '../args.js';
 import { CliError } from '../errors.js';
 
 const CHAT_ID = '1785337200123456';
+const PARENT_CHAT_ID = '1785337200123455';
 const ENV = { HOME: '/home/test' };
 
 describe('parseCliArgs', () => {
@@ -10,6 +11,7 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs([
       '--workspace', 'work',
       '--cwd', './project',
+      '--parent', PARENT_CHAT_ID,
       '--agent', 'codex',
       '--model', 'gpt-5.4',
       '--permissions', 'acceptEdits',
@@ -21,6 +23,7 @@ describe('parseCliArgs', () => {
       workspace: 'work',
       configDir: '/home/test/.garcon',
       cwd: '/repo/project',
+      parentChatId: PARENT_CHAT_ID,
       agentId: 'codex',
       model: 'gpt-5.4',
       permissionMode: 'acceptEdits',
@@ -39,6 +42,64 @@ describe('parseCliArgs', () => {
       chatId: CHAT_ID,
       prompt: null,
       readsPromptFromStdin: true,
+    });
+  });
+
+  test('canonicalizes conversational message presentation independently of chat title', () => {
+    expect(parseCliArgs([
+      '--agent', 'codex',
+      '--model', 'gpt',
+      '--title', 'Chat title',
+      '--message-title', '  Operator context  ',
+      'prompt',
+    ], ENV)).toMatchObject({
+      kind: 'start',
+      title: 'Chat title',
+      userMessagePresentation: {
+        origin: 'cli',
+        style: 'notice',
+        title: 'Operator context',
+      },
+    });
+
+    expect(parseCliArgs([
+      '--resume', CHAT_ID,
+      '--message-style', 'error',
+      '--collapsible',
+      'prompt',
+    ], ENV)).toMatchObject({
+      kind: 'resume',
+      userMessagePresentation: { origin: 'cli', style: 'error', disclosure: 'collapsed' },
+    });
+    expect(parseCliArgs(['send-async', CHAT_ID, '--collapsible', 'prompt'], ENV)).toMatchObject({
+      kind: 'send-async',
+      userMessagePresentation: { origin: 'cli', disclosure: 'collapsed' },
+    });
+  });
+
+  test('normalizes custom presentation accents for new and resumed messages', () => {
+    expect(parseCliArgs([
+      '--agent', 'codex', '--model', 'gpt', '--color', '7C3AED', 'prompt',
+    ], ENV)).toMatchObject({
+      kind: 'start',
+      userMessagePresentation: {
+        origin: 'cli',
+        style: 'custom',
+        customStyle: { lightAccent: '#7c3aed', darkAccent: '#7c3aed' },
+      },
+    });
+    expect(parseCliArgs([
+      '--resume', CHAT_ID,
+      '--message-style', 'custom',
+      '--color', '#0EA5E9,c4b5fd',
+      'prompt',
+    ], ENV)).toMatchObject({
+      kind: 'resume',
+      userMessagePresentation: {
+        origin: 'cli',
+        style: 'custom',
+        customStyle: { lightAccent: '#0ea5e9', darkAccent: '#c4b5fd' },
+      },
     });
   });
 
@@ -126,6 +187,10 @@ describe('parseCliArgs', () => {
     { args: ['--agent', 'codex', 'prompt'], message: '--model is required' },
     { args: ['--model', 'gpt', 'prompt'], message: '--agent is required' },
     { args: ['--resume', CHAT_ID, '--cwd', '.', 'prompt'], message: '--cwd cannot' },
+    { args: ['--resume', CHAT_ID, '--parent', PARENT_CHAT_ID, 'prompt'], message: '--parent cannot' },
+    { args: ['--parent', 'invalid', '--agent', 'codex', '--model', 'gpt', 'prompt'], message: '--parent must be a valid' },
+    { args: ['--parent', PARENT_CHAT_ID, '--parent', CHAT_ID, '--agent', 'codex', '--model', 'gpt', 'prompt'], message: 'only once' },
+    { args: ['send-async', CHAT_ID, '--parent', PARENT_CHAT_ID, 'prompt'], message: '--parent cannot be used' },
     { args: ['--resume', CHAT_ID, '--provider', 'p', 'prompt'], message: 'require --model' },
     { args: ['--endpoint', 'e', '--agent', 'codex', '--model', 'gpt', 'prompt'], message: 'requires --provider' },
     { args: ['--workspace', '../other', '--agent', 'codex', '--model', 'gpt', 'prompt'], message: 'without path separators' },
@@ -153,6 +218,19 @@ describe('parseCliArgs', () => {
 
   test('returns help without requiring submission arguments', () => {
     expect(parseCliArgs(['--help'], ENV)).toEqual({ kind: 'help' });
+  });
+
+  test('documents presentation on conversational commands and its native-history boundary', () => {
+    expect(CLI_HELP).toContain(
+      'garcon-cli [options] [--parent <chat-id>] [--message-title <title>] [--message-style <info|notice|error|custom>] [--collapsible] <prompt>',
+    );
+    expect(CLI_HELP).toContain(
+      '--resume <chat-id> [--message-title <title>] [--message-style <info|notice|error|custom>] [--collapsible] <prompt>',
+    );
+    expect(CLI_HELP).toContain('Native-history\nReload');
+    expect(CLI_HELP).toContain('provider-native fork segments may drop');
+    expect(CLI_HELP).toContain('--color selects custom styling');
+    expect(CLI_HELP).toContain('--parent <chat-id>');
   });
 
   test('parses an exact turn wait with connection options and JSON output', () => {
@@ -244,6 +322,7 @@ describe('parseCliArgs', () => {
     { args: ['status', CHAT_ID, '--tag', 'review'], message: '--tag cannot be used with status' },
     { args: ['status', CHAT_ID, '--resume', CHAT_ID], message: '--resume cannot be used with status' },
     { args: ['status', CHAT_ID, '--allow-steer'], message: '--allow-steer cannot be used with status' },
+    { args: ['status', CHAT_ID, '--collapsible'], message: '--collapsible cannot be used with status' },
     { args: ['wait', CHAT_ID, '--turn', 'turn-1', '--messages', '1'], message: '--messages cannot be used with wait' },
     { args: ['list', 'agents', '--messages', '1'], message: '--messages cannot be used with list' },
     { args: ['stop', CHAT_ID, '--messages', '1'], message: '--messages cannot be used with stop' },
@@ -263,6 +342,7 @@ describe('parseCliArgs', () => {
     { args: ['wait', CHAT_ID, '--turn', 'one', '--turn', 'two'], message: 'only once' },
     { args: ['wait', CHAT_ID, '--turn', 'turn-1', '--cwd', '.'], message: '--cwd cannot be used with wait' },
     { args: ['wait', CHAT_ID, '--turn', 'turn-1', '--allow-steer'], message: '--allow-steer cannot be used with wait' },
+    { args: ['wait', CHAT_ID, '--turn', 'turn-1', '--collapsible'], message: '--collapsible cannot be used with wait' },
     { args: ['list', 'agents', '--turn', 'turn-1'], message: '--turn cannot be used with list' },
     { args: ['stop', CHAT_ID, '--turn', 'turn-1'], message: '--turn cannot be used with stop' },
     { args: ['send-async', CHAT_ID, '--turn', 'turn-1', 'message'], message: '--turn cannot be used with send-async' },
@@ -280,6 +360,19 @@ describe('parseCliArgs', () => {
       allowSteer: false,
       message: 'Implement the review',
       readsMessageFromStdin: false,
+    });
+  });
+
+  test('parses send-async message presentation', () => {
+    expect(parseCliArgs([
+      'send-async', CHAT_ID,
+      '--message-title', 'Blocker',
+      '--message-style', 'info',
+      'Do not deploy',
+    ], ENV)).toMatchObject({
+      kind: 'send-async',
+      message: 'Do not deploy',
+      userMessagePresentation: { origin: 'cli', style: 'info', title: 'Blocker' },
     });
   });
 
@@ -402,6 +495,16 @@ describe('parseCliArgs', () => {
     { args: ['--resume', CHAT_ID, '--allow-steer', 'prompt'], message: '--allow-steer can only be used with send-async' },
     { args: ['--agent', 'codex', '--model', 'gpt', '--allow-steer', '--', 'prompt'], message: '--allow-steer can only be used with send-async' },
     { args: ['send-async', CHAT_ID, '--tag', '!!!', 'message'], message: 'letters or numbers' },
+    { args: ['send-async', CHAT_ID, '--message-style', 'INFO', 'message'], message: 'must be one of: info, notice, error, custom' },
+    { args: ['send-async', CHAT_ID, '--message-style', 'custom', 'message'], message: 'requires --color' },
+    { args: ['send-async', CHAT_ID, '--message-style', 'error', '--color', '7c3aed', 'message'], message: 'preset --message-style' },
+    { args: ['send-async', CHAT_ID, '--color', 'red', 'message'], message: 'six-digit hex colors' },
+    { args: ['send-async', CHAT_ID, '--markdown', 'message'], message: '--markdown cannot be used with send-async' },
+    { args: ['stop', CHAT_ID, '--message-title', 'Heading'], message: 'message presentation cannot be used with stop' },
+    { args: ['stop', CHAT_ID, '--collapsible'], message: 'message presentation cannot be used with stop' },
+    { args: ['status', CHAT_ID, '--message-style', 'notice'], message: '--message-style cannot be used with status' },
+    { args: ['list', 'agents', '--message-title', 'Heading'], message: '--message-title cannot be used with list' },
+    { args: ['list', 'agents', '--collapsible'], message: '--collapsible cannot be used with list' },
   ])('rejects invalid control arguments: $message', ({ args, message }) => {
     expect(() => parseCliArgs(args, ENV)).toThrow(message);
     try {
@@ -410,5 +513,219 @@ describe('parseCliArgs', () => {
       expect(error).toBeInstanceOf(CliError);
       expect((error as CliError).exitCode).toBe(2);
     }
+  });
+});
+
+describe('add-row arguments', () => {
+  test('parses positional and stdin content with connection options', () => {
+    expect(parseCliArgs([
+      '--workspace', 'review',
+      'add-row', CHAT_ID,
+      '--type', 'notice',
+      '--title', '  Deployment  ',
+      '  exact content\n',
+    ], ENV)).toEqual({
+      kind: 'add-row',
+      workspace: 'review',
+      configDir: '/home/test/.garcon',
+      chatId: CHAT_ID,
+      presentation: { style: 'notice' },
+      format: 'plain',
+      disclosure: 'expanded',
+      title: 'Deployment',
+      content: '  exact content\n',
+      readsContentFromStdin: false,
+    });
+    expect(parseCliArgs([
+      'add-row', CHAT_ID, '-', '--type', 'error', '--title', 'Release validation',
+      '--collapsible',
+    ], ENV)).toMatchObject({
+      kind: 'add-row',
+      presentation: { style: 'error' },
+      format: 'plain',
+      disclosure: 'collapsed',
+      title: 'Release validation',
+      content: null,
+      readsContentFromStdin: true,
+    });
+    expect(parseCliArgs([
+      'add-row', CHAT_ID, '--type', 'info', '--', '--starts-with-dash',
+    ], ENV)).toMatchObject({
+      presentation: { style: 'info' },
+      format: 'plain',
+      content: '--starts-with-dash',
+    });
+    expect(parseCliArgs([
+      'add-row', CHAT_ID,
+      '--color', '7C3AED,c4b5fd',
+      '--markdown',
+      '## Complete',
+    ], ENV)).toMatchObject({
+      presentation: {
+        style: 'custom',
+        customStyle: { lightAccent: '#7c3aed', darkAccent: '#c4b5fd' },
+      },
+      format: 'markdown',
+      content: '## Complete',
+    });
+  });
+
+  test.each([
+    [['add-row', CHAT_ID, 'content'], 'requires --type info or --type notice or --type error or --color'],
+    [['add-row', CHAT_ID, '--type', 'alert', 'content'], 'requires --type info or --type notice or --type error or --color'],
+    [['add-row', CHAT_ID, '--type', 'custom', 'content'], 'requires --color'],
+    [['add-row', CHAT_ID, '--type', 'error', '--color', '7c3aed', 'content'], 'preset --type'],
+    [['add-row', CHAT_ID, '--color', '7c3aed,', 'content'], 'six-digit hex colors'],
+    [['add-row', CHAT_ID, '--type', 'notice', '--type', 'error', 'content'], 'only once'],
+    [['add-row', CHAT_ID, '--type', 'notice'], 'requires a chat ID and one content argument'],
+    [['add-row', CHAT_ID, '--type', 'notice', 'one', 'two'], 'requires a chat ID and one content argument'],
+    [['add-row', 'bad', '--type', 'notice', 'content'], 'valid Garcon chat ID'],
+    [['add-row', CHAT_ID, '--type', 'notice', '   '], 'row content must not be empty'],
+    [['add-row', CHAT_ID, '--type', 'notice', '--title', '   ', 'content'], 'title must not be empty'],
+    [['add-row', CHAT_ID, '--type', 'notice', '--title', 'first\nsecond', 'content'], 'title must be a single line'],
+    [['add-row', CHAT_ID, '--type', 'notice', '--title', 'x'.repeat(121), 'content'], 'title must be at most 120 characters'],
+    [['add-row', CHAT_ID, '--type', 'notice', '--title', 'one', '--title', 'two', 'content'], 'only once'],
+    [['add-row', CHAT_ID, '--type', 'notice', '--json', 'content'], '--json cannot be used with add-row'],
+    [['send-async', CHAT_ID, '--type', 'notice', 'content'], '--type cannot be used with send-async'],
+    [['stop', CHAT_ID, '--type', 'notice'], '--type cannot be used with stop'],
+    [['status', CHAT_ID, '--type', 'notice'], '--type cannot be used with status'],
+    [['list', 'agents', '--type', 'notice'], '--type cannot be used with list'],
+    [['--agent', 'codex', '--model', 'gpt', '--type', 'notice', 'prompt'], '--type can only be used with add-row'],
+  ])('rejects invalid add-row arguments: %s', (args, message) => {
+    expect(() => parseCliArgs(args, ENV)).toThrow(message);
+  });
+
+  test('treats an option-terminated add-row token as a new-chat prompt', () => {
+    expect(parseCliArgs([
+      '--agent', 'codex', '--model', 'gpt', '--', 'add-row', 'is', 'documented',
+    ], ENV)).toMatchObject({ kind: 'start', prompt: 'add-row is documented' });
+  });
+});
+
+describe('export arguments', () => {
+  test('parses formats, repeatable exclusions, aliases, and file output canonically', () => {
+    expect(parseCliArgs([
+      '--workspace', 'review',
+      'export', CHAT_ID,
+      '--format', 'xml',
+      '--exclude', 'handoffs,tools',
+      '--exclude', 'reasoning,tool-calls',
+      '--output', './transcript.xml',
+      '--force',
+    ], ENV)).toEqual({
+      kind: 'export',
+      workspace: 'review',
+      configDir: '/home/test/.garcon',
+      chatId: CHAT_ID,
+      format: 'xml',
+      exclusions: ['tool-calls', 'tool-results', 'reasoning', 'handoffs'],
+      outputPath: './transcript.xml',
+      force: true,
+    });
+    expect(parseCliArgs(['export', CHAT_ID], ENV)).toMatchObject({
+      kind: 'export',
+      format: 'markdown',
+      exclusions: [],
+      force: false,
+    });
+  });
+
+  test.each([
+    [['export'], 'exactly one chat ID'],
+    [['export', 'bad'], 'valid Garcon chat ID'],
+    [['export', CHAT_ID, '--format', 'json'], '--format must be markdown or xml'],
+    [['export', CHAT_ID, '--format', 'xml', '--format', 'markdown'], 'only once'],
+    [['export', CHAT_ID, '--exclude', 'unknown'], '--exclude must be one of'],
+    [['export', CHAT_ID, '--exclude', 'toString'], '--exclude must be one of'],
+    [['export', CHAT_ID, '--exclude', 'tools,,reasoning'], 'empty category'],
+    [['export', CHAT_ID, '--output', '-'], 'omit --output'],
+    [['export', CHAT_ID, '--force'], '--force requires --output'],
+    [['export', CHAT_ID, '--json'], '--json cannot be used with export'],
+    [['export', CHAT_ID, '--collapsible'], '--collapsible cannot be used with export'],
+    [['status', CHAT_ID, '--format', 'xml'], '--format cannot be used with status'],
+    [['wait', CHAT_ID, '--turn', 'turn-1', '--exclude', 'tools'], '--exclude cannot be used with wait'],
+    [['list', 'agents', '--output', 'file'], '--output cannot be used with list'],
+    [['send-async', CHAT_ID, '--force', 'message'], '--force cannot be used with send-async'],
+    [['--agent', 'codex', '--model', 'gpt', '--format', 'xml', 'prompt'], '--format can only be used with export'],
+  ])('rejects invalid export arguments: %s', (args, message) => {
+    expect(() => parseCliArgs(args, ENV)).toThrow(message);
+  });
+
+  test('treats an option-terminated export token as a new-chat prompt', () => {
+    expect(parseCliArgs([
+      '--agent', 'codex', '--model', 'gpt', '--', 'export', 'the', 'results',
+    ], ENV)).toMatchObject({ kind: 'start', prompt: 'export the results' });
+  });
+});
+
+describe('handoff artifact arguments', () => {
+  test('documents read-only semantics and estimated token headroom', () => {
+    expect(CLI_HELP).toContain('handoff creates a read-only XML projection');
+    expect(CLI_HELP).toContain('creates no chat, changes no agent or owner, starts no run');
+    expect(CLI_HELP).toContain('artifact to 75% of this token capacity using');
+    expect(CLI_HELP).toContain('token usage varies by model');
+  });
+
+  test('parses the default and arbitrary bounded context windows', () => {
+    expect(parseCliArgs(['handoff', CHAT_ID], ENV)).toEqual({
+      kind: 'handoff',
+      workspace: 'default',
+      configDir: '/home/test/.garcon',
+      chatId: CHAT_ID,
+      contextWindowTokens: 500_000,
+      force: false,
+    });
+    expect(parseCliArgs([
+      '--workspace', 'review',
+      'handoff', CHAT_ID,
+      '--context-window-size', '131072',
+      '--output', './handoff.xml',
+      '--force',
+    ], ENV)).toEqual({
+      kind: 'handoff',
+      workspace: 'review',
+      configDir: '/home/test/.garcon',
+      chatId: CHAT_ID,
+      contextWindowTokens: 131_072,
+      outputPath: './handoff.xml',
+      force: true,
+    });
+    expect(parseCliArgs([
+      'handoff', CHAT_ID, '--context-window-size', '1024',
+    ], ENV)).toMatchObject({ contextWindowTokens: 1_024 });
+    expect(parseCliArgs([
+      'handoff', CHAT_ID, '--context-window-size', '10000000',
+    ], ENV)).toMatchObject({ contextWindowTokens: 10_000_000 });
+  });
+
+  test.each([
+    [['handoff'], 'exactly one chat ID'],
+    [['handoff', 'bad'], 'valid Garcon chat ID'],
+    [['handoff', CHAT_ID, '--context-window-size', '0'], 'between 1024 and 10000000'],
+    [['handoff', CHAT_ID, '--context-window-size=-1'], 'base-10 integer'],
+    [['handoff', CHAT_ID, '--context-window-size', '1023'], 'between 1024 and 10000000'],
+    [['handoff', CHAT_ID, '--context-window-size', '10000001'], 'between 1024 and 10000000'],
+    [['handoff', CHAT_ID, '--context-window-size', '1.5'], 'base-10 integer'],
+    [['handoff', CHAT_ID, '--context-window-size', '1e5'], 'base-10 integer'],
+    [['handoff', CHAT_ID, '--context-window-size', '200k'], 'base-10 integer'],
+    [['handoff', CHAT_ID, '--context-window-size', '200000', '--context-window-size', '500000'], 'only once'],
+    [['handoff', CHAT_ID, '--output', '-'], 'omit --output'],
+    [['handoff', CHAT_ID, '--force'], '--force requires --output'],
+    [['handoff', CHAT_ID, '--format', 'xml'], '--format cannot be used with handoff'],
+    [['handoff', CHAT_ID, '--exclude', 'tools'], '--exclude cannot be used with handoff'],
+    [['handoff', CHAT_ID, '--json'], '--json cannot be used with handoff'],
+    [['export', CHAT_ID, '--context-window-size', '500000'], '--context-window-size cannot be used with export'],
+    [['status', CHAT_ID, '--context-window-size', '500000'], '--context-window-size cannot be used with status'],
+    [['list', 'agents', '--context-window-size', '500000'], '--context-window-size cannot be used with list'],
+    [['send-async', CHAT_ID, '--context-window-size', '500000', 'message'], '--context-window-size cannot be used with send-async'],
+    [['--agent', 'codex', '--model', 'gpt', '--context-window-size', '500000', 'prompt'], '--context-window-size can only be used with handoff'],
+  ])('rejects invalid handoff arguments: %s', (args, message) => {
+    expect(() => parseCliArgs(args, ENV)).toThrow(message);
+  });
+
+  test('treats an option-terminated handoff token as a new-chat prompt', () => {
+    expect(parseCliArgs([
+      '--agent', 'codex', '--model', 'gpt', '--', 'handoff', 'the', 'review',
+    ], ENV)).toMatchObject({ kind: 'start', prompt: 'handoff the review' });
   });
 });

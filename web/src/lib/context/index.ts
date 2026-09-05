@@ -10,18 +10,20 @@ import type { ChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.
 import type { AppShellStore } from '$lib/stores/app-shell.svelte';
 import type { WsConnection } from '$lib/ws/connection.svelte';
 import type { ChatProcessingPresentationRegistry } from '$lib/ws/chat-processing-reconciler.svelte.js';
-import type { ActiveTranscriptState } from '$lib/chat/transcript/active-transcript-state.svelte.js';
 import type { ComposerState } from '$lib/chat/composer/composer.svelte.js';
+import type { ChatDraftStore } from '$lib/chat/composer/chat-draft-store.svelte.js';
 import type { AgentState } from '$lib/chat/conversation/agent-state.svelte.js';
-import type { ConversationLifecycleState } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
+import type { ConversationLifecyclePort } from '$lib/chat/conversation/conversation-lifecycle-registry.svelte.js';
+import type { ConversationPanelRegistry } from '$lib/chat/conversation/conversation-panel-registry.svelte.js';
+import type { ConversationUiPort } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
 import type { FileSessionRegistry } from '$lib/files/sessions/file-session-registry.svelte.js';
 import type { ReadReceiptOutboxStore } from '$lib/chat/sessions/read-receipt-outbox.svelte.js';
 import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
-import type { SplitLayoutStore } from '$lib/chat/split/split-layout.svelte.js';
 import type { NotificationsStore } from '$lib/stores/notifications.svelte';
 import type { SidebarSearchStore } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 import type { SidebarProjectCollapseStore } from '$lib/sidebar/projects/sidebar-project-collapse.svelte.js';
 import type { AppTitleStore } from '$lib/stores/app-title.svelte';
+import type { MinuteClockStore } from '$lib/stores/minute-clock.svelte';
 import type { GhCapabilityContext } from '$lib/stores/gh-capability.svelte';
 import type { ScheduledPromptsStore } from '$lib/scheduling/scheduled-prompts-store.svelte';
 import type { SnippetsStore } from '$lib/snippets/snippets-store.svelte';
@@ -29,7 +31,6 @@ import type { WorkspaceLayoutReader } from '$lib/workspace/surface-types';
 import type { WorkspaceContextStore } from '$lib/workspace/workspace-context.svelte';
 import type { TerminalRegistry } from '$lib/terminal/sessions/terminal-registry.svelte.js';
 import type { WorkspaceCoordinator } from '$lib/workspace/workspace-coordinator.svelte';
-import type { ChatInteractionGate } from '$lib/workspace/chat-interaction-gate.svelte';
 import type { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte';
 import type { SurfaceFrameRegistry } from '$lib/workspace/surface-frame-registry.svelte';
 import type { WorkspaceShortcutDispatcher } from '$lib/workspace/workspace-shortcuts';
@@ -39,6 +40,8 @@ import type { GitMutationCoordinator } from '$lib/git/surface/git-mutations.svel
 import type { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
 import type { GitReviewDisplaySettingsStore } from '$lib/git/review/git-review-display-settings.svelte.js';
 import type { GitViewLauncher } from '$lib/git/surface/git-view-launcher.svelte.js';
+import type { WorkspaceWindowDndController } from '$lib/workspace/window-dnd.svelte.js';
+import type { ChatSessionRecord } from '$lib/types/chat-session';
 
 // Root-level contexts (set in +layout.svelte)
 export const [getAuth, setAuth] = createContext<AuthStore>();
@@ -51,13 +54,13 @@ export const [getChatProcessingReconciler, setChatProcessingReconciler] =
 export const [getFileSessions, setFileSessions] = createContext<FileSessionRegistry>();
 export const [getReadReceiptOutbox, setReadReceiptOutbox] = createContext<ReadReceiptOutboxStore>();
 export const [getModelCatalog, setModelCatalog] = createContext<ModelCatalogStore>();
-export const [getSplitLayout, setSplitLayout] = createContext<SplitLayoutStore>();
 export const [getNotifications, setNotifications] = createContext<NotificationsStore>();
 export const [getSidebarSearch, setSidebarSearch] = createContext<SidebarSearchStore>();
 export const [getGhCapability, setGhCapability] = createContext<GhCapabilityContext>();
 export const [getSidebarProjectCollapse, setSidebarProjectCollapse] =
 	createContext<SidebarProjectCollapseStore>();
 export const [getAppTitle, setAppTitle] = createContext<AppTitleStore>();
+export const [getMinuteClock, setMinuteClock] = createContext<MinuteClockStore>();
 export const [getScheduledPrompts, setScheduledPrompts] = createContext<ScheduledPromptsStore>();
 export const [getSnippets, setSnippets] = createContext<SnippetsStore>();
 export const [getWorkspaceLayout, setWorkspaceLayout] = createContext<WorkspaceLayoutReader>();
@@ -65,8 +68,8 @@ export const [getWorkspaceContext, setWorkspaceContext] = createContext<Workspac
 export const [getTerminalRegistry, setTerminalRegistry] = createContext<TerminalRegistry>();
 export const [getWorkspaceCoordinator, setWorkspaceCoordinator] =
 	createContext<WorkspaceCoordinator>();
-export const [getChatInteractionGate, setChatInteractionGate] =
-	createContext<ChatInteractionGate>();
+export const [getWorkspaceWindowDnd, setWorkspaceWindowDnd] =
+	createContext<WorkspaceWindowDndController>();
 const [getRequiredTransientLayers, setTransientLayersContext] =
 	createContext<TransientLayerRegistry>();
 export const getTransientLayers = getRequiredTransientLayers;
@@ -90,13 +93,26 @@ export const [getGitViewLauncher, setGitViewLauncher] = createContext<GitViewLau
 export const [getSingletonSurfaces, setSingletonSurfaces] =
 	createContext<SingletonSurfaceRegistry>();
 
+// Workspace Chat actions supplied by the root layout.
+export interface WorkspaceChatActions {
+	requestDelete: (chat: ChatSessionRecord) => void;
+	requestRename: (chat: ChatSessionRecord) => void;
+	requestDetails: (chat: ChatSessionRecord) => void;
+	requestShare: (chat: ChatSessionRecord) => void;
+	requestProjectPath: (chat: ChatSessionRecord) => void;
+	fork: (chat: ChatSessionRecord) => void;
+	reload: (chat: ChatSessionRecord) => void;
+}
+
 export const [getLocalSettings, setLocalSettings] = createContext<LocalSettingsStore>();
 export const [getRemoteSettings, setRemoteSettings] = createContext<RemoteSettingsStore>();
 
 // Chat-level contexts (set in ConversationWorkspace.svelte)
-export const [getActiveTranscriptState, setActiveTranscriptState] =
-	createContext<ActiveTranscriptState>();
 export const [getComposerState, setComposerState] = createContext<ComposerState>();
+export const [getChatDrafts, setChatDrafts] = createContext<ChatDraftStore>();
 export const [getAgentState, setAgentState] = createContext<AgentState>();
-export const [getConversationLifecycle, setConversationLifecycle] =
-	createContext<ConversationLifecycleState>();
+export const [getConversationUi, setConversationUi] = createContext<ConversationUiPort>();
+export const [getConversationLifecycles, setConversationLifecycles] =
+	createContext<ConversationLifecyclePort>();
+export const [getConversationPanels, setConversationPanels] =
+	createContext<ConversationPanelRegistry>();

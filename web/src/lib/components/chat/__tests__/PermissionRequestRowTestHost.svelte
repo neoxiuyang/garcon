@@ -5,12 +5,13 @@
 	import type { PermissionRequestMessage } from '$shared/chat-types';
 	import type { PermissionTerminalState } from '$lib/chat/transcript/conversation-feed-items.js';
 	import type { PermissionQuestionDraft } from '../ConversationFeedItemState.svelte.js';
+	import { setCanonicalWorkspaceLayout } from './workspace-layout-test-context.js';
 
 	interface Props {
 		request: PermissionRequestMessage;
 		terminal?: PermissionTerminalState;
 		onDecision: (
-			permissionRequestId: string,
+			permissionOccurrenceId: string,
 			decision: PermissionDecisionPayload & { message?: string },
 		) => void;
 		draft?: PermissionQuestionDraft;
@@ -18,6 +19,7 @@
 	}
 
 	let { request, terminal, onDecision, draft, onDraftChange }: Props = $props();
+	setCanonicalWorkspaceLayout();
 
 	setChatSessions({
 		get selectedChat() {

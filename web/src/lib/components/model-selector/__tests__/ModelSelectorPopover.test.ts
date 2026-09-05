@@ -224,34 +224,122 @@ describe('ModelSelectorPopover', () => {
 		});
 	});
 
-	it('preserves saved endpoint routing when only effort changes outside the catalog', async () => {
+	it('omits effort selection for an agent that advertises no reasoning modes', async () => {
+		render(ModelSelectorPopoverHost, {
+			value: { agentId: 'amp', model: 'medium', thinkingMode: 'none' },
+			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			includeManagedAgent: true,
+			onChange: vi.fn(),
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /Amp .* Amp Medium/ }));
+
+		expect(screen.queryByText('Effort')).toBeNull();
+		expect(screen.queryByRole('button', { name: /Default Provider default effort/ })).toBeNull();
+	});
+
+	it('preserves a stale endpoint when another endpoint exposes the same model', async () => {
 		const onChange = vi.fn();
 
 		render(ModelSelectorPopoverHost, {
 			value: {
 				agentId: 'claude',
-				model: 'removed-from-catalog',
+				model: 'endpoint-model',
 				apiProviderId: 'custom-provider',
 				modelEndpointId: 'custom-endpoint',
 				modelProtocol: 'anthropic-messages',
 				thinkingMode: 'none',
 			},
 			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			includeEndpointModel: true,
 			onChange,
 		});
 
 		await fireEvent.click(
-			screen.getByRole('button', { name: /Claude .* removed-from-catalog .* Default/ }),
+			screen.getByRole('button', { name: /Claude .* endpoint-model .* Default/ }),
 		);
 		await fireEvent.click(screen.getByRole('button', { name: /High Thorough reasoning/ }));
 
 		await waitFor(() => {
 			expect(onChange).toHaveBeenCalledWith({
 				agentId: 'claude',
-				modelValue: 'removed-from-catalog',
-				model: 'removed-from-catalog',
+				modelValue: 'endpoint-model',
+				model: 'endpoint-model',
 				apiProviderId: 'custom-provider',
 				modelEndpointId: 'custom-endpoint',
+				modelProtocol: 'anthropic-messages',
+				thinkingMode: 'high',
+			});
+		});
+	});
+
+	it('preserves a stale native source when an endpoint exposes the same model', async () => {
+		const onChange = vi.fn();
+
+		render(ModelSelectorPopoverHost, {
+			value: {
+				agentId: 'claude',
+				model: 'endpoint-model',
+				apiProviderId: null,
+				modelEndpointId: null,
+				modelProtocol: null,
+				thinkingMode: 'none',
+			},
+			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			includeEndpointModel: true,
+			onChange,
+		});
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: /Claude .* endpoint-model .* Default/ }),
+		);
+		await fireEvent.click(screen.getByRole('button', { name: /High Thorough reasoning/ }));
+
+		await waitFor(() => {
+			expect(onChange).toHaveBeenCalledWith({
+				agentId: 'claude',
+				modelValue: 'endpoint-model',
+				model: 'endpoint-model',
+				apiProviderId: null,
+				modelEndpointId: null,
+				modelProtocol: null,
+				thinkingMode: 'high',
+			});
+		});
+	});
+
+	it('allows explicitly selecting the live endpoint for a stale model name', async () => {
+		const onChange = vi.fn();
+
+		render(ModelSelectorPopoverHost, {
+			value: {
+				agentId: 'claude',
+				model: 'endpoint-model',
+				apiProviderId: 'custom-provider',
+				modelEndpointId: 'custom-endpoint',
+				modelProtocol: 'anthropic-messages',
+				thinkingMode: 'none',
+			},
+			mode: { agent: 'select', source: 'select', surface: 'settings', effort: 'select' },
+			includeEndpointModel: true,
+			onChange,
+		});
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: /Claude .* endpoint-model .* Default/ }),
+		);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Acme' }));
+		const listbox = await screen.findByRole('listbox', { name: 'Model' });
+		await fireEvent.click(within(listbox).getByText('Endpoint Model'));
+		await fireEvent.click(screen.getByRole('button', { name: /High Thorough reasoning/ }));
+
+		await waitFor(() => {
+			expect(onChange).toHaveBeenCalledWith({
+				agentId: 'claude',
+				modelValue: 'acme-claude:endpoint-model',
+				model: 'endpoint-model',
+				apiProviderId: 'acme',
+				modelEndpointId: 'acme-claude',
 				modelProtocol: 'anthropic-messages',
 				thinkingMode: 'high',
 			});
@@ -523,7 +611,7 @@ describe('ModelSelectorPopover', () => {
 			'w-[min(50rem,calc(100vw-1rem))]',
 		);
 		const listbox = await screen.findByRole('listbox', { name: 'Model' });
-		expect(within(listbox).getByText('Amp Smart')).toBeTruthy();
+		expect(within(listbox).getByText('Amp Medium')).toBeTruthy();
 	});
 
 	it('shows desktop checkmarks only on committed model rows', async () => {
@@ -784,10 +872,8 @@ describe('ModelSelectorPopover', () => {
 			.querySelector('[data-slot="dialog-content"]')
 			?.getAttribute('class');
 		expect(contentClass).toContain('top-[var(--app-viewport-center-y)]');
-		expect(contentClass).toContain('left-[50%]');
-		expect(contentClass).toContain('translate-x-[-50%]');
 		expect(contentClass).toContain('translate-y-[-50%]');
-		expect(contentClass).toContain('w-[calc(100vw-1rem)]');
+		expect(contentClass).toContain('safe-viewport-dialog');
 		expect(contentClass).toContain('h-[min(32rem,calc(var(--app-height)-1rem))]');
 		expect(contentClass).toContain('overflow-hidden');
 		expect(contentClass).toContain('p-0');

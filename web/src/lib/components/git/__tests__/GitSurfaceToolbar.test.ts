@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import GitSurfaceToolbarTestHost from './GitSurfaceToolbarTestHost.svelte';
 import { GitTargetSessionController } from '$lib/git/targets/git-target-session.svelte.js';
@@ -37,7 +37,7 @@ describe('GitSurfaceToolbar', () => {
 		render(GitSurfaceToolbarTestHost, {
 			props: {
 				target: target(),
-				presentation: 'sidebar',
+				presentation: 'window-sidebar',
 			},
 		});
 		const folder = screen.getByRole('button', {
@@ -49,11 +49,66 @@ describe('GitSurfaceToolbar', () => {
 		expect(screen.getByRole('button', { name: /current ref HEAD/i })).toBeTruthy();
 	});
 
+	it('expands the branch control on wide screens without wrapping on narrow screens', () => {
+		const longBranch = 'feature/a-long-current-branch-name';
+		const controller = target();
+		controller.branches.currentBranch = longBranch;
+		render(GitSurfaceToolbarTestHost, {
+			props: {
+				target: controller,
+				presentation: 'window-main',
+			},
+		});
+
+		const trigger = screen.getByRole('button', {
+			name: new RegExp(`current ref ${longBranch}`, 'i'),
+		});
+		const label = within(trigger).getByText(longBranch);
+		expect(trigger.className).toContain('max-w-40');
+		expect(trigger.className).toContain('sm:max-w-80');
+		expect(label.className).toContain('max-w-24');
+		expect(label.className).toContain('sm:max-w-64');
+		expect(label.className).toContain('truncate');
+	});
+
+	it('forwards branch sort intent with the current query', async () => {
+		const controller = target();
+		controller.branches.refs = [
+			{
+				name: 'feature/sort',
+				ref: 'refs/heads/feature/sort',
+				kind: 'local-branch',
+				updatedAt: null,
+			},
+		];
+		controller.branches.showBranchDropdown = true;
+		const toggleBranchSort = vi
+			.spyOn(controller.branches, 'toggleBranchSort')
+			.mockResolvedValue(undefined);
+		render(GitSurfaceToolbarTestHost, {
+			props: {
+				target: controller,
+				presentation: 'window-main',
+			},
+		});
+
+		await fireEvent.input(screen.getByRole('combobox', { name: 'Find a ref' }), {
+			target: { value: 'feature' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Sort by Updated, newest first' }));
+
+		expect(toggleBranchSort).toHaveBeenCalledWith(
+			'/very/long/workspace/project/path',
+			'updated',
+			'feature',
+		);
+	});
+
 	it('opens the shared target dialog from the folder control', async () => {
 		render(GitSurfaceToolbarTestHost, {
 			props: {
 				target: target(),
-				presentation: 'main',
+				presentation: 'window-main',
 			},
 		});
 
@@ -98,7 +153,7 @@ describe('GitSurfaceToolbar', () => {
 
 		await rendered.rerender({
 			target: target(),
-			presentation: 'sidebar',
+			presentation: 'window-sidebar',
 			onClose,
 			closeDisabled: false,
 		});
@@ -109,7 +164,7 @@ describe('GitSurfaceToolbar', () => {
 		render(GitSurfaceToolbarTestHost, {
 			props: {
 				target: target(),
-				presentation: 'main',
+				presentation: 'window-main',
 				showMenuLeadingContent: true,
 			},
 		});

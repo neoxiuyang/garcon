@@ -16,12 +16,11 @@ import type { ThinkingMode } from '@garcon/common/chat-modes';
 import type { JsonObject } from '@garcon/common/json';
 import type { SlashCommand } from '@garcon/common/slash-commands';
 import type {
-  AgentExecutionContext,
-  AgentResumeRequest,
-  AgentStartedSession,
-} from './execution.js';
+  AgentExecutionHandle,
+  AgentResumeRequestV5,
+} from './execution-v5.js';
 import type { AgentMigrationStore } from './host.js';
-import type { AgentChatReference, AgentNativeSessionRef } from './transcript.js';
+import type { AgentNativeSessionRef } from './transcript.js';
 
 export interface AgentCatalog {
   snapshot(request: { readonly strict: boolean; readonly signal: AbortSignal }): Promise<{
@@ -32,11 +31,16 @@ export interface AgentCatalog {
   }>;
 }
 
+export interface AgentAttachments {
+  readonly fileMimeTypes: readonly string[];
+}
+
 export interface AgentSettings {
   describe(): readonly AgentSettingDescriptor[];
   defaults(): AgentSettingsEnvelope;
   parse(input: AgentSettingsEnvelope): AgentSettingsEnvelope;
   migrate(input: AgentSettingsEnvelope): Promise<AgentSettingsEnvelope>;
+  // Preserves the semantic envelope without mutating current when patch is empty.
   applyPatch(current: AgentSettingsEnvelope, patch: JsonObject): AgentSettingsEnvelope;
 }
 
@@ -103,7 +107,7 @@ export interface AgentGoals {
   submitControl(request: AgentGoalControlRequest): Promise<boolean>;
 }
 
-export interface AgentGoalControlRequest extends AgentResumeRequest {
+export interface AgentGoalControlRequest extends AgentResumeRequestV5 {
   readonly beforeDelivery: (handoff: AgentGoalControlHandoff) => Promise<void>;
 }
 
@@ -112,26 +116,13 @@ export interface AgentGoalControlHandoff {
   commit(): void;
 }
 
-export interface AgentForking {
-  readonly supportsAtMessage: boolean;
-  // Gates both whole-session and at-message forks: a running provider session must tolerate
-  // having its transcript read and copied while it is still appending to it.
-  readonly supportsWhileRunning: boolean;
-  fork(request: AgentForkRequest): Promise<AgentForkOutcome>;
-  discard(session: AgentStartedSession, signal: AbortSignal): Promise<void>;
-}
-
-// Distinguishes a copied provider session from a successful fork with no resumable provider state.
-export type AgentForkOutcome =
-  | { readonly kind: 'materialized'; readonly session: AgentStartedSession }
-  | { readonly kind: 'unmaterialized' };
-
-export interface AgentForkRequest extends AgentExecutionContext {
-  readonly source: AgentChatReference;
-  readonly point: {
-    readonly messageSequence: number;
-    readonly sourceRevision: { readonly nativePrefix: string; readonly carryOver: string };
-  } | null;
+// Native, in-place context compaction. A provider that implements this rewrites
+// its own session history and keeps everything the transcript does not capture:
+// cached reads, plan state, MCP connections, session permission grants. Absent
+// this facet the chat can still shed context through `/handoff`, which starts a
+// fresh session from a projected transcript instead.
+export interface AgentCompaction {
+  compact(request: AgentResumeRequestV5): Promise<AgentExecutionHandle>;
 }
 
 export interface AgentLifecycle {
@@ -141,6 +132,13 @@ export interface AgentLifecycle {
 }
 
 export interface AgentMigration {
+  translateLegacyModel(request: {
+    readonly scope: Extract<AgentLegacySettingsScope, {
+      kind: 'chat' | 'scheduled-prompt' | 'recent-agent-setting' | 'handoff'
+    }>;
+    readonly model: string;
+    readonly signal: AbortSignal;
+  }): Promise<string>;
   translateLegacyNativeSession(request: {
     readonly chatId: string;
     readonly projectPath: string;
@@ -160,10 +158,19 @@ export interface AgentMigration {
 export type AgentLegacySettingsScope =
   | { readonly kind: 'chat'; readonly recordId: string; readonly selectedAgentId: string }
   | { readonly kind: 'scheduled-prompt'; readonly recordId: string; readonly selectedAgentId: string }
+  | { readonly kind: 'recent-agent-setting'; readonly recordId: string; readonly selectedAgentId: string }
+  | { readonly kind: 'handoff'; readonly recordId: string; readonly selectedAgentId: string }
   | { readonly kind: 'execution-defaults'; readonly recordId: 'global' | string; readonly selectedAgentId: string | null };
 
 export interface AgentSingleQuery {
   run(request: AgentSingleQueryRequest): Promise<string>;
+  // Declares that this one-shot executes tools with no permission gate. Callers
+  // that feed it untrusted text, such as transcript compaction, must refuse the
+  // integration outright: the prompt would otherwise be able to act on the
+  // workspace. Absent means the one-shot is not known to bypass permissions, not
+  // that it is guaranteed tool-free; expressing that guarantee needs a tool
+  // policy on the request, which no provider carries yet.
+  readonly runsToolsWithoutPermission?: true;
 }
 
 export interface AgentSingleQueryRequest {

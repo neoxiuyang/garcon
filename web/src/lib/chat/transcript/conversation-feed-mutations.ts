@@ -1,3 +1,12 @@
+import {
+	AssistantMessage,
+	ErrorMessage,
+	PermissionRequestMessage,
+	ThinkingMessage,
+	isToolUseMessage,
+	type ChatMessage,
+} from '$shared/chat-types';
+
 export type ConversationFeedMutationKind =
 	| 'initial'
 	| 'live-append'
@@ -42,8 +51,21 @@ export function conversationFeedEndBehavior(
 	isLiveWindow: boolean,
 ): ConversationFeedEndBehavior {
 	if (kinds.has('initial') || kinds.has('replacement')) return 'explicit-navigation';
-	if (isLiveWindow && (kinds.has('live-append') || kinds.has('presentation-structure'))) {
+	if (
+		isLiveWindow &&
+		(kinds.has('live-append') || kinds.has('presentation-structure'))
+	) {
 		return 'restore-if-pinned';
 	}
 	return 'preserve-reading-position';
+}
+
+export function responseMessageType(message: ChatMessage): string | null {
+	return message instanceof AssistantMessage ||
+		message instanceof ThinkingMessage ||
+		message instanceof ErrorMessage ||
+		message instanceof PermissionRequestMessage ||
+		isToolUseMessage(message)
+		? message.type
+		: null;
 }

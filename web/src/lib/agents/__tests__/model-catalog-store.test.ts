@@ -85,7 +85,7 @@ describe('ModelCatalogStore', () => {
 									{
 										value: 'high',
 										label: 'High',
-										labelKey: 'deep',
+										labelKey: 'enabled',
 										description: 'Uses extended thinking for every response.',
 										descriptionKey: 'thinkingEnabled',
 									},
@@ -122,7 +122,7 @@ describe('ModelCatalogStore', () => {
 				options: [
 					expect.objectContaining({
 						value: 'high',
-						labelKey: 'deep',
+						labelKey: 'enabled',
 						description: 'Uses extended thinking for every response.',
 						descriptionKey: 'thinkingEnabled',
 					}),
@@ -145,7 +145,7 @@ describe('ModelCatalogStore', () => {
 					sample: agentEntry('sample', { defaultModel: 'old-model' }),
 				},
 				apiProviderCatalog: [],
-				lastFetchedAt: Date.now(),
+				lastFetchedAt: 0,
 			}),
 		);
 
@@ -242,6 +242,28 @@ describe('ModelCatalogStore', () => {
 		await store.refreshIfStale();
 		await store.refreshIfStale();
 
+		expect(clientApi.apiFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('skips validation while the catalog is inside the requested TTL', async () => {
+		localStorage.setItem(
+			STORAGE_KEY,
+			JSON.stringify({
+				agentModels: { sample: [{ value: 'cached', label: 'Cached' }] },
+				agentMetadata: { sample: agentEntry('sample', { defaultModel: 'cached' }) },
+				apiProviderCatalog: [],
+				lastFetchedAt: Date.now(),
+			}),
+		);
+		vi.mocked(clientApi.apiFetch).mockResolvedValue(
+			mockResponse(catalogBody([agentEntry('sample')])),
+		);
+		const store = createModelCatalogStore();
+
+		await store.refreshIfStale(60_000);
+		expect(clientApi.apiFetch).not.toHaveBeenCalled();
+
+		await store.refreshIfStale(0);
 		expect(clientApi.apiFetch).toHaveBeenCalledTimes(1);
 	});
 
@@ -425,6 +447,67 @@ describe('ModelCatalogStore', () => {
 		expect(store.findEndpoint('acme-openai')?.endpoint.capabilities).toEqual({
 			chatCompletions: false,
 			responses: true,
+		});
+	});
+
+	it('treats an explicit endpoint as a hard constraint when resolving selections', () => {
+		localStorage.setItem(
+			STORAGE_KEY,
+			JSON.stringify({
+				agentModels: {
+					sample: [
+						{ value: 'sol', label: 'Sol' },
+						{ value: 'luna', label: 'Luna' },
+						{
+							value: 'acme-openai:sonnet',
+							label: 'Acme: Sonnet',
+							rawModel: 'sonnet',
+							apiProviderId: 'acme',
+							endpointId: 'acme-openai',
+							protocol: 'openai-compatible',
+						},
+						{
+							value: 'acme-openai:retired-native',
+							label: 'Acme: Retired Native',
+							rawModel: 'retired-native',
+							apiProviderId: 'acme',
+							endpointId: 'acme-openai',
+							protocol: 'openai-compatible',
+						},
+					],
+				},
+				agentMetadata: { sample: agentEntry('sample', { defaultModel: 'sol' }) },
+				apiProviderCatalog: [],
+				lastFetchedAt: Date.now(),
+			}),
+		);
+
+		const store = createModelCatalogStore();
+
+		expect(store.getModelForSelection('sample', 'luna')?.value).toBe('luna');
+		expect(store.getModelForSelection('sample', 'sonnet', 'acme-openai')?.value).toBe(
+			'acme-openai:sonnet',
+		);
+		// A model the endpoint no longer exposes stays unresolvable instead of
+		// silently re-targeting the native model sharing its raw name.
+		expect(store.getModelForSelection('sample', 'luna', 'acme-openai')).toBeNull();
+		expect(store.selectionFor('sample', 'luna', 'acme-openai')).toBeNull();
+		// An unscoped persisted name denotes a native model, not an endpoint
+		// that happens to expose the same raw name.
+		expect(store.getModelForSelection('sample', 'retired-native', null)).toBeNull();
+		expect(
+			store.getModelForSelection('sample', 'acme-openai:retired-native', null),
+		).toBeNull();
+		expect(store.selectionFor('sample', 'retired-native', null)).toEqual({
+			model: 'retired-native',
+			apiProviderId: null,
+			modelEndpointId: null,
+			modelProtocol: null,
+		});
+		expect(store.selectionFor('sample', 'acme-openai:retired-native')).toMatchObject({
+			model: 'retired-native',
+			apiProviderId: 'acme',
+			modelEndpointId: 'acme-openai',
 		});
 	});
 

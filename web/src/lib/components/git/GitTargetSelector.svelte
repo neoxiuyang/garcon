@@ -88,11 +88,12 @@
 	<GitBranchSelector
 		currentBranch={target.branches.currentBranch || 'HEAD'}
 		refs={target.branches.refs}
+		sort={target.branches.branchSort}
 		isOpen={target.branches.showBranchDropdown}
 		isLoading={target.branches.isLoadingBranches}
 		{disabled}
 		{isMobile}
-		triggerClass="h-8 max-w-40 px-2 text-xs"
+		triggerClass="h-8 max-w-40 px-2 text-xs sm:max-w-80"
 		labelClass="max-w-24 text-xs"
 		onToggle={toggleBranchSelector}
 		onClose={() => target.branches.closeBranchDropdown()}
@@ -100,7 +101,12 @@
 		onSwitchBranch={(branch, refKind) => void target.switchBranch(branch, refKind)}
 		onSearchRefs={(query) => {
 			if (target.activeProjectPath) {
-				return target.branches.fetchRefs(target.activeProjectPath, query);
+				return target.branches.searchBranchRefs(target.activeProjectPath, query);
+			}
+		}}
+		onSortRefs={(key, query) => {
+			if (target.activeProjectPath) {
+				return target.branches.toggleBranchSort(target.activeProjectPath, key, query);
 			}
 		}}
 	/>

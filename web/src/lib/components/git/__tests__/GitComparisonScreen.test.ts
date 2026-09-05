@@ -9,15 +9,11 @@ import {
 	ResizeObserverHarness,
 } from '$lib/components/shared/__tests__/resize-observer-harness.js';
 
-vi.mock('$lib/components/workspace/WorkspaceFullscreenButton.svelte', async () => ({
-	default: (await import('./WorkspaceFullscreenButtonStub.svelte')).default,
-}));
-
 function renderScreen(comparison: GitComparisonController, isLoading: boolean): void {
 	render(GitComparisonScreen, {
 		comparison,
 		isLoading,
-		presentation: 'main',
+		presentation: 'window-main',
 		fontSize: 12,
 		onEdit: vi.fn(),
 		onRefresh: vi.fn(),
@@ -48,6 +44,22 @@ describe('GitComparisonScreen', () => {
 		expect(screen.queryByText('Comparison could not be loaded.')).toBeNull();
 	});
 
+	it('keeps comparison editing available during initialization', async () => {
+		const onEdit = vi.fn();
+		render(GitComparisonScreen, {
+			comparison: new GitComparisonController(),
+			isLoading: true,
+			presentation: 'window-main',
+			fontSize: 12,
+			onEdit,
+			onRefresh: vi.fn(),
+			onOpenChat: vi.fn(),
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit comparison' }));
+		expect(onEdit).toHaveBeenCalledOnce();
+	});
+
 	it('preserves a real comparison failure after initialization', () => {
 		const comparison = new GitComparisonController();
 		comparison.error = 'Revision HEAD was not found.';
@@ -58,6 +70,80 @@ describe('GitComparisonScreen', () => {
 		expect(screen.queryByText('Loading comparison')).toBeNull();
 	});
 
+	it('shows the compared revisions without redundant title or direct-mode labels', () => {
+		const comparison = new GitComparisonController();
+		comparison.snapshot = readySnapshot();
+
+		renderScreen(comparison, false);
+
+		expect(screen.getByText('HEAD~1')).toBeTruthy();
+		expect(screen.getByText('Working Tree')).toBeTruthy();
+		expect(screen.queryByText('Compare revisions')).toBeNull();
+		expect(screen.queryByText('Direct')).toBeNull();
+	});
+
+	it('offers the comparison range itself as the edit entry point', async () => {
+		const comparison = new GitComparisonController();
+		comparison.snapshot = readySnapshot();
+		const onEdit = vi.fn();
+
+		render(GitComparisonScreen, {
+			comparison,
+			isLoading: false,
+			presentation: 'window-main',
+			fontSize: 12,
+			onEdit,
+			onRefresh: vi.fn(),
+			onOpenChat: vi.fn(),
+		});
+
+		const range = screen.getByRole('button', { name: /Edit comparison/ });
+		expect(range.getAttribute('data-git-comparison-range')).not.toBeNull();
+		expect(range.textContent).toContain('HEAD~1');
+		expect(range.textContent).toContain('Working Tree');
+		await fireEvent.click(range);
+		expect(onEdit).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the comparison range inert when editing is unavailable', () => {
+		const comparison = new GitComparisonController();
+		comparison.snapshot = readySnapshot();
+
+		render(GitComparisonScreen, {
+			comparison,
+			isLoading: false,
+			presentation: 'window-main',
+			fontSize: 12,
+			onRefresh: vi.fn(),
+			onOpenChat: vi.fn(),
+		});
+
+		expect(screen.queryByRole('button', { name: /Edit comparison/ })).toBeNull();
+		expect(screen.getByText('HEAD~1')).toBeTruthy();
+	});
+
+	it('identifies a comparison made since the common ancestor', () => {
+		const comparison = new GitComparisonController();
+		comparison.snapshot = {
+			...readySnapshot(),
+			mode: 'merge-base',
+			to: {
+				kind: 'revision',
+				requestedRevision: 'feature',
+				label: 'feature',
+				hash: 'b'.repeat(40),
+				shortHash: 'bbbbbbb',
+			},
+			effectiveFromHash: 'c'.repeat(40),
+			mergeBaseHash: 'c'.repeat(40),
+		};
+
+		renderScreen(comparison, false);
+
+		expect(screen.getByText('Since common ancestor')).toBeTruthy();
+		expect(screen.getByText('base cccccccccc')).toBeTruthy();
+	});
+
 	it('offers local back navigation without exposing the standalone Edit action', async () => {
 		const comparison = new GitComparisonController();
 		comparison.error = 'Revision older was not found.';
@@ -66,20 +152,20 @@ describe('GitComparisonScreen', () => {
 		render(GitComparisonScreen, {
 			comparison,
 			isLoading: false,
-			presentation: 'main',
+			presentation: 'window-main',
 			fontSize: 12,
 			onBack,
 			onRefresh: vi.fn(),
 			onOpenChat: vi.fn(),
 		});
 
-		expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+		expect(screen.queryByRole('button', { name: /Edit comparison/ })).toBeNull();
 		await fireEvent.click(screen.getByRole('button', { name: 'Back to commit selection' }));
 		expect(onBack).toHaveBeenCalledOnce();
 	});
 
-	it.each(['main', 'sidebar'] as const)(
-		'places the %s fullscreen control after the wide file-tree toggle',
+	it.each(['window-main', 'window-sidebar'] as const)(
+		'keeps the %s summary beside top-aligned wide controls without duplicate window chrome',
 		async (presentation) => {
 			const comparison = new GitComparisonController();
 			comparison.snapshot = readySnapshot();
@@ -88,6 +174,7 @@ describe('GitComparisonScreen', () => {
 				isLoading: false,
 				presentation,
 				fontSize: 12,
+				onEdit: vi.fn(),
 				onRefresh: vi.fn(),
 				onOpenChat: vi.fn(),
 			});
@@ -97,11 +184,22 @@ describe('GitComparisonScreen', () => {
 			ResizeObserverHarness.emit(document, 1_100);
 			await vi.waitFor(() => expect(document.dataset.gitHistoryLayout).toBe('wide'));
 
-			expect(
-				screen
-					.getByRole('button', { name: 'Hide file tree' })
-					.nextElementSibling?.getAttribute('data-workspace-fullscreen-toggle'),
-			).toBe(presentation);
+			const headerRow = container.querySelector('[data-git-comparison-header-row]');
+			const summary = container.querySelector('[data-git-comparison-summary]');
+			const range = container.querySelector('[data-git-comparison-range]');
+			const stats = container.querySelector('[data-git-comparison-stats]');
+			const separator = container.querySelector('[data-git-comparison-separator]');
+			const actions = container.querySelector('[data-git-comparison-actions]');
+			expect(headerRow?.classList.contains('items-center')).toBe(true);
+			expect(summary?.parentElement).toBe(headerRow);
+			expect(summary?.classList.contains('font-mono')).toBe(true);
+			expect(range?.parentElement).toBe(summary);
+			expect(stats?.parentElement).toBe(summary);
+			expect(separator?.parentElement).toBe(stats);
+			expect(separator?.getAttribute('aria-hidden')).toBe('true');
+			expect(actions?.parentElement).toBe(headerRow);
+			expect(actions?.classList.contains('self-start')).toBe(true);
+			expect(container.querySelector('[data-workspace-fullscreen-toggle]')).toBeNull();
 		},
 	);
 
@@ -111,7 +209,7 @@ describe('GitComparisonScreen', () => {
 		const { container } = render(GitComparisonScreen, {
 			comparison,
 			isLoading: false,
-			presentation: 'main',
+			presentation: 'window-main',
 			fontSize: 12,
 			onRefresh: vi.fn(),
 			onOpenChat: vi.fn(),

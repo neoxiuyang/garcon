@@ -39,7 +39,6 @@ export interface CommandLedgerRecord {
     | 'available'
     | 'too-large'
     | 'retention-pressure'
-    | 'recovery'
     | 'expired';
   interruptionReason?: 'user-stop' | 'chat-deleted';
   publicTerminalAt?: string;
@@ -80,6 +79,7 @@ export const TOTAL_TURN_RESULT_BYTE_LIMIT = 64 * 1024 * 1024;
 export const TURN_RESULT_MESSAGE_LIMIT = 4_096;
 export const TOTAL_TURN_RESULT_MESSAGE_LIMIT = 65_536;
 export const PRE_SCHEDULE_FAILURE_ERROR_CODE = 'PRE_SCHEDULE_FAILED';
+export const GOAL_CONTROL_OUTCOME_UNKNOWN_ERROR_CODE = 'GOAL_CONTROL_OUTCOME_UNKNOWN';
 
 export class SteerIdentityCapacityError extends Error {
   constructor() {
@@ -110,6 +110,16 @@ const QUEUE_RECEIPT_COMMANDS = new Set([
   'queue-entry-move',
   'goal-control',
 ]);
+
+function isGoalControlOutcomeUnknown(record: CommandLedgerRecord): boolean {
+  return record.commandType === 'goal-control'
+    && record.status === 'accepted'
+    && record.errorCode === GOAL_CONTROL_OUTCOME_UNKNOWN_ERROR_CODE;
+}
+
+function hasTerminalRetention(record: CommandLedgerRecord): boolean {
+  return TERMINAL_COMMAND_STATUSES.has(record.status) || isGoalControlOutcomeUnknown(record);
+}
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
@@ -184,7 +194,7 @@ export class CommandLedger {
   readonly #keysByIdentity = new Map<string, string>();
   readonly #steerIdentityLimit: number;
   #steerIdentityCount = 0;
-  readonly #turnIndex = new Map<string, string>();
+  readonly #turnOwnerIndex = new Map<string, string>();
   readonly #pendingChatDeletions = new Set<string>();
   readonly #recordLimit: number;
   readonly #turnResultByteLimit: number;
@@ -217,7 +227,7 @@ export class CommandLedger {
   }
 
   async getTurnRecord(chatId: string, turnId: string): Promise<CommandLedgerRecord | null> {
-    const key = this.#turnIndex.get(turnIndexKey(chatId, turnId));
+    const key = this.#turnOwnerIndex.get(turnIndexKey(chatId, turnId));
     if (!key) return null;
     const record = this.#records.get(key);
     return record ? cloneRecord(record) : null;
@@ -228,7 +238,13 @@ export class CommandLedger {
     turnId: string,
     messages: readonly string[],
   ): Promise<CommandLedgerRecord | null> {
-    const record = this.#recordForTurn(chatId, turnId);
+    return this.#appendAssistantMessages(this.#recordForTurn(chatId, turnId), messages);
+  }
+
+  #appendAssistantMessages(
+    record: CommandLedgerRecord | undefined,
+    messages: readonly string[],
+  ): CommandLedgerRecord | null {
     if (!record || record.publicTerminalAt || record.turnResultAvailability !== 'available') {
       return record ? cloneRecord(record) : null;
     }
@@ -259,31 +275,6 @@ export class CommandLedger {
       }
     }
     record.updatedAt = new Date().toISOString();
-    return cloneRecord(record);
-  }
-
-  async markTurnOutputUnavailable(
-    chatId: string,
-    turnId: string,
-    reason: 'recovery',
-  ): Promise<CommandLedgerRecord | null> {
-    const record = this.#recordForTurn(chatId, turnId);
-    if (!record || record.publicTerminalAt) return record ? cloneRecord(record) : null;
-    this.#discardResult(record);
-    record.turnResultAvailability = reason;
-    record.updatedAt = new Date().toISOString();
-    return cloneRecord(record);
-  }
-
-  async publishDeferredTerminal(
-    chatId: string,
-    turnId: string,
-  ): Promise<CommandLedgerRecord | null> {
-    const record = this.#recordForTurn(chatId, turnId);
-    if (!record || record.publicTerminalAt) return record ? cloneRecord(record) : null;
-    if (TERMINAL_COMMAND_STATUSES.has(record.status)) {
-      return this.markPublicTerminal(chatId, turnId);
-    }
     return cloneRecord(record);
   }
 
@@ -340,12 +331,6 @@ export class CommandLedger {
       if (record.chatId !== chatId || !record.turnId || record.publicTerminalAt) continue;
       await this.markPublicTerminal(chatId, record.turnId, reason);
     }
-  }
-
-  isTerminal(key: string): boolean {
-    const record = this.#records.get(key);
-    return this.#steerTombstones.has(key)
-      || (record !== undefined && TERMINAL_COMMAND_STATUSES.has(record.status));
   }
 
   unsettledQueueReceiptKeys(chatId: string): ReadonlySet<string> {
@@ -476,6 +461,7 @@ export class CommandLedger {
         turnResultAvailability: 'available' as const,
       } : {}),
     };
+    this.#assertTurnOwnerAvailable(record);
     this.#records.set(key, record);
     this.#keysByIdentity.set(identityKey, key);
     if (input.commandType === 'steer') this.#steerIdentityCount += 1;
@@ -546,7 +532,7 @@ export class CommandLedger {
   #trimRecords(): void {
     const evictable = [...this.#records]
       .filter(([, record]) => (
-        TERMINAL_COMMAND_STATUSES.has(record.status)
+        hasTerminalRetention(record)
         && record.forkPreparation === undefined
         && record.terminalRetentionOrdinal !== undefined
       ))
@@ -576,18 +562,33 @@ export class CommandLedger {
   }
 
   #recordForTurn(chatId: string, turnId: string): CommandLedgerRecord | undefined {
-    const key = this.#turnIndex.get(turnIndexKey(chatId, turnId));
+    const key = this.#turnOwnerIndex.get(turnIndexKey(chatId, turnId));
     return key ? this.#records.get(key) : undefined;
   }
 
   #indexTurn(record: CommandLedgerRecord): void {
-    if (record.turnId) this.#turnIndex.set(turnIndexKey(record.chatId, record.turnId), record.key);
+    if (!record.turnId) return;
+    const indexKey = turnIndexKey(record.chatId, record.turnId);
+    if (record.commandType === 'steer') return;
+    const owner = this.#turnOwnerIndex.get(indexKey);
+    if (owner && owner !== record.key) {
+      throw new Error(`Turn ${record.turnId} already has an immutable receipt owner`);
+    }
+    this.#turnOwnerIndex.set(indexKey, record.key);
+  }
+
+  #assertTurnOwnerAvailable(record: CommandLedgerRecord): void {
+    if (!record.turnId || record.commandType === 'steer') return;
+    const owner = this.#turnOwnerIndex.get(turnIndexKey(record.chatId, record.turnId));
+    if (owner && owner !== record.key) {
+      throw new Error(`Turn ${record.turnId} already has an immutable receipt owner`);
+    }
   }
 
   #removeTurnIndex(record: CommandLedgerRecord): void {
     if (!record.turnId) return;
     const indexKey = turnIndexKey(record.chatId, record.turnId);
-    if (this.#turnIndex.get(indexKey) === record.key) this.#turnIndex.delete(indexKey);
+    if (this.#turnOwnerIndex.get(indexKey) === record.key) this.#turnOwnerIndex.delete(indexKey);
   }
 
   #discardResult(record: CommandLedgerRecord): void {
@@ -606,13 +607,13 @@ export class CommandLedger {
   }
 
   #assignTerminalRetentionOrdinal(record: CommandLedgerRecord): void {
-    if (
-      record.terminalRetentionOrdinal !== undefined
-      || !TERMINAL_COMMAND_STATUSES.has(record.status)
-      || (record.turnId && !record.publicTerminalAt && !record.retainedPrivateTerminal)
-    ) {
-      return;
-    }
+    if (record.terminalRetentionOrdinal !== undefined) return;
+    if (!hasTerminalRetention(record)) return;
+    const awaitsTerminalPublication = TERMINAL_COMMAND_STATUSES.has(record.status)
+      && Boolean(record.turnId)
+      && !record.publicTerminalAt
+      && !record.retainedPrivateTerminal;
+    if (awaitsTerminalPublication) return;
     this.#nextTerminalRetentionOrdinal += 1;
     record.terminalRetentionOrdinal = this.#nextTerminalRetentionOrdinal;
   }

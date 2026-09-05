@@ -10,6 +10,9 @@
 		DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
 		type SidebarDisplayOptions,
 	} from './sidebar-display-options';
+	import { registerNativeWorkspaceScrollRegion } from '$lib/workspace/workspace-scroll-region.js';
+	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 
 	interface SidebarContentProps {
 		chats: ChatSessionRecord[];
@@ -19,6 +22,7 @@
 		isMobile?: boolean;
 		currentTime: Date;
 		searchFilter: string;
+		onNewChat?: () => void;
 		isMultiSelectMode?: boolean;
 		isMultiSelected?: (chatId: string) => boolean;
 		displayOptions?: SidebarDisplayOptions;
@@ -34,6 +38,8 @@
 		onShareChat: (chat: ChatSessionRecord) => void;
 		onTagClick?: (tag: string) => void;
 		onManageTags?: (chat: ChatSessionRecord) => void;
+		onOpenInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
+		newWindowBlocked?: boolean;
 		onTogglePinned: (chatId: string) => void;
 		onToggleArchive: (chatId: string) => void;
 		onQuickMove: (
@@ -43,6 +49,7 @@
 			onSuccess?: () => void,
 			onFailure?: () => void,
 		) => void;
+		onSortChatOrder: (sortKey: ChatOrderSortKey) => void;
 	}
 
 	let {
@@ -53,6 +60,7 @@
 		isMobile = false,
 		currentTime,
 		searchFilter,
+		onNewChat,
 		isMultiSelectMode,
 		isMultiSelected,
 		displayOptions = DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
@@ -68,12 +76,21 @@
 		onShareChat,
 		onTagClick,
 		onManageTags,
+		onOpenInNewWindow,
+		newWindowBlocked = false,
 		onTogglePinned,
 		onToggleArchive,
 		onQuickMove,
+		onSortChatOrder,
 	}: SidebarContentProps = $props();
 
 	let viewportRef = $state<HTMLElement | null>(null);
+
+	$effect(() => {
+		const region = viewportRef;
+		if (!region) return;
+		return registerNativeWorkspaceScrollRegion(region, 'primary');
+	});
 </script>
 
 <ScrollArea
@@ -90,6 +107,7 @@
 		{isMobile}
 		{currentTime}
 		{searchFilter}
+		{onNewChat}
 		{isMultiSelectMode}
 		{isMultiSelected}
 		{displayOptions}
@@ -105,8 +123,11 @@
 		{onShareChat}
 		{onTagClick}
 		{onManageTags}
+		{onOpenInNewWindow}
+		{newWindowBlocked}
 		{onTogglePinned}
 		{onToggleArchive}
 		{onQuickMove}
+		{onSortChatOrder}
 	/>
 </ScrollArea>

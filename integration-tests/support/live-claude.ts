@@ -33,7 +33,7 @@ function claudeRequestModel(): string {
 }
 
 export async function liveClaudeServerEnvironment(): Promise<Record<string, string>> {
-  const testingKey = requiredTestingEnvironment('CLAUDE_TESTING_KEY');
+  const testingKey = requiredTestingEnvironment('DEEPSEEK_TESTING_KEY');
   const testingBaseUrl = requiredTestingEnvironment('CLAUDE_TESTING_BASE_URL');
   const testingModel = requiredTestingEnvironment('CLAUDE_TESTING_MODEL');
   await access(CLAUDE_BINARY, constants.X_OK);
@@ -55,6 +55,7 @@ export function liveClaudeStartRequest(input: {
   permissionMode?: StartChatCommandRequest['permissionMode'];
 }): StartChatCommandRequest {
   return {
+    origin: 'interactive',
     clientRequestId: crypto.randomUUID(),
     clientMessageId: crypto.randomUUID(),
     chatId: input.chatId,
@@ -72,7 +73,7 @@ export function liveClaudeRunRequest(input: {
   chatId: string;
   command: string;
   permissionMode?: AgentRunCommandRequest['permissionMode'];
-}): AgentRunCommandRequest {
+}): Omit<AgentRunCommandRequest, 'transcriptViewId'> {
   return {
     clientRequestId: crypto.randomUUID(),
     clientMessageId: crypto.randomUUID(),

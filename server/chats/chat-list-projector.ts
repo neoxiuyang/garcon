@@ -11,6 +11,7 @@ import type { ChatMetadata } from './metadata-store.js';
 import type { ChatRegistryEntry, IChatRegistry } from './store.js';
 import type { PathCache, ProjectPathStatus } from './path-cache.js';
 import { extractFirstLine } from '../lib/text.js';
+import { carryOverRevision } from './carryover-segments.js';
 
 interface ChatListProjectorSettings {
   getPinnedChatIds(): string[];
@@ -36,6 +37,7 @@ export interface ChatListProjectorDeps {
   metadata: ChatListProjectorMetadata;
   processing: { phase(chatId: string): ChatProcessingPhase | null };
   pathCache: Pick<PathCache, 'resolveProjectPath'>;
+  canReloadFromNativeHistory(chatId: string, session: ChatRegistryEntry): boolean;
 }
 
 export interface ChatSummaryProjection {
@@ -122,6 +124,11 @@ export class ChatListProjector {
       chat: {
         id: chatId,
         agentId: session.agentId,
+        agentOwnershipEpoch: session.agentOwnershipEpoch,
+        carryOverRevision: carryOverRevision(
+          session.carryOverSegments,
+          session.carryOverMigrationQuarantine,
+        ),
         model: session.model || null,
         apiProviderId: session.apiProviderId ?? null,
         modelEndpointId: session.modelEndpointId ?? null,
@@ -131,6 +138,7 @@ export class ChatListProjector {
         title,
         projectPath: session.projectPath,
         tags: normalizeTags(session.tags ?? []),
+        canReloadFromNativeHistory: this.deps.canReloadFromNativeHistory(chatId, session),
         activity: {
           createdAt: metadata?.createdAt || inferredCreatedAt,
           lastActivityAt: metadata?.lastActivity ?? null,
@@ -158,7 +166,9 @@ export class ChatListProjector {
     const lastActivityAt = chat.activity.lastActivityAt;
     return {
       id: chat.id,
+      parentChat: session.parentChat,
       agentId: chat.agentId,
+      agentOwnershipEpoch: session.agentOwnershipEpoch,
       model: chat.model,
       apiProviderId: chat.apiProviderId,
       modelEndpointId: chat.modelEndpointId,
@@ -187,6 +197,7 @@ export class ChatListProjector {
       isActive: processingPhase !== null,
       isProcessing: processingPhase !== null,
       processingPhase,
+      canReloadFromNativeHistory: chat.canReloadFromNativeHistory,
       isPinned: orderGroup === 'pinned',
       isArchived: orderGroup === 'archived',
       isUnread: Boolean(

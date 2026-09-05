@@ -18,11 +18,13 @@ import {
 import {
   expectFinished,
   LIVE_TURN_TIMEOUT_MS,
+  reloadUntilNativeContains,
   waitForVisibleResponse,
 } from '../../support/live-agent.js';
 import {
   OPENCODE_PLUGIN_SEED_FILES,
   OPENCODE_TEST_MODEL,
+  OPENCODE_TEST_MODEL_ID,
   OPENCODE_VERSION,
   openCodeNativeSession,
   openCodePaths,
@@ -52,6 +54,152 @@ describeOnLinux('OpenCode against a scripted model', () => {
     environment?.dispose();
     environment = undefined;
   });
+
+  test('pins the real binary default tool inventory exposed to the model', async () => {
+    const testEnvironment = requireEnvironment();
+    testEnvironment.model.scriptTurn([chatCompletionsText(marker('TOOL_INVENTORY_REPLY'))]);
+    const requestCursor = testEnvironment.model.markRequests();
+
+    await withIntegrationFixture('opencode-scripted-tool-inventory', async (fixture) => {
+      const chatId = fixture.newChatId();
+      const cursor = fixture.client.markEvents();
+      const turn = await fixture.client.startChat(scriptedOpenCodeStartRequest({
+        chatId,
+        projectPath: fixture.dirs.project,
+        command: marker('TOOL_INVENTORY_PROMPT'),
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: turn.turnId,
+        afterIndex: cursor,
+      });
+
+      const requests = testEnvironment.model.requestsSince(requestCursor);
+      expect(requests).toHaveLength(1);
+      expect(testEnvironment.agentModel).toBe(OPENCODE_TEST_MODEL);
+      expect(requests[0]?.body.model).toBe(OPENCODE_TEST_MODEL_ID);
+      expect(modelToolNames(requests[0]?.body ?? {}).toSorted()).toEqual([
+        'bash',
+        'edit',
+        'glob',
+        'grep',
+        'question',
+        'read',
+        'skill',
+        'task',
+        'todowrite',
+        'webfetch',
+        'write',
+      ]);
+      testEnvironment.model.assertSettled();
+    }, withScriptedOpenCode());
+  }, 120_000);
+
+  test('executes the conditional apply_patch inventory through the real binary', async () => {
+    environment?.dispose();
+    const modelId = 'gpt-5-scripted';
+    environment = startScriptedOpenCodeTestEnvironment({ modelId });
+    const testEnvironment = requireEnvironment();
+    const toolCallId = 'call_conditional_apply_patch';
+    const fileName = 'opencode-conditional-apply-patch.txt';
+    const patchText = [
+      '*** Begin Patch',
+      `*** Add File: ${fileName}`,
+      '+conditional inventory content',
+      '*** End Patch',
+    ].join('\n');
+    const reply = marker('CONDITIONAL_APPLY_PATCH_REPLY');
+    testEnvironment.model.scriptTurn([
+      chatCompletionsToolUse(toolCallId, 'apply_patch', { patchText }),
+    ]);
+    testEnvironment.model.scriptTurn([chatCompletionsText(reply)]);
+    const requestCursor = testEnvironment.model.markRequests();
+
+    await withIntegrationFixture('opencode-scripted-conditional-tools', async (fixture) => {
+      const chatId = fixture.newChatId();
+      const cursor = fixture.client.markEvents();
+      const turn = await fixture.client.startChat(scriptedOpenCodeStartRequest({
+        chatId,
+        projectPath: fixture.dirs.project,
+        command: marker('CONDITIONAL_APPLY_PATCH_PROMPT'),
+        model: testEnvironment.agentModel,
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: turn.turnId,
+        marker: reply,
+        afterIndex: cursor,
+      });
+
+      const requests = testEnvironment.model.requestsSince(requestCursor);
+      expect(requests).toHaveLength(2);
+      expect(requests[0]?.body.model).toBe(modelId);
+      expect(modelToolNames(requests[0]?.body ?? {}).toSorted()).toEqual([
+        'apply_patch',
+        'bash',
+        'glob',
+        'grep',
+        'question',
+        'read',
+        'skill',
+        'task',
+        'todowrite',
+        'webfetch',
+      ]);
+      expect(requests[1]?.toolResults).toHaveLength(1);
+      expect(requests[1]?.toolResults[0]?.toolCallId).toBe(toolCallId);
+      expect(requests[1]?.toolResults[0]?.content).toContain('Success. Updated the following files:');
+
+      const transcript = await fixture.client.getMessages(chatId);
+      const applyPatch = messagesOfType(transcript.messages, 'apply-patch-tool-use').find(
+        (message) => message.patch === patchText,
+      );
+      if (!applyPatch) throw new Error('OpenCode apply_patch tool use was not rendered.');
+      const result = messagesOfType(transcript.messages, 'tool-result').find(
+        (message) => message.toolId === applyPatch.toolId,
+      );
+      expect(result?.isError).toBe(false);
+      expect(messagesOfType(transcript.messages, 'unknown-tool-use')).toEqual([]);
+      expect(await readFile(join(fixture.dirs.project, fileName), 'utf8'))
+        .toBe('conditional inventory content\n');
+      testEnvironment.model.assertSettled();
+    }, withScriptedOpenCode());
+  }, 120_000);
+
+  test('does not advertise experimental plan transitions without a route carrier', async () => {
+    environment?.dispose();
+    environment = startScriptedOpenCodeTestEnvironment({ experimentalPlanMode: true });
+    const testEnvironment = requireEnvironment();
+    testEnvironment.model.scriptTurn([
+      chatCompletionsText('SCRIPTED_OPENCODE_EXPERIMENTAL_PLAN_REPLY'),
+    ]);
+    const requestCursor = testEnvironment.model.markRequests();
+
+    await withIntegrationFixture('opencode-scripted-plan-inventory', async (fixture) => {
+      const chatId = fixture.newChatId();
+      const cursor = fixture.client.markEvents();
+      const turn = await fixture.client.startChat(scriptedOpenCodeStartRequest({
+        chatId,
+        projectPath: fixture.dirs.project,
+        command: 'SCRIPTED_OPENCODE_EXPERIMENTAL_PLAN_PROMPT',
+        permissionMode: 'bypassPermissions',
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: turn.turnId,
+        marker: 'SCRIPTED_OPENCODE_EXPERIMENTAL_PLAN_REPLY',
+        afterIndex: cursor,
+      });
+
+      const requests = testEnvironment.model.requestsSince(requestCursor);
+      expect(requests).toHaveLength(1);
+      expect(modelToolNames(requests[0]?.body ?? {})).not.toContain('plan_exit');
+      testEnvironment.model.assertSettled();
+    }, withScriptedOpenCode());
+  }, 120_000);
 
   test('lists only the fake model, rejects a non-catalog model, and keeps all provider paths inside the fixture', async () => {
     const testEnvironment = requireEnvironment();
@@ -259,7 +407,139 @@ describeOnLinux('OpenCode against a scripted model', () => {
     }, withScriptedOpenCode());
   }, 120_000);
 
-  test('accumulates transcript and preview across a second turn', async () => {
+  test('renders every non-blocking default built-in through the real binary', async () => {
+    const testEnvironment = requireEnvironment();
+    const webMarker = marker('WEBFETCH_BODY');
+    const subagentReply = marker('TASK_REPLY');
+    const finalReply = marker('BUILTIN_MATRIX_REPLY');
+    const webServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => new Response(webMarker, {
+        headers: { 'content-type': 'text/plain' },
+      }),
+    });
+
+    try {
+      await withIntegrationFixture('opencode-scripted-builtin-matrix', async (fixture) => {
+        const filePath = join(fixture.dirs.project, 'opencode-tool-inventory.txt');
+        const skillDirectory = join(
+          openCodePaths(fixture.dirs).globalConfig,
+          'skills',
+          'inventory',
+        );
+        await mkdir(skillDirectory, { recursive: true });
+        await writeFile(join(skillDirectory, 'SKILL.md'), [
+          '---',
+          'name: inventory',
+          'description: Exercises the pinned skill tool.',
+          '---',
+          'Use deterministic fixture content.',
+          '',
+        ].join('\n'));
+
+        for (const block of [
+          chatCompletionsToolUse('call_builtin_write', 'write', {
+            filePath,
+            content: 'initial\n',
+          }),
+          chatCompletionsToolUse('call_builtin_read', 'read', { filePath }),
+          chatCompletionsToolUse('call_builtin_edit', 'edit', {
+            filePath,
+            oldString: 'initial',
+            newString: 'updated',
+          }),
+          chatCompletionsToolUse('call_builtin_glob', 'glob', {
+            pattern: '**/opencode-tool-inventory.txt',
+            path: fixture.dirs.project,
+          }),
+          chatCompletionsToolUse('call_builtin_grep', 'grep', {
+            pattern: 'updated',
+            path: fixture.dirs.project,
+            include: '*.txt',
+          }),
+          chatCompletionsToolUse('call_builtin_todo', 'todowrite', {
+            todos: [{
+              content: 'Verify built-in tools',
+              status: 'completed',
+              priority: 'high',
+            }],
+          }),
+          chatCompletionsToolUse('call_builtin_skill', 'skill', { name: 'inventory' }),
+          chatCompletionsToolUse('call_builtin_webfetch', 'webfetch', {
+            url: `http://127.0.0.1:${webServer.port}/fixture`,
+            format: 'text',
+          }),
+          chatCompletionsToolUse('call_builtin_task', 'task', {
+            subagent_type: 'general',
+            description: 'Return fixture marker',
+            prompt: `Reply exactly ${subagentReply}`,
+          }),
+        ]) {
+          testEnvironment.model.scriptTurn([block]);
+        }
+        testEnvironment.model.scriptTurn([chatCompletionsText(subagentReply)]);
+        testEnvironment.model.scriptTurn([chatCompletionsText(finalReply)]);
+
+        const chatId = fixture.newChatId();
+        const cursor = fixture.client.markEvents();
+        const turn = await fixture.client.startChat(scriptedOpenCodeStartRequest({
+          chatId,
+          projectPath: fixture.dirs.project,
+          command: marker('BUILTIN_MATRIX_PROMPT'),
+        }));
+        await waitForVisibleResponse({
+          fixture,
+          chatId,
+          turnId: turn.turnId,
+          marker: finalReply,
+          afterIndex: cursor,
+        });
+
+        const transcript = await fixture.client.getMessages(chatId);
+        const types = new Set(transcript.messages.map((entry) => entry.message.type));
+        const expectedTypes = [
+          'write-tool-use',
+          'read-tool-use',
+          'edit-tool-use',
+          'glob-tool-use',
+          'grep-tool-use',
+          'todo-write-tool-use',
+          'external-tool-use',
+          'web-fetch-tool-use',
+          'task-tool-use',
+        ] as const;
+        for (const type of expectedTypes) expect(types.has(type)).toBe(true);
+        expect(messagesOfType(transcript.messages, 'unknown-tool-use')).toEqual([]);
+        expect(messagesOfType(transcript.messages, 'external-tool-use')).toEqual([
+          expect.objectContaining({ name: 'skill', namespace: 'opencode' }),
+        ]);
+        const globResult = messagesOfType(transcript.messages, 'tool-result').find(
+          (message) => message.toolId === 'call_builtin_glob',
+        );
+        expect(globResult?.content).toEqual({
+          filenames: [filePath],
+          numFiles: 1,
+        });
+        const grepResult = messagesOfType(transcript.messages, 'tool-result').find(
+          (message) => message.toolId === 'call_builtin_grep',
+        );
+        expect(grepResult?.content).toEqual({
+          filenames: [filePath],
+          numFiles: 1,
+          totalMatches: 1,
+        });
+        expect(JSON.stringify(messagesOfType(transcript.messages, 'tool-result')))
+          .toContain(webMarker);
+        expect(await readFile(filePath, 'utf8')).toBe('updated\n');
+        testEnvironment.model.assertSettled();
+      }, withScriptedOpenCode());
+    } finally {
+      webServer.stop(true);
+    }
+  }, 120_000);
+
+  test('[TLV5-L07.03-OPENCODE-SCRIPTED-01] accumulates transcript and preview across a second turn', async () => {
     const testEnvironment = requireEnvironment();
     const firstPrompt = marker('RESUME_FIRST_PROMPT');
     const firstReply = marker('RESUME_FIRST_REPLY');
@@ -313,6 +593,62 @@ describeOnLinux('OpenCode against a scripted model', () => {
         (entry) => entry.id === chatId,
       )?.preview.lastMessage;
       expect(preview).toContain(secondReply);
+      testEnvironment.model.assertSettled();
+    }, withScriptedOpenCode());
+  }, 120_000);
+
+  test('resumes the same native session through the publisher issued after transcript reload', async () => {
+    const testEnvironment = requireEnvironment();
+    const firstPrompt = marker('RELOAD_FIRST_PROMPT');
+    const firstReply = marker('RELOAD_FIRST_REPLY');
+    const secondPrompt = marker('RELOAD_SECOND_PROMPT');
+    const secondReply = marker('RELOAD_SECOND_REPLY');
+    testEnvironment.model.scriptTurn([chatCompletionsText(firstReply)]);
+    testEnvironment.model.scriptTurn([chatCompletionsText(secondReply)]);
+
+    await withIntegrationFixture('opencode-scripted-reload-routing', async (fixture) => {
+      const chatId = fixture.newChatId();
+      const firstCursor = fixture.client.markEvents();
+      const first = await fixture.client.startChat(scriptedOpenCodeStartRequest({
+        chatId,
+        projectPath: fixture.dirs.project,
+        command: firstPrompt,
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: first.turnId,
+        marker: firstReply,
+        afterIndex: firstCursor,
+      });
+      const sessionBeforeReload = await openCodeNativeSession(fixture, chatId);
+      const viewBeforeReload = (await fixture.client.getMessages(chatId)).transcriptViewId;
+
+      await reloadUntilNativeContains(fixture, chatId, firstReply);
+      const reloaded = await fixture.client.getMessages(chatId);
+      expect(reloaded.transcriptViewId).not.toBe(viewBeforeReload);
+      expect(userContents(reloaded.messages)).toEqual([firstPrompt]);
+      expect(assistantContents(reloaded.messages)).toEqual([firstReply]);
+
+      const secondCursor = fixture.client.markEvents();
+      const second = await fixture.client.runChat(scriptedOpenCodeRunRequest({
+        chatId,
+        command: secondPrompt,
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: second.turnId,
+        marker: secondReply,
+        afterIndex: secondCursor,
+      });
+
+      const finalPage = await fixture.client.getMessages(chatId);
+      expect(finalPage.transcriptViewId).toBe(reloaded.transcriptViewId);
+      expect(userContents(finalPage.messages)).toEqual([firstPrompt, secondPrompt]);
+      expect(assistantContents(finalPage.messages)).toEqual([firstReply, secondReply]);
+      const sessionAfterReload = await openCodeNativeSession(fixture, chatId);
+      expect(sessionAfterReload.agentSessionId).toBe(sessionBeforeReload.agentSessionId);
       testEnvironment.model.assertSettled();
     }, withScriptedOpenCode());
   }, 120_000);
@@ -428,6 +764,80 @@ describeOnLinux('OpenCode against a scripted model', () => {
       testEnvironment.model.assertSettled();
     }, withScriptedOpenCode());
   }, 120_000);
+
+  test('forwards image attachments through the real binary to the model request', async () => {
+    const testEnvironment = requireEnvironment();
+    const prompt = marker('IMAGE_PROMPT');
+    const reply = marker('IMAGE_REPLY');
+    testEnvironment.model.scriptTurn([chatCompletionsText(reply)]);
+    const onePixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk'
+      + '+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const dataUrl = `data:image/png;base64,${onePixelPng}`;
+
+    await withIntegrationFixture('opencode-scripted-image', async (fixture) => {
+      const chatId = fixture.newChatId();
+      const eventCursor = fixture.client.markEvents();
+      const requestCursor = testEnvironment.model.markRequests();
+      const started = await fixture.client.startChat(scriptedOpenCodeStartRequest({
+        chatId,
+        projectPath: fixture.dirs.project,
+        command: prompt,
+        images: [{ data: dataUrl, name: 'pixel.png', mimeType: 'image/png' }],
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: started.turnId,
+        marker: reply,
+        afterIndex: eventCursor,
+      });
+
+      const requests = testEnvironment.model.requestsSince(requestCursor);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].userTexts.join('\n')).toContain(prompt);
+      expect(JSON.stringify(requests[0].body)).toContain(onePixelPng);
+      testEnvironment.model.assertSettled();
+    }, withScriptedOpenCode());
+  }, 120_000);
+
+  test('forwards file attachments and surfaces the provider modality gate', async () => {
+    const testEnvironment = requireEnvironment();
+    const prompt = marker('PDF_PROMPT');
+    const reply = marker('PDF_REPLY');
+    testEnvironment.model.scriptTurn([chatCompletionsText(reply)]);
+    const pdfBytes = Buffer.from('%PDF-1.4 scripted attachment').toString('base64');
+    const dataUrl = `data:application/pdf;base64,${pdfBytes}`;
+
+    await withIntegrationFixture('opencode-scripted-pdf-attachment', async (fixture) => {
+      const chatId = fixture.newChatId();
+      const eventCursor = fixture.client.markEvents();
+      const requestCursor = testEnvironment.model.markRequests();
+      const started = await fixture.client.startChat(scriptedOpenCodeStartRequest({
+        chatId,
+        projectPath: fixture.dirs.project,
+        command: prompt,
+        images: [{ data: dataUrl, name: 'notes.pdf', mimeType: 'application/pdf' }],
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: started.turnId,
+        marker: reply,
+        afterIndex: eventCursor,
+      });
+
+      // The fake model declares only text and image input, so OpenCode's own
+      // modality gate replaces the file part with an honest error text instead
+      // of dropping the attachment silently.
+      const requests = testEnvironment.model.requestsSince(requestCursor);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].userTexts.join('\n')).toContain(prompt);
+      expect(requests[0].userTexts.join('\n')).toContain(
+        'Cannot read "notes.pdf" (this model does not support pdf input)',
+      );
+      testEnvironment.model.assertSettled();
+    }, withScriptedOpenCode());
+  }, 120_000);
 });
 
 function requireEnvironment(): ScriptedOpenCodeTestEnvironment {
@@ -443,6 +853,21 @@ function withScriptedOpenCode(): IntegrationFixtureOptions {
     afterGarconStop: testEnvironment.afterGarconStop,
     extraDiagnostics: testEnvironment.extraDiagnostics,
   };
+}
+
+function modelToolNames(body: Record<string, unknown>): string[] {
+  if (!Array.isArray(body.tools)) throw new Error('OpenCode omitted its model tool inventory.');
+  return body.tools.map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('OpenCode emitted a malformed model tool.');
+    }
+    const fn = 'function' in entry ? entry.function : null;
+    if (!fn || typeof fn !== 'object' || Array.isArray(fn) || !('name' in fn)
+      || typeof fn.name !== 'string') {
+      throw new Error('OpenCode emitted a malformed function tool.');
+    }
+    return fn.name;
+  });
 }
 
 function marker(label: string): string {

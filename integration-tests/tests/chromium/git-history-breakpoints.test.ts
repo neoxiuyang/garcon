@@ -9,6 +9,7 @@ import {
 } from '../../support/integration-fixture.js';
 import { withTimeout } from '../../support/deferred.js';
 import { requireCurrentWebBuild } from '../../support/web-build-gate.js';
+import { collapseCanonicalFilesWindow } from '../../support/chromium-workspace.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 const ARTIFACT_ROOT = join(REPO_ROOT, 'integration-tests', 'artifacts', 'chromium');
@@ -21,7 +22,7 @@ const SEGMENTED_SELECTOR = `${DETAILS_SELECTOR} [data-git-history-segmented-navi
 const FILES_PANE_SELECTOR = `${DETAILS_SELECTOR} [data-git-history-files-pane]`;
 const DIFF_PANE_SELECTOR = `${DETAILS_SELECTOR} [data-git-history-diff-pane]`;
 
-// Desktop viewport whose workspace main pane lands inside the 560-839px band the
+// Desktop viewport whose workspace window lands inside the 560-839px band the
 // removed compact tier once covered: viewport minus chat list and divider.
 const BAND_VIEWPORT = { width: 1_000, height: 900 };
 const WIDE_VIEWPORT = { width: 1_440, height: 900 };
@@ -273,18 +274,18 @@ async function openChatWorkspace(
     { waitUntil: 'domcontentloaded' },
   );
   if (!response?.ok()) throw new Error(`SPA navigation failed with ${response?.status()}.`);
-  await fixture.page.locator('[data-floating-workspace-toolbar]').waitFor({
-    state: 'visible',
-    timeout: 20_000,
-  });
+  await fixture.page
+    .locator('[data-workspace-window-current="true"] [data-workspace-window-titlebar]')
+    .waitFor({
+      state: 'visible',
+      timeout: 20_000,
+    });
+  await collapseCanonicalFilesWindow(fixture.page);
 }
 
-async function openWorkspaceSurface(page: Page, label: string): Promise<void> {
+async function openWorkspaceAddMenuItem(page: Page, label: string): Promise<void> {
   await page
-    .locator(
-      '[data-floating-workspace-toolbar] [data-workspace-taskbar-end]' +
-        ' [data-slot="dropdown-menu-trigger"]',
-    )
+    .locator('[data-workspace-window-current="true"] [data-workspace-window-add-trigger]')
     .click();
   await page.getByRole('menuitem', { name: label }).click();
 }
@@ -294,7 +295,7 @@ async function verifyHistoryBreakpoints(
   markPhase: MarkPhase,
 ): Promise<void> {
   markPhase('opening Git History');
-  await openWorkspaceSurface(fixture.page, 'Open Git History');
+  await openWorkspaceAddMenuItem(fixture.page, 'Open Git History');
   await fixture.page.locator(PANEL_SELECTOR).waitFor({ state: 'visible' });
   await fixture.page.waitForFunction(
     (selector) =>
@@ -370,7 +371,7 @@ async function verifyCompareResponsiveActions(
   markPhase: MarkPhase,
 ): Promise<void> {
   markPhase('opening Git Compare');
-  await openWorkspaceSurface(fixture.page, 'Open Git Compare');
+  await openWorkspaceAddMenuItem(fixture.page, 'Open Git Compare');
   await fixture.page.locator(COMPARE_PANEL_SELECTOR).waitFor({ state: 'visible' });
   await fixture.page.locator(`${COMPARE_PANEL_SELECTOR} [data-git-diff-document]`).waitFor({
     state: 'visible',
@@ -423,29 +424,22 @@ async function verifyCompareResponsiveActions(
       (candidate) => candidate.textContent?.trim() === 'Diff settings',
     );
     const separator = element.querySelector('[data-slot="dropdown-menu-separator"]');
-    const edit = Array.from(element.querySelectorAll('[role="menuitem"]')).find(
-      (candidate) => candidate.textContent?.trim() === 'Edit',
-    );
     const refresh = Array.from(element.querySelectorAll('[role="menuitem"]')).find(
       (candidate) => candidate.textContent?.trim() === 'Refresh',
     );
-    if (!settings || !separator || !edit || !refresh) return null;
+    if (!settings || !separator || !refresh) return null;
     return {
       settingsBeforeSeparator: Boolean(
         settings.compareDocumentPosition(separator) & Node.DOCUMENT_POSITION_FOLLOWING,
       ),
-      separatorBeforeEdit: Boolean(
-        separator.compareDocumentPosition(edit) & Node.DOCUMENT_POSITION_FOLLOWING,
-      ),
-      editBeforeRefresh: Boolean(
-        edit.compareDocumentPosition(refresh) & Node.DOCUMENT_POSITION_FOLLOWING,
+      separatorBeforeRefresh: Boolean(
+        separator.compareDocumentPosition(refresh) & Node.DOCUMENT_POSITION_FOLLOWING,
       ),
     };
   });
   expect(order).toEqual({
     settingsBeforeSeparator: true,
-    separatorBeforeEdit: true,
-    editBeforeRefresh: true,
+    separatorBeforeRefresh: true,
   });
   expect(fixture.browserErrors).toEqual([]);
 }

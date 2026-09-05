@@ -169,9 +169,9 @@ async function removeProxyRoot(root: string, testingKey: string): Promise<void> 
 export async function startLiveCodexTestEnvironment(
   options: LiveCodexTestEnvironmentOptions = {},
 ): Promise<LiveCodexTestEnvironment> {
-  const testingKey = options.testingKey ?? process.env.CODEX_TESTING_KEY?.trim();
+  const testingKey = options.testingKey ?? process.env.OPENAI_TESTING_KEY?.trim();
   if (!testingKey) {
-    throw new Error('CODEX_TESTING_KEY is required for live Codex integration tests.');
+    throw new Error('OPENAI_TESTING_KEY is required for live Codex integration tests.');
   }
   await access(CODEX_BINARY, constants.X_OK);
   const nodeBinary = Bun.which('node');
@@ -276,6 +276,7 @@ export function liveCodexStartRequest(input: {
   permissionMode?: StartChatCommandRequest['permissionMode'];
 }): StartChatCommandRequest {
   return {
+    origin: 'interactive',
     clientRequestId: crypto.randomUUID(),
     clientMessageId: crypto.randomUUID(),
     chatId: input.chatId,
@@ -293,7 +294,7 @@ export function liveCodexRunRequest(input: {
   chatId: string;
   command: string;
   permissionMode?: AgentRunCommandRequest['permissionMode'];
-}): AgentRunCommandRequest {
+}): Omit<AgentRunCommandRequest, 'transcriptViewId'> {
   return {
     clientRequestId: crypto.randomUUID(),
     clientMessageId: crypto.randomUUID(),

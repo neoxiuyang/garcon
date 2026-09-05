@@ -1,6 +1,6 @@
+import crypto from 'node:crypto';
 import type {
   AgentSteerRejectionReason,
-  AgentSteerResult,
 } from '@garcon/server-agent-interface';
 import type { AgentSteerOptions } from '../agents/session-types.ts';
 import { DomainError, SteerDeliveryError } from '../lib/domain-error.ts';
@@ -9,23 +9,20 @@ import type {
   AcceptedSteerOutcome,
   AgentTurnRunnerPort,
   CapturedSteerTarget,
-  PendingInputsPort,
-  PendingUserInputRegistrationOptions,
+  UserInputAdmissionOptions,
 } from './types.ts';
 
 interface SteerInputDeliveryOptions {
   turnRunner: AgentTurnRunnerPort;
-  pendingInputs: PendingInputsPort;
   ownership: ExecutionOwnership;
   isShuttingDown(): boolean;
-  registerPending(
+  admitInput(
     chatId: string,
     content: string,
-    options: PendingUserInputRegistrationOptions,
-  ): Promise<void>;
+    options: UserInputAdmissionOptions,
+  ): Promise<boolean>;
+  discardPreparedInput(chatId: string, clientMessageId: string | null | undefined): void;
 }
-
-export type SteerNotSentDisposition = 'mark-failed' | 'queue-handler-settles';
 
 export class SteerInputDelivery {
   constructor(private readonly options: SteerInputDeliveryOptions) {}
@@ -51,61 +48,73 @@ export class SteerInputDelivery {
     options: AgentSteerOptions,
     target: CapturedSteerTarget,
     afterPendingRegistered: (turnId: string) => Promise<void>,
-    notSentDisposition: SteerNotSentDisposition = 'mark-failed',
+    userMessagePresentation?: UserInputAdmissionOptions['userMessagePresentation'],
   ): Promise<AcceptedSteerOutcome> {
-    let pendingRegistered = false;
-    let deliveryPrepared = false;
-    let result: AgentSteerResult;
+    let inserted = false;
     try {
-      result = await this.options.turnRunner.steerInput(
+      this.#assertTarget(chatId, target);
+      inserted = await this.options.admitInput(chatId, content, {
+        clientRequestId: options.clientRequestId,
+        clientMessageId: options.clientMessageId,
+        transcriptViewId: options.transcriptViewId,
+        turnId: target.identity.turnId,
+        commandType: 'steer',
+        userMessagePresentation,
+      });
+      if (!inserted) return { turnId: target.identity.turnId, duplicate: true };
+      await afterPendingRegistered(target.identity.turnId);
+      await this.#deliverToProvider(chatId, providerContent, options, target);
+      return { turnId: target.identity.turnId, duplicate: false };
+    } catch (error) {
+      if (error instanceof DomainError) throw error;
+      throw new SteerDeliveryError(error, 'not-sent');
+    } finally {
+      if (inserted) this.options.discardPreparedInput(chatId, options.clientMessageId);
+    }
+  }
+
+  async deliverControl(
+    chatId: string, content: string, transcriptViewId: string, target: CapturedSteerTarget,
+  ): Promise<void> {
+    const clientMessageId = crypto.randomUUID();
+    await this.#deliverToProvider(chatId, content, {
+      clientRequestId: clientMessageId,
+      clientMessageId,
+      transcriptViewId,
+    }, target);
+  }
+
+  async #deliverToProvider(
+    chatId: string, content: string, options: AgentSteerOptions, target: CapturedSteerTarget,
+  ): Promise<void> {
+    let deliveryPrepared = false;
+    try {
+      this.#assertTarget(chatId, target);
+      const result = await this.options.turnRunner.steerInput(
         chatId,
-        providerContent,
+        content,
         options,
         target.providerTarget,
         async () => {
           this.#assertTarget(chatId, target);
-          await this.options.registerPending(chatId, content, {
-            clientRequestId: options.clientRequestId,
-            clientMessageId: options.clientMessageId,
-            turnId: target.identity.turnId,
-          });
-          pendingRegistered = true;
-          await afterPendingRegistered(target.identity.turnId);
           deliveryPrepared = true;
         },
       );
-    } catch (error) {
-      if (pendingRegistered) {
-        this.#settlePending(
-          chatId,
-          options.clientRequestId,
-          deliveryPrepared ? 'unknown' : 'not-sent',
-          notSentDisposition,
-        );
+      if (result.kind === 'accepted') {
+        if (!deliveryPrepared) {
+          throw new SteerDeliveryError(
+            new Error('Agent accepted steering without preparing delivery'),
+            'unknown',
+          );
+        }
+        return;
       }
+      if (result.kind === 'rejected') throw steerRejectionError(result.reason);
+      throw new SteerDeliveryError(new Error(result.message), result.outcome);
+    } catch (error) {
       if (error instanceof DomainError) throw error;
       throw new SteerDeliveryError(error, deliveryPrepared ? 'unknown' : 'not-sent');
     }
-
-    if (result.kind === 'accepted') {
-      if (!deliveryPrepared) {
-        throw new SteerDeliveryError(
-          new Error('Agent accepted steering without preparing delivery'),
-          'not-sent',
-        );
-      }
-      return { turnId: target.identity.turnId };
-    }
-    if (result.kind === 'rejected') {
-      if (pendingRegistered) {
-        this.#settlePending(chatId, options.clientRequestId, 'not-sent', notSentDisposition);
-      }
-      throw steerRejectionError(result.reason);
-    }
-    if (pendingRegistered) {
-      this.#settlePending(chatId, options.clientRequestId, result.outcome, notSentDisposition);
-    }
-    throw new SteerDeliveryError(new Error(result.message), result.outcome);
   }
 
   #assertTarget(chatId: string, target: CapturedSteerTarget): void {
@@ -128,18 +137,6 @@ export class SteerInputDelivery {
     }
   }
 
-  #settlePending(
-    chatId: string,
-    clientRequestId: string,
-    outcome: 'not-sent' | 'unknown',
-    notSentDisposition: SteerNotSentDisposition,
-  ): void {
-    if (outcome === 'unknown') {
-      this.options.pendingInputs.markUnconfirmed(chatId, clientRequestId);
-    } else if (notSentDisposition === 'mark-failed') {
-      this.options.pendingInputs.markFailed(chatId, clientRequestId);
-    }
-  }
 }
 
 function steerRejectionError(reason: AgentSteerRejectionReason): DomainError {

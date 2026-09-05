@@ -1,353 +1,373 @@
-import { applyChatViewMessages, type ChatViewMessage, type ChatViewPage } from '$shared/chat-view';
 import {
-	AssistantMessage,
-	ErrorMessage,
-	PermissionRequestMessage,
-	ThinkingMessage,
-	UserMessage,
-	isToolUseMessage,
-	type ChatMessage,
-	type UserMessageDeliveryStatus,
-} from '$shared/chat-types';
-import { normalizePendingUserInput, type PendingUserInput } from '$shared/pending-user-input';
-import { ChatTranscriptCache } from './chat-transcript-cache.svelte';
-import { getChatMessages } from '$lib/api/chats.js';
-import type { LocalNoticeRow, LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
-import { createRandomId } from '$lib/utils/random-id';
-import { ConversationFeedMutationState } from './ConversationFeedMutationState.svelte.js';
-import type { ConversationFeedMutationKind } from './conversation-feed-mutations.js';
+	applyTranscriptAppend,
+	type ChatHistoryState,
+	type ResendCandidate,
+	type TranscriptMessage,
+	type TranscriptPage,
+} from '$shared/chat-view';
+import type { ChatMessage } from '$shared/chat-types';
+import {
+	ChatTranscriptCache,
+	type ChatTranscriptApplyResult,
+	type ChatTranscriptSnapshot,
+} from './chat-transcript-cache.svelte';
+import type {
+	ConversationTranscriptOverlayMutation,
+	ConversationTranscriptOverlayView,
+} from './conversation-transcript-overlay-store.svelte.js';
 import type {
 	ActiveTranscriptPort,
 	ChatCursor,
 	ChatLoadMessagesOptions,
 	ChatRestoreResult,
 } from './active-transcript-port.js';
-import { collectEarlierTranscriptMessages } from './transcript-page-progress.js';
 import {
-	applyPendingDeliveryStatuses,
-	mergeRowsWithPendingInputs,
-	sortPendingInputs,
-	uniqueEntriesByClientRequestId,
-	type ChatTranscriptRow,
+	mergeTranscriptEntriesByOrdinal,
+	retainTranscriptEntries,
+	retainedEarlierPageCursor,
+	type TranscriptPageApplicationGate,
+	type TranscriptPageLoadResult,
+	type TranscriptWindowLoadResult,
+	type TranscriptWindowTarget,
+} from './transcript-page-progress.js';
+import { TranscriptPageLoader } from './transcript-page-loader.js';
+import {
+	collapseBackwardTranscriptDemand,
+	loadTranscriptPageDemand,
+} from './transcript-page-demand.js';
+import {
+	loadTranscriptWindowPage,
+	preferCachedLatestTranscriptPage,
+	transcriptSnapshotInstallMode,
+	type TranscriptSnapshotInstallMode,
+} from './transcript-window-loader.js';
+import {
+	TranscriptReconnectReplayState,
+	type TranscriptBufferedBatch,
+	type TranscriptReplayApplyResult,
+} from './transcript-reconnect-replay.js';
+import {
+	echoedClientMessageOrdinals,
+	responseMessageTypesAfter,
 } from './transcript-row-projection.js';
+import {
+	ActiveTranscriptPresentationState,
+	INITIAL_VISIBLE_MESSAGES,
+} from './active-transcript-presentation-state.svelte.js';
 export type {
 	ActiveTranscriptPort,
 	ChatCursor,
 	ChatLoadMessagesOptions,
 	ChatRestoreResult,
 } from './active-transcript-port.js';
-export type { ChatTranscriptRow } from './transcript-row-projection.js';
+export type { ChatDisplayRow, ChatTranscriptRow } from './transcript-row-projection.js';
+export { INITIAL_VISIBLE_MESSAGES } from './active-transcript-presentation-state.svelte.js';
+export type { ChatLoadStatus } from './active-transcript-presentation-state.svelte.js';
 
 const MESSAGES_PER_PAGE = 50;
-export const INITIAL_VISIBLE_MESSAGES = 100;
-export const ACTIVE_TRANSCRIPT_RETENTION_LIMIT = 200;
-type ChatPage = Awaited<ReturnType<typeof getChatMessages>>;
-type SnapshotBatch = { generationId: string; messages: ChatViewMessage[]; noticeRevision: number };
-export type MessageApplyResult = 'applied' | 'generation-changed' | 'gap-detected';
+type ActiveTranscriptSnapshot = TranscriptPage & { resendCandidates?: ResendCandidate[] };
+export type MessageApplyResult = TranscriptReplayApplyResult;
 type PageApplyResult = MessageApplyResult | 'stale';
 
-export type ChatLoadStatus = 'idle' | 'loading' | 'loaded' | 'empty' | 'error';
-export type TranscriptPageLoadResult = 'loaded' | 'exhausted' | 'invalidated' | 'failed';
-export type TranscriptPageDirection = 'earlier' | 'later';
-export type TranscriptPageStatus = 'idle' | 'loading' | 'error';
-export type TranscriptWindowLoadResult = 'loaded' | 'invalidated' | 'failed';
-export type TranscriptWindowTarget = 'initial' | 'latest';
-
-export interface TranscriptPageState {
-	status: TranscriptPageStatus;
-	error: string | null;
+interface ActiveTranscriptStateOptions {
+	onSnapshotResendCandidates?: (
+		chatId: string,
+		candidates: readonly ResendCandidate[],
+	) => void;
 }
 
-function idlePageState(): TranscriptPageState {
-	return { status: 'idle', error: null };
+export interface SharedTranscriptCommit {
+	readonly chatId: string;
+	readonly transcriptViewId: string;
+	readonly messages: TranscriptMessage[];
+	readonly firstOrdinal: number;
+	readonly lastOrdinal: number;
+	readonly resendCandidates: ResendCandidate[];
+	readonly noticeRevision: number;
+	readonly outcome: Extract<ChatTranscriptApplyResult, { status: 'applied' }>;
+	readonly overlayMutation: ConversationTranscriptOverlayMutation;
 }
 
-export type ChatDisplayRow = ChatTranscriptRow | LocalNoticeRow;
-function pendingInputsFromPage(page: Pick<ChatPage, 'pendingUserInputs'>): PendingUserInput[] {
-	return sortPendingInputs(
-		page.pendingUserInputs
-			.map(normalizePendingUserInput)
-			.filter((input): input is PendingUserInput => Boolean(input)),
-	);
-}
-
-export class ActiveTranscriptState implements ActiveTranscriptPort {
-	readonly transcriptCache: ChatTranscriptCache;
-	activeChatId = $state<string | null>(null);
-	entries = $state<ChatViewMessage[]>([]);
-	generationId = $state('');
-	windowRevision = $state(0);
-	lastSeq = $state(0);
-	oldestSeq = $state(0);
-	pendingUserInputs = $state<PendingUserInput[]>([]);
-	localNotices = $state<(LocalNoticeRow & { revision: number })[]>([]);
-	visibleMessageCount = $state(INITIAL_VISIBLE_MESSAGES);
-	isLoadingMessages = $state(false);
-	hasEarlierMessages = $state(false);
-	pageStates = $state<Record<TranscriptPageDirection, TranscriptPageState>>({
-		earlier: idlePageState(),
-		later: idlePageState(),
-	});
-	totalMessages = $state(0);
-	isUserScrolledUp = $state(false);
-	loadStatus = $state<ChatLoadStatus>('idle');
-	loadError = $state<string | null>(null);
-	#snapshotBuffer: SnapshotBatch[] | null = null;
-	#loadEpoch = 0;
-	#localNoticeRevision = 0;
-	#localNoticeRevisionAtLoadStart = 0;
-	#pendingUserInputsRevision = 0;
-	#pendingUserInputsRevisionAtLoadStart = 0;
-	#pageLoadPromise: Promise<TranscriptPageLoadResult> | null = null;
-	#loadingPageChatId: string | null = null;
-	#loadingPageDirection: TranscriptPageDirection | null = null;
-	#pageLoadOperationEpoch = 0;
-	#windowNavigationEpoch = 0;
-	#preserveExpandedVisibleWindow = false;
-	#feedMutations = new ConversationFeedMutationState();
-
-	constructor(transcriptCache = new ChatTranscriptCache({ limit: INITIAL_VISIBLE_MESSAGES })) {
-		this.transcriptCache = transcriptCache;
-	}
-
-	#renderEntries = $derived.by(() =>
-		applyPendingDeliveryStatuses(
-			uniqueEntriesByClientRequestId(this.entries),
-			this.pendingUserInputs,
+function retainedWindow(
+	messages: TranscriptMessage[],
+	edge: 'earlier' | 'later',
+	nextBeforeOrdinal: number | null,
+): { retainedMessages: TranscriptMessage[]; nextBeforeOrdinal: number | null } {
+	const retainedMessages = retainTranscriptEntries(messages, edge);
+	return {
+		retainedMessages,
+		nextBeforeOrdinal: retainedEarlierPageCursor(
+			messages,
+			retainedMessages,
+			nextBeforeOrdinal,
 		),
-	);
+	};
+}
 
-	#echoedClientRequestIds = $derived.by(() => {
-		const ids = new Set<string>();
-		for (const entry of this.#renderEntries) {
-			const message = entry.message;
-			if (message instanceof UserMessage && message.metadata?.clientRequestId) {
-				ids.add(message.metadata.clientRequestId);
-			}
-		}
-		return ids;
-	});
+export class ActiveTranscriptState extends ActiveTranscriptPresentationState implements ActiveTranscriptPort {
+	readonly transcriptCache: ChatTranscriptCache;
+	#snapshotBuffer: TranscriptBufferedBatch[] | null = null;
+	#reconnectReplay = new TranscriptReconnectReplayState((chatId, batch) => this.applyMessages(
+		chatId,
+		batch.transcriptViewId,
+		batch.messages,
+		batch.firstOrdinal,
+		batch.lastOrdinal,
+		batch.resendCandidates,
+		batch.noticeRevision,
+	));
+	#loadEpoch = 0;
+	#windowNavigationEpoch = 0;
+	#pageLoader: TranscriptPageLoader;
 
-	#displayLocalNotices = $derived(
-		this.hasLaterMessages ? ([] as LocalNoticeRow[]) : this.localNotices,
-	);
-
-	#displayRows = $derived.by(() => {
-		const durableRows = this.#renderEntries.map((entry) => ({
-			kind: 'message' as const,
-			id: `${this.generationId}:${entry.seq}`,
-			seq: entry.seq,
-			message: entry.message,
-		}));
-		const merged =
-			this.visiblePendingInputs.length === 0
-				? durableRows
-				: mergeRowsWithPendingInputs(durableRows, this.visiblePendingInputs);
-		if (this.#displayLocalNotices.length === 0) return merged;
-		return [...merged, ...this.#displayLocalNotices];
-	});
-
-	#displayMessages = $derived.by(() =>
-		this.#displayRows.flatMap((row) => (row.kind === 'message' ? [row.message] : [])),
-	);
-
-	#displayMessageCount = $derived.by(
-		() =>
-			this.#renderEntries.length +
-			this.visiblePendingInputs.length +
-			this.#displayLocalNotices.length,
-	);
-
-	#visibleRows = $derived.by(() => {
-		const noticeCount = Math.min(this.#displayLocalNotices.length, this.visibleMessageCount);
-		const visibleNotices = this.#displayLocalNotices.slice(-noticeCount);
-		const messageLimit = this.visibleMessageCount - noticeCount;
-		if (messageLimit === 0) return visibleNotices;
-
-		const durableRows = this.#renderEntries.slice(-messageLimit).map((entry) => ({
-			kind: 'message' as const,
-			id: `${this.generationId}:${entry.seq}`,
-			seq: entry.seq,
-			message: entry.message,
-		}));
-		const pendingInputs = this.visiblePendingInputs;
-		const messageRows =
-			pendingInputs.length === 0
-				? durableRows
-				: mergeRowsWithPendingInputs(durableRows, pendingInputs).slice(-messageLimit);
-		return [...messageRows, ...visibleNotices];
-	});
-
-	#visibleMessages = $derived.by(() =>
-		this.#visibleRows.flatMap((row) => (row.kind === 'message' ? [row.message] : [])),
-	);
-
-	get chatMessages(): ChatMessage[] {
-		return this.#renderEntries.map((entry) => entry.message);
-	}
-
-	get feedMutationClock() {
-		return this.#feedMutations.clock;
-	}
-
-	get displayMessages(): ChatMessage[] {
-		return this.#displayMessages;
-	}
-
-	get displayRows(): readonly ChatDisplayRow[] {
-		return this.#displayRows;
-	}
-
-	get visibleRows(): ChatDisplayRow[] {
-		return this.#visibleRows;
-	}
-
-	get displayMessageCount(): number {
-		return this.#displayMessageCount;
-	}
-
-	get visibleMessages(): ChatMessage[] {
-		return this.#visibleMessages;
-	}
-
-	get newestLoadedSeq(): number {
-		return this.entries.at(-1)?.seq ?? 0;
-	}
-
-	get hasLaterMessages(): boolean {
-		return this.newestLoadedSeq > 0 && this.newestLoadedSeq < this.lastSeq;
-	}
-
-	get hasEarlierRowsToReveal(): boolean {
-		const firstVisibleSeq = this.#visibleRows.find(
-			(row): row is ChatTranscriptRow => row.kind === 'message' && row.seq !== undefined,
-		)?.seq;
-		return (
-			firstVisibleSeq !== undefined && (this.entries[0]?.seq ?? firstVisibleSeq) < firstVisibleSeq
-		);
-	}
-
-	get canLoadEarlier(): boolean {
-		return this.hasEarlierRowsToReveal || this.hasEarlierMessages;
-	}
-
-	get canAutoFillEarlier(): boolean {
-		return (
-			this.hasEarlierRowsToReveal ||
-			(this.hasEarlierMessages &&
-				this.entries.length + MESSAGES_PER_PAGE <= ACTIVE_TRANSCRIPT_RETENTION_LIMIT)
-		);
-	}
-
-	get canLoadLater(): boolean {
-		return this.hasLaterMessages;
-	}
-
-	get visiblePendingInputs(): PendingUserInput[] {
-		if (this.hasLaterMessages) return [];
-		return this.pendingUserInputs.filter(
-			(input) => !this.#echoedClientRequestIds.has(input.clientRequestId),
-		);
+	constructor(
+		transcriptCache = new ChatTranscriptCache({ limit: INITIAL_VISIBLE_MESSAGES }),
+		sharedOverlay: ConversationTranscriptOverlayView | null = null,
+		private readonly options: ActiveTranscriptStateOptions = {},
+	) {
+		super(sharedOverlay);
+		this.transcriptCache = transcriptCache;
+		this.#pageLoader = new TranscriptPageLoader(this, {
+			pageSize: MESSAGES_PER_PAGE,
+			onHistoryUnavailable: (chatId, historyState) => {
+				this.#setUnavailableHistory(chatId, historyState);
+			},
+			onPageApplied: (direction) => {
+				this.rememberExpandedVisibleWindow();
+				this.feedMutations.record(
+					direction === 'earlier' ? 'history-earlier' : 'history-later',
+				);
+			},
+			onEarlierPageProgress: (chatId, requestBeforeOrdinal, page) => {
+				this.transcriptCache.applyEarlierPage(
+					chatId,
+					page.transcriptViewId,
+					requestBeforeOrdinal,
+					page,
+				);
+			},
+		});
 	}
 
 	getCursor(): ChatCursor {
-		return { generationId: this.generationId, lastSeq: this.lastSeq };
+		const cached = this.activeChatId
+			? this.transcriptCache.readAppliedCursor(this.activeChatId)
+			: null;
+		const lastOrdinal = cached
+			&& !cached.stale
+			&& cached.transcriptViewId === this.transcriptViewId
+			? Math.min(cached.lastOrdinal, this.lastOrdinal)
+			: Math.min(this.loadedThroughOrdinal, this.lastOrdinal);
+		return { transcriptViewId: this.transcriptViewId, lastOrdinal };
+	}
+
+	beginReconnectReplay(chatId: string, transcriptViewId: string): number {
+		return this.#reconnectReplay.begin(chatId, transcriptViewId);
+	}
+
+	applyReconnectReplayPage(
+		token: number,
+		chatId: string,
+		transcriptViewId: string,
+		messages: TranscriptMessage[],
+		firstOrdinal: number,
+		lastOrdinal: number,
+		resendCandidates: ResendCandidate[],
+	): MessageApplyResult | 'stale' {
+		return this.#reconnectReplay.applyPage(token, chatId, {
+			transcriptViewId,
+			messages,
+			firstOrdinal,
+			lastOrdinal,
+			resendCandidates,
+			noticeRevision: this.noticeRevision,
+		});
+	}
+
+	finishReconnectReplay(token: number, chatId: string): MessageApplyResult | 'stale' {
+		return this.#reconnectReplay.finish(token, chatId);
+	}
+
+	abortReconnectReplay(token: number): void {
+		this.#reconnectReplay.abort(token);
 	}
 
 	applyMessages(
 		chatId: string,
-		generationId: string,
-		messages: ChatViewMessage[],
-		noticeRevision = this.#localNoticeRevision,
+		transcriptViewId: string,
+		messages: TranscriptMessage[],
+		firstOrdinal: number,
+		lastOrdinal: number,
+		resendCandidates: ResendCandidate[] = [...this.resendCandidates],
+		noticeRevision = this.noticeRevision,
 	): MessageApplyResult {
-		const previousLastSeq = this.lastSeq;
+		if (this.historyState.kind !== 'complete') {
+			this.transcriptCache.markStale(chatId);
+			return 'gap-detected';
+		}
+		const append = { firstOrdinal, lastOrdinal, messages };
+		const bufferedBatch = { transcriptViewId, ...append, noticeRevision, resendCandidates };
 		if (this.#snapshotBuffer) {
-			this.transcriptCache.applyMessages(chatId, generationId, messages);
-			this.#snapshotBuffer.push({ generationId, messages, noticeRevision });
+			this.transcriptCache.applyMessages(chatId, transcriptViewId, append);
+			this.#snapshotBuffer.push(bufferedBatch);
 			return 'applied';
 		}
-		if (this.generationId && generationId !== this.generationId) {
-			this.#invalidatePageLoad();
-			this.transcriptCache.markStale(chatId);
-			return 'generation-changed';
+		if (this.#reconnectReplay.buffer(chatId, bufferedBatch)) {
+			return 'applied';
 		}
-		const result = this.transcriptCache.applyMessages(chatId, generationId, messages);
-		if (result.status === 'generation-changed') {
+		if (this.transcriptViewId && transcriptViewId !== this.transcriptViewId) {
 			this.#invalidatePageLoad();
 			this.transcriptCache.markStale(chatId);
-			return 'generation-changed';
+			return 'view-changed';
+		}
+		const result = this.transcriptCache.applyMessages(chatId, transcriptViewId, append);
+		return this.#applyCommittedAppend(
+			chatId,
+			transcriptViewId,
+			messages,
+			firstOrdinal,
+			lastOrdinal,
+			resendCandidates,
+			noticeRevision,
+			result,
+		);
+	}
+
+	applySharedCommit(commit: SharedTranscriptCommit): MessageApplyResult {
+		const {
+			chatId,
+			transcriptViewId,
+			messages,
+			firstOrdinal,
+			lastOrdinal,
+			resendCandidates,
+			noticeRevision,
+			outcome,
+		} = commit;
+		if (this.historyState.kind !== 'complete') return 'gap-detected';
+		const bufferedBatch = {
+			transcriptViewId,
+			messages,
+			firstOrdinal,
+			lastOrdinal,
+			noticeRevision,
+			resendCandidates,
+		};
+		if (this.#snapshotBuffer) {
+			this.#snapshotBuffer.push(bufferedBatch);
+			return 'applied';
+		}
+		if (this.#reconnectReplay.buffer(chatId, bufferedBatch)) return 'applied';
+		if (this.transcriptViewId && transcriptViewId !== this.transcriptViewId) {
+			this.#invalidatePageLoad();
+			return 'view-changed';
+		}
+		return this.#applyCommittedAppend(
+			chatId,
+			transcriptViewId,
+			messages,
+			firstOrdinal,
+			lastOrdinal,
+			resendCandidates,
+			noticeRevision,
+			outcome,
+		);
+	}
+
+	applySharedOverlayMutation(mutation: ConversationTranscriptOverlayMutation): void {
+		if (!mutation.feedStructureChanged) return;
+		this.growExpandedVisibleWindow();
+		this.feedMutations.record('presentation-structure');
+	}
+
+	#applyCommittedAppend(
+		chatId: string,
+		transcriptViewId: string,
+		messages: TranscriptMessage[],
+		firstOrdinal: number,
+		lastOrdinal: number,
+		resendCandidates: ResendCandidate[],
+		noticeRevision: number,
+		result: ChatTranscriptApplyResult,
+	): MessageApplyResult {
+		if (result.status === 'view-changed') {
+			this.#invalidatePageLoad();
+			this.transcriptCache.markStale(chatId);
+			return 'view-changed';
 		}
 		if (result.status !== 'applied') {
 			const gapDetails =
 				result.status === 'gap-detected'
-					? ` expected=${result.expectedSeq} received=${result.receivedSeq}`
+					? ` expected=${result.expectedOrdinal} received=${result.receivedOrdinal}`
 					: '';
 			console.warn(
-				`[chat-state] transcript apply failed chat=${chatId} generation=${generationId} status=${result.status}${gapDetails}`,
+				`[chat-state] transcript apply failed chat=${chatId} generation=${transcriptViewId} status=${result.status}${gapDetails}`,
 			);
 			return 'gap-detected';
 		}
-		const responseMessageTypes = messages.flatMap((entry) => {
-			if (entry.seq <= previousLastSeq) return [];
-			const type = responseMessageType(entry.message);
-			return type ? [type] : [];
-		});
-		const cursorAdvanced = result.lastSeq > previousLastSeq;
-		if (this.hasLaterMessages) {
-			this.generationId = generationId;
-			this.lastSeq = result.lastSeq;
-			if (result.changed || cursorAdvanced) {
+		const appliedFrontierOrdinal = Math.min(this.loadedThroughOrdinal, this.lastOrdinal);
+		const append = { firstOrdinal, lastOrdinal, messages };
+		const responseMessageTypes = responseMessageTypesAfter(messages, appliedFrontierOrdinal);
+		const observedHeadAdvanced = result.lastOrdinal > this.lastOrdinal;
+		this.lastOrdinal = Math.max(this.lastOrdinal, result.lastOrdinal);
+		if (this.hasLaterMessages && firstOrdinal > appliedFrontierOrdinal + 1) {
+			const cacheStateChanged = result.changed || observedHeadAdvanced;
+			this.transcriptViewId = transcriptViewId;
+			if (cacheStateChanged) {
 				this.clearLocalNotices(noticeRevision);
 			}
 			if (this.entries.length > 0 && this.loadStatus !== 'error') {
 				this.loadStatus = 'loaded';
 			}
-			if (result.changed || cursorAdvanced) {
-				this.#recordFeedMutation('live-append', responseMessageTypes);
+			if (cacheStateChanged) {
+				this.feedMutations.record('live-append', responseMessageTypes);
 			}
+			if (!this.usesSharedOverlay) {
+				this.optimisticInputs.clearEchoed(echoedClientMessageOrdinals(messages));
+			}
+			this.setResendCandidates(resendCandidates);
 			return 'applied';
 		}
-		const applied = applyChatViewMessages(this.entries, messages, this.lastSeq);
+		const previousEntryCount = this.entries.length;
+		const applied = applyTranscriptAppend(this.entries, append, appliedFrontierOrdinal);
 		let entriesChanged = applied.status === 'applied' && applied.changed;
 		if (applied.status === 'applied') {
-			const shouldCompact =
-				!this.isUserScrolledUp && this.visibleMessageCount <= INITIAL_VISIBLE_MESSAGES;
-			const nextEntries =
-				shouldCompact && applied.messages.length > ACTIVE_TRANSCRIPT_RETENTION_LIMIT
-					? applied.messages.slice(-ACTIVE_TRANSCRIPT_RETENTION_LIMIT)
-					: applied.messages;
-			this.generationId = generationId;
-			if (nextEntries !== this.entries) this.entries = nextEntries;
-			this.lastSeq = applied.lastSeq;
-			this.oldestSeq = this.entries[0]?.seq ?? 0;
-			if (nextEntries.length < applied.messages.length) {
-				this.hasEarlierMessages = true;
-				this.visibleMessageCount = Math.min(this.visibleMessageCount, INITIAL_VISIBLE_MESSAGES);
-				this.#preserveExpandedVisibleWindow = false;
+			this.transcriptViewId = transcriptViewId;
+			if (applied.messages !== this.entries) this.entries = applied.messages;
+			this.loadedThroughOrdinal = applied.lastOrdinal;
+			this.hasLaterMessages = this.loadedThroughOrdinal < this.lastOrdinal;
+			if (entriesChanged && this.isUserScrolledUp) {
+				const appendedCount = Math.max(0, this.entries.length - previousEntryCount);
+				this.visibleMessageCount = Math.min(
+					this.displayMessageCount,
+					this.visibleMessageCount + appendedCount,
+				);
 			}
 		} else {
-			const restored = this.transcriptCache.get(chatId);
-			if (!restored || restored.generationId !== generationId) return 'gap-detected';
+			const restored = this.#restoreCachedTranscript(chatId);
+			if (!restored || restored.transcriptViewId !== transcriptViewId) return 'gap-detected';
 			this.#invalidatePageLoad();
 			entriesChanged = true;
-			this.generationId = restored.generationId;
-			this.entries = restored.messages;
-			this.lastSeq = restored.lastSeq;
-			this.oldestSeq = restored.oldestSeq;
+			this.transcriptViewId = restored.transcriptViewId;
+			this.entries = retainTranscriptEntries(restored.messages, 'later');
+			this.lastOrdinal = restored.lastOrdinal;
+			this.nextBeforeOrdinal = restored.nextBeforeOrdinal;
+			this.hasEarlierMessages = restored.nextBeforeOrdinal !== null;
 		}
 		if (entriesChanged) {
 			this.clearLocalNotices(noticeRevision);
 		}
-		this.totalMessages = this.entries.length;
-		if (entriesChanged && this.#preserveExpandedVisibleWindow) {
-			this.visibleMessageCount = Math.max(this.visibleMessageCount, this.displayMessageCount);
-		}
+		if (entriesChanged) this.growExpandedVisibleWindow();
 		if (this.entries.length > 0 && this.loadStatus !== 'error') {
 			this.loadStatus = 'loaded';
 		}
 		if (entriesChanged) {
-			this.#recordFeedMutation('live-append', responseMessageTypes);
+			this.feedMutations.record('live-append', responseMessageTypes);
 		}
+		if (!this.usesSharedOverlay) {
+			this.optimisticInputs.clearEchoed(echoedClientMessageOrdinals(messages));
+		}
+		this.setResendCandidates(resendCandidates);
 		return 'applied';
 	}
 
@@ -376,99 +396,259 @@ export class ActiveTranscriptState implements ActiveTranscriptPort {
 		const buffered = this.#snapshotBuffer ?? [];
 		this.#snapshotBuffer = null;
 		this.isLoadingMessages = false;
-		for (const { generationId, messages, noticeRevision } of buffered) {
-			if (this.applyMessages(chatId, generationId, messages, noticeRevision) !== 'applied') break;
+		for (const batch of buffered) {
+			if (this.applyMessages(
+				chatId,
+				batch.transcriptViewId,
+				batch.messages,
+				batch.firstOrdinal,
+				batch.lastOrdinal,
+				batch.resendCandidates,
+				batch.noticeRevision,
+			) !== 'applied') break;
 		}
 		return true;
 	}
 
 	replaceGeneration(
 		chatId: string,
-		generationId: string,
-		messages: ChatViewMessage[],
-		options: Pick<ChatViewPage, 'lastSeq' | 'pageOldestSeq' | 'hasMore'> & {
-			pendingUserInputs?: PendingUserInput[];
+		transcriptViewId: string,
+		messages: TranscriptMessage[],
+		options: Pick<
+			TranscriptPage,
+			'lastOrdinal' | 'pageOldestOrdinal' | 'nextBeforeOrdinal' | 'hasMore'
+		> & {
+			pageNewestOrdinal?: number;
+			resendCandidates?: ResendCandidate[];
 		},
 	): void {
+		const { retainedMessages, nextBeforeOrdinal } = retainedWindow(
+			messages,
+			'later',
+			options.nextBeforeOrdinal,
+		);
+		const pageNewestOrdinal = options.pageNewestOrdinal ?? options.lastOrdinal;
 		this.#invalidatePageLoad();
-		this.#preserveExpandedVisibleWindow = false;
+		this.expandedVisibleStartOrdinal = null;
+		this.historyState = { kind: 'complete' };
 		this.activeChatId = chatId;
 		this.#loadEpoch += 1;
 		this.#snapshotBuffer = null;
+		this.#reconnectReplay.reset();
 		this.transcriptCache.replaceFromPage(chatId, {
-			generationId,
+			transcriptViewId,
 			messages,
-			lastSeq: options.lastSeq,
-			pageOldestSeq: options.pageOldestSeq,
+			lastOrdinal: options.lastOrdinal,
+			pageOldestOrdinal: options.pageOldestOrdinal,
+			pageNewestOrdinal,
+			nextBeforeOrdinal: options.nextBeforeOrdinal,
 			hasMore: options.hasMore,
 		});
 		this.windowRevision += 1;
-		this.generationId = generationId;
-		this.entries = messages;
-		this.lastSeq = options.lastSeq;
-		this.oldestSeq = options.pageOldestSeq;
-		this.hasEarlierMessages = options.hasMore;
-		this.totalMessages = messages.length;
-		this.#replacePendingUserInputs(options.pendingUserInputs ?? []);
+		this.transcriptViewId = transcriptViewId;
+		this.entries = retainedMessages;
+		this.lastOrdinal = options.lastOrdinal;
+		this.loadedThroughOrdinal = pageNewestOrdinal;
+		this.nextBeforeOrdinal = nextBeforeOrdinal;
+		this.hasEarlierMessages = nextBeforeOrdinal !== null;
+		this.hasLaterMessages = pageNewestOrdinal < options.lastOrdinal;
+		if (!this.usesSharedOverlay) this.optimisticInputs.clearAll();
+		this.#replaceSnapshotResendCandidates(chatId, options.resendCandidates ?? []);
 		this.visibleMessageCount = INITIAL_VISIBLE_MESSAGES;
-		this.localNotices = [];
+		if (!this.usesSharedOverlay) this.notices.reset();
 		this.loadStatus = messages.length === 0 ? 'empty' : 'loaded';
 		this.loadError = null;
 		this.isLoadingMessages = false;
-		this.#recordFeedMutation('replacement');
+		this.feedMutations.record('replacement');
 	}
 
 	setFromPage(
 		chatId: string,
-		page: {
-			generationId: string;
-			messages: ChatViewMessage[];
-			lastSeq: number;
-			pageOldestSeq: number;
-			hasMore: boolean;
-			pendingUserInputs: PendingUserInput[];
-		},
+		page: ActiveTranscriptSnapshot,
 		epoch: number,
+	): PageApplyResult {
+		return this.#installSnapshotPage(chatId, page, epoch);
+	}
+
+	installCachedSnapshot(chatId: string): PageApplyResult {
+		const snapshot = this.#restoreCachedTranscript(chatId);
+		if (!snapshot || snapshot.stale) return 'stale';
+		const epoch = this.beginSnapshotLoad();
+		return this.#installSnapshotPage(
+			chatId,
+			{
+				transcriptViewId: snapshot.transcriptViewId,
+				messages: snapshot.messages,
+				lastOrdinal: snapshot.lastOrdinal,
+				pageOldestOrdinal: snapshot.oldestOrdinal,
+				pageNewestOrdinal: snapshot.lastOrdinal,
+				nextBeforeOrdinal: snapshot.nextBeforeOrdinal,
+				hasMore: snapshot.nextBeforeOrdinal !== null,
+			},
+			epoch,
+		);
+	}
+
+	#installSnapshotPage(
+		chatId: string,
+		page: ActiveTranscriptSnapshot,
+		epoch: number,
+		requiredInstallMode?: TranscriptSnapshotInstallMode,
 	): PageApplyResult {
 		if (epoch !== this.#loadEpoch) return 'stale';
 
 		const buffered = this.#snapshotBuffer ?? [];
 		this.#snapshotBuffer = null;
 		const hasBufferedGenerationChange = buffered.some(
-			(batch) => batch.generationId !== page.generationId,
+			(batch) => batch.transcriptViewId !== page.transcriptViewId,
 		);
 		if (hasBufferedGenerationChange) {
 			this.#invalidatePageLoad();
 			this.isLoadingMessages = false;
-			return 'generation-changed';
+			return 'view-changed';
 		}
 
+		this.#reconnectReplay.reset();
 		this.#invalidatePageLoad();
-		this.transcriptCache.replaceFromPage(chatId, page);
-		this.windowRevision += 1;
-		if (page.generationId !== this.generationId) {
-			this.#preserveExpandedVisibleWindow = false;
-			this.visibleMessageCount = Math.min(this.visibleMessageCount, INITIAL_VISIBLE_MESSAGES);
+		this.historyState = { kind: 'complete' };
+		const installMode = requiredInstallMode ?? transcriptSnapshotInstallMode({
+			activeChatId: this.activeChatId,
+			chatId,
+			transcriptViewId: this.transcriptViewId,
+			entryCount: this.entries.length,
+			loadedThroughOrdinal: this.loadedThroughOrdinal,
+			nextBeforeOrdinal: this.nextBeforeOrdinal,
+			page,
+		});
+		if (installMode === 'merge') this.#mergeSnapshot(chatId, page);
+		else if (installMode === 'preserve-window') this.#preserveWindowFromSnapshot(chatId, page);
+		else this.#replaceFromSnapshot(chatId, page);
+		if (page.resendCandidates !== undefined) {
+			this.#replaceSnapshotResendCandidates(chatId, page.resendCandidates);
 		}
-		this.generationId = page.generationId;
-		this.entries = page.messages;
-		this.lastSeq = page.lastSeq;
-		this.oldestSeq = page.pageOldestSeq;
-		this.hasEarlierMessages = page.hasMore;
-		this.totalMessages = page.messages.length;
-		if (this.#pendingUserInputsRevision === this.#pendingUserInputsRevisionAtLoadStart) {
-			this.#replacePendingUserInputs(pendingInputsFromPage(page));
-		}
-		this.clearLocalNotices(this.#localNoticeRevisionAtLoadStart);
-		this.loadStatus = page.messages.length === 0 ? 'empty' : 'loaded';
+		if (!this.usesSharedOverlay) this.clearLocalNotices(this.notices.revisionAtLoadStart);
+		this.loadStatus = this.entries.length === 0 ? 'empty' : 'loaded';
 		this.loadError = null;
 		this.isLoadingMessages = false;
-		this.#recordFeedMutation('replacement');
-		for (const { generationId, messages, noticeRevision } of buffered) {
-			const result = this.applyMessages(chatId, generationId, messages, noticeRevision);
+		for (const batch of buffered) {
+			const result = this.applyMessages(
+				chatId,
+				batch.transcriptViewId,
+				batch.messages,
+				batch.firstOrdinal,
+				batch.lastOrdinal,
+				batch.resendCandidates,
+				batch.noticeRevision,
+			);
 			if (result !== 'applied') return result;
 		}
 		return 'applied';
+	}
+
+	#replaceSnapshotResendCandidates(
+		chatId: string,
+		candidates: readonly ResendCandidate[],
+	): void {
+		if (this.options.onSnapshotResendCandidates) {
+			this.options.onSnapshotResendCandidates(chatId, candidates);
+			return;
+		}
+		this.setResendCandidates(candidates);
+	}
+
+	#mergeSnapshot(chatId: string, page: ActiveTranscriptSnapshot): void {
+		const previousEntries = this.entries;
+		const previousLastOrdinal = this.lastOrdinal;
+		const previousLoadedThroughOrdinal = this.loadedThroughOrdinal;
+		const mergedEntries = mergeTranscriptEntriesByOrdinal(previousEntries, page.messages);
+		const mergedLastOrdinal = Math.max(previousLastOrdinal, page.lastOrdinal);
+		const mergedLoadedThroughOrdinal = Math.max(
+			previousLoadedThroughOrdinal,
+			page.pageNewestOrdinal,
+		);
+		const pageExtendsEarlier = this.nextBeforeOrdinal !== null
+			&& (
+				page.nextBeforeOrdinal === null
+				|| page.nextBeforeOrdinal <= this.nextBeforeOrdinal
+			);
+		const nextBeforeOrdinal = pageExtendsEarlier
+			? page.nextBeforeOrdinal
+			: this.nextBeforeOrdinal;
+		this.transcriptCache.replaceFromPage(chatId, {
+			...page,
+			messages: mergedEntries,
+			lastOrdinal: mergedLastOrdinal,
+			pageOldestOrdinal: mergedEntries[0]?.ordinal ?? 0,
+			pageNewestOrdinal: mergedLoadedThroughOrdinal,
+			nextBeforeOrdinal,
+			hasMore: nextBeforeOrdinal !== null,
+		});
+		this.entries = mergedEntries;
+		this.lastOrdinal = mergedLastOrdinal;
+		this.loadedThroughOrdinal = mergedLoadedThroughOrdinal;
+		this.nextBeforeOrdinal = nextBeforeOrdinal;
+		this.hasEarlierMessages = nextBeforeOrdinal !== null;
+		this.hasLaterMessages = mergedLoadedThroughOrdinal < mergedLastOrdinal;
+		this.growExpandedVisibleWindow();
+		if (!this.usesSharedOverlay) {
+			this.optimisticInputs.clearEchoed(echoedClientMessageOrdinals(page.messages));
+		}
+
+		const cursorAdvanced = mergedLastOrdinal > previousLastOrdinal;
+		if (mergedEntries === previousEntries && !cursorAdvanced) return;
+		const preservesExistingPrefix = previousEntries.every(
+			(entry, index) => mergedEntries[index] === entry,
+		);
+		if (preservesExistingPrefix) {
+			this.feedMutations.record(
+				'live-append',
+				responseMessageTypesAfter(page.messages, previousLastOrdinal),
+			);
+		} else {
+			this.feedMutations.record('presentation-structure');
+		}
+	}
+
+	#preserveWindowFromSnapshot(chatId: string, page: ActiveTranscriptSnapshot): void {
+		const previouslyHadLaterMessages = this.hasLaterMessages;
+		this.transcriptCache.replaceFromPage(chatId, page);
+		this.lastOrdinal = Math.max(this.lastOrdinal, page.lastOrdinal);
+		this.hasLaterMessages = this.loadedThroughOrdinal < this.lastOrdinal;
+		if (!this.usesSharedOverlay) {
+			this.optimisticInputs.clearEchoed(echoedClientMessageOrdinals(page.messages));
+		}
+		this.growExpandedVisibleWindow();
+		if (this.hasLaterMessages !== previouslyHadLaterMessages) {
+			this.feedMutations.record('presentation-structure');
+		}
+	}
+
+	#replaceFromSnapshot(chatId: string, page: ActiveTranscriptSnapshot): void {
+		const replacesTranscriptView = this.transcriptViewId !== ''
+			&& page.transcriptViewId !== this.transcriptViewId;
+		this.transcriptCache.replaceFromPage(chatId, page);
+		this.windowRevision += 1;
+		if (replacesTranscriptView) {
+			this.expandedVisibleStartOrdinal = null;
+			this.visibleMessageCount = Math.min(this.visibleMessageCount, INITIAL_VISIBLE_MESSAGES);
+		}
+		const { retainedMessages, nextBeforeOrdinal } = retainedWindow(
+			page.messages,
+			'later',
+			page.nextBeforeOrdinal,
+		);
+		this.transcriptViewId = page.transcriptViewId;
+		this.entries = retainedMessages;
+		this.lastOrdinal = page.lastOrdinal;
+		this.loadedThroughOrdinal = page.pageNewestOrdinal;
+		this.nextBeforeOrdinal = nextBeforeOrdinal;
+		this.hasEarlierMessages = nextBeforeOrdinal !== null;
+		this.hasLaterMessages = page.pageNewestOrdinal < page.lastOrdinal;
+		if (!this.usesSharedOverlay) {
+			if (replacesTranscriptView) this.optimisticInputs.clearAll();
+			else this.optimisticInputs.clearEchoed(echoedClientMessageOrdinals(page.messages));
+		}
+		this.feedMutations.record('replacement');
 	}
 
 	async loadMessages(
@@ -485,11 +665,30 @@ export class ActiveTranscriptState implements ActiveTranscriptPort {
 		for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
 			const epoch = this.beginSnapshotLoad();
 			try {
-				const page = await getChatMessages({ chatId, limit });
-				if (this.activeChatId && this.activeChatId !== chatId) {
+				const demand = await loadTranscriptPageDemand({
+					direction: 'backward',
+					chatId,
+					visibleLimit: limit,
+					purpose: options.purpose,
+					isCurrent: () => (
+						epoch === this.#loadEpoch
+						&& (!this.activeChatId || this.activeChatId === chatId)
+					),
+				});
+				if (demand.kind === 'invalidated') {
 					this.abortSnapshotLoad(epoch);
 					return this.chatMessages;
 				}
+				if (demand.kind === 'unavailable') {
+					if (epoch !== this.#loadEpoch) return this.chatMessages;
+					this.#setUnavailableHistory(chatId, demand.response.historyState);
+					return [];
+				}
+				if (demand.kind === 'view-changed') {
+					this.abortSnapshotLoad(epoch);
+					continue;
+				}
+				const page = collapseBackwardTranscriptDemand(demand);
 				const result = this.setFromPage(chatId, page, epoch);
 
 				if (result === 'applied') return this.chatMessages;
@@ -510,135 +709,18 @@ export class ActiveTranscriptState implements ActiveTranscriptPort {
 		throw new Error(this.loadError);
 	}
 
-	async loadEarlierPage(chatId: string): Promise<TranscriptPageLoadResult> {
-		return this.#loadPage('earlier', chatId);
-	}
-
-	async loadLaterPage(chatId: string): Promise<TranscriptPageLoadResult> {
-		return this.#loadPage('later', chatId);
-	}
-
-	async #loadPage(
-		direction: TranscriptPageDirection,
+	async loadEarlierPage(
 		chatId: string,
+		applicationGate?: TranscriptPageApplicationGate,
 	): Promise<TranscriptPageLoadResult> {
-		if (this.#pageLoadPromise) {
-			return this.#loadingPageDirection === direction && this.#loadingPageChatId === chatId
-				? this.#pageLoadPromise
-				: 'invalidated';
-		}
-		if (!chatId || (direction === 'earlier' ? !this.hasEarlierMessages : !this.hasLaterMessages)) {
-			return 'exhausted';
-		}
-
-		const generationId = this.generationId;
-		const operationEpoch = this.#pageLoadOperationEpoch;
-		const newestSeq = this.newestLoadedSeq;
-		const retryError =
-			this.pageStates[direction].status === 'error' ? this.pageStates[direction].error : null;
-		this.pageStates[direction] = { status: 'loading', error: retryError };
-		const loadPromise = this.#performPageLoad(
-			direction,
-			chatId,
-			generationId,
-			operationEpoch,
-			newestSeq,
-		);
-		this.#pageLoadPromise = loadPromise;
-		this.#loadingPageChatId = chatId;
-		this.#loadingPageDirection = direction;
-		try {
-			return await loadPromise;
-		} finally {
-			if (this.#pageLoadPromise === loadPromise) {
-				this.#pageLoadPromise = null;
-				this.#loadingPageChatId = null;
-				this.#loadingPageDirection = null;
-				if (this.pageStates[direction].status === 'loading') {
-					this.pageStates[direction] = idlePageState();
-				}
-			}
-		}
+		return this.#pageLoader.load('earlier', chatId, applicationGate);
 	}
 
-	async #performPageLoad(
-		direction: TranscriptPageDirection,
+	async loadLaterPage(
 		chatId: string,
-		generationId: string,
-		operationEpoch: number,
-		newestSeq: number,
+		applicationGate?: TranscriptPageApplicationGate,
 	): Promise<TranscriptPageLoadResult> {
-		try {
-			const page = await getChatMessages(
-				direction === 'earlier'
-					? { chatId, limit: MESSAGES_PER_PAGE, beforeSeq: this.oldestSeq }
-					: {
-							chatId,
-							limit: MESSAGES_PER_PAGE,
-							beforeSeq: Math.min(newestSeq + MESSAGES_PER_PAGE + 1, this.lastSeq + 1),
-						},
-			);
-			if (!this.#isCurrentPageLoad(chatId, generationId, operationEpoch)) {
-				return 'invalidated';
-			}
-			if (page.generationId !== generationId) {
-				await this.loadMessages(chatId);
-				return 'invalidated';
-			}
-			return direction === 'earlier'
-				? this.#applyEarlierPage(page)
-				: this.#applyLaterPage(page, newestSeq);
-		} catch (error) {
-			if (this.#isCurrentPageLoad(chatId, generationId, operationEpoch)) {
-				this.pageStates[direction] = {
-					status: 'error',
-					error: error instanceof Error ? error.message : 'Page load failed',
-				};
-			}
-			console.error(`Error loading ${direction} messages:`, error);
-			return 'failed';
-		}
-	}
-
-	#applyEarlierPage(page: ChatPage): TranscriptPageLoadResult {
-		if (page.messages.length === 0) {
-			if (page.hasMore)
-				throw new Error('Earlier transcript page did not advance the loaded window');
-			this.hasEarlierMessages = false;
-			return 'exhausted';
-		}
-		const addedMessages = collectEarlierTranscriptMessages(this.oldestSeq, page.messages);
-		if (addedMessages.length === 0) {
-			if (page.hasMore)
-				throw new Error('Earlier transcript page did not advance the loaded window');
-			this.hasEarlierMessages = false;
-			return 'exhausted';
-		}
-		this.entries = [...addedMessages, ...this.entries];
-		this.oldestSeq = addedMessages[0].seq;
-		this.lastSeq = Math.max(this.lastSeq, page.lastSeq);
-		this.hasEarlierMessages = page.hasMore;
-		this.totalMessages = this.entries.length;
-		this.visibleMessageCount += addedMessages.length;
-		this.#rememberExpandedVisibleWindow();
-		this.#recordFeedMutation('history-earlier');
-		return 'loaded';
-	}
-
-	#applyLaterPage(page: ChatPage, newestSeq: number): TranscriptPageLoadResult {
-		const previousEntryCount = this.entries.length;
-		const applied = applyChatViewMessages(this.entries, page.messages, newestSeq);
-		if (applied.status !== 'applied' || !applied.changed) {
-			throw new Error('Later transcript page did not advance the loaded window');
-		}
-
-		this.entries = applied.messages;
-		this.lastSeq = Math.max(this.lastSeq, page.lastSeq);
-		this.totalMessages = this.entries.length;
-		this.visibleMessageCount += this.entries.length - previousEntryCount;
-		this.#rememberExpandedVisibleWindow();
-		this.#recordFeedMutation('history-later');
-		return 'loaded';
+		return this.#pageLoader.load('later', chatId, applicationGate);
 	}
 
 	invalidatePendingHistoryLoad(): void {
@@ -649,137 +731,38 @@ export class ActiveTranscriptState implements ActiveTranscriptPort {
 		this.#windowNavigationEpoch += 1;
 	}
 
-	#isCurrentPageLoad(chatId: string, generationId: string, operationEpoch: number): boolean {
-		return (
-			this.#pageLoadOperationEpoch === operationEpoch &&
-			this.activeChatId === chatId &&
-			this.generationId === generationId
-		);
-	}
-
 	#invalidatePageLoad(): void {
-		this.#pageLoadOperationEpoch += 1;
-		this.#pageLoadPromise = null;
-		this.#loadingPageChatId = null;
-		this.#loadingPageDirection = null;
-		this.pageStates = { earlier: idlePageState(), later: idlePageState() };
-	}
-
-	appendLocalNotice(noticeType: LocalNoticeType, content: string): void {
-		this.localNotices = [
-			...this.localNotices,
-			{
-				kind: 'local-notice',
-				id: `local_${createRandomId()}`,
-				noticeType,
-				content,
-				timestamp: new Date().toISOString(),
-				revision: ++this.#localNoticeRevision,
-			},
-		];
-		this.#growExpandedVisibleWindow();
-		this.#recordFeedMutation('presentation-structure');
-	}
-
-	clearLocalNotices(throughRevision = this.#localNoticeRevision): void {
-		const next = this.localNotices.filter((notice) => notice.revision > throughRevision);
-		if (next.length === this.localNotices.length) return;
-		this.localNotices = next;
-		this.#recordFeedMutation('presentation-structure');
-	}
-
-	setPendingUserInputs(inputs: PendingUserInput[]): void {
-		this.#replacePendingUserInputs(inputs);
-	}
-
-	upsertPendingUserInput(input: PendingUserInput): void {
-		this.clearLocalNotices();
-		const next = this.pendingUserInputs.slice();
-		const index = next.findIndex((entry) => entry.clientRequestId === input.clientRequestId);
-		if (index >= 0) next[index] = input;
-		else next.push(input);
-		this.#replacePendingUserInputs(next);
-	}
-
-	clearPendingUserInput(clientRequestId: string): void {
-		const next = this.pendingUserInputs.filter(
-			(input) => input.clientRequestId !== clientRequestId,
-		);
-		if (next.length === this.pendingUserInputs.length) return;
-		this.#replacePendingUserInputs(next);
-	}
-
-	updatePendingUserInputDeliveryStatus(
-		clientRequestId: string,
-		deliveryStatus: UserMessageDeliveryStatus,
-	): void {
-		const current = this.pendingUserInputs.find(
-			(input) => input.clientRequestId === clientRequestId,
-		);
-		if (!current || current.deliveryStatus === deliveryStatus) return;
-		this.#replacePendingUserInputs(
-			this.pendingUserInputs.map((input) =>
-				input.clientRequestId === clientRequestId ? { ...input, deliveryStatus } : input,
-			),
-		);
-	}
-
-	#replacePendingUserInputs(inputs: PendingUserInput[]): void {
-		this.#pendingUserInputsRevision += 1;
-		this.pendingUserInputs = sortPendingInputs(inputs);
-		this.#growExpandedVisibleWindow();
-		this.#recordFeedMutation('presentation-structure');
+		this.#pageLoader.invalidate();
 	}
 
 	clearMessages(): void {
+		this.#resetToEmptyTranscript();
+		this.loadStatus = 'idle';
+		this.historyState = { kind: 'complete' };
+		this.feedMutations.record('replacement');
+	}
+
+	#resetToEmptyTranscript(): void {
 		this.#invalidatePageLoad();
-		this.#preserveExpandedVisibleWindow = false;
+		this.expandedVisibleStartOrdinal = null;
 		this.#loadEpoch += 1;
 		this.windowRevision += 1;
 		this.entries = [];
-		this.generationId = '';
-		this.lastSeq = 0;
-		this.oldestSeq = 0;
-		this.#replacePendingUserInputs([]);
-		this.localNotices = [];
+		this.transcriptViewId = '';
+		this.lastOrdinal = 0;
+		this.nextBeforeOrdinal = null;
+		this.loadedThroughOrdinal = 0;
+		if (!this.usesSharedOverlay) {
+			this.optimisticInputs.clearAll();
+			this.resend.clear();
+			this.notices.reset();
+		}
 		this.hasEarlierMessages = false;
-		this.totalMessages = 0;
-		this.loadStatus = 'idle';
+		this.hasLaterMessages = false;
 		this.loadError = null;
 		this.isLoadingMessages = false;
 		this.#snapshotBuffer = null;
-		this.#recordFeedMutation('replacement');
-	}
-
-	compactToRecentMessages(): boolean {
-		if (this.entries.length <= ACTIVE_TRANSCRIPT_RETENTION_LIMIT) return false;
-		this.entries = this.entries.slice(-ACTIVE_TRANSCRIPT_RETENTION_LIMIT);
-		this.oldestSeq = this.entries[0]?.seq ?? 0;
-		this.totalMessages = this.entries.length;
-		this.hasEarlierMessages = true;
-		this.visibleMessageCount = Math.min(this.visibleMessageCount, INITIAL_VISIBLE_MESSAGES);
-		this.#preserveExpandedVisibleWindow = false;
-		this.#recordFeedMutation('presentation-structure');
-		return true;
-	}
-
-	revealEarlierLoadedRows(): boolean {
-		const previousCount = this.visibleMessageCount;
-		this.visibleMessageCount = Math.min(this.displayMessageCount, previousCount + 100);
-		const changed = this.visibleMessageCount > previousCount;
-		if (changed) {
-			this.pageStates.earlier = idlePageState();
-			this.#rememberExpandedVisibleWindow();
-			this.#recordFeedMutation('history-earlier');
-		}
-		return changed;
-	}
-
-	revealAllLoadedMessages(): void {
-		const changed = this.visibleMessageCount < this.displayMessageCount;
-		this.visibleMessageCount = Math.max(this.visibleMessageCount, this.displayMessageCount);
-		this.#rememberExpandedVisibleWindow();
-		if (changed) this.#recordFeedMutation('initial');
+		this.#reconnectReplay.reset();
 	}
 
 	async navigateToWindow(
@@ -788,13 +771,9 @@ export class ActiveTranscriptState implements ActiveTranscriptPort {
 	): Promise<TranscriptWindowLoadResult> {
 		if (!chatId || this.activeChatId !== chatId) return 'invalidated';
 		if (this.#snapshotBuffer) return 'invalidated';
-		const alreadyAtTarget =
-			target === 'latest'
-				? !this.hasLaterMessages
-				: this.hasLaterMessages ||
-					(this.oldestSeq === 1 &&
-						this.entries.length <= MESSAGES_PER_PAGE &&
-						this.entries.at(-1)?.seq === this.lastSeq);
+		const alreadyAtTarget = target === 'latest'
+			? !this.hasLaterMessages
+			: !this.hasEarlierMessages;
 
 		const windowNavigationEpoch = ++this.#windowNavigationEpoch;
 		const loadEpoch = this.#beginLoadEpoch();
@@ -802,71 +781,73 @@ export class ActiveTranscriptState implements ActiveTranscriptPort {
 		this.isLoadingMessages = false;
 		if (alreadyAtTarget) return 'loaded';
 
-		const generationId = this.generationId;
-		const latestLastSeq = this.lastSeq;
+		const transcriptViewId = this.transcriptViewId;
+		const latestLastOrdinal = this.lastOrdinal;
 
 		try {
-			const page = await getChatMessages(
-				target === 'initial'
-					? {
-							chatId,
-							limit: MESSAGES_PER_PAGE,
-							beforeSeq: Math.min(latestLastSeq + 1, MESSAGES_PER_PAGE + 1),
-						}
-					: { chatId, limit: MESSAGES_PER_PAGE },
+			const isCurrent = () => (
+				windowNavigationEpoch === this.#windowNavigationEpoch
+				&& loadEpoch === this.#loadEpoch
+				&& this.activeChatId === chatId
+				&& this.transcriptViewId === transcriptViewId
 			);
-			if (
-				windowNavigationEpoch !== this.#windowNavigationEpoch ||
-				loadEpoch !== this.#loadEpoch ||
-				this.activeChatId !== chatId ||
-				this.generationId !== generationId
-			) {
-				return 'invalidated';
+			const result = await loadTranscriptWindowPage({
+				chatId,
+				target,
+				transcriptViewId,
+				lastOrdinal: latestLastOrdinal,
+				visibleLimit: MESSAGES_PER_PAGE,
+				isCurrent,
+			});
+			if (result.kind === 'invalidated') return 'invalidated';
+			if (result.kind === 'unavailable') {
+				this.#setUnavailableHistory(chatId, result.response.historyState);
+				return 'loaded';
 			}
-			if (page.generationId !== generationId) {
+			if (result.kind === 'view-changed') {
 				this.transcriptCache.markStale(chatId);
 				return 'invalidated';
 			}
+			const page = result.page;
 
 			if (target === 'latest') {
-				const cached = this.transcriptCache.get(chatId);
-				const latestPage =
-					cached &&
-					!cached.stale &&
-					cached.generationId === page.generationId &&
-					cached.lastSeq > page.lastSeq
-						? {
-								...page,
-								messages: cached.messages,
-								lastSeq: cached.lastSeq,
-								pageOldestSeq: cached.oldestSeq,
-							}
-						: page;
-				return this.setFromPage(chatId, latestPage, loadEpoch) === 'applied'
+				const latestPage = preferCachedLatestTranscriptPage(
+					page,
+					this.#restoreCachedTranscript(chatId),
+					this.resendCandidates,
+				);
+				return this.#installSnapshotPage(chatId, latestPage, loadEpoch, 'replace') === 'applied'
 					? 'loaded'
 					: 'invalidated';
 			}
 
-			this.#preserveExpandedVisibleWindow = false;
+			this.expandedVisibleStartOrdinal = null;
 			this.windowRevision += 1;
-			this.entries = page.messages;
-			this.oldestSeq = page.pageOldestSeq;
-			this.hasEarlierMessages = false;
-			this.totalMessages = page.messages.length;
-			this.visibleMessageCount = page.messages.length;
+			const { retainedMessages, nextBeforeOrdinal } = retainedWindow(
+				page.messages,
+				'earlier',
+				page.nextBeforeOrdinal,
+			);
+			this.entries = retainedMessages;
+			this.lastOrdinal = page.lastOrdinal;
+			this.nextBeforeOrdinal = nextBeforeOrdinal;
+			this.loadedThroughOrdinal = page.pageNewestOrdinal;
+			this.hasEarlierMessages = nextBeforeOrdinal !== null;
+			this.hasLaterMessages = page.pageNewestOrdinal < page.lastOrdinal;
+			this.visibleMessageCount = retainedMessages.length;
 			if (this.hasLaterMessages) {
 				this.isUserScrolledUp = true;
 			}
 			this.loadStatus = page.messages.length === 0 ? 'empty' : 'loaded';
 			this.loadError = null;
-			this.#recordFeedMutation('replacement');
+			this.feedMutations.record('replacement');
 			return 'loaded';
 		} catch (error) {
 			if (
 				windowNavigationEpoch !== this.#windowNavigationEpoch ||
 				loadEpoch !== this.#loadEpoch ||
 				this.activeChatId !== chatId ||
-				this.generationId !== generationId
+				this.transcriptViewId !== transcriptViewId
 			) {
 				return 'invalidated';
 			}
@@ -876,8 +857,7 @@ export class ActiveTranscriptState implements ActiveTranscriptPort {
 	}
 
 	#beginLoadEpoch(): number {
-		this.#pendingUserInputsRevisionAtLoadStart = this.#pendingUserInputsRevision;
-		this.#localNoticeRevisionAtLoadStart = this.#localNoticeRevision;
+		if (!this.usesSharedOverlay) this.notices.markLoadStart();
 		return ++this.#loadEpoch;
 	}
 
@@ -887,57 +867,49 @@ export class ActiveTranscriptState implements ActiveTranscriptPort {
 		this.isUserScrolledUp = false;
 	}
 
+	#setUnavailableHistory(
+		chatId: string,
+		historyState: Exclude<ChatHistoryState, { kind: 'complete' }>,
+	): void {
+		this.activeChatId = chatId;
+		this.transcriptCache.remove(chatId);
+		this.#resetToEmptyTranscript();
+		this.visibleMessageCount = INITIAL_VISIBLE_MESSAGES;
+		this.loadStatus = 'loaded';
+		this.historyState = historyState;
+		this.feedMutations.record('replacement');
+	}
+
 	activateChat(chatId: string | null): ChatRestoreResult | null {
 		this.activeChatId = chatId;
 		this.resetForNewChat();
 		if (!chatId) return null;
+		this.drainServerNotices(chatId);
 		// Publishes the bounded cache window atomically; the virtual feed limits mounted row work.
-		const restored = this.transcriptCache.get(chatId);
+		const restored = this.#restoreCachedTranscript(chatId);
 		if (!restored) return null;
-		this.entries = restored.messages;
-		this.generationId = restored.generationId;
-		this.lastSeq = restored.lastSeq;
-		this.oldestSeq = restored.oldestSeq;
-		this.totalMessages = restored.messages.length;
+		const retainedMessages = retainTranscriptEntries(restored.messages, 'later');
+		this.entries = retainedMessages;
+		this.transcriptViewId = restored.transcriptViewId;
+		this.lastOrdinal = restored.lastOrdinal;
+		this.loadedThroughOrdinal = restored.lastOrdinal;
+		this.nextBeforeOrdinal = restored.nextBeforeOrdinal;
 		// Preserves the earlier boundary across cache restore so validation cannot insert it after paint.
-		this.hasEarlierMessages = restored.oldestSeq > 1;
-		this.loadStatus = restored.messages.length === 0 ? 'empty' : 'loaded';
-		return { count: restored.messages.length, stale: restored.stale };
+		this.hasEarlierMessages = restored.nextBeforeOrdinal !== null;
+		this.hasLaterMessages = false;
+		this.loadStatus = retainedMessages.length === 0 ? 'empty' : 'loaded';
+		return { count: retainedMessages.length, stale: restored.stale };
+	}
+
+	#restoreCachedTranscript(chatId: string): ChatTranscriptSnapshot | null {
+		const snapshot = this.transcriptCache.get(chatId);
+		if (!snapshot) return this.transcriptCache.hydrate(chatId);
+		this.transcriptCache.markAccessed(chatId);
+		return snapshot;
 	}
 
 	removeCachedMessages(chatId: string): void {
 		this.transcriptCache.remove(chatId);
 	}
 
-	#recordFeedMutation(
-		kind: ConversationFeedMutationKind,
-		responseMessageTypes: readonly string[] = [],
-	): void {
-		this.#feedMutations.record(kind, responseMessageTypes);
-	}
-
-	#rememberExpandedVisibleWindow(): void {
-		if (
-			this.#renderEntries.length > INITIAL_VISIBLE_MESSAGES &&
-			this.visibleMessageCount >= this.#renderEntries.length
-		) {
-			this.#preserveExpandedVisibleWindow = true;
-			this.#growExpandedVisibleWindow();
-		}
-	}
-
-	#growExpandedVisibleWindow(): void {
-		if (!this.#preserveExpandedVisibleWindow) return;
-		this.visibleMessageCount = Math.max(this.visibleMessageCount, this.displayMessageCount);
-	}
-}
-
-function responseMessageType(message: ChatMessage): string | null {
-	return message instanceof AssistantMessage ||
-		message instanceof ThinkingMessage ||
-		message instanceof ErrorMessage ||
-		message instanceof PermissionRequestMessage ||
-		isToolUseMessage(message)
-		? message.type
-		: null;
 }

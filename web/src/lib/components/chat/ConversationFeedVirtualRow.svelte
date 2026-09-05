@@ -1,14 +1,13 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
-	import type { VirtualItem } from '@tanstack/svelte-virtual';
+	import { onDestroy } from 'svelte';
+	import type { VirtualItem } from '$lib/virt/virtual-list-types.js';
 	import ConversationFeedVirtualItem from './ConversationFeedVirtualItem.svelte';
 	import type { ConversationFeedVirtualController } from './ConversationFeedVirtualController.svelte.js';
 	import type { ConversationFeedRetentionState } from './ConversationFeedRetentionState.svelte.js';
 	import type { ConversationVirtualFeedItem } from './conversation-feed-virtual-items.js';
-	import type { ReconciledConversationFeedRenderModel } from '$lib/chat/transcript/conversation-feed-render-model.js';
-	import type { TranscriptPageState } from '$lib/chat/transcript/active-transcript-state.svelte.js';
+	import type { ConversationFeedRenderModel } from '$lib/chat/transcript/conversation-feed-items.js';
+	import type { TranscriptPageState } from '$lib/chat/transcript/transcript-page-progress.js';
 	import type { PendingPermissionRequest } from '$lib/types/chat';
-	import type { SessionAgentId } from '$lib/types/app';
 	import type { ConversationMessageChatContext } from '$lib/chat/transcript/conversation-message-context.js';
 	import type { PermissionDecisionPayload } from '$shared/chat-command-contracts';
 	import type { ConversationFeedItemState } from './ConversationFeedItemState.svelte.js';
@@ -26,11 +25,9 @@
 		item: ConversationVirtualFeedItem;
 		controller: ConversationFeedVirtualController;
 		retention: ConversationFeedRetentionState;
-		renderModel: ReconciledConversationFeedRenderModel;
-		agentId: SessionAgentId | string;
+		renderModel: ConversationFeedRenderModel;
 		showThinking: boolean;
-		textScale: number;
-		pendingPermissionRequests: PendingPermissionRequest[];
+		pendingPermissionRequests: readonly PendingPermissionRequest[];
 		chatContext?: ConversationMessageChatContext | null;
 		earlierPageState: TranscriptPageState;
 		laterPageState: TranscriptPageState;
@@ -38,9 +35,10 @@
 		onRetry?: () => void;
 		onLoadEarlier: () => void;
 		onLoadLater: () => void;
-		onPermissionDecision?: (permissionRequestId: string, decision: PermissionDecision) => void;
-		onExitPlanMode?: (permissionRequestId: string, choice: string, plan: string) => void;
+		onPermissionDecision?: (permissionOccurrenceId: string, decision: PermissionDecision) => void;
+		onExitPlanMode?: (permissionOccurrenceId: string, choice: string, plan: string) => void;
 		onForkChat?: (upToSeq?: number) => void;
+		onAppendToDraft?: (block: string) => void;
 		onGenerateTitleFromMessage?: (message: string, messageSeq?: number) => void | Promise<void>;
 		canForkAtMessageNow: boolean;
 		itemState: ConversationFeedItemState;
@@ -52,9 +50,7 @@
 		controller,
 		retention,
 		renderModel,
-		agentId,
 		showThinking,
-		textScale,
 		pendingPermissionRequests,
 		chatContext = null,
 		earlierPageState,
@@ -66,6 +62,7 @@
 		onPermissionDecision,
 		onExitPlanMode,
 		onForkChat,
+		onAppendToDraft,
 		onGenerateTitleFromMessage,
 		canForkAtMessageNow,
 		itemState,
@@ -73,8 +70,6 @@
 
 	let wrapper: HTMLDivElement;
 	let releaseFocus: (() => void) | null = null;
-	const virtualizer = untrack(() => controller.virtualizer);
-
 	function handleFocusIn(): void {
 		releaseFocus ??= retention.acquire(item.key, 'focus');
 	}
@@ -93,22 +88,19 @@
 <div
 	bind:this={wrapper}
 	class="absolute inset-x-0 top-0 w-full"
-	style:transform={`translateY(${virtualItem.start - $virtualizer.options.scrollMargin}px)`}
+	style:transform={`translateY(${virtualItem.start}px)`}
 	data-index={virtualItem.index}
 	data-chat-virtual-item={item.key}
 	role="presentation"
 	onfocusin={handleFocusIn}
 	onfocusout={handleFocusOut}
-	{@attach controller.measureItem}
-	{@attach controller.positionReadingAnchor(virtualItem)}
+	{@attach controller.item(virtualItem.key)}
 >
 	<svelte:boundary>
 		<ConversationFeedVirtualItem
 			{item}
 			{renderModel}
-			{agentId}
 			{showThinking}
-			{textScale}
 			{pendingPermissionRequests}
 			{chatContext}
 			{earlierPageState}
@@ -120,6 +112,7 @@
 			{onPermissionDecision}
 			{onExitPlanMode}
 			{onForkChat}
+			{onAppendToDraft}
 			{onGenerateTitleFromMessage}
 			{canForkAtMessageNow}
 			{itemState}

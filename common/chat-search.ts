@@ -26,15 +26,33 @@ export interface ChatSearchRequest {
   limit?: number;
 }
 
+export interface TranscriptSearchAllowedChat {
+  readonly chatId: string;
+  readonly transcriptViewId: string;
+  readonly throughOrdinal: number;
+}
+
 export interface ChatSearchSnippet {
-  messageOrdinal: number;
+  ordinal: number;
   role: ChatSearchSnippetRole;
   timestamp: string | null;
   text: string;
 }
 
+export interface ChatSearchNavigateRequest {
+  readonly chatId: string;
+  readonly transcriptViewId: string;
+  readonly ordinal: number;
+}
+
+export interface ChatSearchNavigateResponse {
+  readonly chatId: string;
+  readonly ordinal: number;
+}
+
 export interface ChatSearchResult {
   chatId: string;
+  transcriptViewId: string;
   score: number;
   matchedMessageCount: number;
   snippets: ChatSearchSnippet[];
@@ -44,7 +62,9 @@ export interface ChatSearchIndexStatus {
   indexedChatCount: number;
   pendingChatCount: number;
   failedChatCount: number;
+  unindexedChatCount: number;
   unsupportedChatCount: number;
+  resultsTruncated: boolean;
 }
 
 export interface ChatSearchResponse {
@@ -52,4 +72,88 @@ export interface ChatSearchResponse {
   results: ChatSearchResult[];
   total: number;
   index: ChatSearchIndexStatus;
+}
+
+export type TranscriptSearchPhase =
+  | 'disabled'
+  | 'opening'
+  | 'rebuilding'
+  | 'ready'
+  | 'degraded'
+  | 'failed';
+
+export interface TranscriptSearchStatusV1 {
+  readonly version: 1;
+  readonly phase: TranscriptSearchPhase;
+  readonly chats: {
+    readonly total: number;
+    readonly indexed: number;
+    readonly pending: number;
+    readonly failed: number;
+    readonly unindexed: number;
+  };
+  readonly queuedJobs: number;
+  readonly resync: {
+    readonly completedChats: number;
+    readonly totalChats: number;
+  } | null;
+  readonly backlogRows: number;
+  readonly activeChat: {
+    readonly position: number;
+    readonly total: number;
+  } | null;
+  readonly lastErrorCode: string | null;
+  readonly updatedAt: string;
+}
+
+export interface TranscriptSearchQueryStatsV1 {
+  readonly served: number;
+  readonly timedOut: number;
+  readonly rejectedBusy: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+  readonly maxMs: number;
+}
+
+export type TranscriptSearchStatusResponse = TranscriptSearchStatusV1 & {
+  readonly queryStats: TranscriptSearchQueryStatsV1;
+};
+
+export function isTranscriptSearchStatusV1(value: unknown): value is TranscriptSearchStatusV1 {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<TranscriptSearchStatusV1>;
+  const chats = candidate.chats;
+  const resync = candidate.resync;
+  const activeChat = candidate.activeChat;
+  return !!chats
+    && typeof chats === 'object'
+    && candidate.version === 1
+    && ['disabled', 'opening', 'rebuilding', 'ready', 'degraded', 'failed']
+      .includes(candidate.phase as TranscriptSearchPhase)
+    && [
+      chats.indexed,
+      chats.pending,
+      chats.failed,
+      chats.total,
+      chats.unindexed,
+      candidate.queuedJobs,
+      candidate.backlogRows,
+    ].every((count) => typeof count === 'number' && Number.isSafeInteger(count) && count >= 0)
+    && chats.indexed + chats.pending + chats.failed + chats.unindexed >= chats.total
+    && (resync === null
+      || (!!resync
+        && typeof resync === 'object'
+        && Number.isSafeInteger(resync.completedChats)
+        && Number.isSafeInteger(resync.totalChats)
+        && resync.completedChats >= 0
+        && resync.totalChats >= resync.completedChats))
+    && (activeChat === null
+      || (!!activeChat
+        && typeof activeChat === 'object'
+        && Number.isSafeInteger(activeChat.position)
+        && Number.isSafeInteger(activeChat.total)
+        && activeChat.position >= 0
+        && activeChat.total >= activeChat.position))
+    && (candidate.lastErrorCode === null || typeof candidate.lastErrorCode === 'string')
+    && typeof candidate.updatedAt === 'string';
 }

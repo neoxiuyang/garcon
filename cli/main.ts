@@ -3,7 +3,10 @@ import fs from 'node:fs/promises';
 import { CLI_HELP, parseCliArgs, type ParsedCliCommand } from './args.js';
 import { runCatalogQuery } from './catalog-query.js';
 import { sendChatAsync, stopChat } from './chat-control.js';
+import { runAddRow, validateAddRowContent } from './chat-row.js';
 import { runChatStatus } from './chat-status.js';
+import { runChatExport } from './chat-export.js';
+import { runChatHandoff } from './chat-handoff.js';
 import { runChatWait } from './chat-wait.js';
 import { runConsultation } from './consultation.js';
 import { discoverRuntime } from './discovery.js';
@@ -20,9 +23,11 @@ export interface MainOptions {
   discoverRuntime?: typeof discoverRuntime;
 }
 
-async function readDefaultStdin(signal?: AbortSignal): Promise<string> {
+async function readStdin(
+  decoder: TextDecoder,
+  signal?: AbortSignal,
+): Promise<string> {
   const reader = Bun.stdin.stream().getReader();
-  const decoder = new TextDecoder();
   let content = '';
   const onAbort = () => {
     void reader.cancel(signal?.reason).catch(() => undefined);
@@ -33,13 +38,33 @@ async function readDefaultStdin(signal?: AbortSignal): Promise<string> {
       signal?.throwIfAborted();
       const { done, value } = await reader.read();
       if (done) break;
-      content += decoder.decode(value, { stream: true });
+      content += decodeStdin(decoder, value, true);
     }
     signal?.throwIfAborted();
-    return content + decoder.decode();
+    return content + decodeStdin(decoder, undefined, false);
   } finally {
     signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
+  }
+}
+
+function readDefaultStdin(signal?: AbortSignal): Promise<string> {
+  return readStdin(new TextDecoder(), signal);
+}
+
+function readStrictUtf8Stdin(signal?: AbortSignal): Promise<string> {
+  return readStdin(new TextDecoder('utf-8', { fatal: true }), signal);
+}
+
+function decodeStdin(
+  decoder: TextDecoder,
+  value: Uint8Array | undefined,
+  stream: boolean,
+): string {
+  try {
+    return decoder.decode(value, { stream });
+  } catch (error) {
+    throw new CliError('arguments', 'stdin must contain valid UTF-8', 2, { cause: error });
   }
 }
 
@@ -61,10 +86,13 @@ async function readPromptFromStdin(
   }
 }
 
-async function readConfiguredStdin(options: MainOptions): Promise<string> {
+async function readConfiguredStdin(
+  options: MainOptions,
+  defaultReader: (signal?: AbortSignal) => Promise<string> = readDefaultStdin,
+): Promise<string> {
   return options.readStdin
     ? await readPromptFromStdin(options.readStdin, options.signal)
-    : await readDefaultStdin(options.signal);
+    : await defaultReader(options.signal);
 }
 
 async function canonicalProjectDirectory(cwd: string): Promise<string> {
@@ -96,6 +124,15 @@ async function connectedClient(
 function interruptDiagnostic(command: ParsedCliCommand | undefined): string {
   // A one-shot control POST may have reached the server before the terminal was
   // interrupted, so a conservative ambiguity message prevents an unsafe retry.
+  if (command?.kind === 'add-row') {
+    return 'terminal interrupted; the add-row command may have reached Garcon; inspect the chat before retrying';
+  }
+  if (command?.kind === 'export') {
+    return 'terminal interrupted; no transcript export was written';
+  }
+  if (command?.kind === 'handoff') {
+    return 'terminal interrupted; no handoff artifact was written';
+  }
   return command !== undefined && (command.kind === 'send-async' || command.kind === 'stop')
     ? 'terminal interrupted; the control command may have reached Garcon; inspect the chat before retrying'
     : 'terminal interrupted; no Garcon agent was stopped';
@@ -132,6 +169,16 @@ export async function main(
       await runChatStatus(command, client, output, options.signal);
       return 0;
     }
+    if (command.kind === 'export') {
+      const client = await connectedClient(command, options);
+      await runChatExport(command, client, output, options.signal);
+      return 0;
+    }
+    if (command.kind === 'handoff') {
+      const client = await connectedClient(command, options);
+      await runChatHandoff(command, client, output, options.signal);
+      return 0;
+    }
     if (command.kind === 'stop') {
       const client = await connectedClient(command, options);
       await stopChat(command.chatId, client, output, options.signal);
@@ -149,7 +196,19 @@ export async function main(
         chatId: command.chatId,
         content: message,
         allowSteer: command.allowSteer,
+        ...(command.userMessagePresentation === undefined
+          ? {}
+          : { userMessagePresentation: command.userMessagePresentation }),
       }, client, output, options.signal);
+      return 0;
+    }
+    if (command.kind === 'add-row') {
+      const content = command.readsContentFromStdin
+        ? await readConfiguredStdin(options, readStrictUtf8Stdin)
+        : command.content ?? '';
+      const validatedContent = validateAddRowContent(content);
+      const client = await connectedClient(command, options);
+      await runAddRow(command, validatedContent, client, output, options.signal);
       return 0;
     }
     const prompt = command.readsPromptFromStdin

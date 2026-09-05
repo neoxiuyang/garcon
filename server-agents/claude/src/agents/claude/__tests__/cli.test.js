@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'bun:test';
 import { buildClaudeCLIArgs, buildClaudePermissionApprovalResponse, convertCLIMessageToChatMessages } from '../claude-cli.js';
+import { getNativeMessageRevisionSource } from '@garcon/server-agent-common/shared/native-message-source';
 import {
   ClaudeTurnState,
   claudeBackgroundTaskCount,
@@ -346,6 +347,25 @@ describe('convertCLIMessageToChatMessages', () => {
     expect(convertCLIMessageToChatMessages({ type: 'system', content: [] })).toEqual([]);
   });
 
+  it('attaches the record uuid and rendered ordinal as the native identity', () => {
+    const result = convertCLIMessageToChatMessages({
+      type: 'assistant',
+      uuid: 'uuid-live-1',
+      content: [
+        { type: 'thinking', thinking: 'reason' },
+        { type: 'text', text: 'answer' },
+      ],
+    });
+    expect(result).toHaveLength(2);
+    expect(getNativeMessageRevisionSource(result[0])).toEqual({ entryId: 'uuid-live-1', withinSourceOrdinal: 0 });
+    expect(getNativeMessageRevisionSource(result[1])).toEqual({ entryId: 'uuid-live-1', withinSourceOrdinal: 1 });
+    const withoutUuid = convertCLIMessageToChatMessages({
+      type: 'assistant',
+      content: [{ type: 'text', text: 'answer' }],
+    });
+    expect(getNativeMessageRevisionSource(withoutUuid[0])).toBeNull();
+  });
+
   it('converts text to assistant-message', () => {
     const msg = {
       type: 'assistant',
@@ -591,6 +611,40 @@ describe('claudeResultFailureMessage', () => {
         '[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null',
       ],
     })).toBe('Claude CLI turn failed: error_during_execution');
+  });
+
+  it('prefers error list prose over the result text', () => {
+    expect(claudeResultFailureMessage({
+      type: 'result',
+      subtype: 'error_max_turns',
+      is_error: true,
+      errors: ['The run exceeded its turn limit.'],
+      result: 'API Error: 500',
+    })).toBe('The run exceeded its turn limit.');
+  });
+
+  it('uses the result text for an API failure labelled subtype success', () => {
+    expect(claudeResultFailureMessage({
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      result: 'API Error: 529 overloaded',
+    })).toBe('API Error: 529 overloaded');
+  });
+
+  it('never labels a failure with the success subtype', () => {
+    expect(claudeResultFailureMessage({
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      terminal_reason: 'api_error',
+    })).toBe('Claude CLI turn failed: api_error');
+    expect(claudeResultFailureMessage({
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      api_error_status: 529,
+    })).toBe('Claude CLI turn failed: unknown error (API status 529)');
   });
 });
 

@@ -12,6 +12,7 @@ import {
 } from '$lib/chat/composer/slash-commands.js';
 import { SnippetPaletteTriggerState } from '$lib/chat/composer/snippet-palette-trigger-state.svelte.js';
 import { findSnippetTrigger } from '$lib/chat/composer/snippet-trigger.js';
+import type { PromptEditorSelection } from '$lib/prompt-editor/prompt-editor-selection.js';
 
 export class PromptComposerUiState {
 	showFileMenu = $state(false);
@@ -22,6 +23,10 @@ export class PromptComposerUiState {
 	slashCommandTrigger = $state<SlashCommandTrigger | null>(null);
 	readonly snippetPalette = new SnippetPaletteTriggerState();
 	previousChatId = $state<string | null>(null);
+	composerEditorOpen = $state(false);
+	composerEditorChatId = $state<string | null>(null);
+	composerEditorFocusRequestId = $state(0);
+	composerEditorSelection = $state<PromptEditorSelection>({ anchor: 0, head: 0 });
 
 	setFileMentionTrigger(trigger: FileMentionTrigger | null): void {
 		this.fileMentionTrigger = trigger;
@@ -60,6 +65,38 @@ export class PromptComposerUiState {
 		);
 	}
 
+	openComposerEditor(chatId: string, selection: PromptEditorSelection): void {
+		if (this.composerEditorOpen && this.composerEditorChatId === chatId) {
+			this.composerEditorFocusRequestId += 1;
+			return;
+		}
+		this.composerEditorChatId = chatId;
+		this.composerEditorSelection = selection;
+		this.composerEditorFocusRequestId += 1;
+		this.composerEditorOpen = true;
+	}
+
+	updateComposerEditorSelection(chatId: string, selection: PromptEditorSelection): void {
+		if (!this.composerEditorOpen || this.composerEditorChatId !== chatId) return;
+		this.composerEditorSelection = selection;
+	}
+
+	requestComposerEditorFocus(): void {
+		if (!this.composerEditorOpen) return;
+		this.composerEditorFocusRequestId += 1;
+	}
+
+	moveComposerEditorCaretToEnd(chatId: string, textLength: number): void {
+		if (!this.composerEditorOpen || this.composerEditorChatId !== chatId) return;
+		this.composerEditorSelection = { anchor: textLength, head: textLength };
+		this.composerEditorFocusRequestId += 1;
+	}
+
+	closeComposerEditor(): void {
+		this.composerEditorOpen = false;
+		this.composerEditorChatId = null;
+	}
+
 	/** Resets ephemeral UI on chat switch. Returns true if the chat changed. */
 	resetOnChatSwitch(nextChatId: string | null): boolean {
 		if (nextChatId === this.previousChatId) return false;
@@ -67,6 +104,7 @@ export class PromptComposerUiState {
 		this.closeFileMenu();
 		this.closeSlashMenu();
 		this.snippetPalette.reset();
+		this.closeComposerEditor();
 		return true;
 	}
 }

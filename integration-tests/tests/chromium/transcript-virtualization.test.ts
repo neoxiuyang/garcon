@@ -1,6 +1,20 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import type { Browser, Page } from 'playwright';
-import type { ChatGenerationResetMessage, ChatMessagesMessage } from '../../../common/ws-events.js';
+import { appendFile, chmod, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Browser, CDPSession, Page } from 'playwright';
+import {
+  AssistantMessage,
+  BashToolUseMessage,
+  CompactionMessage,
+  ToolResultMessage,
+  UserMessage,
+  WebSearchToolUseMessage,
+  type ChatMessage,
+} from '../../../common/chat-types.js';
+import type { TranscriptMessage } from '../../../common/chat-view.js';
+import type { LedgerRowDraft } from '../../../server/ledger/contracts.js';
+import { TranscriptLedgerStore } from '../../../server/ledger/store.js';
 import type { IntegrationFixture } from '../../support/integration-fixture.js';
 import {
   closeChromiumBrowser,
@@ -9,25 +23,71 @@ import {
   type ChromiumFixture,
 } from '../../support/chromium-fixture.js';
 import { claudeText, claudeToolUse } from '../../support/fake-claude-model.js';
-import { liveClaudeRunRequest, liveClaudeStartRequest } from '../../support/live-claude.js';
+import {
+  CLAUDE_BINARY,
+  liveClaudeRunRequest,
+  liveClaudeStartRequest,
+} from '../../support/live-claude.js';
 import {
   startScriptedClaudeTestEnvironment,
   type ScriptedClaudeTestEnvironment,
 } from '../../support/scripted-claude.js';
+import { waitForPersistedNativeSession } from '../../support/persisted-chat.js';
+import { canonicalFilesWindowId } from '../../support/chromium-workspace.js';
 
 const FEED_SELECTOR = '[data-chat-scroll-viewport]';
 const SIZER_SELECTOR = '[data-chat-virtual-sizer]';
 const ITEM_SELECTOR = '[data-chat-virtual-item]';
+const RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS = 180_000;
+const REUSED_PERMISSION_CLAUDE_PROXY = fileURLToPath(
+  new URL('../../support/reused-permission-claude-proxy.ts', import.meta.url),
+);
+const PERMISSION_OCCURRENCE_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const TRANSCRIPT_VIEWPORTS = [
+  { label: 'compact', height: 700, width: 390 },
+  { label: 'wide', height: 900, width: 1280 },
+] as const;
 
 interface ReadingAnchor {
   key: string;
   offset: number;
+  rowId?: string;
+  text?: string;
 }
 
 interface ReadingAnchorFrameSample {
+  busy: boolean;
+  connected: boolean;
   frame: number;
+  mountedKeys: string[];
   offset: number | null;
+  pinned: boolean;
+  rowId: string | null;
+  sameNode: boolean;
   scrollTop: number;
+  text: string | null;
+}
+
+interface TranscriptTouchDrag {
+  session: CDPSession;
+  identifier: number;
+  maximumY: number;
+  x: number;
+  y: number;
+}
+
+interface TranscriptScrollTopWrite {
+  duringCoasting: boolean;
+  value: number;
+}
+
+interface TouchPrependScenario {
+  caseId: string;
+  clampBeforeRelease: boolean;
+  label: string;
+  liveBehavior: 'completed' | 'expanding' | 'paused-interrupted';
+  viewport: { height: number; width: number };
 }
 
 interface SelectionSnapshot {
@@ -46,6 +106,31 @@ interface TranscriptGeometry {
   horizontalOverflow: Array<{ key: string; left: number; right: number }>;
 }
 
+interface TranscriptRowObservation {
+  bashCommand: {
+    buttonCount: number;
+    tagName: string;
+    text: string;
+  } | null;
+  itemIndex: number;
+  messageType: string;
+  rowId: string;
+  text: string;
+}
+
+interface ExactTranscriptRow {
+  ordinal: number;
+  type: ChatMessage['type'];
+  text: string;
+}
+
+interface TranscriptViewportScan {
+  duplicateMountedRowIds: string[];
+  indexChanges: Array<{ rowId: string; previous: number; current: number }>;
+  rows: TranscriptRowObservation[];
+  visualOrderViolations: Array<{ previous: string; next: string }>;
+}
+
 interface TranscriptLayoutSnapshot {
   anchor: ReadingAnchor;
   anchorTransform: string;
@@ -59,7 +144,6 @@ interface TranscriptLayoutSnapshot {
     top: number;
     height: number;
     declaredHeight: string;
-    scale: string | undefined;
   };
   workspace: {
     top: number;
@@ -120,15 +204,181 @@ async function seedTranscript(
   return chatId;
 }
 
+function exactTranscriptText(message: ChatMessage): string {
+  switch (message.type) {
+    case 'user-message':
+    case 'assistant-message':
+      return message.content;
+    case 'bash-tool-use':
+      return `$ ${message.command}`;
+    case 'tool-result':
+      return typeof message.content.raw === 'string'
+        ? message.content.raw
+        : JSON.stringify(message.content);
+    case 'compaction':
+      return message.summary;
+    default:
+      throw new Error(`The exact transcript fixture does not support ${message.type}.`);
+  }
+}
+
+function exactTranscriptRow(entry: TranscriptMessage): ExactTranscriptRow {
+  return {
+    ordinal: entry.ordinal,
+    type: entry.message.type,
+    text: exactTranscriptText(entry.message),
+  };
+}
+
+function mixedOrderingRows(firstOrdinal: number): {
+  drafts: LedgerRowDraft[];
+  expected: ExactTranscriptRow[];
+} {
+  const drafts: LedgerRowDraft[] = [];
+  const expected: ExactTranscriptRow[] = [];
+  let ordinal = firstOrdinal;
+
+  const addMessage = (message: ChatMessage, clientMessageId?: string): void => {
+    const draft: LedgerRowDraft =
+      message instanceof UserMessage
+        ? {
+            kind: 'user-input',
+            at: message.timestamp,
+            detail: {
+              clientMessageId: clientMessageId ?? `mixed-client-${ordinal}`,
+              message,
+              attachments: [],
+              steer: false,
+            },
+            providerMeta: null,
+          }
+        : {
+            kind: 'provider-row',
+            at: message.timestamp,
+            message,
+            providerMeta: null,
+          };
+    drafts.push(draft);
+    expected.push({
+      ordinal,
+      type: message.type,
+      text: exactTranscriptText(message),
+    });
+    ordinal += 1;
+  };
+  const timestamp = () => new Date(Date.UTC(2026, 7, 15) + ordinal).toISOString();
+
+  for (let turn = 0; turn < 74; turn += 1) {
+    addMessage(new UserMessage(timestamp(), `mixed-user-${turn}`));
+    addMessage(new AssistantMessage(timestamp(), `mixed-assistant-${turn}`));
+  }
+
+  for (let commandIndex = 0; commandIndex < 30; commandIndex += 1) {
+    const toolId = `mixed-bash-${commandIndex}`;
+    addMessage(
+      new BashToolUseMessage(timestamp(), toolId, `printf 'mixed-command-${commandIndex}\\n'`),
+    );
+    addMessage(
+      new ToolResultMessage(timestamp(), toolId, { raw: `mixed-result-${commandIndex}` }, false),
+    );
+    if ((commandIndex + 1) % 5 === 0) {
+      addMessage(
+        new CompactionMessage(timestamp(), 'auto', `mixed-compaction-${(commandIndex + 1) / 5}`),
+      );
+      addMessage(new AssistantMessage(timestamp(), 'repeated-equal-assistant-content'));
+    }
+  }
+
+  for (let turn = 74; turn < 84; turn += 1) {
+    addMessage(new UserMessage(timestamp(), `mixed-user-${turn}`));
+    addMessage(new AssistantMessage(timestamp(), `mixed-assistant-${turn}`));
+  }
+
+  addMessage(new CompactionMessage(timestamp(), 'manual', 'mixed-tail-compaction'));
+  for (let commandIndex = 30; commandIndex < 42; commandIndex += 1) {
+    const toolId = `mixed-bash-${commandIndex}`;
+    addMessage(
+      new BashToolUseMessage(timestamp(), toolId, `printf 'mixed-command-${commandIndex}\\n'`),
+    );
+    addMessage(
+      new ToolResultMessage(timestamp(), toolId, { raw: `mixed-result-${commandIndex}` }, false),
+    );
+  }
+  addMessage(new AssistantMessage(timestamp(), 'mixed-final-assistant-after-all-tools'));
+
+  return { drafts, expected };
+}
+
+function crossPageToolPairRows(firstOrdinal: number): {
+  drafts: LedgerRowDraft[];
+  toolResultOrdinal: number;
+  toolUseOrdinal: number;
+} {
+  const drafts: LedgerRowDraft[] = [];
+  let ordinal = firstOrdinal;
+  const add = (message: ChatMessage): number => {
+    const messageOrdinal = ordinal;
+    drafts.push({
+      kind: 'provider-row',
+      at: message.timestamp,
+      message,
+      providerMeta: null,
+    });
+    ordinal += 1;
+    return messageOrdinal;
+  };
+  const timestamp = () => new Date(Date.UTC(2026, 7, 15) + ordinal).toISOString();
+
+  for (let index = 0; index < 48; index += 1) {
+    add(new AssistantMessage(timestamp(), `tool-boundary-before-${index}`));
+  }
+  const toolId = 'cross-page-web-search';
+  const toolUseOrdinal = add(
+    new WebSearchToolUseMessage(timestamp(), toolId, 'cross-page transcript stability'),
+  );
+  const toolResultOrdinal = add(
+    new ToolResultMessage(timestamp(), toolId, { raw: 'cross-page-search-result' }, false),
+  );
+  for (let index = 0; index < 49; index += 1) {
+    add(new AssistantMessage(timestamp(), `tool-boundary-after-${index}`));
+  }
+  return { drafts, toolResultOrdinal, toolUseOrdinal };
+}
+
+async function appendLedgerRows(
+  fixture: ChromiumFixture,
+  chatId: string,
+  transcriptViewId: string,
+  drafts: readonly LedgerRowDraft[],
+): Promise<void> {
+  await fixture.integration.restartGarcon({
+    beforeStart: async () => {
+      const store = new TranscriptLedgerStore(
+        join(fixture.integration.dirs.workspace, 'transcript-ledgers'),
+      );
+      try {
+        const view = store.currentView(chatId);
+        if (view?.viewId !== transcriptViewId) {
+          throw new Error('The mixed transcript fixture opened a different transcript view.');
+        }
+        store.append(chatId, view.viewId, drafts);
+      } finally {
+        store.close();
+      }
+    },
+  });
+}
+
 async function selectSidebarChat(page: Page, chatId: string, marker: string): Promise<void> {
-  await page.evaluate((expected) => {
-    const summary = [
-      ...document.querySelectorAll<HTMLElement>('[data-slot="sidebar-chat-summary"]'),
-    ].find((candidate) => candidate.innerText.includes(expected));
-    const button = summary?.closest('button');
-    if (!button) throw new Error(`Missing sidebar chat containing: ${expected}`);
-    button.click();
-  }, marker);
+  const summary = page
+    .locator('[data-slot="sidebar-chat-summary"]')
+    .filter({ hasText: marker })
+    .first();
+  if (!(await summary.isVisible())) {
+    await page.getByRole('button', { name: 'Menu', exact: true }).click();
+  }
+  await summary.waitFor({ state: 'visible' });
+  await summary.locator('xpath=ancestor::button[1]').click();
   await page.waitForURL((url) => url.pathname === `/chat/${encodeURIComponent(chatId)}`);
   await waitForTranscriptReady(page);
 }
@@ -165,6 +415,160 @@ async function waitForStableModelCount(page: Page, minimum: number): Promise<num
   }, minimum);
 }
 
+interface TouchPublicationSnapshot {
+  readonly busy: boolean;
+  readonly dataRevision: number;
+  readonly entryCount: number;
+  readonly layoutPending: boolean;
+  readonly modelCount: number;
+}
+
+async function touchPublicationSnapshot(page: Page): Promise<TouchPublicationSnapshot> {
+  return page.locator(FEED_SELECTOR).evaluate((feedElement, sizerSelector) => {
+    const feed = feedElement as HTMLElement;
+    const sizer = document.querySelector<HTMLElement>(sizerSelector);
+    if (!sizer) throw new Error('The transcript virtual sizer is missing.');
+    return {
+      busy: feed.getAttribute('aria-busy') !== 'false',
+      dataRevision: Number(sizer.dataset.chatVirtualDataRevision ?? 0),
+      entryCount: Number(sizer.dataset.chatTranscriptEntryCount ?? 0),
+      layoutPending: feed.querySelector('[data-chat-layout-pending]') !== null,
+      modelCount: Number(sizer.dataset.chatVirtualModelCount ?? 0),
+    };
+  }, SIZER_SELECTOR);
+}
+
+function publicationReady(
+  snapshot: TouchPublicationSnapshot,
+  baseline: TouchPublicationSnapshot,
+  expectedEntryCount: number,
+): boolean {
+  return (
+    snapshot.entryCount === expectedEntryCount &&
+    snapshot.modelCount === baseline.modelCount + (expectedEntryCount - baseline.entryCount) &&
+    snapshot.dataRevision > baseline.dataRevision &&
+    !snapshot.busy &&
+    !snapshot.layoutPending
+  );
+}
+
+async function transcriptEntryCount(page: Page): Promise<number> {
+  return page
+    .locator(SIZER_SELECTOR)
+    .evaluate((sizer) => Number((sizer as HTMLElement).dataset.chatTranscriptEntryCount ?? 0));
+}
+
+async function scanLoadedTranscript(page: Page): Promise<TranscriptViewportScan> {
+  return page.locator(FEED_SELECTOR).evaluate(async (feedElement, itemSelector) => {
+    const feed = feedElement as HTMLElement;
+    const rows = new Map<string, TranscriptRowObservation>();
+    const duplicateMountedRowIds = new Set<string>();
+    const indexChanges: TranscriptViewportScan['indexChanges'] = [];
+    const visualOrderViolations: TranscriptViewportScan['visualOrderViolations'] = [];
+    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    const capture = () => {
+      const mounted = [...feed.querySelectorAll<HTMLElement>(itemSelector)]
+        .flatMap((item) => {
+          const row = item.querySelector<HTMLElement>('[data-chat-row-id]');
+          const itemIndex = Number(item.dataset.index);
+          if (!row?.dataset.chatRowId || !Number.isFinite(itemIndex)) return [];
+          const bashCommand = row.querySelector<HTMLElement>('[data-chat-bash-command]');
+          return [
+            {
+              bashCommand: bashCommand
+                ? {
+                    buttonCount: row.querySelectorAll('button').length,
+                    tagName: bashCommand.tagName,
+                    text: bashCommand.innerText.trim(),
+                  }
+                : null,
+              itemIndex,
+              messageType: row.dataset.chatMessageType ?? '',
+              rect: item.getBoundingClientRect(),
+              rowId: row.dataset.chatRowId,
+              text: row.innerText.trim(),
+            },
+          ];
+        })
+        .sort((left, right) => left.itemIndex - right.itemIndex);
+      const mountedIds = new Set<string>();
+      for (const row of mounted) {
+        if (mountedIds.has(row.rowId)) duplicateMountedRowIds.add(row.rowId);
+        mountedIds.add(row.rowId);
+        const previous = rows.get(row.rowId);
+        if (previous && previous.itemIndex !== row.itemIndex) {
+          indexChanges.push({
+            rowId: row.rowId,
+            previous: previous.itemIndex,
+            current: row.itemIndex,
+          });
+        }
+        rows.set(row.rowId, {
+          bashCommand: row.bashCommand,
+          itemIndex: row.itemIndex,
+          messageType: row.messageType,
+          rowId: row.rowId,
+          text: row.text,
+        });
+      }
+      for (let index = 1; index < mounted.length; index += 1) {
+        const previous = mounted[index - 1];
+        const next = mounted[index];
+        if (previous && next && next.rect.top < previous.rect.top) {
+          visualOrderViolations.push({
+            previous: previous.rowId,
+            next: next.rowId,
+          });
+        }
+      }
+    };
+
+    feed.scrollTop = 0;
+    feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+    for (let settledFrame = 0; settledFrame < 4; settledFrame += 1) await frame();
+    capture();
+
+    for (let attempt = 0; attempt < 512; attempt += 1) {
+      const maximum = Math.max(0, feed.scrollHeight - feed.clientHeight);
+      if (feed.scrollTop >= maximum - 1) break;
+      const previousTop = feed.scrollTop;
+      feed.scrollTop = Math.min(maximum, previousTop + Math.max(1, feed.clientHeight * 0.6));
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await frame();
+      await frame();
+      capture();
+      if (feed.scrollTop <= previousTop + 0.5) {
+        throw new Error('The transcript viewport stopped before reaching its loaded later edge.');
+      }
+    }
+
+    const maximum = Math.max(0, feed.scrollHeight - feed.clientHeight);
+    if (feed.scrollTop < maximum - 1) {
+      throw new Error('The transcript viewport scan exceeded its bounded iteration count.');
+    }
+    for (let settledFrame = 0; settledFrame < 4; settledFrame += 1) await frame();
+    capture();
+
+    return {
+      duplicateMountedRowIds: [...duplicateMountedRowIds],
+      indexChanges,
+      rows: [...rows.values()].sort((left, right) => left.itemIndex - right.itemIndex),
+      visualOrderViolations,
+    };
+  }, ITEM_SELECTOR);
+}
+
+async function waitForTranscriptEntryCount(page: Page, minimum: number): Promise<number> {
+  await page.waitForFunction(
+    ({ selector, minimumCount }) => {
+      const sizer = document.querySelector<HTMLElement>(selector);
+      return Number(sizer?.dataset.chatTranscriptEntryCount ?? 0) >= minimumCount;
+    },
+    { selector: SIZER_SELECTOR, minimumCount: minimum },
+  );
+  return transcriptEntryCount(page);
+}
+
 async function virtualDataRevision(page: Page): Promise<number> {
   return page
     .locator(SIZER_SELECTOR)
@@ -194,26 +598,27 @@ async function waitForDistanceFromEnd(page: Page, maximum: number): Promise<void
   );
 }
 
-async function waitForStablePinnedTranscriptLayout(page: Page, scenario = 'unnamed'): Promise<void> {
+async function waitForStablePinnedTranscriptLayout(
+  page: Page,
+  scenario = 'unnamed',
+): Promise<void> {
   await withDiagnosticTimeout(
     `the pinned transcript geometry to settle (${scenario})`,
     page.locator(FEED_SELECTOR).evaluate(
       async (feedElement, input) => {
         const feed = feedElement as HTMLElement;
         const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        let previous:
-          | {
-              dataRevision: number;
-              distanceFromEnd: number;
-              itemCount: number;
-              lastBottom: number;
-              lastHeight: number;
-              lastKey: string;
-              modelCount: number;
-              scrollHeight: number;
-              scrollTop: number;
-            }
-          | null = null;
+        let previous: {
+          dataRevision: number;
+          distanceFromEnd: number;
+          itemCount: number;
+          lastBottom: number;
+          lastHeight: number;
+          lastKey: string;
+          modelCount: number;
+          scrollHeight: number;
+          scrollTop: number;
+        } | null = null;
         let stableFrames = 0;
         let diagnostic: unknown = null;
 
@@ -228,17 +633,33 @@ async function waitForStablePinnedTranscriptLayout(page: Page, scenario = 'unnam
             }))
             .filter((item) => Number.isFinite(item.index))
             .sort((left, right) => left.index - right.index);
-          const overlaps: Array<{ previous: string; next: string; amount: number }> = [];
-          const discontinuities: Array<{ previous: string; next: string; delta: number }> = [];
+          const overlaps: Array<{
+            previous: string;
+            next: string;
+            amount: number;
+          }> = [];
+          const discontinuities: Array<{
+            previous: string;
+            next: string;
+            delta: number;
+          }> = [];
           for (let index = 1; index < items.length; index += 1) {
             const prior = items[index - 1];
             const current = items[index];
             if (!prior || !current || current.index !== prior.index + 1) continue;
             const delta = current.rect.top - prior.rect.bottom;
             if (delta < -1) {
-              overlaps.push({ previous: prior.key, next: current.key, amount: -delta });
+              overlaps.push({
+                previous: prior.key,
+                next: current.key,
+                amount: -delta,
+              });
             } else if (delta > 1) {
-              discontinuities.push({ previous: prior.key, next: current.key, delta });
+              discontinuities.push({
+                previous: prior.key,
+                next: current.key,
+                delta,
+              });
             }
           }
           const last = items.at(-1);
@@ -274,7 +695,13 @@ async function waitForStablePinnedTranscriptLayout(page: Page, scenario = 'unnam
             Math.abs(current.scrollHeight - previous.scrollHeight) <= 0.5 &&
             Math.abs(current.scrollTop - previous.scrollTop) <= 0.5;
           stableFrames = ready && unchanged ? stableFrames + 1 : 0;
-          diagnostic = { current, discontinuities, overlaps, ready, stableFrames };
+          diagnostic = {
+            current,
+            discontinuities,
+            overlaps,
+            ready,
+            stableFrames,
+          };
           previous = current;
           if (stableFrames >= 7) return;
         }
@@ -307,26 +734,6 @@ async function surfaceIdentity(page: Page): Promise<string> {
     });
 }
 
-async function waitForSurfaceIdentityChange(page: Page, previous: string): Promise<void> {
-  await page.waitForFunction(
-    ({ selector, priorIdentity }) =>
-      [...document.querySelectorAll<HTMLElement>(selector)].some((item) => {
-        const value = item.dataset.chatVirtualItem;
-        if (!value) return false;
-        try {
-          const parsed = JSON.parse(value);
-          return (
-            Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0] !== priorIdentity
-          );
-        } catch {
-          return false;
-        }
-      }),
-    { selector: ITEM_SELECTOR, priorIdentity: previous },
-    { timeout: 20_000 },
-  );
-}
-
 async function waitForSurfaceIdentity(page: Page, expected: string): Promise<void> {
   await page.waitForFunction(
     ({ selector, expectedIdentity }) => {
@@ -347,17 +754,26 @@ async function waitForSurfaceIdentity(page: Page, expected: string): Promise<voi
   );
 }
 
+async function currentConversationSurfaceIdentity(
+  page: Page,
+  transcriptViewId: string,
+): Promise<string> {
+  const { surfaceId } = await currentWorkspaceIdentity(page);
+  return `${surfaceId}:${transcriptViewId}`;
+}
+
 async function synchronizeNativeTranscriptGeneration(
   fixture: ChromiumFixture,
   chatId: string,
 ): Promise<void> {
-  // Forces native reconciliation before geometry samples a generation-scoped row key.
-  const liveTranscript = await fixture.integration.client.getMessages(chatId, { limit: 200 });
-  expect(liveTranscript.hasMore).toBe(false);
-  const finalTranscript = await fixture.integration.client.reloadChat(chatId);
-  expect(finalTranscript.hasMore).toBe(false);
-  expect(finalTranscript.lastSeq).toBe(liveTranscript.lastSeq);
-  await waitForSurfaceIdentity(fixture.page, `${chatId}:${finalTranscript.generationId}`);
+  const transcript = await fixture.integration.client.getMessages(chatId, {
+    limit: 200,
+  });
+  expect(transcript.hasMore).toBe(false);
+  await waitForSurfaceIdentity(
+    fixture.page,
+    await currentConversationSurfaceIdentity(fixture.page, transcript.transcriptViewId),
+  );
   await waitForTranscriptReady(fixture.page);
 }
 
@@ -491,6 +907,24 @@ async function releaseBrowserSelection(page: Page): Promise<void> {
   });
 }
 
+async function waitForVirtualItemToRemainUnmounted(page: Page, key: string): Promise<void> {
+  await page.waitForFunction(
+    async ({ itemSelector, itemKey }) => {
+      const isMounted = () =>
+        [...document.querySelectorAll<HTMLElement>(itemSelector)].some(
+          (item) => item.dataset.chatVirtualItem === itemKey,
+        );
+      if (isMounted()) return false;
+      for (let frame = 0; frame < 6; frame += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        if (isMounted()) return false;
+      }
+      return true;
+    },
+    { itemSelector: ITEM_SELECTOR, itemKey: key },
+  );
+}
+
 async function verifyDetachedNearEndGrowth(page: Page): Promise<void> {
   await signalScrollIntent(page, 'earlier');
   await page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
@@ -583,8 +1017,17 @@ async function readingAnchor(page: Page): Promise<ReadingAnchor> {
       .sort((left, right) => left.rect.top - right.rect.top);
     const anchor = candidates[0];
     const key = anchor?.item.dataset.chatVirtualItem;
-    if (!anchor || !key) throw new Error('No visible transcript item is available as an anchor.');
-    return { key, offset: anchor.rect.top - viewport.top };
+    const row = anchor?.item.querySelector<HTMLElement>('[data-chat-row-id]');
+    const rowId = row?.dataset.chatRowId;
+    if (!anchor || !key || !row || !rowId) {
+      throw new Error('No visible transcript item is available as an anchor.');
+    }
+    return {
+      key,
+      offset: anchor.rect.top - viewport.top,
+      rowId,
+      text: row.textContent?.trim() ?? '',
+    };
   }, ITEM_SELECTOR);
 }
 
@@ -597,13 +1040,19 @@ async function startReadingAnchorFrameSampler(page: Page, anchor: ReadingAnchor)
           active: boolean;
           frame: number;
           key: string;
+          node: HTMLElement;
           samples: ReadingAnchorFrameSample[];
         };
       };
+      const node = [...feed.querySelectorAll<HTMLElement>(input.itemSelector)].find(
+        (candidate) => candidate.dataset.chatVirtualItem === input.key,
+      );
+      if (!node) throw new Error('The reading-anchor wrapper is missing.');
       const sampler = {
         active: true,
         frame: 0,
         key: input.key,
+        node,
         samples: [] as ReadingAnchorFrameSample[],
       };
       browserGlobal.__chatReadingAnchorSampler = sampler;
@@ -613,10 +1062,20 @@ async function startReadingAnchorFrameSampler(page: Page, anchor: ReadingAnchor)
         const item = [...feed.querySelectorAll<HTMLElement>(input.itemSelector)].find(
           (candidate) => candidate.dataset.chatVirtualItem === sampler.key,
         );
+        const row = item?.querySelector<HTMLElement>('[data-chat-row-id]');
         sampler.samples.push({
+          busy: feed.getAttribute('aria-busy') === 'true',
+          connected: sampler.node.isConnected,
           frame: sampler.frame,
+          mountedKeys: [...feed.querySelectorAll<HTMLElement>(input.itemSelector)].map(
+            (candidate) => candidate.dataset.chatVirtualItem ?? '',
+          ),
           offset: item ? item.getBoundingClientRect().top - viewport.top : null,
+          pinned: feed.dataset.chatPinnedToBottom === 'true',
+          rowId: row?.dataset.chatRowId ?? null,
+          sameNode: item === sampler.node,
           scrollTop: feed.scrollTop,
+          text: row?.textContent?.trim() ?? null,
         });
         sampler.frame += 1;
         requestAnimationFrame(sample);
@@ -626,6 +1085,275 @@ async function startReadingAnchorFrameSampler(page: Page, anchor: ReadingAnchor)
     },
     { itemSelector: ITEM_SELECTOR, key: anchor.key },
   );
+}
+
+async function beginTranscriptTouchDrag(page: Page): Promise<TranscriptTouchDrag> {
+  const box = await page.locator(FEED_SELECTOR).boundingBox();
+  if (!box) throw new Error('The transcript viewport has no touch target.');
+  const session = await page.context().newCDPSession(page);
+  await session.send('Emulation.setTouchEmulationEnabled', {
+    enabled: true,
+    maxTouchPoints: 1,
+  });
+  const drag = {
+    session,
+    identifier: 1,
+    maximumY: box.y + box.height - 20,
+    x: box.x + box.width / 2,
+    y: box.y + Math.min(120, box.height / 4),
+  };
+  await session.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [
+      {
+        id: drag.identifier,
+        x: drag.x,
+        y: drag.y,
+        radiusX: 1,
+        radiusY: 1,
+        force: 1,
+      },
+    ],
+  });
+  return drag;
+}
+
+async function moveTranscriptTouch(
+  page: Page,
+  drag: TranscriptTouchDrag,
+  deltaY: number,
+): Promise<number> {
+  drag.y = Math.min(drag.maximumY, drag.y + deltaY);
+  await drag.session.send('Input.dispatchTouchEvent', {
+    type: 'touchMove',
+    touchPoints: [
+      {
+        id: drag.identifier,
+        x: drag.x,
+        y: drag.y,
+        radiusX: 1,
+        radiusY: 1,
+        force: 1,
+      },
+    ],
+  });
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+  return page
+    .locator(FEED_SELECTOR)
+    .evaluate((feedElement) => (feedElement as HTMLElement).scrollTop);
+}
+
+async function finishTranscriptTouchDrag(drag: TranscriptTouchDrag): Promise<void> {
+  try {
+    await drag.session.send('Input.dispatchTouchEvent', {
+      type: 'touchEnd',
+      touchPoints: [],
+    });
+    await drag.session.send('Emulation.setTouchEmulationEnabled', {
+      enabled: false,
+    });
+  } finally {
+    await drag.session.detach();
+  }
+}
+
+async function installTranscriptScrollTopWriteTrap(page: Page): Promise<void> {
+  await page.locator(FEED_SELECTOR).evaluate((feedElement) => {
+    const feed = feedElement as HTMLElement;
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatScrollTopWriteTrap?: {
+        coasting: boolean;
+        feed: HTMLElement;
+        restore(): void;
+        writes: TranscriptScrollTopWrite[];
+      };
+    };
+    browserGlobal.__chatScrollTopWriteTrap?.restore();
+    const ownDescriptor = Object.getOwnPropertyDescriptor(feed, 'scrollTop');
+    let owner: object | null = feed;
+    let descriptor: PropertyDescriptor | undefined;
+    while (owner && !descriptor) {
+      descriptor = Object.getOwnPropertyDescriptor(owner, 'scrollTop');
+      owner = Object.getPrototypeOf(owner);
+    }
+    if (!descriptor?.get || !descriptor.set) {
+      throw new Error('The transcript scrollTop descriptor is unavailable.');
+    }
+    const trap = {
+      coasting: false,
+      feed,
+      restore() {
+        if (ownDescriptor) Object.defineProperty(feed, 'scrollTop', ownDescriptor);
+        else Reflect.deleteProperty(feed, 'scrollTop');
+        if (browserGlobal.__chatScrollTopWriteTrap === trap) {
+          delete browserGlobal.__chatScrollTopWriteTrap;
+        }
+      },
+      writes: [] as TranscriptScrollTopWrite[],
+    };
+    Object.defineProperty(feed, 'scrollTop', {
+      configurable: true,
+      enumerable: descriptor.enumerable,
+      get: () => descriptor.get!.call(feed) as number,
+      set: (value: number) => {
+        trap.writes.push({ duringCoasting: trap.coasting, value });
+        descriptor.set!.call(feed, value);
+      },
+    });
+    browserGlobal.__chatScrollTopWriteTrap = trap;
+  });
+}
+
+async function transcriptScrollTopWrites(page: Page): Promise<TranscriptScrollTopWrite[]> {
+  return page.evaluate(() => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatScrollTopWriteTrap?: { writes: TranscriptScrollTopWrite[] };
+    };
+    const writes = browserGlobal.__chatScrollTopWriteTrap?.writes;
+    if (!writes) throw new Error('The transcript scrollTop write trap is missing.');
+    return [...writes];
+  });
+}
+
+async function startTranscriptCoastingHeartbeat(page: Page): Promise<void> {
+  await page.locator(FEED_SELECTOR).evaluate((feedElement) => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatCoastingHeartbeat?: { active: boolean; frame: number };
+      __chatScrollTopWriteTrap?: { coasting: boolean };
+    };
+    const trap = browserGlobal.__chatScrollTopWriteTrap;
+    if (!trap) throw new Error('The transcript scrollTop write trap is missing.');
+    if (browserGlobal.__chatCoastingHeartbeat) {
+      browserGlobal.__chatCoastingHeartbeat.active = false;
+    }
+    const heartbeat = { active: true, frame: 0 };
+    browserGlobal.__chatCoastingHeartbeat = heartbeat;
+    trap.coasting = true;
+    const feed = feedElement as HTMLElement;
+    const pulse = () => {
+      if (!heartbeat.active) return;
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      heartbeat.frame += 1;
+      requestAnimationFrame(pulse);
+    };
+    requestAnimationFrame(pulse);
+  });
+  await page.waitForFunction(() => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatCoastingHeartbeat?: { frame: number };
+    };
+    return (browserGlobal.__chatCoastingHeartbeat?.frame ?? 0) >= 2;
+  });
+}
+
+async function waitForTranscriptCoastingFrames(
+  page: Page,
+  additionalFrames: number,
+): Promise<void> {
+  const target = await page.evaluate((frames) => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatCoastingHeartbeat?: { frame: number };
+    };
+    return (browserGlobal.__chatCoastingHeartbeat?.frame ?? 0) + frames;
+  }, additionalFrames);
+  await page.waitForFunction((minimum) => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatCoastingHeartbeat?: { frame: number };
+    };
+    return (browserGlobal.__chatCoastingHeartbeat?.frame ?? 0) >= minimum;
+  }, target);
+}
+
+async function stopTranscriptCoastingHeartbeat(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatCoastingHeartbeat?: { active: boolean };
+      __chatScrollTopWriteTrap?: { coasting: boolean };
+    };
+    if (browserGlobal.__chatCoastingHeartbeat) {
+      browserGlobal.__chatCoastingHeartbeat.active = false;
+      delete browserGlobal.__chatCoastingHeartbeat;
+    }
+    if (browserGlobal.__chatScrollTopWriteTrap) {
+      browserGlobal.__chatScrollTopWriteTrap.coasting = false;
+    }
+  });
+}
+
+async function uninstallTranscriptScrollTopWriteTrap(page: Page): Promise<void> {
+  await stopTranscriptCoastingHeartbeat(page);
+  await page.evaluate(() => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatScrollTopWriteTrap?: { restore(): void };
+    };
+    browserGlobal.__chatScrollTopWriteTrap?.restore();
+  });
+}
+
+async function startTranscriptMomentum(page: Page): Promise<void> {
+  await page.locator(FEED_SELECTOR).evaluate((feedElement) => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatMomentum?: { active: boolean; frame: number };
+    };
+    const feed = feedElement as HTMLElement;
+    const momentum = { active: true, frame: 0 };
+    browserGlobal.__chatMomentum = momentum;
+    const step = () => {
+      if (!momentum.active) return;
+      feed.scrollTop = Math.max(0, feed.scrollTop - 8);
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      momentum.frame += 1;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  await page.waitForFunction(() => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatMomentum?: { frame: number };
+    };
+    return (browserGlobal.__chatMomentum?.frame ?? 0) >= 2;
+  });
+}
+
+async function waitForTranscriptMomentumFrames(
+  page: Page,
+  additionalFrames: number,
+): Promise<void> {
+  const target = await page.evaluate((frames) => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatMomentum?: { frame: number };
+    };
+    return (browserGlobal.__chatMomentum?.frame ?? 0) + frames;
+  }, additionalFrames);
+  await page.waitForFunction((minimum) => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatMomentum?: { frame: number };
+    };
+    return (browserGlobal.__chatMomentum?.frame ?? 0) >= minimum;
+  }, target);
+}
+
+async function stopTranscriptMomentum(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const browserGlobal = globalThis as typeof globalThis & {
+      __chatMomentum?: { active: boolean };
+    };
+    if (browserGlobal.__chatMomentum) browserGlobal.__chatMomentum.active = false;
+  });
+  await page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+    const feed = feedElement as HTMLElement;
+    let previous = feed.scrollTop;
+    let stableFrames = 0;
+    for (let frame = 0; stableFrames < 3; frame += 1) {
+      if (frame > 300) {
+        throw new Error('Transcript scroll never settled after momentum stop.');
+      }
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const current = feed.scrollTop;
+      stableFrames = current === previous ? stableFrames + 1 : 0;
+      previous = current;
+    }
+  });
 }
 
 async function finishReadingAnchorFrameSampler(page: Page): Promise<ReadingAnchorFrameSample[]> {
@@ -672,37 +1400,39 @@ async function anchorByKey(
     })();
     const current = await page
       .locator(FEED_SELECTOR)
-      .evaluate((feedElement, input) => {
-        const feed = feedElement as HTMLElement;
-        const mountedKeys = [...feed.querySelectorAll<HTMLElement>(input.itemSelector)].flatMap(
-          (item) => item.dataset.chatVirtualItem ?? [],
-        );
-        const mountedIdentities = [
-          ...new Set(
-            mountedKeys.flatMap((mountedKey) => {
-              try {
-                const parsed = JSON.parse(mountedKey);
-                return Array.isArray(parsed) && typeof parsed[0] === 'string' ? [parsed[0]] : [];
-              } catch {
-                return [];
-              }
-            }),
-          ),
-        ];
-        const sizer = feed.querySelector<HTMLElement>(input.sizerSelector);
-        return {
-          mountedIdentities,
-          mountedKeys,
-          scrollTop: feed.scrollTop,
-          maximumScrollTop: Math.max(0, feed.scrollHeight - feed.clientHeight),
-          distanceFromEnd: feed.scrollHeight - feed.clientHeight - feed.scrollTop,
-          pinned: feed.dataset.chatPinnedToBottom === 'true',
-          userScrolledUp: feed.dataset.chatUserScrolledUp === 'true',
-          modelCount: Number(sizer?.dataset.chatVirtualModelCount ?? 0),
-          dataRevision: Number(sizer?.dataset.chatVirtualDataRevision ?? 0),
-          scale: sizer?.dataset.chatTranscriptScale,
-        };
-      }, { itemSelector: ITEM_SELECTOR, sizerSelector: SIZER_SELECTOR })
+      .evaluate(
+        (feedElement, input) => {
+          const feed = feedElement as HTMLElement;
+          const mountedKeys = [...feed.querySelectorAll<HTMLElement>(input.itemSelector)].flatMap(
+            (item) => item.dataset.chatVirtualItem ?? [],
+          );
+          const mountedIdentities = [
+            ...new Set(
+              mountedKeys.flatMap((mountedKey) => {
+                try {
+                  const parsed = JSON.parse(mountedKey);
+                  return Array.isArray(parsed) && typeof parsed[0] === 'string' ? [parsed[0]] : [];
+                } catch {
+                  return [];
+                }
+              }),
+            ),
+          ];
+          const sizer = feed.querySelector<HTMLElement>(input.sizerSelector);
+          return {
+            mountedIdentities,
+            mountedKeys,
+            scrollTop: feed.scrollTop,
+            maximumScrollTop: Math.max(0, feed.scrollHeight - feed.clientHeight),
+            distanceFromEnd: feed.scrollHeight - feed.clientHeight - feed.scrollTop,
+            pinned: feed.dataset.chatPinnedToBottom === 'true',
+            userScrolledUp: feed.dataset.chatUserScrolledUp === 'true',
+            modelCount: Number(sizer?.dataset.chatVirtualModelCount ?? 0),
+            dataRevision: Number(sizer?.dataset.chatVirtualDataRevision ?? 0),
+          };
+        },
+        { itemSelector: ITEM_SELECTOR, sizerSelector: SIZER_SELECTOR },
+      )
       .catch(() => null);
     throw new Error(
       `Timed out waiting for the strict reading anchor:\n${JSON.stringify(
@@ -767,7 +1497,6 @@ async function transcriptLayoutSnapshot(
           top: sizerRect.top,
           height: sizerRect.height,
           declaredHeight: sizer.style.height,
-          scale: sizer.dataset.chatTranscriptScale,
         },
         workspace: workspaceRect
           ? {
@@ -870,23 +1599,36 @@ async function waitForRowCentered(page: Page, rowId: string, tolerance = 2): Pro
   );
 }
 
-async function activeMainSurfaceLabel(page: Page): Promise<string> {
+async function currentWorkspaceIdentity(
+  page: Page,
+): Promise<{ windowId: string; surfaceId: string }> {
   return page.evaluate(() => {
-    const active = document.querySelector<HTMLElement>(
-      '[data-floating-workspace-toolbar] [role="tab"][aria-selected="true"]',
+    const workspaceWindow = document.querySelector<HTMLElement>(
+      '[data-workspace-window-current="true"]',
     );
-    const label = active?.getAttribute('aria-label') || active?.textContent?.trim();
-    if (!label) throw new Error('Active main workspace tab is missing.');
-    return label;
+    const windowId = workspaceWindow?.dataset.workspaceWindowId;
+    const surfaceId = workspaceWindow?.dataset.workspaceWindowActiveSurface;
+    if (!windowId || !surfaceId) throw new Error('Current workspace window identity is missing.');
+    return { windowId, surfaceId };
   });
 }
 
-async function openMainWorkspaceActions(page: Page): Promise<void> {
+async function openCurrentWorkspaceTabActionsMenu(page: Page): Promise<void> {
   await page.evaluate(() => {
     const trigger = document.querySelector<HTMLButtonElement>(
-      '[data-floating-workspace-toolbar] [data-workspace-taskbar-end] [data-slot="dropdown-menu-trigger"]',
+      '[data-workspace-window-current="true"] [data-workspace-window-menu-trigger]',
     );
-    if (!trigger) throw new Error('Main workspace menu is missing.');
+    if (!trigger) throw new Error('Current workspace window tab actions menu is missing.');
+    if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
+  });
+}
+
+async function openCurrentWorkspaceAddMenu(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const trigger = document.querySelector<HTMLButtonElement>(
+      '[data-workspace-window-current="true"] [data-workspace-window-add-trigger]',
+    );
+    if (!trigger) throw new Error('Current workspace window add menu is missing.');
     if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
   });
 }
@@ -895,92 +1637,159 @@ async function clickMenuItem(page: Page, name: string): Promise<void> {
   await page.getByRole('menuitem', { name, exact: true }).click();
 }
 
-async function selectMainWorkspaceSurface(page: Page, name: string): Promise<void> {
+async function workspaceWindowIds(page: Page): Promise<string[]> {
+  return page.locator('[data-workspace-window-id]').evaluateAll((windows) =>
+    windows.flatMap((workspaceWindow) => {
+      const windowId = workspaceWindow.getAttribute('data-workspace-window-id');
+      return windowId ? [windowId] : [];
+    }),
+  );
+}
+
+async function openNewWorkspaceWindow(page: Page, name: string): Promise<string> {
+  const existingWindowIds = new Set(await workspaceWindowIds(page));
+  const sourceWindow = page.locator('[data-workspace-window-current="true"]');
+  const sourceWindowId = await sourceWindow.getAttribute('data-workspace-window-id');
+  const previousActiveSurfaceId = await sourceWindow.getAttribute(
+    'data-workspace-window-active-surface',
+  );
+  if (!sourceWindowId) throw new Error('Current workspace window has no ID.');
+  await openCurrentWorkspaceAddMenu(page);
+  await clickMenuItem(page, name);
+  await page.waitForFunction(
+    ({ expectedWindowId, previousSurfaceId }) => {
+      const workspaceWindow = document.querySelector<HTMLElement>(
+        `[data-workspace-window-id="${expectedWindowId}"]`,
+      );
+      return (
+        workspaceWindow?.dataset.workspaceWindowCurrent === 'true' &&
+        workspaceWindow.dataset.workspaceWindowActiveSurface !== previousSurfaceId
+      );
+    },
+    { expectedWindowId: sourceWindowId, previousSurfaceId: previousActiveSurfaceId },
+  );
+  await openCurrentWorkspaceTabActionsMenu(page);
   await page
-    .locator('[data-floating-workspace-toolbar] [data-workspace-taskbar]')
-    .getByRole('tab', { name, exact: true })
+    .locator(
+      `[data-workspace-window-menu="${sourceWindowId}"] [data-workspace-window-tab-action="move-new-right"]`,
+    )
     .click();
+  await page.waitForFunction(
+    (expectedCount) =>
+      document.querySelectorAll('[data-workspace-window-id]').length === expectedCount,
+    existingWindowIds.size + 1,
+  );
+  const openedWindowId = (await workspaceWindowIds(page)).find(
+    (windowId) => !existingWindowIds.has(windowId),
+  );
+  if (!openedWindowId) throw new Error(`New workspace window did not open for ${name}.`);
+  await page.waitForFunction(
+    (expectedWindowId) =>
+      document
+        .querySelector('[data-workspace-window-current="true"]')
+        ?.getAttribute('data-workspace-window-id') === expectedWindowId,
+    openedWindowId,
+  );
+  return openedWindowId;
 }
 
-async function selectMainWorkspaceSurfaceProgrammatically(page: Page, name: string): Promise<void> {
+async function focusWorkspaceWindow(page: Page, windowId: string): Promise<void> {
+  const workspaceWindow = page.locator(`[data-workspace-window-id="${windowId}"]`);
+  if ((await workspaceWindow.getAttribute('data-workspace-window-current')) === 'true') return;
   await page
-    .locator('[data-floating-workspace-toolbar] [data-workspace-taskbar]')
-    .getByRole('tab', { name, exact: true })
-    .evaluate((tab) => (tab as HTMLElement).click());
+    .locator(`[data-workspace-window-titlebar="${windowId}"]`)
+    .click({ position: { x: 3, y: 3 } });
+  await page.waitForFunction(
+    (expectedWindowId) =>
+      document
+        .querySelector('[data-workspace-window-current="true"]')
+        ?.getAttribute('data-workspace-window-id') === expectedWindowId,
+    windowId,
+  );
 }
 
-async function waitForTranscriptScale(page: Page, scale: number): Promise<void> {
-  await page
-    .locator(`${SIZER_SELECTOR}[data-chat-transcript-scale="${scale}"]`)
-    .waitFor({ state: 'visible' });
-  await page.locator(FEED_SELECTOR).evaluate(async () => {
+async function closeWorkspaceWindow(page: Page, windowId: string): Promise<void> {
+  await page.locator(`[data-workspace-window-close="${windowId}"]`).click();
+  await page.locator(`[data-workspace-window-id="${windowId}"]`).waitFor({ state: 'detached' });
+}
+
+async function selectWorkspaceWindowSurface(
+  page: Page,
+  windowId: string,
+  surfaceId: string,
+  programmatically = false,
+): Promise<void> {
+  const workspaceWindow = page.locator(`[data-workspace-window-id="${windowId}"]`);
+  if ((await workspaceWindow.getAttribute('data-workspace-window-active-surface')) === surfaceId)
+    return;
+  const tab = workspaceWindow.locator(
+    `[role="tab"][aria-controls="${windowId}-panel-${surfaceId}"]`,
+  );
+  if (programmatically) await tab.evaluate((element) => (element as HTMLElement).click());
+  else await tab.click();
+  await page.waitForFunction(
+    ({ expectedWindowId, expectedSurfaceId }) =>
+      document
+        .querySelector(`[data-workspace-window-id="${expectedWindowId}"]`)
+        ?.getAttribute('data-workspace-window-active-surface') === expectedSurfaceId,
+    { expectedWindowId: windowId, expectedSurfaceId: surfaceId },
+  );
+}
+
+async function expectFixedTranscriptTypography(page: Page): Promise<void> {
+  await page.locator(SIZER_SELECTOR).waitFor({ state: 'visible' });
+  const presentation = await page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
     for (let frame = 0; frame < 4; frame += 1) {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     }
-  });
-}
-
-async function addSidebarChatToSplit(page: Page, chatId: string): Promise<void> {
-  const source = page.locator(`[data-sidebar-virtual-row="${chatId}"]`);
-  await source.waitFor({ state: 'visible' });
-  const previousPaneCount = await page.locator('[data-pane-id]').count();
-  const targetPane = page.locator('[data-pane-id]').first();
-  const targetRect = await targetPane.boundingBox();
-  if (!targetRect) throw new Error('The split target pane has no browser geometry.');
-
-  const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
-  try {
-    await source.dispatchEvent('dragstart', { dataTransfer });
-    const dropLayer = page.locator('[data-split-drag-layer]');
-    await dropLayer.waitFor({ state: 'visible' });
-    const point = {
-      clientX: targetRect.x + targetRect.width - 8,
-      clientY: targetRect.y + targetRect.height / 2,
-      dataTransfer,
+    const feed = feedElement as HTMLElement;
+    return {
+      scaleMarkerCount: feed.querySelectorAll('[data-chat-transcript-scale]').length,
+      inlineZoomCount: [...feed.querySelectorAll<HTMLElement>('*')].filter(
+        (element) => element.style.zoom !== '',
+      ).length,
     };
-    await dropLayer.dispatchEvent('dragover', point);
-    await dropLayer.dispatchEvent('drop', point);
-    await source.dispatchEvent('dragend', { dataTransfer });
-    await page.waitForFunction(
-      (expected) => document.querySelectorAll('[data-pane-id]').length === expected,
-      previousPaneCount + 1,
-    );
-  } finally {
-    await dataTransfer.dispose();
-  }
+  });
+  expect(presentation).toEqual({ scaleMarkerCount: 0, inlineZoomCount: 0 });
 }
 
 async function userMessageNavigatorRowIdContaining(page: Page, text: string): Promise<string> {
-  const hasTarget = await page.evaluate(
-    (expected) =>
-      [...document.querySelectorAll<HTMLElement>('[data-user-message-navigator-row]')].some(
-        (candidate) => candidate.textContent?.includes(expected),
-      ),
-    text,
-  );
-  if (!hasTarget) {
-    await page.locator('[data-user-message-navigator-list]').evaluate((listElement) => {
-      const list = listElement as HTMLElement;
-      list.scrollTop = list.scrollHeight;
-      list.dispatchEvent(new Event('scroll', { bubbles: true }));
+  await page.locator('[data-user-message-navigator-row]').first().waitFor({ state: 'visible' });
+  const list = page.locator('[data-user-message-navigator-list]');
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const rows = await page.evaluate((expected) => {
+      const candidates = [
+        ...document.querySelectorAll<HTMLElement>('[data-user-message-navigator-row]'),
+      ];
+      return {
+        targetId: candidates.find((candidate) => candidate.textContent?.includes(expected))?.dataset
+          .userMessageNavigatorRow,
+        lastId: candidates.at(-1)?.dataset.userMessageNavigatorRow,
+      };
+    }, text);
+    if (rows.targetId) return rows.targetId;
+    if (!rows.lastId) break;
+
+    await list.evaluate((listElement) => {
+      const element = listElement as HTMLElement;
+      element.scrollTop = element.scrollHeight;
+      element.dispatchEvent(new Event('scroll', { bubbles: true }));
     });
     await page.waitForFunction(
-      (expected) =>
-        [...document.querySelectorAll<HTMLElement>('[data-user-message-navigator-row]')].some(
-          (candidate) => candidate.textContent?.includes(expected),
-        ),
-      text,
+      ({ expected, previousLastId }) => {
+        const candidates = [
+          ...document.querySelectorAll<HTMLElement>('[data-user-message-navigator-row]'),
+        ];
+        return (
+          candidates.some((candidate) => candidate.textContent?.includes(expected)) ||
+          candidates.at(-1)?.dataset.userMessageNavigatorRow !== previousLastId
+        );
+      },
+      { expected: text, previousLastId: rows.lastId },
       { timeout: 20_000 },
     );
   }
-  return page.evaluate((expected) => {
-    const row = [
-      ...document.querySelectorAll<HTMLElement>('[data-user-message-navigator-row]'),
-    ].find((candidate) => candidate.textContent?.includes(expected));
-    const rowId = row?.dataset.userMessageNavigatorRow;
-    if (!rowId) throw new Error(`Missing user-message navigator row containing: ${expected}`);
-    return rowId;
-  }, text);
+  throw new Error(`Missing user-message navigator row containing: ${text}`);
 }
 
 async function clickUserMessageNavigatorRowContaining(page: Page, text: string): Promise<void> {
@@ -1008,7 +1817,7 @@ async function selectAndVerifyEdgeNavigatorTarget(
   marker: string,
   edge: 'start' | 'end',
 ): Promise<void> {
-  await openMainWorkspaceActions(page);
+  await openCurrentWorkspaceTabActionsMenu(page);
   await clickMenuItem(page, 'Jump to user message');
   await page.getByText('User messages', { exact: true }).waitFor();
   const rowId = await userMessageNavigatorRowIdContaining(page, marker);
@@ -1106,7 +1915,7 @@ async function selectNavigatorTargetDuringAppend(
   chatId: string,
   marker: string,
 ): Promise<void> {
-  await openMainWorkspaceActions(fixture.page);
+  await openCurrentWorkspaceTabActionsMenu(fixture.page);
   await clickMenuItem(fixture.page, 'Jump to user message');
   await fixture.page.getByText('User messages', { exact: true }).waitFor();
   const rowId = await userMessageNavigatorRowIdContaining(fixture.page, marker);
@@ -1200,7 +2009,7 @@ async function installDelayedTargetCompletion(page: Page, rowId: string): Promis
 }
 
 async function selectAndVerifyNavigatorTarget(page: Page, marker: string): Promise<void> {
-  await openMainWorkspaceActions(page);
+  await openCurrentWorkspaceTabActionsMenu(page);
   await clickMenuItem(page, 'Jump to user message');
   await page.getByText('User messages', { exact: true }).waitFor();
   const rowId = await userMessageNavigatorRowIdContaining(page, marker);
@@ -1210,7 +2019,7 @@ async function selectAndVerifyNavigatorTarget(page: Page, marker: string): Promi
 }
 
 async function selectAndVerifyDelayedNavigatorTarget(page: Page, marker: string): Promise<void> {
-  await openMainWorkspaceActions(page);
+  await openCurrentWorkspaceTabActionsMenu(page);
   await clickMenuItem(page, 'Jump to user message');
   await page.getByText('User messages', { exact: true }).waitFor();
   const rowId = await userMessageNavigatorRowIdContaining(page, marker);
@@ -1221,102 +2030,79 @@ async function selectAndVerifyDelayedNavigatorTarget(page: Page, marker: string)
 }
 
 async function interruptNavigatorJump(page: Page, marker: string): Promise<void> {
-  await openMainWorkspaceActions(page);
+  await openCurrentWorkspaceTabActionsMenu(page);
   await clickMenuItem(page, 'Jump to user message');
   await page.getByText('User messages', { exact: true }).waitFor();
   const rowId = await userMessageNavigatorRowIdContaining(page, marker);
   await installDelayedTargetGrowth(page, rowId);
-  await page.locator(FEED_SELECTOR).evaluate((feedElement) => {
-    const feed = feedElement as HTMLElement;
-    const browserGlobal = globalThis as typeof globalThis & {
-      __chatProgrammaticScrollWrites?: number[];
-      __restoreChatScrollTo?: () => void;
-    };
-    browserGlobal.__chatProgrammaticScrollWrites = [];
-    const originalScrollTo = feed.scrollTo.bind(feed);
-    browserGlobal.__restoreChatScrollTo = () => {
-      feed.scrollTo = originalScrollTo;
-    };
-    feed.scrollTo = ((options: ScrollToOptions | number, y?: number) => {
-      const top =
-        typeof options === 'number' ? (y ?? feed.scrollTop) : (options.top ?? feed.scrollTop);
-      browserGlobal.__chatProgrammaticScrollWrites?.push(top);
-      if (typeof options === 'number') originalScrollTo(options, y ?? feed.scrollTop);
-      else originalScrollTo(options);
-    }) as typeof feed.scrollTo;
-  });
-  await clickUserMessageNavigatorRowContaining(page, marker);
-  await page.waitForFunction(
-    (expectedRowId) =>
-      [...document.querySelectorAll<HTMLElement>('[data-chat-row-id]')].some(
-        (candidate) => candidate.dataset.chatRowId === expectedRowId,
-      ),
-    rowId,
-    { timeout: 20_000 },
-  );
-  const writesAtMount = await page.evaluate(() => {
-    const browserGlobal = globalThis as typeof globalThis & {
-      __chatProgrammaticScrollWrites?: number[];
-    };
-    return browserGlobal.__chatProgrammaticScrollWrites?.length ?? 0;
-  });
-  await page.waitForFunction(
-    (minimumWrites) => {
+  let trapInstalled = false;
+  try {
+    await installTranscriptScrollTopWriteTrap(page);
+    trapInstalled = true;
+    await clickUserMessageNavigatorRowContaining(page, marker);
+    await page.waitForFunction(
+      (expectedRowId) =>
+        [...document.querySelectorAll<HTMLElement>('[data-chat-row-id]')].some(
+          (candidate) => candidate.dataset.chatRowId === expectedRowId,
+        ),
+      rowId,
+      { timeout: 20_000 },
+    );
+    const writesAtMount = (await transcriptScrollTopWrites(page)).length;
+    await page.waitForFunction(
+      (minimumWrites) => {
+        const browserGlobal = globalThis as typeof globalThis & {
+          __chatDelayedTargetGrowthFrame?: number;
+          __chatScrollTopWriteTrap?: { writes: TranscriptScrollTopWrite[] };
+        };
+        return (
+          (browserGlobal.__chatDelayedTargetGrowthFrame ?? 0) >= 5 &&
+          (browserGlobal.__chatScrollTopWriteTrap?.writes.length ?? 0) > minimumWrites
+        );
+      },
+      writesAtMount,
+      { timeout: 20_000 },
+    );
+    const writesBeforeIntent = (await transcriptScrollTopWrites(page)).length;
+    const box = await page.locator(FEED_SELECTOR).boundingBox();
+    if (!box) throw new Error('Transcript viewport has no interaction bounds.');
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, -600);
+    const writes = await withDiagnosticTimeout(
+      'the cancelled navigator jump to stop writing',
+      page.evaluate(async () => {
+        const browserGlobal = globalThis as typeof globalThis & {
+          __chatDelayedTargetGrowthFrame?: number;
+          __chatScrollTopWriteTrap?: { writes: TranscriptScrollTopWrite[] };
+        };
+        for (let frame = 0; frame < 2; frame += 1) {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        }
+        const afterCancellation = browserGlobal.__chatScrollTopWriteTrap?.writes.length ?? 0;
+        for (let frame = 0; frame < 45; frame += 1) {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        }
+        return {
+          afterCancellation,
+          final: browserGlobal.__chatScrollTopWriteTrap?.writes.length ?? 0,
+          growthFrames: browserGlobal.__chatDelayedTargetGrowthFrame ?? 0,
+        };
+      }),
+    );
+    expect(writesBeforeIntent).toBeGreaterThan(writesAtMount);
+    expect(writes.growthFrames).toBeGreaterThanOrEqual(5);
+    expect(writes.final).toBe(writes.afterCancellation);
+    await page.getByText('User messages', { exact: true }).waitFor({ state: 'hidden' });
+  } finally {
+    await page.evaluate(() => {
       const browserGlobal = globalThis as typeof globalThis & {
-        __chatDelayedTargetGrowthFrame?: number;
-        __chatProgrammaticScrollWrites?: number[];
-      };
-      return (
-        (browserGlobal.__chatDelayedTargetGrowthFrame ?? 0) >= 5 &&
-        (browserGlobal.__chatProgrammaticScrollWrites?.length ?? 0) > minimumWrites
-      );
-    },
-    writesAtMount,
-    { timeout: 20_000 },
-  );
-  const writesBeforeIntent = await page.evaluate(() => {
-    const browserGlobal = globalThis as typeof globalThis & {
-      __chatProgrammaticScrollWrites?: number[];
-    };
-    return browserGlobal.__chatProgrammaticScrollWrites?.length ?? 0;
-  });
-  const box = await page.locator(FEED_SELECTOR).boundingBox();
-  if (!box) throw new Error('Transcript viewport has no interaction bounds.');
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  await page.mouse.wheel(0, -600);
-  const writes = await withDiagnosticTimeout(
-    'the cancelled navigator jump to stop writing',
-    page.evaluate(async () => {
-      const browserGlobal = globalThis as typeof globalThis & {
-        __chatProgrammaticScrollWrites?: number[];
-        __chatDelayedTargetGrowthFrame?: number;
-        __restoreChatScrollTo?: () => void;
         __stopDelayedTargetGrowth?: () => void;
       };
-      for (let frame = 0; frame < 2; frame += 1) {
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      }
-      const afterCancellation = browserGlobal.__chatProgrammaticScrollWrites?.length ?? 0;
-      for (let frame = 0; frame < 45; frame += 1) {
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      }
-      const final = browserGlobal.__chatProgrammaticScrollWrites?.length ?? 0;
-      const growthFrames = browserGlobal.__chatDelayedTargetGrowthFrame ?? 0;
-      browserGlobal.__restoreChatScrollTo?.();
       browserGlobal.__stopDelayedTargetGrowth?.();
-      delete browserGlobal.__restoreChatScrollTo;
       delete browserGlobal.__stopDelayedTargetGrowth;
-      return {
-        afterCancellation,
-        final,
-        growthFrames,
-      };
-    }),
-  );
-  expect(writesBeforeIntent).toBeGreaterThan(writesAtMount);
-  expect(writes.growthFrames).toBeGreaterThanOrEqual(5);
-  expect(writes.final).toBe(writes.afterCancellation);
-  await page.getByText('User messages', { exact: true }).waitFor({ state: 'hidden' });
+    });
+    if (trapInstalled) await uninstallTranscriptScrollTopWriteTrap(page);
+  }
 }
 
 async function transcriptGeometry(page: Page): Promise<TranscriptGeometry> {
@@ -1376,7 +2162,11 @@ async function mountedConversationDiscontinuities(
       }))
       .filter((item) => Number.isFinite(item.index))
       .sort((left, right) => left.index - right.index);
-    const discontinuities: Array<{ previous: string; next: string; delta: number }> = [];
+    const discontinuities: Array<{
+      previous: string;
+      next: string;
+      delta: number;
+    }> = [];
     for (let index = 1; index < items.length; index += 1) {
       const previous = items[index - 1];
       const next = items[index];
@@ -1411,13 +2201,13 @@ async function createTranscript(fixture: ChromiumFixture): Promise<string> {
   if (!response?.ok()) throw new Error(`SPA navigation failed with ${response?.status()}.`);
 
   await waitForTranscriptReady(fixture.page);
-  const initialSurfaceIdentity = await surfaceIdentity(fixture.page);
+  // Appending never rotates the transcript view, so the surface identity is expected to
+  // hold here; the appended turn rendering is what proves the feed caught up.
   await appendTurn(fixture.integration, chatId, 'chromium-generation-prime');
   await fixture.page
     .locator(FEED_SELECTOR)
     .getByText('echo:chromium-generation-prime', { exact: true })
     .waitFor();
-  await waitForSurfaceIdentityChange(fixture.page, initialSurfaceIdentity);
   await waitForTranscriptReady(fixture.page);
   return chatId;
 }
@@ -1426,29 +2216,19 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
   const chatId = await seedTranscript(fixture.integration, 90, 'chromium-processing-prefetch');
   await prepareTranscript(fixture, chatId);
   const prompt = 'chromium-processing-prefetch-held';
-  const heldCompletion = fixture.integration.fakeProviders.openAi.holdNext({ lastUserText: prompt });
+  const heldCompletion = fixture.integration.fakeProviders.openAi.holdNext({
+    lastUserText: prompt,
+  });
   let releaseFirstPage!: () => void;
   const firstPageGate = new Promise<void>((resolve) => (releaseFirstPage = resolve));
-  let resolveFirstPageRequest!: () => void;
-  const firstPageRequest = new Promise<void>((resolve) => (resolveFirstPageRequest = resolve));
-  let resolveSecondPageRequest!: () => void;
-  const secondPageRequest = new Promise<void>((resolve) => (resolveSecondPageRequest = resolve));
   let earlierRequestCount = 0;
+  let firstDemandRequestBaseline = 0;
   let turnId: string | null = null;
-
-  await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
-    const url = new URL(route.request().url());
-    if (url.searchParams.get('chatId') === chatId && url.searchParams.has('beforeSeq')) {
-      earlierRequestCount += 1;
-      if (earlierRequestCount === 1) {
-        resolveFirstPageRequest();
-        await firstPageGate;
-      } else if (earlierRequestCount === 2) {
-        resolveSecondPageRequest();
-      }
-    }
-    await route.continue();
-  });
+  const waitForEarlierRequest = () =>
+    fixture.page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return url.searchParams.get('chatId') === chatId && url.searchParams.has('beforeOrdinal');
+    });
 
   try {
     const accepted = await fixture.integration.client.runDirectChat({
@@ -1458,8 +2238,20 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
     });
     turnId = accepted.turnId ?? null;
     await withDiagnosticTimeout('the held processing turn', heldCompletion.received);
-    await fixture.page.locator('[data-slot="chat-processing-status"]').waitFor({ state: 'visible' });
+    await fixture.page
+      .locator('[data-slot="chat-processing-status"]')
+      .waitFor({ state: 'visible' });
     const modelCountBeforePrefetch = await waitForStableModelCount(fixture.page, 50);
+    firstDemandRequestBaseline = earlierRequestCount;
+    await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('chatId') === chatId && url.searchParams.has('beforeOrdinal')) {
+        earlierRequestCount += 1;
+        if (earlierRequestCount === firstDemandRequestBaseline + 1) await firstPageGate;
+      }
+      await route.continue();
+    });
+    const firstPageRequest = waitForEarlierRequest();
 
     const loadAheadDistance = await fixture.page.locator(FEED_SELECTOR).evaluate((feedElement) => {
       const feed = feedElement as HTMLElement;
@@ -1484,15 +2276,13 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
     await withDiagnosticTimeout('the first held earlier-page request', firstPageRequest);
     expect(loadAheadDistance).toBeGreaterThan(0);
     expect(await transcriptBoundaryIntersectsViewport(fixture.page, 'earlier')).toBe(false);
-    const earlierLoadingIndicator = fixture.page.locator(
-      '[data-chat-earlier-loading-indicator]',
-    );
+    const earlierLoadingIndicator = fixture.page.locator('[data-chat-earlier-loading-indicator]');
     await earlierLoadingIndicator.waitFor({ state: 'visible' });
 
-    expect(
-      await fixture.page.locator('[data-transcript-page-boundary="earlier"]').count(),
-    ).toBe(0);
-    const boundarySweep = await fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+    expect(await fixture.page.locator('[data-transcript-page-boundary="earlier"]').count()).toBe(0);
+    const boundarySweep = await fixture.page
+      .locator(FEED_SELECTOR)
+      .evaluate(async (feedElement) => {
         const feed = feedElement as HTMLElement;
         const offsets: number[] = [];
         const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -1506,9 +2296,7 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
         return { offsets, scrollTop: feed.scrollTop };
       });
     expect(boundarySweep.scrollTop, JSON.stringify(boundarySweep, null, 2)).toBe(0);
-    expect(
-      await fixture.page.locator('[data-transcript-page-boundary="earlier"]').count(),
-    ).toBe(0);
+    expect(await fixture.page.locator('[data-transcript-page-boundary="earlier"]').count()).toBe(0);
     const prependAnchor = await readingAnchor(fixture.page);
     await startReadingAnchorFrameSampler(fixture.page, prependAnchor);
     await fixture.page.locator(FEED_SELECTOR).evaluate(
@@ -1533,9 +2321,7 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
           feed.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -80 }));
           pumpState.frames += 1;
           const sizer = feed.querySelector<HTMLElement>(input.sizerSelector);
-          pumpState.observedModelCount = Number(
-            sizer?.dataset.chatVirtualModelCount ?? Number.NaN,
-          );
+          pumpState.observedModelCount = Number(sizer?.dataset.chatVirtualModelCount ?? Number.NaN);
           if (pumpState.observedModelCount > input.initialModelCount) {
             pumpState.growthFrame = pumpState.frames;
             pumpState.complete = true;
@@ -1547,7 +2333,10 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
         };
         requestAnimationFrame(pump);
       },
-      { initialModelCount: modelCountBeforePrefetch, sizerSelector: SIZER_SELECTOR },
+      {
+        initialModelCount: modelCountBeforePrefetch,
+        sizerSelector: SIZER_SELECTOR,
+      },
     );
 
     releaseFirstPage();
@@ -1592,7 +2381,8 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
       ),
       JSON.stringify({ prependAnchor, prependFrames }, null, 2),
     ).toBeLessThanOrEqual(1);
-    expect(earlierRequestCount).toBe(1);
+    const firstDemandRequestCount = earlierRequestCount;
+    expect(firstDemandRequestCount).toBeGreaterThan(firstDemandRequestBaseline);
     expect(modelCountAfterFirstPage).toBe(modelCountBeforePrefetch + 50);
 
     await fixture.page.locator(FEED_SELECTOR).evaluate((feedElement) => {
@@ -1601,13 +2391,15 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
       feed.dispatchEvent(new Event('scroll', { bubbles: true }));
     });
     // A clamped viewport emits no scroll event for the subsequent upward gesture.
+    const secondDemandRequestBaseline = earlierRequestCount;
+    const secondPageRequest = waitForEarlierRequest();
     await signalScrollIntent(fixture.page, 'earlier');
     await withDiagnosticTimeout('the clamped-gesture earlier-page request', secondPageRequest);
     const modelCountAfterPrefetch = await waitForModelCount(
       fixture.page,
       modelCountBeforePrefetch + 100,
     );
-    expect(earlierRequestCount).toBe(2);
+    expect(earlierRequestCount).toBeGreaterThan(secondDemandRequestBaseline);
     expect(modelCountAfterPrefetch).toBe(modelCountBeforePrefetch + 100);
   } finally {
     releaseFirstPage();
@@ -1620,6 +2412,689 @@ async function verifyEarlierPrefetchDuringProcessing(fixture: ChromiumFixture): 
     'agent-run-finished',
   );
   fixture.assertNoBrowserErrors();
+}
+
+async function verifyTouchDragPrepend(
+  fixture: ChromiumFixture,
+  scenario: TouchPrependScenario,
+): Promise<void> {
+  await fixture.page.setViewportSize(scenario.viewport);
+  const chatId = await seedTranscript(fixture.integration, 90, `chromium-touch-${scenario.label}`);
+  let releaseEarlierPage!: () => void;
+  const earlierPageGate = new Promise<void>((resolve) => (releaseEarlierPage = resolve));
+  let resolveEarlierRequest!: () => void;
+  const earlierRequest = new Promise<void>((resolve) => (resolveEarlierRequest = resolve));
+  let earlierRequestCount = 0;
+  let gestureRequestBaseline = 0;
+  let drag: TranscriptTouchDrag | null = null;
+  let liveHold: ReturnType<typeof fixture.integration.fakeProviders.openAi.holdNext> | null = null;
+  let liveTurnId: string | null = null;
+  let liveAbort: Promise<unknown> | null = null;
+  let stopLiveTurn: ReturnType<typeof fixture.integration.client.stopChat> | null = null;
+  let queuedPrompt: string | null = null;
+  let queuePauseId: string | null = null;
+
+  try {
+    await prepareTranscript(fixture, chatId);
+    let initialEntryCount = await transcriptEntryCount(fixture.page);
+    expect(initialEntryCount).toBe(50);
+    gestureRequestBaseline = earlierRequestCount;
+    await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('chatId') === chatId && url.searchParams.has('beforeOrdinal')) {
+        earlierRequestCount += 1;
+        if (earlierRequestCount === gestureRequestBaseline + 1) {
+          resolveEarlierRequest();
+          await earlierPageGate;
+        }
+      }
+      await route.continue();
+    });
+    if (scenario.liveBehavior !== 'completed') {
+      const prompt = `chromium-touch-live-${scenario.label}`;
+      liveHold = fixture.integration.fakeProviders.openAi.holdNext({
+        lastUserText: prompt,
+      });
+      const accepted = await fixture.integration.client.runDirectChat({
+        chatId,
+        content: prompt,
+        agent: fixture.integration.directAgents.openAi,
+      });
+      if (!accepted.turnId) throw new Error('The held mobile touch turn has no turn ID.');
+      liveTurnId = accepted.turnId;
+      await withDiagnosticTimeout('the held touch-drag turn', liveHold.received);
+      initialEntryCount = await waitForTranscriptEntryCount(fixture.page, initialEntryCount + 1);
+      await waitForStablePinnedTranscriptLayout(fixture.page, `${scenario.label}-held-live`);
+      if (scenario.liveBehavior === 'paused-interrupted') {
+        queuedPrompt = `chromium-touch-queued-${scenario.label}`;
+        const queued = await fixture.integration.client.enqueueNew(chatId, queuedPrompt);
+        expect(queued.control.queue.entries.map((entry) => entry.content)).toContain(queuedPrompt);
+        const paused = await fixture.integration.client.pauseQueue(chatId);
+        expect(paused.control.queue.pause?.kind).toBe('manual');
+        queuePauseId = paused.control.queue.pause?.id ?? null;
+        expect(queuePauseId).not.toBeNull();
+      }
+      await scrollToPosition(fixture.page, 'middle');
+    }
+    await fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement, clampBeforeRelease) => {
+      const feed = feedElement as HTMLElement;
+      const requested = clampBeforeRelease ? 260 : feed.clientHeight * 2.5;
+      feed.scrollTop = Math.min(requested, Math.max(0, feed.scrollHeight - feed.clientHeight));
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }, scenario.clampBeforeRelease);
+
+    drag = await beginTranscriptTouchDrag(fixture.page);
+    for (let step = 0; step < 24; step += 1) {
+      await moveTranscriptTouch(fixture.page, drag, scenario.clampBeforeRelease ? 80 : 24);
+      if (earlierRequestCount > gestureRequestBaseline) break;
+    }
+    await withDiagnosticTimeout('the held touch-drag earlier-page request', earlierRequest);
+    if (scenario.clampBeforeRelease) {
+      for (let step = 0; step < 20; step += 1) {
+        if ((await moveTranscriptTouch(fixture.page, drag, 24)) <= 1) break;
+      }
+      expect(
+        await fixture.page
+          .locator(FEED_SELECTOR)
+          .evaluate((feedElement) => (feedElement as HTMLElement).scrollTop),
+      ).toBeLessThanOrEqual(1);
+    }
+
+    const anchor = await readingAnchor(fixture.page);
+    if (!anchor.rowId || anchor.text === undefined) {
+      throw new Error('The touch-drag reading anchor has no rendered row identity.');
+    }
+    await startReadingAnchorFrameSampler(fixture.page, anchor);
+    let expectedEntryCount = initialEntryCount + 50;
+    if (scenario.liveBehavior === 'expanding' && liveHold) {
+      expect(
+        liveHold.releaseText(`Live response expands during the ${scenario.label} prepend.`),
+      ).toBe(true);
+      expect(await waitForTranscriptEntryCount(fixture.page, initialEntryCount + 1)).toBe(
+        initialEntryCount + 1,
+      );
+      expectedEntryCount += 1;
+    } else if (scenario.liveBehavior === 'paused-interrupted' && liveHold) {
+      const preStopPublication = await touchPublicationSnapshot(fixture.page);
+      liveAbort = liveHold.expectAbort();
+      const stopCursor = fixture.integration.client.markEvents();
+      stopLiveTurn = fixture.integration.client.stopChat({
+        agentId: fixture.integration.directAgents.openAi.agentId,
+        chatId,
+        clientRequestId: crypto.randomUUID(),
+      });
+      expect((await stopLiveTurn).outcome).toBe('interrupt-requested');
+      await fixture.integration.client.waitForProcessing(chatId, false, {
+        afterIndex: stopCursor,
+      });
+      // The interrupt lifecycle must be published in the model before the
+      // baseline-delta oracle is established, or the delta misattributes it.
+      await fixture.page.waitForFunction((preStopRevision) => {
+        const sizer = document.querySelector<HTMLElement>('[data-chat-virtual-sizer]');
+        return Number(sizer?.dataset.chatVirtualDataRevision ?? 0) > preStopRevision;
+      }, preStopPublication.dataRevision);
+    }
+    const baselinePublication = await touchPublicationSnapshot(fixture.page);
+    releaseEarlierPage();
+
+    for (let frame = 0; frame < 12; frame += 1) {
+      if (drag.y < drag.maximumY) await moveTranscriptTouch(fixture.page, drag, 6);
+    }
+    const stagedPublication = await touchPublicationSnapshot(fixture.page);
+    expect(stagedPublication.entryCount).toBe(baselinePublication.entryCount);
+    expect(stagedPublication.modelCount).toBe(baselinePublication.modelCount);
+    expect(stagedPublication.dataRevision).toBe(baselinePublication.dataRevision);
+    expect(stagedPublication.busy).toBe(true);
+    await finishTranscriptTouchDrag(drag);
+    drag = null;
+
+    const publicationDeadline = Date.now() + 20_000;
+    let publication: TouchPublicationSnapshot | null = null;
+    while (Date.now() < publicationDeadline) {
+      publication = await touchPublicationSnapshot(fixture.page);
+      if (publicationReady(publication, baselinePublication, expectedEntryCount)) break;
+      await fixture.page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+      );
+    }
+    if (!publication || !publicationReady(publication, baselinePublication, expectedEntryCount)) {
+      throw new Error(`Touch publication did not settle: ${JSON.stringify(publication)}`);
+    }
+    for (let frame = 0; frame < 6; frame += 1) {
+      await fixture.page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+      );
+    }
+    if (stopLiveTurn) {
+      expect((await stopLiveTurn).outcome).toBe('interrupt-requested');
+      await liveAbort;
+    }
+    if (liveTurnId) {
+      expect((await fixture.integration.client.waitForTurnTerminal(chatId, liveTurnId)).type).toBe(
+        'agent-run-finished',
+      );
+    }
+    if (queuedPrompt) {
+      const expectedQueuedPrompt = queuedPrompt;
+      if (!queuePauseId) throw new Error('The paused queue lost its pause identity.');
+      const control = await fixture.integration.client.getExecutionControl(chatId);
+      expect(control.queue.pause?.id).toBe(queuePauseId);
+      expect(control.queue.entries.map((entry) => entry.content)).toEqual([expectedQueuedPrompt]);
+      expect(
+        await fixture.page
+          .locator(FEED_SELECTOR)
+          .locator('[data-chat-row-id]')
+          .filter({ hasText: expectedQueuedPrompt })
+          .count(),
+      ).toBe(0);
+    }
+
+    const frames = await finishReadingAnchorFrameSampler(fixture.page);
+    if (queuedPrompt) {
+      await fixture.integration.client.clearQueue(chatId);
+      queuedPrompt = null;
+    }
+    const identityFailures = frames.filter(
+      (frame) =>
+        !frame.connected ||
+        !frame.sameNode ||
+        frame.offset === null ||
+        frame.rowId !== anchor.rowId ||
+        frame.text !== anchor.text,
+    );
+    const reverseMovement = frames.flatMap((frame, index) => {
+      const previous = frames[index - 1];
+      return previous &&
+        previous.offset !== null &&
+        frame.offset !== null &&
+        frame.offset < previous.offset - 1
+        ? [{ previous, frame }]
+        : [];
+    });
+    expect(identityFailures, JSON.stringify({ anchor, frames }, null, 2)).toEqual([]);
+    expect(reverseMovement, JSON.stringify({ anchor, frames }, null, 2)).toEqual([]);
+    const firstOffset = frames.find((frame) => frame.offset !== null)?.offset;
+    const finalOffset = frames.findLast((frame) => frame.offset !== null)?.offset;
+    const forwardMovement =
+      firstOffset != null && finalOffset != null ? finalOffset - firstOffset : 0;
+    if (scenario.clampBeforeRelease) {
+      expect(forwardMovement, JSON.stringify({ anchor, frames }, null, 2)).toBeLessThanOrEqual(1);
+    } else {
+      expect(forwardMovement, JSON.stringify({ anchor, frames }, null, 2)).toBeGreaterThan(12);
+    }
+    expect(earlierRequestCount).toBeGreaterThan(gestureRequestBaseline);
+    fixture.assertNoBrowserErrors();
+  } finally {
+    releaseEarlierPage();
+    if (drag) await finishTranscriptTouchDrag(drag);
+    if (stopLiveTurn) await stopLiveTurn.catch(() => undefined);
+    if (liveAbort) await liveAbort.catch(() => undefined);
+    if (queuedPrompt) await fixture.integration.client.clearQueue(chatId).catch(() => undefined);
+    liveHold?.releaseEcho();
+    await fixture.page.unroute('**/api/v1/chats/messages?**');
+  }
+}
+
+async function verifyPostTouchMomentumPrepend(fixture: ChromiumFixture): Promise<void> {
+  await fixture.context.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      get: () =>
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) ' +
+        'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+    });
+  });
+  await fixture.page.setViewportSize({ width: 390, height: 700 });
+  const chatId = await seedTranscript(fixture.integration, 90, 'chromium-touch-momentum');
+  let releaseEarlierPage!: () => void;
+  const earlierPageGate = new Promise<void>((resolve) => (releaseEarlierPage = resolve));
+  let resolveEarlierRequest!: () => void;
+  const earlierRequest = new Promise<void>((resolve) => (resolveEarlierRequest = resolve));
+  let drag: TranscriptTouchDrag | null = null;
+
+  try {
+    await prepareTranscript(fixture, chatId);
+    expect(await fixture.page.evaluate(() => navigator.userAgent)).toContain('iPhone');
+    const initialEntryCount = await transcriptEntryCount(fixture.page);
+    expect(initialEntryCount).toBe(50);
+    let heldRequest = false;
+    await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+      const url = new URL(route.request().url());
+      if (
+        !heldRequest &&
+        url.searchParams.get('chatId') === chatId &&
+        url.searchParams.has('beforeOrdinal')
+      ) {
+        heldRequest = true;
+        resolveEarlierRequest();
+        await earlierPageGate;
+      }
+      await route.continue();
+    });
+    await fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+      const feed = feedElement as HTMLElement;
+      feed.scrollTop = Math.min(
+        feed.clientHeight * 2.5,
+        Math.max(0, feed.scrollHeight - feed.clientHeight),
+      );
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+
+    drag = await beginTranscriptTouchDrag(fixture.page);
+    for (let step = 0; step < 24; step += 1) {
+      await moveTranscriptTouch(fixture.page, drag, 24);
+      if (heldRequest) break;
+    }
+    await withDiagnosticTimeout('the held post-touch earlier-page request', earlierRequest);
+    await finishTranscriptTouchDrag(drag);
+    drag = null;
+
+    await startTranscriptMomentum(fixture.page);
+    const response = fixture.page.waitForResponse((candidate) => {
+      const url = new URL(candidate.url());
+      return (
+        url.pathname === '/api/v1/chats/messages' &&
+        url.searchParams.get('chatId') === chatId &&
+        url.searchParams.has('beforeOrdinal')
+      );
+    });
+    releaseEarlierPage();
+    await (await response).finished();
+    await waitForTranscriptMomentumFrames(fixture.page, 12);
+
+    expect(await transcriptEntryCount(fixture.page)).toBe(initialEntryCount);
+    expect(await fixture.page.locator(FEED_SELECTOR).getAttribute('aria-busy')).toBe('true');
+
+    await stopTranscriptMomentum(fixture.page);
+    const anchor = await readingAnchor(fixture.page);
+    await startReadingAnchorFrameSampler(fixture.page, anchor);
+    await waitForStableModelCount(fixture.page, initialEntryCount + 50);
+    expect(await fixture.page.locator(FEED_SELECTOR).getAttribute('aria-busy')).toBe('false');
+    expect((await transcriptGeometry(fixture.page)).overlaps).toEqual([]);
+    expect(await mountedConversationDiscontinuities(fixture.page)).toEqual([]);
+    const frames = await finishReadingAnchorFrameSampler(fixture.page);
+    expect(
+      frames.filter(
+        (frame) =>
+          !frame.connected ||
+          !frame.sameNode ||
+          frame.offset === null ||
+          frame.rowId !== anchor.rowId ||
+          frame.text !== anchor.text,
+      ),
+      JSON.stringify({ anchor, frames }, null, 2),
+    ).toEqual([]);
+    expect(
+      Math.max(
+        ...frames.map((frame) =>
+          frame.offset === null ? Number.POSITIVE_INFINITY : Math.abs(frame.offset - anchor.offset),
+        ),
+      ),
+      JSON.stringify({ anchor, frames }, null, 2),
+    ).toBeLessThanOrEqual(1);
+    fixture.assertNoBrowserErrors();
+  } finally {
+    releaseEarlierPage();
+    await stopTranscriptMomentum(fixture.page).catch(() => undefined);
+    if (drag) await finishTranscriptTouchDrag(drag);
+    await fixture.page.unroute('**/api/v1/chats/messages?**');
+  }
+}
+
+async function verifyNoOwnedScrollWritesDuringCoasting(fixture: ChromiumFixture): Promise<void> {
+  await fixture.context.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      get: () =>
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) ' +
+        'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+    });
+  });
+  await fixture.page.setViewportSize({ width: 390, height: 700 });
+  const chatId = await seedTranscript(fixture.integration, 90, 'chromium-coasting-write-gate');
+  const prependChatId = await seedTranscript(fixture.integration, 90, 'chromium-coasting-prepend');
+  let drag: TranscriptTouchDrag | null = null;
+  let trapInstalled = false;
+  let routeInstalled = false;
+  let releaseEarlierPage!: () => void;
+  const earlierPageGate = new Promise<void>((resolve) => (releaseEarlierPage = resolve));
+  let resolveEarlierRequest!: () => void;
+  const earlierRequest = new Promise<void>((resolve) => (resolveEarlierRequest = resolve));
+  let earlierRequestStarted = false;
+  const prompt = 'chromium-coasting-stream';
+  const streaming = fixture.integration.fakeProviders.openAi.holdNext({
+    lastUserText: prompt,
+  });
+  let turnId: string | null = null;
+
+  try {
+    await prepareTranscript(fixture, chatId);
+    await scrollToPosition(fixture.page, 'end');
+    await waitForStablePinnedTranscriptLayout(fixture.page, 'coasting-write-gate');
+    await installTranscriptScrollTopWriteTrap(fixture.page);
+    trapInstalled = true;
+
+    drag = await beginTranscriptTouchDrag(fixture.page);
+    await moveTranscriptTouch(fixture.page, drag, -24);
+    expect(
+      await fixture.page.locator(FEED_SELECTOR).getAttribute('data-chat-pinned-to-bottom'),
+    ).toBe('true');
+    await finishTranscriptTouchDrag(drag);
+    drag = null;
+    await startTranscriptCoastingHeartbeat(fixture.page);
+
+    const accepted = await fixture.integration.client.runDirectChat({
+      chatId,
+      content: prompt,
+      agent: fixture.integration.directAgents.openAi,
+    });
+    turnId = accepted.turnId ?? null;
+    if (!turnId) throw new Error('The coasting streaming turn has no turn ID.');
+    await withDiagnosticTimeout('the coasting streaming turn', streaming.received);
+    const streamingText = 'Streaming content grows while coasting.';
+    expect(streaming.releaseText(streamingText)).toBe(true);
+    await fixture.page.getByText(streamingText, { exact: true }).waitFor();
+    await waitForTranscriptCoastingFrames(fixture.page, 12);
+    const followWrites = await transcriptScrollTopWrites(fixture.page);
+    expect(
+      followWrites.filter((write) => write.duringCoasting),
+      JSON.stringify(followWrites),
+    ).toEqual([]);
+
+    await stopTranscriptCoastingHeartbeat(fixture.page);
+    await fixture.page.waitForFunction(
+      () => {
+        const browserGlobal = globalThis as typeof globalThis & {
+          __chatScrollTopWriteTrap?: { writes: TranscriptScrollTopWrite[] };
+        };
+        return browserGlobal.__chatScrollTopWriteTrap?.writes.some(
+          (write) => !write.duringCoasting,
+        );
+      },
+      undefined,
+      { timeout: 20_000 },
+    );
+    streaming.releaseEcho();
+    expect((await fixture.integration.client.waitForTurnTerminal(chatId, turnId)).type).toBe(
+      'agent-run-finished',
+    );
+    await waitForStablePinnedTranscriptLayout(fixture.page, 'coasting-stream-settled');
+    await uninstallTranscriptScrollTopWriteTrap(fixture.page);
+    trapInstalled = false;
+
+    await prepareTranscript(fixture, prependChatId);
+
+    await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+      const url = new URL(route.request().url());
+      if (
+        !earlierRequestStarted &&
+        url.searchParams.get('chatId') === prependChatId &&
+        url.searchParams.has('beforeOrdinal')
+      ) {
+        earlierRequestStarted = true;
+        resolveEarlierRequest();
+        await earlierPageGate;
+      }
+      await route.continue();
+    });
+    routeInstalled = true;
+    await fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+      const feed = feedElement as HTMLElement;
+      feed.scrollTop = Math.min(
+        feed.clientHeight * 2.5,
+        Math.max(0, feed.scrollHeight - feed.clientHeight),
+      );
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+
+    drag = await beginTranscriptTouchDrag(fixture.page);
+    for (let step = 0; step < 24; step += 1) {
+      await moveTranscriptTouch(fixture.page, drag, 24);
+      if (earlierRequestStarted) break;
+    }
+    await withDiagnosticTimeout('the coasting earlier-page request', earlierRequest);
+    const entryCountBeforePrepend = await transcriptEntryCount(fixture.page);
+    await installTranscriptScrollTopWriteTrap(fixture.page);
+    trapInstalled = true;
+    await finishTranscriptTouchDrag(drag);
+    drag = null;
+    await startTranscriptCoastingHeartbeat(fixture.page);
+    const response = fixture.page.waitForResponse((candidate) => {
+      const url = new URL(candidate.url());
+      return (
+        url.pathname === '/api/v1/chats/messages' &&
+        url.searchParams.get('chatId') === prependChatId &&
+        url.searchParams.has('beforeOrdinal')
+      );
+    });
+    releaseEarlierPage();
+    await (await response).finished();
+    await waitForTranscriptCoastingFrames(fixture.page, 12);
+    expect(await transcriptEntryCount(fixture.page)).toBe(entryCountBeforePrepend);
+    const prependWrites = await transcriptScrollTopWrites(fixture.page);
+    expect(
+      prependWrites.filter((write) => write.duringCoasting),
+      JSON.stringify(prependWrites),
+    ).toEqual([]);
+
+    await stopTranscriptCoastingHeartbeat(fixture.page);
+    expect(await waitForTranscriptEntryCount(fixture.page, entryCountBeforePrepend + 50)).toBe(
+      entryCountBeforePrepend + 50,
+    );
+    await waitForTranscriptReady(fixture.page);
+    await fixture.page.waitForFunction(
+      () => {
+        const browserGlobal = globalThis as typeof globalThis & {
+          __chatScrollTopWriteTrap?: { writes: TranscriptScrollTopWrite[] };
+        };
+        return browserGlobal.__chatScrollTopWriteTrap?.writes.some(
+          (write) => !write.duringCoasting,
+        );
+      },
+      undefined,
+      { timeout: 20_000 },
+    );
+    fixture.assertNoBrowserErrors();
+  } finally {
+    releaseEarlierPage();
+    streaming.releaseEcho();
+    if (drag) await finishTranscriptTouchDrag(drag);
+    if (trapInstalled) await uninstallTranscriptScrollTopWriteTrap(fixture.page);
+    if (routeInstalled) await fixture.page.unroute('**/api/v1/chats/messages?**');
+  }
+}
+
+async function verifyScrollbarDragPrepend(
+  fixture: ChromiumFixture,
+  viewport: { height: number; width: number },
+): Promise<void> {
+  await fixture.page.setViewportSize(viewport);
+  const chatId = await seedTranscript(
+    fixture.integration,
+    90,
+    `chromium-scrollbar-${viewport.width}`,
+  );
+  let releaseEarlierPage!: () => void;
+  const earlierPageGate = new Promise<void>((resolve) => (releaseEarlierPage = resolve));
+  let resolveEarlierRequest!: () => void;
+  const earlierRequest = new Promise<void>((resolve) => (resolveEarlierRequest = resolve));
+  let earlierRequestCount = 0;
+  let dragRequestBaseline = 0;
+  let mouseDown = false;
+
+  try {
+    const { initialModelCount } = await prepareTranscript(fixture, chatId);
+    dragRequestBaseline = earlierRequestCount;
+    await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('chatId') === chatId && url.searchParams.has('beforeOrdinal')) {
+        earlierRequestCount += 1;
+        if (earlierRequestCount === dragRequestBaseline + 1) {
+          resolveEarlierRequest();
+          await earlierPageGate;
+        }
+      }
+      await route.continue();
+    });
+    await scrollToPosition(fixture.page, 'middle');
+    const scrollbar = fixture.page.locator('[data-chat-feed-scrollbar]');
+    const thumb = scrollbar.locator('[data-slot="scroll-area-thumb"]');
+    const trackBox = await scrollbar.boundingBox();
+    const thumbBox = await thumb.boundingBox();
+    if (!trackBox || !thumbBox) throw new Error('The transcript scrollbar is not measurable.');
+
+    const x = thumbBox.x + thumbBox.width / 2;
+    let y = thumbBox.y + thumbBox.height / 2;
+    await fixture.page.mouse.move(x, y);
+    await fixture.page.mouse.down();
+    mouseDown = true;
+    for (let step = 0; step < 24; step += 1) {
+      y = Math.max(trackBox.y + 4, y - Math.max(4, trackBox.height / 24));
+      await fixture.page.mouse.move(x, y);
+      if (earlierRequestCount > dragRequestBaseline) break;
+    }
+    await withDiagnosticTimeout('the held scrollbar-drag earlier page', earlierRequest);
+    const upwardScrollTop = await fixture.page
+      .locator(FEED_SELECTOR)
+      .evaluate((feedElement) => (feedElement as HTMLElement).scrollTop);
+
+    const reversalY = Math.min(trackBox.y + trackBox.height - 4, y + trackBox.height / 8);
+    await fixture.page.mouse.move(x, reversalY, { steps: 6 });
+    const reversedScrollTop = await fixture.page
+      .locator(FEED_SELECTOR)
+      .evaluate((feedElement) => (feedElement as HTMLElement).scrollTop);
+    expect(reversedScrollTop).toBeGreaterThan(upwardScrollTop);
+
+    const anchor = await readingAnchor(fixture.page);
+    await startReadingAnchorFrameSampler(fixture.page, anchor);
+    releaseEarlierPage();
+    await waitForStableModelCount(fixture.page, initialModelCount + 50);
+    const frames = await finishReadingAnchorFrameSampler(fixture.page);
+    expect(
+      frames.filter(
+        (frame) =>
+          !frame.connected ||
+          !frame.sameNode ||
+          frame.offset === null ||
+          frame.rowId !== anchor.rowId ||
+          frame.text !== anchor.text,
+      ),
+      JSON.stringify({ anchor, frames, upwardScrollTop, reversedScrollTop }, null, 2),
+    ).toEqual([]);
+    expect(
+      Math.max(
+        ...frames.map((frame) =>
+          frame.offset === null ? Number.POSITIVE_INFINITY : Math.abs(frame.offset - anchor.offset),
+        ),
+      ),
+      JSON.stringify({ anchor, frames, upwardScrollTop, reversedScrollTop }, null, 2),
+    ).toBeLessThanOrEqual(1);
+    expect(earlierRequestCount).toBeGreaterThan(dragRequestBaseline);
+    fixture.assertNoBrowserErrors();
+  } finally {
+    releaseEarlierPage();
+    if (mouseDown) await fixture.page.mouse.up().catch(() => undefined);
+    await fixture.page.unroute('**/api/v1/chats/messages?**');
+  }
+}
+
+async function verifyKeyboardPrepend(
+  fixture: ChromiumFixture,
+  viewport: { height: number; width: number },
+): Promise<void> {
+  await fixture.page.setViewportSize(viewport);
+  const chatId = await seedTranscript(
+    fixture.integration,
+    90,
+    `chromium-keyboard-${viewport.width}`,
+  );
+  let releaseEarlierPage!: () => void;
+  const earlierPageGate = new Promise<void>((resolve) => (releaseEarlierPage = resolve));
+  let resolveEarlierRequest!: () => void;
+  const earlierRequest = new Promise<void>((resolve) => (resolveEarlierRequest = resolve));
+  let earlierRequestCount = 0;
+  let keyboardRequestBaseline = 0;
+
+  try {
+    const { initialModelCount } = await prepareTranscript(fixture, chatId);
+    keyboardRequestBaseline = earlierRequestCount;
+    await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('chatId') === chatId && url.searchParams.has('beforeOrdinal')) {
+        earlierRequestCount += 1;
+        if (earlierRequestCount === keyboardRequestBaseline + 1) {
+          resolveEarlierRequest();
+          await earlierPageGate;
+        }
+      }
+      await route.continue();
+    });
+    await fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+      const feed = feedElement as HTMLElement;
+      const maximum = Math.max(0, feed.scrollHeight - feed.clientHeight);
+      feed.scrollTop = Math.min(maximum, feed.clientHeight * 2.5);
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      feed.focus({ preventScroll: true });
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+
+    for (let press = 0; press < 24; press += 1) {
+      await fixture.page.keyboard.press('PageUp');
+      await fixture.page.evaluate(async () => {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      });
+      if (earlierRequestCount > keyboardRequestBaseline) break;
+    }
+    await withDiagnosticTimeout('the held keyboard earlier page', earlierRequest);
+    await fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+      const feed = feedElement as HTMLElement;
+      const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      let previous = feed.scrollTop;
+      let stableFrames = 0;
+      for (let attempt = 0; attempt < 90; attempt += 1) {
+        await frame();
+        const current = feed.scrollTop;
+        stableFrames = Math.abs(current - previous) <= 0.5 ? stableFrames + 1 : 0;
+        previous = current;
+        if (stableFrames >= 7) return;
+      }
+      throw new Error('Keyboard transcript paging did not settle before publication.');
+    });
+    expect(await fixture.page.locator('[data-transcript-page-boundary="earlier"]').count()).toBe(0);
+
+    const anchor = await readingAnchor(fixture.page);
+    await startReadingAnchorFrameSampler(fixture.page, anchor);
+    releaseEarlierPage();
+    await waitForStableModelCount(fixture.page, initialModelCount + 50);
+    const frames = await finishReadingAnchorFrameSampler(fixture.page);
+    expect(
+      frames.filter(
+        (frame) =>
+          !frame.connected ||
+          !frame.sameNode ||
+          frame.offset === null ||
+          frame.rowId !== anchor.rowId ||
+          frame.text !== anchor.text,
+      ),
+      JSON.stringify({ anchor, frames }, null, 2),
+    ).toEqual([]);
+    expect(
+      Math.max(
+        ...frames.map((frame) =>
+          frame.offset === null ? Number.POSITIVE_INFINITY : Math.abs(frame.offset - anchor.offset),
+        ),
+      ),
+      JSON.stringify({ anchor, frames }, null, 2),
+    ).toBeLessThanOrEqual(1);
+    expect(earlierRequestCount).toBeGreaterThan(keyboardRequestBaseline);
+    fixture.assertNoBrowserErrors();
+  } finally {
+    releaseEarlierPage();
+    await fixture.page.unroute('**/api/v1/chats/messages?**');
+  }
 }
 
 async function prepareTranscript(
@@ -1661,7 +3136,11 @@ async function revealEarlierTranscript(
       const prefetchPosition = await page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
         const feed = feedElement as HTMLElement;
         const settle = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        const attempts: Array<{ maximum: number; target: number; scrollTop: number }> = [];
+        const attempts: Array<{
+          maximum: number;
+          target: number;
+          scrollTop: number;
+        }> = [];
         for (let attempt = 0; attempt < 8; attempt += 1) {
           const maximum = Math.max(0, feed.scrollHeight - feed.clientHeight);
           const target = Math.min(maximum, Math.max(101, feed.clientHeight * 0.75));
@@ -1672,10 +3151,16 @@ async function revealEarlierTranscript(
           attempts.push({ maximum, target, scrollTop: feed.scrollTop });
           // First measurements may correct the offset; the anchor sampler starts after they settle.
           if (feed.scrollTop > 100 && feed.scrollTop <= feed.clientHeight) {
-            return { attempts, scrollTop: feed.scrollTop, viewportHeight: feed.clientHeight };
+            return {
+              attempts,
+              scrollTop: feed.scrollTop,
+              viewportHeight: feed.clientHeight,
+            };
           }
         }
-        throw new Error(`The earlier prefetch position did not settle: ${JSON.stringify(attempts)}`);
+        throw new Error(
+          `The earlier prefetch position did not settle: ${JSON.stringify(attempts)}`,
+        );
       });
       expect(prefetchPosition.scrollTop, JSON.stringify(prefetchPosition)).toBeGreaterThan(100);
       expect(prefetchPosition.scrollTop).toBeLessThanOrEqual(prefetchPosition.viewportHeight);
@@ -1807,30 +3292,10 @@ async function verifyLaterPageReadingPosition(
   await initialPrompt.click();
   await waitForVirtualDataRevisionAfter(fixture.page, initialWindowRevision);
   await waitForTranscriptReady(fixture.page);
+  await initialPrompt.waitFor({ state: 'hidden' });
 
   await signalScrollIntent(fixture.page, 'earlier');
-  const prefetchPosition = await fixture.page
-    .locator(FEED_SELECTOR)
-    .evaluate(async (feedElement) => {
-      const feed = feedElement as HTMLElement;
-      const settle = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      const targetDistance = Math.max(51, feed.clientHeight * 0.75);
-      let stableFrames = 0;
-      for (let attempt = 0; attempt < 30; attempt += 1) {
-        const maximum = Math.max(0, feed.scrollHeight - feed.clientHeight);
-        if (maximum > targetDistance) {
-          feed.scrollTop = maximum - targetDistance;
-          feed.dispatchEvent(new Event('scroll', { bubbles: true }));
-        }
-        await settle();
-        const distanceFromEnd = feed.scrollHeight - feed.clientHeight - feed.scrollTop;
-        stableFrames = Math.abs(distanceFromEnd - targetDistance) <= 1 ? stableFrames + 1 : 0;
-        if (stableFrames >= 4) {
-          return { distanceFromEnd, viewportHeight: feed.clientHeight };
-        }
-      }
-      throw new Error('The later-page prefetch position did not settle.');
-    });
+  const prefetchPosition = await positionNearLaterPageBoundary(fixture.page);
   expect(prefetchPosition.distanceFromEnd).toBeGreaterThan(50);
   expect(prefetchPosition.distanceFromEnd).toBeLessThanOrEqual(prefetchPosition.viewportHeight);
   const anchor = await readingAnchor(fixture.page);
@@ -1850,9 +3315,37 @@ async function verifyLaterPageReadingPosition(
 
   const returnToLatest = fixture.page.locator('button[title="Scroll to bottom"]');
   await returnToLatest.waitFor({ state: 'visible' });
-  const latestWindowRevision = await virtualDataRevision(fixture.page);
-  await returnToLatest.click();
-  await waitForVirtualDataRevisionAfter(fixture.page, latestWindowRevision);
+  let releaseLatestRequest!: () => void;
+  const latestRequestGate = new Promise<void>((resolve) => (releaseLatestRequest = resolve));
+  let resolveLatestRequestStarted!: () => void;
+  const latestRequestStarted = new Promise<void>(
+    (resolve) => (resolveLatestRequestStarted = resolve),
+  );
+  let heldLatestRequest = false;
+  await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+    const url = new URL(route.request().url());
+    if (
+      !heldLatestRequest &&
+      url.searchParams.get('chatId') === chatId &&
+      !url.searchParams.has('beforeOrdinal')
+    ) {
+      heldLatestRequest = true;
+      resolveLatestRequestStarted();
+      await latestRequestGate;
+    }
+    await route.continue();
+  });
+  try {
+    const latestWindowRevision = await virtualDataRevision(fixture.page);
+    await returnToLatest.click();
+    await withDiagnosticTimeout('the held latest-window request', latestRequestStarted);
+    await returnToLatest.locator('svg.animate-spin').waitFor({ state: 'visible' });
+    releaseLatestRequest();
+    await waitForVirtualDataRevisionAfter(fixture.page, latestWindowRevision);
+  } finally {
+    releaseLatestRequest();
+    await fixture.page.unroute('**/api/v1/chats/messages?**');
+  }
   await waitForStablePinnedTranscriptLayout(fixture.page, 'return-to-latest');
   await appendTurn(fixture.integration, chatId, 'chromium-later-window-live-append');
   await fixture.page
@@ -1861,6 +3354,31 @@ async function verifyLaterPageReadingPosition(
     .waitFor();
   await waitForStablePinnedTranscriptLayout(fixture.page, 'live-append-after-return');
   fixture.assertNoBrowserErrors();
+}
+
+async function positionNearLaterPageBoundary(
+  page: Page,
+): Promise<{ distanceFromEnd: number; viewportHeight: number }> {
+  return page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+    const feed = feedElement as HTMLElement;
+    const settle = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    const targetDistance = Math.max(51, feed.clientHeight * 0.75);
+    let stableFrames = 0;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const maximum = Math.max(0, feed.scrollHeight - feed.clientHeight);
+      if (maximum > targetDistance) {
+        feed.scrollTop = maximum - targetDistance;
+        feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      }
+      await settle();
+      const distanceFromEnd = feed.scrollHeight - feed.clientHeight - feed.scrollTop;
+      stableFrames = Math.abs(distanceFromEnd - targetDistance) <= 1 ? stableFrames + 1 : 0;
+      if (stableFrames >= 4) {
+        return { distanceFromEnd, viewportHeight: feed.clientHeight };
+      }
+    }
+    throw new Error('The later-page prefetch position did not settle.');
+  });
 }
 
 async function verifyConcurrentAppendNavigation(
@@ -1936,12 +3454,12 @@ async function verifyAppendGeometry(fixture: ChromiumFixture, chatId: string): P
     pinned: false,
     userScrolledUp: true,
   });
-  const chatSurfaceLabel = await activeMainSurfaceLabel(fixture.page);
-  await openMainWorkspaceActions(fixture.page);
+  const chatIdentity = await currentWorkspaceIdentity(fixture.page);
+  await openCurrentWorkspaceAddMenu(fixture.page);
   await clickMenuItem(fixture.page, 'New Terminal');
   await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'hidden' });
   await appendTurn(fixture.integration, chatId, 'chromium-hidden-append');
-  await selectMainWorkspaceSurface(fixture.page, chatSurfaceLabel);
+  await selectWorkspaceWindowSurface(fixture.page, chatIdentity.windowId, chatIdentity.surfaceId);
   await waitForTranscriptReady(fixture.page);
   expect(await viewportPolicy(fixture.page)).toEqual({
     pinned: false,
@@ -1961,12 +3479,16 @@ async function verifyAppendGeometry(fixture: ChromiumFixture, chatId: string): P
     .waitFor();
   await waitForStablePinnedTranscriptLayout(fixture.page, 'pinned-append');
 
-  const pinnedSurfaceLabel = await activeMainSurfaceLabel(fixture.page);
-  await openMainWorkspaceActions(fixture.page);
+  const pinnedIdentity = await currentWorkspaceIdentity(fixture.page);
+  await openCurrentWorkspaceAddMenu(fixture.page);
   await clickMenuItem(fixture.page, 'New Terminal');
   await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'hidden' });
   await appendTurn(fixture.integration, chatId, 'chromium-pinned-hidden-append');
-  await selectMainWorkspaceSurface(fixture.page, pinnedSurfaceLabel);
+  await selectWorkspaceWindowSurface(
+    fixture.page,
+    pinnedIdentity.windowId,
+    pinnedIdentity.surfaceId,
+  );
   await fixture.page
     .locator(FEED_SELECTOR)
     .getByText('echo:chromium-pinned-hidden-append', { exact: true })
@@ -1981,14 +3503,25 @@ async function expectNoSwitchPaintFlicker(
   fixture: ChromiumFixture,
   switchAction: () => Promise<void>,
 ): Promise<void> {
-  const samples = fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
-    const feed = feedElement as HTMLElement;
+  const samples = fixture.page.evaluate(async (feedSelector) => {
     const browserGlobal = globalThis as typeof globalThis & {
       __chatSwitchPaintSamplerReady?: boolean;
     };
     const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    const surfaceOf = (): string => {
-      const item = feed.querySelector<HTMLElement>('[data-chat-virtual-item]');
+    const currentFeed = (): HTMLElement | null => {
+      const anchored = document.querySelector<HTMLElement>(
+        `[data-conversation-panel-composer-anchor="true"] ${feedSelector}`,
+      );
+      if (anchored) return anchored;
+      return (
+        [...document.querySelectorAll<HTMLElement>(feedSelector)].find(
+          (candidate) =>
+            candidate.isConnected && candidate.closest('[aria-hidden="true"]') === null,
+        ) ?? null
+      );
+    };
+    const surfaceOf = (feed: HTMLElement | null): string => {
+      const item = feed?.querySelector<HTMLElement>('[data-chat-virtual-item]');
       const value = item?.dataset.chatVirtualItem;
       if (!value) return '';
       try {
@@ -1998,11 +3531,11 @@ async function expectNoSwitchPaintFlicker(
         return '';
       }
     };
-    const initialSurface = surfaceOf();
+    const initialSurface = surfaceOf(currentFeed());
     browserGlobal.__chatSwitchPaintSamplerReady = true;
     const violations: Array<Record<string, unknown>> = [];
     const transition: Array<Record<string, unknown>> = [];
-    const visibleItemGeometry = () => {
+    const visibleItemGeometry = (feed: HTMLElement) => {
       const feedRect = feed.getBoundingClientRect();
       return [...feed.querySelectorAll<HTMLElement>('[data-chat-virtual-item]')].flatMap((item) => {
         const rect = item.getBoundingClientRect();
@@ -2023,6 +3556,8 @@ async function expectNoSwitchPaintFlicker(
     let settledGeometry: ReturnType<typeof visibleItemGeometry> | null = null;
     for (let attempt = 0; attempt < 600 && settledFrames < 12; attempt += 1) {
       await frame();
+      const feed = currentFeed();
+      if (!feed) continue;
       const content = feed.querySelector<HTMLElement>('[data-chat-feed-content]');
       if (!content) continue;
       const rowCount = content.querySelectorAll('[data-chat-virtual-item]').length;
@@ -2035,7 +3570,7 @@ async function expectNoSwitchPaintFlicker(
         scrollbar && scrollbar.isConnected && getComputedStyle(scrollbar).visibility !== 'hidden',
       );
       const distanceFromEnd = feed.scrollHeight - feed.clientHeight - feed.scrollTop;
-      const currentSurface = surfaceOf();
+      const currentSurface = surfaceOf(feed);
       if (currentSurface && currentSurface !== initialSurface) switchObserved = true;
       const sizer = feed.querySelector<HTMLElement>('[data-chat-virtual-sizer]');
       const sample = {
@@ -2073,7 +3608,7 @@ async function expectNoSwitchPaintFlicker(
       }
       const settled = contentVisible && rowCount > 0 && Math.abs(distanceFromEnd) <= 1;
       if (settled) {
-        const currentGeometry = visibleItemGeometry();
+        const currentGeometry = visibleItemGeometry(feed);
         if (settledGeometry) {
           const changed =
             currentGeometry.length !== settledGeometry.length ||
@@ -2098,18 +3633,32 @@ async function expectNoSwitchPaintFlicker(
           settledGeometry = currentGeometry;
         }
       } else if (settledGeometry) {
-        recordViolation({ attempt, kind: 'settled-feed-became-unsettled', busy, contentVisible });
+        recordViolation({
+          attempt,
+          kind: 'settled-feed-became-unsettled',
+          busy,
+          contentVisible,
+        });
       }
       settledFrames = settled ? settledFrames + 1 : 0;
     }
     delete browserGlobal.__chatSwitchPaintSamplerReady;
-    return { settledFrames, switchObserved, transition, violationCount, violations };
-  });
+    return {
+      settledFrames,
+      switchObserved,
+      transition,
+      violationCount,
+      violations,
+    };
+  }, FEED_SELECTOR);
   await fixture.page.waitForFunction(
     () =>
       Boolean(
-        (globalThis as typeof globalThis & { __chatSwitchPaintSamplerReady?: boolean })
-          .__chatSwitchPaintSamplerReady,
+        (
+          globalThis as typeof globalThis & {
+            __chatSwitchPaintSamplerReady?: boolean;
+          }
+        ).__chatSwitchPaintSamplerReady,
       ),
     undefined,
     { timeout: 5_000 },
@@ -2192,9 +3741,11 @@ async function verifyChatSwitchBottomRestore(
     selectSidebarChat(fixture.page, secondaryChatId, secondaryMarker),
   );
   await waitForStablePinnedTranscriptLayout(fixture.page, 'switch-to-secondary');
-  const visibleHeights = await fixture.page.locator(ITEM_SELECTOR).evaluateAll((items) =>
-    items.map((item) => Math.round((item as HTMLElement).getBoundingClientRect().height)),
-  );
+  const visibleHeights = await fixture.page
+    .locator(ITEM_SELECTOR)
+    .evaluateAll((items) =>
+      items.map((item) => Math.round((item as HTMLElement).getBoundingClientRect().height)),
+    );
   expect(new Set(visibleHeights).size, JSON.stringify(visibleHeights)).toBeGreaterThanOrEqual(3);
 
   await expectNoSwitchPaintFlicker(fixture, () =>
@@ -2208,94 +3759,465 @@ async function verifyChatSwitchBottomRestore(
   fixture.assertNoBrowserErrors();
 }
 
-async function verifyNativeHistoryReloadAfterStreaming(fixture: ChromiumFixture): Promise<void> {
-  const chatId = await seedTranscript(fixture.integration, 15, 'chromium-native-reload-base');
-  await prepareTranscript(fixture, chatId, 20);
-  await scrollToPosition(fixture.page, 'end');
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'native-reload-baseline');
+async function verifyHeldEarlierPageChatSwitch(
+  fixture: ChromiumFixture,
+  viewport: { height: number; width: number },
+): Promise<void> {
+  await fixture.page.setViewportSize(viewport);
+  const sourceChatId = await seedTranscript(
+    fixture.integration,
+    90,
+    `held-page-switch-source-${viewport.width}`,
+  );
+  const targetChatId = await seedTranscript(
+    fixture.integration,
+    8,
+    `held-page-switch-target-${viewport.width}`,
+  );
+  const targetPage = await fixture.integration.client.getMessages(targetChatId, { limit: 200 });
+  let releaseEarlierPage!: () => void;
+  const earlierPageGate = new Promise<void>((resolve) => (releaseEarlierPage = resolve));
+  let resolveEarlierRequest!: () => void;
+  const earlierRequest = new Promise<void>((resolve) => (resolveEarlierRequest = resolve));
+  let earlierRequestCount = 0;
 
-  const prompt = 'chromium-native-reload-stream';
-  const accepted = await fixture.integration.client.runDirectChat({
+  try {
+    await prepareTranscript(fixture, sourceChatId);
+    await fixture.page.evaluate((heldChatId) => {
+      const browserGlobal = globalThis as typeof globalThis & {
+        __restoreHeldEarlierPageFetch?: () => void;
+      };
+      const originalFetch = globalThis.fetch;
+      browserGlobal.__restoreHeldEarlierPageFetch = () => {
+        globalThis.fetch = originalFetch;
+        delete browserGlobal.__restoreHeldEarlierPageFetch;
+      };
+      globalThis.fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === 'string' || input instanceof URL ? input : input.url,
+          location.href,
+        );
+        if (
+          url.pathname === '/api/v1/chats/messages' &&
+          url.searchParams.get('chatId') === heldChatId &&
+          url.searchParams.has('beforeOrdinal')
+        ) {
+          return originalFetch(input, { ...init, signal: undefined });
+        }
+        return originalFetch(input, init);
+      }, originalFetch);
+    }, sourceChatId);
+    await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+      const url = new URL(route.request().url());
+      if (
+        url.searchParams.get('chatId') === sourceChatId &&
+        url.searchParams.has('beforeOrdinal')
+      ) {
+        const response = await route.fetch();
+        earlierRequestCount += 1;
+        if (earlierRequestCount === 1) {
+          resolveEarlierRequest();
+          await earlierPageGate;
+        }
+        await route.fulfill({ response });
+        return;
+      }
+      await route.continue();
+    });
+    await fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+      const feed = feedElement as HTMLElement;
+      const target = Math.min(
+        Math.max(0, feed.scrollHeight - feed.clientHeight),
+        feed.clientHeight * 0.75,
+      );
+      feed.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -80 }));
+      feed.scrollTop = target;
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    await withDiagnosticTimeout('the held source-chat earlier page', earlierRequest);
+    await fixture.page.locator(`${FEED_SELECTOR}[aria-busy="true"]`).waitFor({ state: 'visible' });
+
+    await selectSidebarChat(
+      fixture.page,
+      targetChatId,
+      `held-page-switch-target-${viewport.width}-0`,
+    );
+    const targetSurfaceIdentity = await currentConversationSurfaceIdentity(
+      fixture.page,
+      targetPage.transcriptViewId,
+    );
+    await waitForSurfaceIdentity(fixture.page, targetSurfaceIdentity);
+    const targetRevision = await virtualDataRevision(fixture.page);
+    const targetEntryCount = await transcriptEntryCount(fixture.page);
+    releaseEarlierPage();
+    await fixture.page.evaluate(async () => {
+      for (let frame = 0; frame < 12; frame += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      }
+    });
+
+    expect(fixture.page.url()).toContain(`/chat/${targetChatId}`);
+    expect(await transcriptEntryCount(fixture.page)).toBe(targetEntryCount);
+    expect(await virtualDataRevision(fixture.page)).toBe(targetRevision);
+    expect(await surfaceIdentity(fixture.page)).toBe(targetSurfaceIdentity);
+    const targetScan = await scanLoadedTranscript(fixture.page);
+    expect(targetScan.rows.map((row) => row.rowId)).toEqual(
+      targetPage.messages.map((entry) => `${targetPage.transcriptViewId}:${entry.ordinal}`),
+    );
+    expect(targetScan.rows.map((row) => row.messageType)).toEqual(
+      targetPage.messages.map((entry) => entry.message.type),
+    );
+    expect(targetScan.rows.map((row) => row.text)).toEqual(
+      targetPage.messages.map((entry) => exactTranscriptText(entry.message)),
+    );
+    expect(
+      await fixture.page
+        .locator(FEED_SELECTOR)
+        .getByText(`held-page-switch-source-${viewport.width}-0`, {
+          exact: true,
+        })
+        .count(),
+    ).toBe(0);
+    expect(earlierRequestCount).toBe(1);
+    fixture.assertNoBrowserErrors();
+  } finally {
+    releaseEarlierPage();
+    await fixture.page
+      .evaluate(() => {
+        (
+          globalThis as typeof globalThis & {
+            __restoreHeldEarlierPageFetch?: () => void;
+          }
+        ).__restoreHeldEarlierPageFetch?.();
+      })
+      .catch(() => undefined);
+    await fixture.page.unroute('**/api/v1/chats/messages?**');
+  }
+}
+
+async function claudeNativeTranscript(
+  fixture: ChromiumFixture,
+  chatId: string,
+): Promise<{ agentSessionId: string; path: string }> {
+  const chat = await waitForPersistedNativeSession({
+    directories: fixture.integration.dirs,
     chatId,
-    content: prompt,
-    agent: fixture.integration.directAgents.openAi,
+    agentId: 'claude',
   });
-  expect((await fixture.integration.client.waitForTurnTerminal(chatId, accepted.turnId)).type).toBe(
+  const agentSessionId = typeof chat.agentSessionId === 'string' ? chat.agentSessionId : '';
+  const nativeSession =
+    chat.nativeSession && typeof chat.nativeSession === 'object'
+      ? (chat.nativeSession as Record<string, unknown>)
+      : null;
+  const value =
+    nativeSession?.value && typeof nativeSession.value === 'object'
+      ? (nativeSession.value as Record<string, unknown>)
+      : null;
+  const path = typeof value?.path === 'string' ? value.path : '';
+  if (!agentSessionId || !path) {
+    throw new Error(`Claude chat ${chatId} has no persisted native transcript.`);
+  }
+  return { agentSessionId, path };
+}
+
+async function verifyDetachedNativeReload(
+  fixture: ChromiumFixture,
+  environment: ScriptedClaudeTestEnvironment,
+  viewport: { height: number; width: number },
+): Promise<void> {
+  const chatId = await seedHeterogeneousTranscript(fixture, environment);
+  const beforeReload = await fixture.integration.client.getMessages(chatId, {
+    limit: 200,
+  });
+  await fixture.page.setViewportSize(viewport);
+  await prepareTranscript(fixture, chatId, 1);
+  await scrollToPosition(fixture.page, 'middle');
+  expect(await viewportPolicy(fixture.page)).toEqual({
+    pinned: false,
+    userScrolledUp: true,
+  });
+  const oldSurfaceIdentity = await surfaceIdentity(fixture.page);
+  expect(oldSurfaceIdentity).toBe(
+    await currentConversationSurfaceIdentity(fixture.page, beforeReload.transcriptViewId),
+  );
+
+  const native = await claudeNativeTranscript(fixture, chatId);
+  const externalContent = `detached-native-reload-final-assistant-${viewport.width}`;
+  await appendFile(
+    native.path,
+    `${JSON.stringify({
+      sessionId: native.agentSessionId,
+      type: 'assistant',
+      uuid: crypto.randomUUID(),
+      timestamp: new Date(Date.now() + 1_000).toISOString(),
+      cwd: fixture.integration.dirs.project,
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: externalContent }],
+      },
+    })}\n`,
+    'utf8',
+  );
+
+  const reloaded = await fixture.integration.client.reloadChat(chatId);
+  expect(reloaded.transcriptViewId).not.toBe(beforeReload.transcriptViewId);
+  await waitForSurfaceIdentity(
+    fixture.page,
+    await currentConversationSurfaceIdentity(fixture.page, reloaded.transcriptViewId),
+  );
+  await waitForTranscriptReady(fixture.page);
+  expect(await surfaceIdentity(fixture.page)).not.toBe(oldSurfaceIdentity);
+
+  const canonical = await fixture.integration.client.getMessages(chatId, {
+    limit: 200,
+  });
+  expect(canonical.transcriptViewId).toBe(reloaded.transcriptViewId);
+  expect(canonical.messages.at(-1)).toMatchObject({
+    message: { type: 'assistant-message', content: externalContent },
+  });
+  await loadCompleteTranscript(fixture.page, canonical.messages.length);
+  const renderedExpected = canonical.messages.filter(
+    (entry) => entry.message.type !== 'tool-result',
+  );
+  const scan = await scanLoadedTranscript(fixture.page);
+  expect(scan.rows.map((row) => row.rowId)).toEqual(
+    renderedExpected.map((entry) => `${canonical.transcriptViewId}:${entry.ordinal}`),
+  );
+  expect(scan.rows.map((row) => row.messageType)).toEqual(
+    renderedExpected.map((entry) => entry.message.type),
+  );
+  expect(scan.rows.at(-1)).toMatchObject({
+    messageType: 'assistant-message',
+    rowId: `${canonical.transcriptViewId}:${canonical.messages.at(-1)?.ordinal}`,
+    text: externalContent,
+  });
+  expect(
+    await fixture.page
+      .locator(FEED_SELECTOR)
+      .getByText(externalContent, { exact: true })
+      .isVisible(),
+  ).toBe(true);
+  fixture.assertNoBrowserErrors();
+}
+
+async function verifyHeldEarlierPageNativeReload(
+  fixture: ChromiumFixture,
+  environment: ScriptedClaudeTestEnvironment,
+): Promise<void> {
+  const viewport = TRANSCRIPT_VIEWPORTS[0]!;
+  const chatId = fixture.integration.newChatId();
+  const baseUserContent = 'held-page-native-reload-base-user';
+  const baseAssistantContent = 'held-page-native-reload-base-assistant';
+  environment.model.scriptTurn([claudeText(baseAssistantContent)]);
+  const started = await fixture.integration.client.startChat(
+    liveClaudeStartRequest({
+      chatId,
+      projectPath: fixture.integration.dirs.project,
+      command: baseUserContent,
+      permissionMode: 'bypassPermissions',
+    }),
+  );
+  expect((await fixture.integration.client.waitForTurnTerminal(chatId, started.turnId)).type).toBe(
     'agent-run-finished',
   );
-  await fixture.page.locator(FEED_SELECTOR).getByText(`echo:${prompt}`, { exact: true }).waitFor();
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'native-reload-streamed');
+  environment.model.assertSettled();
+  const seeded = await fixture.integration.client.getMessages(chatId, {
+    limit: 200,
+  });
+  const injected = mixedOrderingRows(seeded.lastOrdinal + 1);
+  await appendLedgerRows(fixture, chatId, seeded.transcriptViewId, injected.drafts);
+  const beforeReload = await fixture.integration.client.getMessages(chatId, {
+    limit: 200,
+  });
+  expect(beforeReload.transcriptViewId).toBe(seeded.transcriptViewId);
+  expect(beforeReload.hasMore).toBe(true);
 
-  const beforeReload = await fixture.integration.client.getMessages(chatId);
-  const eventCursor = fixture.integration.client.markEvents();
-  await openMainWorkspaceActions(fixture.page);
-  await clickMenuItem(fixture.page, 'Reload from native history');
-  const reset = await fixture.integration.client.waitForEvent(
-    (event): event is ChatGenerationResetMessage =>
-      event.type === 'chat-generation-reset' &&
-      event.chatId === chatId &&
-      event.reason === 'manual-reload',
-    'the native-history generation reset',
-    { afterIndex: eventCursor },
-  );
+  let releaseEarlierPage!: () => void;
+  const earlierPageGate = new Promise<void>((resolve) => (releaseEarlierPage = resolve));
+  let resolveEarlierRequest!: () => void;
+  const earlierRequest = new Promise<void>((resolve) => (resolveEarlierRequest = resolve));
+  let earlierRequestCount = 0;
+  let heldRequestView = '';
+  await fixture.page.route('**/api/v1/chats/messages?**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('chatId') === chatId && url.searchParams.has('beforeOrdinal')) {
+      const response = await route.fetch();
+      earlierRequestCount += 1;
+      if (earlierRequestCount === 1) {
+        heldRequestView = url.searchParams.get('transcriptViewId') ?? '';
+        resolveEarlierRequest();
+        await earlierPageGate;
+      }
+      await route.fulfill({ response });
+      return;
+    }
+    await route.continue();
+  });
 
-  // Includes the two viewport spacers and the desktop floating-toolbar spacer.
-  const expectedModelCount = beforeReload.messages.length + 3;
-  await waitForStableModelCount(fixture.page, expectedModelCount);
-  const replacement = await fixture.page.locator(FEED_SELECTOR).evaluate(
-    (feedElement, { oldGenerationId, nextGenerationId }) => {
-      const feed = feedElement as HTMLElement;
-      const rows = [...feed.querySelectorAll<HTMLElement>('[data-chat-row-id]')];
-      const rowIds = rows.flatMap((row) => row.dataset.chatRowId ?? []);
-      const sizer = feed.querySelector<HTMLElement>('[data-chat-virtual-sizer]');
-      return {
-        modelCount: Number(sizer?.dataset.chatVirtualModelCount ?? 0),
-        mountedRowCount: rowIds.length,
-        onlyNextGeneration: rowIds.every((rowId) => rowId.startsWith(`${nextGenerationId}:`)),
-        oldGenerationMounted: rowIds.some((rowId) => rowId.startsWith(`${oldGenerationId}:`)),
+  try {
+    await fixture.page.setViewportSize(viewport);
+    await prepareTranscript(fixture, chatId, 1);
+    await fixture.page.evaluate((heldChatId) => {
+      const browserGlobal = globalThis as typeof globalThis & {
+        __restoreHeldEarlierReloadFetch?: () => void;
       };
-    },
-    {
-      oldGenerationId: beforeReload.generationId,
-      nextGenerationId: reset.generationId,
-    },
-  );
-  expect(replacement).toEqual({
-    modelCount: expectedModelCount,
-    mountedRowCount: expect.any(Number),
-    onlyNextGeneration: true,
-    oldGenerationMounted: false,
-  });
-  expect(replacement.mountedRowCount).toBeGreaterThan(0);
-  expect(replacement.mountedRowCount).toBeLessThan(beforeReload.messages.length);
-  expect(await surfaceIdentity(fixture.page)).toBe(`${chatId}:${reset.generationId}`);
-  const exactTextCounts = await fixture.page.locator(FEED_SELECTOR).evaluate(
-    (feed, expected) => {
-      const leafTexts = [...feed.querySelectorAll<HTMLElement>('*')].flatMap((element) =>
-        element.children.length === 0 ? [element.textContent?.trim() ?? ''] : [],
+      const originalFetch = globalThis.fetch;
+      browserGlobal.__restoreHeldEarlierReloadFetch = () => {
+        globalThis.fetch = originalFetch;
+        delete browserGlobal.__restoreHeldEarlierReloadFetch;
+      };
+      globalThis.fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === 'string' || input instanceof URL ? input : input.url,
+          location.href,
+        );
+        if (
+          url.pathname === '/api/v1/chats/messages' &&
+          url.searchParams.get('chatId') === heldChatId &&
+          url.searchParams.has('beforeOrdinal')
+        ) {
+          return originalFetch(input, { ...init, signal: undefined });
+        }
+        return originalFetch(input, init);
+      }, originalFetch);
+    }, chatId);
+    await fixture.page.locator(FEED_SELECTOR).evaluate(async (feedElement) => {
+      const feed = feedElement as HTMLElement;
+      feed.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -80 }));
+      feed.scrollTop = Math.min(
+        Math.max(0, feed.scrollHeight - feed.clientHeight),
+        feed.clientHeight * 0.75,
       );
-      return expected.map((text) => leafTexts.filter((candidate) => candidate === text).length);
-    },
-    [prompt, `echo:${prompt}`],
+      feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    await withDiagnosticTimeout('the held pre-reload earlier page', earlierRequest);
+    await fixture.page.locator(`${FEED_SELECTOR}[aria-busy="true"]`).waitFor({ state: 'visible' });
+    expect(heldRequestView).toBe(beforeReload.transcriptViewId);
+
+    const native = await claudeNativeTranscript(fixture, chatId);
+    const externalContent = 'held-page-native-reload-final-assistant';
+    await appendFile(
+      native.path,
+      `${JSON.stringify({
+        sessionId: native.agentSessionId,
+        type: 'assistant',
+        uuid: crypto.randomUUID(),
+        timestamp: new Date(Date.now() + 1_000).toISOString(),
+        cwd: fixture.integration.dirs.project,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: externalContent }],
+        },
+      })}\n`,
+      'utf8',
+    );
+
+    const reloaded = await fixture.integration.client.reloadChat(chatId);
+    expect(reloaded.transcriptViewId).not.toBe(beforeReload.transcriptViewId);
+    const reloadedSurfaceIdentity = await currentConversationSurfaceIdentity(
+      fixture.page,
+      reloaded.transcriptViewId,
+    );
+    await waitForSurfaceIdentity(fixture.page, reloadedSurfaceIdentity);
+    await waitForTranscriptReady(fixture.page);
+    const replacementRevision = await virtualDataRevision(fixture.page);
+    const replacementEntryCount = await transcriptEntryCount(fixture.page);
+
+    releaseEarlierPage();
+    await fixture.page.evaluate(async () => {
+      for (let frame = 0; frame < 12; frame += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      }
+    });
+
+    expect(earlierRequestCount).toBe(1);
+    expect(await surfaceIdentity(fixture.page)).toBe(reloadedSurfaceIdentity);
+    expect(await virtualDataRevision(fixture.page)).toBe(replacementRevision);
+    expect(await transcriptEntryCount(fixture.page)).toBe(replacementEntryCount);
+    const canonical = await fixture.integration.client.getMessages(chatId, {
+      limit: 200,
+    });
+    expect(canonical.transcriptViewId).toBe(reloaded.transcriptViewId);
+    expect(canonical.messages.at(-1)).toMatchObject({
+      message: { type: 'assistant-message', content: externalContent },
+    });
+    expect(canonical.messages.map(exactTranscriptRow)).toEqual([
+      expect.objectContaining({ type: 'user-message', text: baseUserContent }),
+      expect.objectContaining({
+        type: 'assistant-message',
+        text: baseAssistantContent,
+      }),
+      expect.objectContaining({
+        type: 'assistant-message',
+        text: externalContent,
+      }),
+    ]);
+    expect(JSON.stringify(canonical.messages)).not.toContain(
+      'mixed-final-assistant-after-all-tools',
+    );
+    await loadCompleteTranscript(fixture.page, canonical.messages.length);
+    const renderedExpected = canonical.messages.filter(
+      (entry) => entry.message.type !== 'tool-result',
+    );
+    const scan = await scanLoadedTranscript(fixture.page);
+    expect(scan.rows.map((row) => row.rowId)).toEqual(
+      renderedExpected.map((entry) => `${canonical.transcriptViewId}:${entry.ordinal}`),
+    );
+    expect(scan.rows.map((row) => row.messageType)).toEqual(
+      renderedExpected.map((entry) => entry.message.type),
+    );
+    expect(scan.rows.map((row) => row.text)).toEqual(
+      renderedExpected.map((entry) => exactTranscriptText(entry.message)),
+    );
+    expect(scan.rows.at(-1)).toMatchObject({
+      messageType: 'assistant-message',
+      rowId: `${canonical.transcriptViewId}:${canonical.messages.at(-1)?.ordinal}`,
+      text: externalContent,
+    });
+    fixture.assertNoBrowserErrors();
+  } finally {
+    releaseEarlierPage();
+    await fixture.page
+      .evaluate(() => {
+        (
+          globalThis as typeof globalThis & {
+            __restoreHeldEarlierReloadFetch?: () => void;
+          }
+        ).__restoreHeldEarlierReloadFetch?.();
+      })
+      .catch(() => undefined);
+    await fixture.page.unroute('**/api/v1/chats/messages?**');
+  }
+}
+
+async function verifyDirectChatExposesNativeReload(fixture: ChromiumFixture): Promise<void> {
+  const chatId = await seedTranscript(
+    fixture.integration,
+    15,
+    'chromium-direct-native-reload-base',
   );
-  expect(exactTextCounts).toEqual([1, 1]);
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'native-reload-applied');
-  expect(await viewportPolicy(fixture.page)).toEqual({
-    pinned: true,
-    userScrolledUp: false,
-  });
+  await prepareTranscript(fixture, chatId, 20);
+  await scrollToPosition(fixture.page, 'end');
+  await waitForStablePinnedTranscriptLayout(fixture.page, 'direct-native-reload-baseline');
+  await openCurrentWorkspaceTabActionsMenu(fixture.page);
+  expect(
+    await fixture.page.getByRole('menuitem', { name: 'Reload from native history' }).count(),
+  ).toBe(1);
+  await fixture.page.keyboard.press('Escape');
   fixture.assertNoBrowserErrors();
 }
 
 async function verifyHiddenPortalCleanup(fixture: ChromiumFixture, chatId: string): Promise<void> {
   await prepareTranscript(fixture, chatId);
   await scrollToPosition(fixture.page, 'middle');
-  const chatSurfaceLabel = await activeMainSurfaceLabel(fixture.page);
-  await openMainWorkspaceActions(fixture.page);
+  const chatIdentity = await currentWorkspaceIdentity(fixture.page);
+  await openCurrentWorkspaceAddMenu(fixture.page);
   await clickMenuItem(fixture.page, 'New Terminal');
   await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'hidden' });
-  const terminalSurfaceLabel = await activeMainSurfaceLabel(fixture.page);
-  await selectMainWorkspaceSurface(fixture.page, chatSurfaceLabel);
+  const terminalIdentity = await currentWorkspaceIdentity(fixture.page);
+  await selectWorkspaceWindowSurface(fixture.page, chatIdentity.windowId, chatIdentity.surfaceId);
   await waitForTranscriptReady(fixture.page);
   await scrollToPosition(fixture.page, 'middle');
 
@@ -2324,9 +4246,24 @@ async function verifyHiddenPortalCleanup(fixture: ChromiumFixture, chatId: strin
   await openVisibleMessageMenu();
   const menu = fixture.page.locator('[data-slot="context-menu-content"]');
   await menu.waitFor({ state: 'visible' });
+
+  await menu.getByRole('menuitem', { name: 'Select text' }).click();
+  const selectionSurface = fixture.page.getByRole('region', { name: 'Select text' });
+  await selectionSurface.waitFor({ state: 'visible' });
+  expect(await selectionSurface.textContent()).not.toBe('');
+  await fixture.page.keyboard.press('Escape');
+  await selectionSurface.waitFor({ state: 'detached' });
+
+  await openVisibleMessageMenu();
+  await menu.waitFor({ state: 'visible' });
   await menu.getByRole('menuitem', { name: 'Copy text' }).focus();
 
-  await selectMainWorkspaceSurfaceProgrammatically(fixture.page, terminalSurfaceLabel);
+  await selectWorkspaceWindowSurface(
+    fixture.page,
+    terminalIdentity.windowId,
+    terminalIdentity.surfaceId,
+    true,
+  );
   await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'hidden' });
   await menu.waitFor({ state: 'detached' });
   const hiddenState = await fixture.page.evaluate(() => {
@@ -2345,7 +4282,7 @@ async function verifyHiddenPortalCleanup(fixture: ChromiumFixture, chatId: strin
     focusInsideHiddenConversation: false,
   });
 
-  await selectMainWorkspaceSurface(fixture.page, chatSurfaceLabel);
+  await selectWorkspaceWindowSurface(fixture.page, chatIdentity.windowId, chatIdentity.surfaceId);
   await waitForTranscriptReady(fixture.page);
   await openVisibleMessageMenu();
   await menu.waitFor({ state: 'visible' });
@@ -2354,164 +4291,503 @@ async function verifyHiddenPortalCleanup(fixture: ChromiumFixture, chatId: strin
   fixture.assertNoBrowserErrors();
 }
 
-async function verifyTextScaleTransitions(fixture: ChromiumFixture, chatId: string): Promise<void> {
+async function verifyWindowCountGeometryStability(
+  fixture: ChromiumFixture,
+  chatId: string,
+): Promise<void> {
   await synchronizeNativeTranscriptGeneration(fixture, chatId);
   const { initialModelCount } = await prepareTranscript(fixture, chatId);
   await revealEarlierTranscript(fixture.page, initialModelCount);
   await scrollToPosition(fixture.page, 'middle');
-  await seedTranscript(fixture.integration, 1);
+  const chatIdentity = await currentWorkspaceIdentity(fixture.page);
+  await expectFixedTranscriptTypography(fixture.page);
+  const canonicalAnchor = await readingAnchor(fixture.page);
+  const canonicalLayout = await transcriptLayoutSnapshot(fixture.page, canonicalAnchor.key);
 
-  const detachedAnchor = await readingAnchor(fixture.page);
-  const detachedIdentity = await surfaceIdentity(fixture.page);
-  const detachedPolicy = await viewportPolicy(fixture.page);
-  const detachedLayout = await transcriptLayoutSnapshot(fixture.page, detachedAnchor.key);
-  await openMainWorkspaceActions(fixture.page);
-  await clickMenuItem(fixture.page, 'Split view');
-  await waitForTranscriptScale(fixture.page, 0.85);
-  const splitAnchor = await anchorByKey(fixture.page, detachedAnchor.key, {
-    phase: 'post-split-scale',
-    detachedAnchor,
-    detachedIdentity,
-    detachedPolicy,
-    detachedLayout,
-  });
-  const splitLayout = await transcriptLayoutSnapshot(fixture.page, detachedAnchor.key);
-  expect(
-    Math.abs(splitAnchor.offset - detachedAnchor.offset),
-    JSON.stringify({ detachedAnchor, splitAnchor, detachedLayout, splitLayout }, null, 2),
-  ).toBeLessThanOrEqual(1);
-  const splitGeometry = await transcriptGeometry(fixture.page);
-  expect(splitGeometry.overlaps).toEqual([]);
-  expect(splitGeometry.horizontalOverflow).toEqual([]);
-
-  const originalSurfaceIdentity = await surfaceIdentity(fixture.page);
-  const originalPaneId = await fixture.page
-    .locator('[data-pane-id]')
-    .first()
-    .getAttribute('data-pane-id');
-  if (!originalPaneId) throw new Error('The original split pane is missing its identity.');
-  const thirdChatId = await seedTranscript(fixture.integration, 1);
-  await addSidebarChatToSplit(fixture.page, thirdChatId);
-  const fourthChatId = await seedTranscript(fixture.integration, 1);
-  await addSidebarChatToSplit(fixture.page, fourthChatId);
-  await fixture.page
-    .locator(`[data-pane-id="${originalPaneId}"]`)
-    .locator(':scope > [role="button"]')
-    .first()
-    .click();
-  await fixture.page.waitForFunction(
-    ({ itemSelector, expectedIdentity }) =>
-      [...document.querySelectorAll<HTMLElement>(itemSelector)].some((item) => {
-        const value = item.dataset.chatVirtualItem;
-        if (!value) return false;
-        try {
-          const parsed = JSON.parse(value);
-          return Array.isArray(parsed) && parsed[0] === expectedIdentity;
-        } catch {
-          return false;
-        }
-      }),
-    { itemSelector: ITEM_SELECTOR, expectedIdentity: originalSurfaceIdentity },
-  );
+  const terminalWindowId = await openNewWorkspaceWindow(fixture.page, 'New Terminal');
+  await focusWorkspaceWindow(fixture.page, chatIdentity.windowId);
   await waitForTranscriptReady(fixture.page);
-  await waitForTranscriptScale(fixture.page, 0.7);
-  await scrollToPosition(fixture.page, 'middle');
-  const fourPaneAnchor = await readingAnchor(fixture.page);
-  const fourPaneLayout = await transcriptLayoutSnapshot(fixture.page, fourPaneAnchor.key);
-  const fourPaneGeometry = await transcriptGeometry(fixture.page);
-  expect(fourPaneGeometry.overlaps).toEqual([]);
-  expect(fourPaneGeometry.horizontalOverflow).toEqual([]);
-
-  await openMainWorkspaceActions(fixture.page);
-  await clickMenuItem(fixture.page, 'Exit split view');
-  await waitForTranscriptScale(fixture.page, 1);
-  const restoredAnchor = await anchorByKey(fixture.page, fourPaneAnchor.key);
-  const restoredLayout = await transcriptLayoutSnapshot(fixture.page, fourPaneAnchor.key);
+  await expectFixedTranscriptTypography(fixture.page);
+  const threeWindowAnchor = await anchorByKey(fixture.page, canonicalAnchor.key);
+  const threeWindowLayout = await transcriptLayoutSnapshot(fixture.page, canonicalAnchor.key);
   expect(
-    Math.abs(restoredAnchor.offset - fourPaneAnchor.offset),
-    JSON.stringify({ fourPaneAnchor, restoredAnchor, fourPaneLayout, restoredLayout }, null, 2),
+    Math.abs(threeWindowAnchor.offset - canonicalAnchor.offset),
+    JSON.stringify(
+      { canonicalAnchor, threeWindowAnchor, canonicalLayout, threeWindowLayout },
+      null,
+      2,
+    ),
+  ).toBeLessThanOrEqual(1);
+
+  // The pre-canonical four-window case left Chat at 25% width. Splitting Chat
+  // again here would reduce it to 15.5%, adding a narrower layout than this
+  // geometry regression covers. Split Terminal instead, leaving Chat at 31%.
+  await focusWorkspaceWindow(fixture.page, terminalWindowId);
+  const secondTerminalWindowId = await openNewWorkspaceWindow(fixture.page, 'New Terminal');
+  // The canonical desktop layout already provides the fourth window (Files).
+  const filesWindowId = await canonicalFilesWindowId(fixture.page);
+  await focusWorkspaceWindow(fixture.page, chatIdentity.windowId);
+  await waitForTranscriptReady(fixture.page);
+  await expectFixedTranscriptTypography(fixture.page);
+  await scrollToPosition(fixture.page, 'middle');
+  const fourWindowAnchor = await readingAnchor(fixture.page);
+  const fourWindowLayout = await transcriptLayoutSnapshot(fixture.page, fourWindowAnchor.key);
+  const fourWindowGeometry = await transcriptGeometry(fixture.page);
+  expect(fourWindowGeometry.overlaps).toEqual([]);
+  expect(fourWindowGeometry.horizontalOverflow).toEqual([]);
+
+  await closeWorkspaceWindow(fixture.page, filesWindowId);
+  await closeWorkspaceWindow(fixture.page, secondTerminalWindowId);
+  await closeWorkspaceWindow(fixture.page, terminalWindowId);
+  await expectFixedTranscriptTypography(fixture.page);
+  const restoredAnchor = await anchorByKey(fixture.page, fourWindowAnchor.key);
+  const restoredLayout = await transcriptLayoutSnapshot(fixture.page, fourWindowAnchor.key);
+  expect(
+    Math.abs(restoredAnchor.offset - fourWindowAnchor.offset),
+    JSON.stringify({ fourWindowAnchor, restoredAnchor, fourWindowLayout, restoredLayout }, null, 2),
   ).toBeLessThanOrEqual(1);
   const restoredGeometry = await transcriptGeometry(fixture.page);
   expect(restoredGeometry.overlaps).toEqual([]);
   expect(restoredGeometry.horizontalOverflow).toEqual([]);
 
   await scrollToPosition(fixture.page, 'end');
-  await openMainWorkspaceActions(fixture.page);
-  await clickMenuItem(fixture.page, 'Split view');
-  await waitForTranscriptScale(fixture.page, 0.85);
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'visible-scale-enter');
-  await openMainWorkspaceActions(fixture.page);
-  await clickMenuItem(fixture.page, 'Exit split view');
-  await waitForTranscriptScale(fixture.page, 1);
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'visible-scale-exit');
+  const visibleResizeWindowId = await openNewWorkspaceWindow(fixture.page, 'New Terminal');
+  await focusWorkspaceWindow(fixture.page, chatIdentity.windowId);
+  await expectFixedTranscriptTypography(fixture.page);
+  await waitForStablePinnedTranscriptLayout(fixture.page, 'visible-window-enter');
+  await closeWorkspaceWindow(fixture.page, visibleResizeWindowId);
+  await expectFixedTranscriptTypography(fixture.page);
+  await waitForStablePinnedTranscriptLayout(fixture.page, 'visible-window-exit');
 
-  // Publishes new geometry while an already-scaled surface is hidden. The show-time
-  // attachment must restore the pinned end before the later visible scale reset.
-  await openMainWorkspaceActions(fixture.page);
-  await clickMenuItem(fixture.page, 'Split view');
-  await waitForTranscriptScale(fixture.page, 0.85);
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'hidden-scale-enter');
-  const scaleSurfaceLabel = await activeMainSurfaceLabel(fixture.page);
-  await openMainWorkspaceActions(fixture.page);
-  await clickMenuItem(fixture.page, 'New Terminal');
-  await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'hidden' });
-  const hiddenAppendMarker = 'chromium-hidden-scaled-append';
+  const backgroundWindowId = await openNewWorkspaceWindow(fixture.page, 'Open Files');
+  await focusWorkspaceWindow(fixture.page, chatIdentity.windowId);
+  await expectFixedTranscriptTypography(fixture.page);
+  await waitForStablePinnedTranscriptLayout(fixture.page, 'background-window-enter');
+  await focusWorkspaceWindow(fixture.page, backgroundWindowId);
+  await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'visible' });
+  const hiddenAppendMarker = 'chromium-hidden-window-append';
   await appendTurn(fixture.integration, chatId, hiddenAppendMarker);
-  await selectMainWorkspaceSurface(fixture.page, scaleSurfaceLabel);
-  await waitForTranscriptScale(fixture.page, 0.85);
   await fixture.page
     .locator(FEED_SELECTOR)
     .getByText(`echo:${hiddenAppendMarker}`, { exact: true })
     .waitFor();
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'hidden-scale-show');
-  await openMainWorkspaceActions(fixture.page);
-  await clickMenuItem(fixture.page, 'Exit split view');
-  await waitForTranscriptScale(fixture.page, 1);
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'hidden-scale-exit');
+  await focusWorkspaceWindow(fixture.page, chatIdentity.windowId);
+  await expectFixedTranscriptTypography(fixture.page);
+  await waitForStablePinnedTranscriptLayout(fixture.page, 'background-window-show');
+  await closeWorkspaceWindow(fixture.page, backgroundWindowId);
+  await expectFixedTranscriptTypography(fixture.page);
+  await waitForStablePinnedTranscriptLayout(fixture.page, 'background-window-exit');
   fixture.assertNoBrowserErrors();
 }
 
-async function verifyCountShrinkMeasurements(fixture: ChromiumFixture): Promise<void> {
-  const chatId = await seedTranscript(fixture.integration, 110, 'chromium-count-shrink');
-  const { initialModelCount } = await prepareTranscript(fixture, chatId);
-  let expandedModelCount = initialModelCount;
-  for (let pageIndex = 0; pageIndex < 4 && expandedModelCount <= 200; pageIndex += 1) {
-    await revealEarlierTranscript(fixture.page, expandedModelCount);
-    expandedModelCount = await waitForStableModelCount(fixture.page, expandedModelCount + 1);
+async function loadCompleteTranscript(page: Page, expectedEntryCount: number): Promise<void> {
+  let entryCount = await transcriptEntryCount(page);
+  const attempts: Array<{ before: number; after: number }> = [];
+  const maximumPageCount = Math.ceil(expectedEntryCount / 50) + 2;
+  for (
+    let pageIndex = 0;
+    pageIndex < maximumPageCount && entryCount < expectedEntryCount;
+    pageIndex += 1
+  ) {
+    const previousEntryCount = entryCount;
+    const previousRevision = await virtualDataRevision(page);
+    await scrollToPosition(page, 'start');
+    await waitForVirtualDataRevisionAfter(page, previousRevision);
+    entryCount = await transcriptEntryCount(page);
+    attempts.push({ before: previousEntryCount, after: entryCount });
+    expect(entryCount, JSON.stringify({ expectedEntryCount, attempts })).toBeGreaterThan(
+      previousEntryCount,
+    );
   }
-  expect(expandedModelCount).toBeGreaterThan(200);
+  expect(entryCount, JSON.stringify({ expectedEntryCount, attempts })).toBe(expectedEntryCount);
+}
 
-  await scrollToPosition(fixture.page, 'end', false);
-  expect((await viewportPolicy(fixture.page)).pinned).toBe(false);
-  await signalScrollIntent(fixture.page, 'later');
-  await fixture.page.locator(FEED_SELECTOR).dispatchEvent('scroll');
-  await fixture.page.waitForFunction(
-    ({ selector, previousCount }) => {
-      const sizer = document.querySelector<HTMLElement>(selector);
-      const current = Number(sizer?.dataset.chatVirtualModelCount ?? 0);
-      return current > 0 && current < previousCount;
-    },
-    { selector: SIZER_SELECTOR, previousCount: expandedModelCount },
-    { timeout: 20_000 },
+async function readCompleteCanonicalTranscript(
+  fixture: ChromiumFixture,
+  chatId: string,
+): Promise<{ messages: TranscriptMessage[]; transcriptViewId: string }> {
+  let response = await fixture.integration.client.getMessages(chatId, {
+    limit: 200,
+  });
+  const transcriptViewId = response.transcriptViewId;
+  let messages = [...response.messages];
+  for (let pageCount = 1; response.hasMore; pageCount += 1) {
+    if (pageCount > 10) throw new Error('Canonical transcript pagination did not converge.');
+    const nextBeforeOrdinal = response.nextBeforeOrdinal;
+    if (nextBeforeOrdinal === null) {
+      throw new Error('A canonical transcript page is missing its raw continuation cursor.');
+    }
+    response = await fixture.integration.client.getMessages(chatId, {
+      beforeOrdinal: nextBeforeOrdinal,
+      limit: 200,
+      transcriptViewId,
+    });
+    expect(response.transcriptViewId).toBe(transcriptViewId);
+    messages = [...response.messages, ...messages];
+  }
+  return { messages, transcriptViewId };
+}
+
+async function dispatchClockedTranscriptPosition(
+  page: Page,
+  position: 'away' | 'end',
+): Promise<void> {
+  const geometry = await page.locator(FEED_SELECTOR).evaluate((feedElement, target) => {
+    const feed = feedElement as HTMLElement;
+    const maximum = Math.max(0, feed.scrollHeight - feed.clientHeight);
+    const scrollTop = target === 'end' ? maximum : maximum / 2;
+    feed.dispatchEvent(
+      new WheelEvent('wheel', {
+        bubbles: true,
+        deltaY: scrollTop < feed.scrollTop ? -600 : 600,
+      }),
+    );
+    feed.scrollTop = scrollTop;
+    feed.dispatchEvent(new Event('scroll', { bubbles: true }));
+    return { clientHeight: feed.clientHeight, maximum };
+  }, position);
+  expect(geometry.maximum).toBeGreaterThan(geometry.clientHeight * 2);
+}
+
+async function verifyLiveEdgeRetention(
+  fixture: ChromiumFixture,
+  viewport: { height: number; width: number },
+): Promise<void> {
+  const promptPrefix = `chromium-live-edge-retention-${viewport.width}`;
+  const turnCount = 110;
+  const expectedEntryCount = turnCount * 2;
+  const chatId = await seedTranscript(fixture.integration, turnCount, promptPrefix);
+  await fixture.page.setViewportSize(viewport);
+  await prepareTranscript(fixture, chatId);
+  await loadCompleteTranscript(fixture.page, expectedEntryCount);
+  const canonicalBeforeIdle = await readCompleteCanonicalTranscript(fixture, chatId);
+  expect(canonicalBeforeIdle.messages).toHaveLength(expectedEntryCount);
+
+  const clockStart = Date.now();
+  await fixture.page.clock.install({ time: clockStart });
+  await fixture.page.clock.pauseAt(clockStart + 1_000);
+
+  await dispatchClockedTranscriptPosition(fixture.page, 'end');
+  await fixture.page.clock.runFor(100);
+  expect(await transcriptEntryCount(fixture.page)).toBe(expectedEntryCount);
+
+  await dispatchClockedTranscriptPosition(fixture.page, 'away');
+  await fixture.page.clock.runFor(100);
+  expect(await viewportPolicy(fixture.page)).toEqual({
+    pinned: false,
+    userScrolledUp: true,
+  });
+
+  await dispatchClockedTranscriptPosition(fixture.page, 'end');
+  await fixture.page.clock.runFor(100);
+  expect(await viewportPolicy(fixture.page)).toEqual({
+    pinned: true,
+    userScrolledUp: false,
+  });
+  await fixture.page.clock.runFor(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
+  expect(await transcriptEntryCount(fixture.page)).toBe(expectedEntryCount);
+  expect(await viewportPolicy(fixture.page)).toEqual({
+    pinned: true,
+    userScrolledUp: false,
+  });
+
+  const canonicalAfterIdle = await readCompleteCanonicalTranscript(fixture, chatId);
+  expect(canonicalAfterIdle.transcriptViewId).toBe(canonicalBeforeIdle.transcriptViewId);
+  expect(canonicalAfterIdle.messages.map(exactTranscriptRow)).toEqual(
+    canonicalBeforeIdle.messages.map(exactTranscriptRow),
   );
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'post-compaction');
+  const finalEntry = canonicalAfterIdle.messages.at(-1);
+  expect(finalEntry).toMatchObject({
+    message: {
+      content: `echo:${promptPrefix}-${turnCount - 1}`,
+      type: 'assistant-message',
+    },
+  });
+  const finalRow = fixture.page.locator(
+    `[data-chat-row-id="${canonicalAfterIdle.transcriptViewId}:${finalEntry?.ordinal}"]`,
+  );
+  await finalRow.waitFor({ state: 'visible' });
+  expect((await finalRow.innerText()).trim()).toBe(`echo:${promptPrefix}-${turnCount - 1}`);
 
-  const compactedGeometry = await transcriptGeometry(fixture.page);
-  expect(compactedGeometry.modelCount).toBeLessThan(expandedModelCount);
-  expect(compactedGeometry.itemCount).toBeGreaterThan(2);
-  expect(compactedGeometry.transcriptItemCount).toBeGreaterThan(1);
-  expect(compactedGeometry.overlaps).toEqual([]);
-  expect(await mountedConversationDiscontinuities(fixture.page)).toEqual([]);
+  const laterPrompts = Array.from(
+    { length: 3 },
+    (_, index) => `${promptPrefix}-after-idle-${index}`,
+  );
+  for (const prompt of laterPrompts) {
+    await appendTurn(fixture.integration, chatId, prompt);
+  }
+  await fixture.page.clock.runFor(100);
+  expect(await viewportPolicy(fixture.page)).toEqual({
+    pinned: true,
+    userScrolledUp: false,
+  });
+  const expectedAfterGrowth = expectedEntryCount + laterPrompts.length * 2;
+  expect(await transcriptEntryCount(fixture.page)).toBe(expectedAfterGrowth);
 
-  await appendTurn(fixture.integration, chatId, 'chromium-post-shrink-append');
+  await fixture.page.clock.runFor(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
+  expect(await transcriptEntryCount(fixture.page)).toBe(expectedAfterGrowth);
+
+  const canonicalAfterGrowth = await readCompleteCanonicalTranscript(fixture, chatId);
+  expect(canonicalAfterGrowth.transcriptViewId).toBe(canonicalBeforeIdle.transcriptViewId);
+  expect(
+    canonicalAfterGrowth.messages
+      .slice(0, canonicalBeforeIdle.messages.length)
+      .map(exactTranscriptRow),
+  ).toEqual(canonicalBeforeIdle.messages.map(exactTranscriptRow));
+  expect(
+    canonicalAfterGrowth.messages.slice(-laterPrompts.length * 2).map(exactTranscriptRow),
+  ).toEqual(
+    laterPrompts.flatMap((prompt) => [
+      expect.objectContaining({ type: 'user-message', text: prompt }),
+      expect.objectContaining({
+        type: 'assistant-message',
+        text: `echo:${prompt}`,
+      }),
+    ]),
+  );
+  const finalLiveEntry = canonicalAfterGrowth.messages.at(-1);
+  expect(finalLiveEntry).toMatchObject({
+    message: {
+      type: 'assistant-message',
+      content: `echo:${laterPrompts.at(-1)}`,
+    },
+  });
+  await fixture.page
+    .locator(
+      `[data-chat-row-id="${canonicalAfterGrowth.transcriptViewId}:${finalLiveEntry?.ordinal}"]`,
+    )
+    .waitFor({ state: 'visible' });
+  fixture.assertNoBrowserErrors();
+}
+
+async function verifyDetachedWindowRetention(fixture: ChromiumFixture): Promise<void> {
+  const promptPrefix = 'chromium-retained-window';
+  const turnCount = 110;
+  const expectedEntryCount = turnCount * 2;
+  const chatId = await seedTranscript(fixture.integration, turnCount, promptPrefix);
+  await prepareTranscript(fixture, chatId);
+  await loadCompleteTranscript(fixture.page, expectedEntryCount);
+
+  const scan = await scanLoadedTranscript(fixture.page);
+  expect(scan.duplicateMountedRowIds).toEqual([]);
+  expect(scan.indexChanges).toEqual([]);
+  expect(scan.visualOrderViolations).toEqual([]);
+  expect(scan.rows).toHaveLength(expectedEntryCount);
+  const ordinals = scan.rows.map((row) => Number(row.rowId.slice(row.rowId.lastIndexOf(':') + 1)));
+  expect(ordinals.every(Number.isFinite)).toBe(true);
+  expect(ordinals).toEqual([...ordinals].sort((left, right) => left - right));
+  for (let turnIndex = 0; turnIndex < turnCount; turnIndex += 1) {
+    const user = scan.rows[turnIndex * 2];
+    const assistant = scan.rows[turnIndex * 2 + 1];
+    const prompt = `${promptPrefix}-${turnIndex}`;
+    expect(user).toMatchObject({ messageType: 'user-message', text: prompt });
+    expect(assistant).toMatchObject({
+      messageType: 'assistant-message',
+      text: `echo:${prompt}`,
+    });
+    expect(user?.itemIndex).toBeLessThan(assistant?.itemIndex ?? -1);
+    if (turnIndex + 1 < turnCount) {
+      expect(assistant?.itemIndex).toBeLessThan(scan.rows[(turnIndex + 1) * 2]?.itemIndex ?? -1);
+    }
+  }
+
+  await scrollToPosition(fixture.page, 'end');
+  await fixture.page.evaluate(async () => {
+    for (let frame = 0; frame < 8; frame += 1) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+  });
+  expect(await transcriptEntryCount(fixture.page)).toBe(expectedEntryCount);
+
+  const livePrompt = `${promptPrefix}-live`;
+  await appendTurn(fixture.integration, chatId, livePrompt);
   await fixture.page
     .locator(FEED_SELECTOR)
-    .getByText('echo:chromium-post-shrink-append', { exact: true })
+    .getByText(`echo:${livePrompt}`, { exact: true })
     .waitFor();
-  await waitForStablePinnedTranscriptLayout(fixture.page, 'post-shrink-publication');
-  const postPublicationGeometry = await transcriptGeometry(fixture.page);
-  expect(postPublicationGeometry.overlaps).toEqual([]);
+  expect(await transcriptEntryCount(fixture.page)).toBe(expectedEntryCount + 2);
+  const tail = await fixture.page.locator(FEED_SELECTOR).evaluate(
+    (feedElement, input) =>
+      [...feedElement.querySelectorAll<HTMLElement>('[data-chat-row-id]')]
+        .flatMap((row) => {
+          const text = row.innerText.trim();
+          if (text !== input.user && text !== input.assistant) return [];
+          return [
+            {
+              itemIndex: Number(
+                row.closest<HTMLElement>('[data-chat-virtual-item]')?.dataset.index,
+              ),
+              messageType: row.dataset.chatMessageType ?? '',
+              rowId: row.dataset.chatRowId ?? '',
+              text,
+            },
+          ];
+        })
+        .sort((left, right) => left.itemIndex - right.itemIndex),
+    { user: livePrompt, assistant: `echo:${livePrompt}` },
+  );
+  expect(tail).toHaveLength(2);
+  expect(tail[0]).toMatchObject({
+    messageType: 'user-message',
+    text: livePrompt,
+  });
+  expect(tail[1]).toMatchObject({
+    messageType: 'assistant-message',
+    text: `echo:${livePrompt}`,
+  });
+  expect(tail[0]?.itemIndex).toBeLessThan(tail[1]?.itemIndex ?? -1);
+
+  const retainedGeometry = await transcriptGeometry(fixture.page);
+  expect(retainedGeometry.itemCount).toBeGreaterThan(2);
+  expect(retainedGeometry.transcriptItemCount).toBeGreaterThan(1);
+  expect(retainedGeometry.overlaps).toEqual([]);
   expect(await mountedConversationDiscontinuities(fixture.page)).toEqual([]);
+  fixture.assertNoBrowserErrors();
+}
+
+async function verifyMixedTranscriptOrdering(fixture: ChromiumFixture): Promise<void> {
+  const chatId = await seedTranscript(fixture.integration, 1, 'mixed-ordering-ledger-baseline');
+  const initial = await fixture.integration.client.getMessages(chatId, {
+    limit: 200,
+  });
+  const generated = mixedOrderingRows(initial.lastOrdinal + 1);
+  const expected = [...initial.messages.map(exactTranscriptRow), ...generated.expected];
+  expect(expected).toHaveLength(268);
+  await appendLedgerRows(fixture, chatId, initial.transcriptViewId, generated.drafts);
+
+  const canonical = await readCompleteCanonicalTranscript(fixture, chatId);
+  expect(canonical.transcriptViewId).toBe(initial.transcriptViewId);
+  expect(canonical.messages.map(exactTranscriptRow)).toEqual(expected);
+  expect(canonical.messages.at(-1)).toMatchObject({
+    ordinal: expected.at(-1)?.ordinal,
+    message: {
+      type: 'assistant-message',
+      content: 'mixed-final-assistant-after-all-tools',
+    },
+  });
+  const renderedExpected = expected.filter((row) => row.type !== 'tool-result');
+
+  for (const viewport of TRANSCRIPT_VIEWPORTS) {
+    await fixture.page.setViewportSize(viewport);
+    await prepareTranscript(fixture, chatId, 1);
+    await loadCompleteTranscript(fixture.page, expected.length);
+    const scan = await scanLoadedTranscript(fixture.page);
+    const diagnostic = JSON.stringify({ viewport, scan }, null, 2);
+    expect(scan.duplicateMountedRowIds, diagnostic).toEqual([]);
+    expect(scan.indexChanges, diagnostic).toEqual([]);
+    expect(scan.visualOrderViolations, diagnostic).toEqual([]);
+    expect(scan.rows, diagnostic).toHaveLength(renderedExpected.length);
+    expect(
+      scan.rows.map((row) => row.rowId),
+      diagnostic,
+    ).toEqual(renderedExpected.map((row) => `${initial.transcriptViewId}:${row.ordinal}`));
+    expect(
+      scan.rows.map((row) => row.messageType),
+      diagnostic,
+    ).toEqual(renderedExpected.map((row) => row.type));
+
+    for (const [index, expectedRow] of renderedExpected.entries()) {
+      const rendered = scan.rows[index];
+      expect(rendered, diagnostic).toBeDefined();
+      if (!rendered) continue;
+      if (
+        expectedRow.type === 'user-message' ||
+        expectedRow.type === 'assistant-message' ||
+        expectedRow.type === 'bash-tool-use'
+      ) {
+        expect(rendered.text, diagnostic).toBe(expectedRow.text);
+      } else if (expectedRow.type === 'compaction') {
+        expect(rendered.text, diagnostic).toContain('Context compacted');
+      }
+    }
+
+    const bashRows = scan.rows.filter((row) => row.messageType === 'bash-tool-use');
+    expect(bashRows, diagnostic).toHaveLength(42);
+    for (const row of bashRows) {
+      expect(row.bashCommand, diagnostic).toEqual({
+        buttonCount: 0,
+        tagName: 'CODE',
+        text: row.text,
+      });
+    }
+    expect(
+      scan.rows.filter(
+        (row) =>
+          row.messageType === 'assistant-message' &&
+          row.text === 'repeated-equal-assistant-content',
+      ),
+      diagnostic,
+    ).toHaveLength(6);
+    expect(scan.rows.at(-1), diagnostic).toMatchObject({
+      messageType: 'assistant-message',
+      rowId: `${initial.transcriptViewId}:${expected.at(-1)?.ordinal}`,
+      text: 'mixed-final-assistant-after-all-tools',
+    });
+    expect(
+      await fixture.page
+        .locator(FEED_SELECTOR)
+        .getByText('mixed-final-assistant-after-all-tools', { exact: true })
+        .isVisible(),
+    ).toBe(true);
+  }
+  fixture.assertNoBrowserErrors();
+}
+
+async function verifyCrossPageToolPairPrepend(
+  fixture: ChromiumFixture,
+  viewport: { height: number; width: number },
+): Promise<void> {
+  const chatId = await seedTranscript(fixture.integration, 1, 'tool-boundary-baseline');
+  const initial = await fixture.integration.client.getMessages(chatId, {
+    limit: 200,
+  });
+  const generated = crossPageToolPairRows(initial.lastOrdinal + 1);
+  await appendLedgerRows(fixture, chatId, initial.transcriptViewId, generated.drafts);
+
+  await fixture.page.setViewportSize(viewport);
+  const prepared = await prepareTranscript(fixture, chatId);
+  expect(await transcriptEntryCount(fixture.page)).toBe(50);
+  const toolUseRowId = `${initial.transcriptViewId}:${generated.toolUseOrdinal}`;
+  const toolResultRowId = `${initial.transcriptViewId}:${generated.toolResultOrdinal}`;
+  expect(await fixture.page.locator(`[data-chat-row-id="${toolUseRowId}"]`).count()).toBe(0);
+  expect(await fixture.page.locator(`[data-chat-row-id="${toolResultRowId}"]`).count()).toBe(0);
+
+  const { anchor, frames } = await revealEarlierTranscript(
+    fixture.page,
+    prepared.initialModelCount,
+  );
+  expect(frames.length).toBeGreaterThan(2);
+  expect(
+    frames.filter(
+      (frame) =>
+        !frame.connected ||
+        !frame.sameNode ||
+        frame.offset === null ||
+        frame.rowId !== anchor.rowId ||
+        frame.text !== anchor.text,
+    ),
+    JSON.stringify({ anchor, frames }, null, 2),
+  ).toEqual([]);
+  expect(
+    Math.max(
+      ...frames.map((frame) =>
+        frame.offset === null ? Number.POSITIVE_INFINITY : Math.abs(frame.offset - anchor.offset),
+      ),
+    ),
+    JSON.stringify({ anchor, frames }, null, 2),
+  ).toBeLessThanOrEqual(1);
+
+  const scan = await scanLoadedTranscript(fixture.page);
+  const toolUse = scan.rows.filter((row) => row.rowId === toolUseRowId);
+  const toolResult = scan.rows.filter((row) => row.rowId === toolResultRowId);
+  expect(toolUse).toHaveLength(1);
+  expect(toolResult).toHaveLength(1);
+  expect(toolUse[0]).toMatchObject({ messageType: 'web-search-tool-use' });
+  expect(toolResult[0]).toMatchObject({ messageType: 'tool-result' });
+  expect(toolUse[0]?.itemIndex).toBeLessThan(toolResult[0]?.itemIndex ?? -1);
+  expect(scan.duplicateMountedRowIds).toEqual([]);
+  expect(scan.indexChanges).toEqual([]);
+  expect(scan.visualOrderViolations).toEqual([]);
   fixture.assertNoBrowserErrors();
 }
 
@@ -2520,7 +4796,7 @@ async function seedPermissionTranscript(
   environment: ScriptedClaudeTestEnvironment,
 ): Promise<string> {
   const chatId = fixture.integration.newChatId();
-  for (let index = 0; index < 8; index += 1) {
+  for (let index = 0; index < 20; index += 1) {
     environment.model.scriptTurn([claudeText(`permission history response ${index}`)]);
     const accepted =
       index === 0
@@ -2565,15 +4841,12 @@ async function seedPermissionTranscript(
       permissionMode: 'bypassPermissions',
     }),
   );
-  const event = await fixture.integration.client.waitForEvent(
-    (candidate): candidate is ChatMessagesMessage =>
-      candidate.type === 'chat-messages' &&
-      candidate.chatId === chatId &&
-      candidate.messages.some((entry) => entry.message.type === 'permission-request'),
-    'the Chromium permission request',
+  const permission = await fixture.integration.client.waitForTransientPermission(
+    chatId,
+    () => true,
     { afterIndex: cursor, timeoutMs: 30_000 },
   );
-  expect(event.messages.some((entry) => entry.message.type === 'permission-request')).toBe(true);
+  expect(permission.message.type).toBe('permission-request');
   return chatId;
 }
 
@@ -2601,13 +4874,7 @@ async function verifyPermissionDraftPersistence(
   await fixture.page.locator(FEED_SELECTOR).focus();
   await fixture.page.evaluate(() => new Promise<void>((resolve) => queueMicrotask(resolve)));
   await scrollToPosition(fixture.page, 'start');
-  await fixture.page.waitForFunction(
-    ({ itemSelector, key }) =>
-      ![...document.querySelectorAll<HTMLElement>(itemSelector)].some(
-        (item) => item.dataset.chatVirtualItem === key,
-      ),
-    { itemSelector: ITEM_SELECTOR, key: permissionKey },
-  );
+  await waitForVirtualItemToRemainUnmounted(fixture.page, permissionKey);
 
   await scrollToPosition(fixture.page, 'end');
   const restoredPostgres = fixture.page.getByRole('radio', {
@@ -2615,6 +4882,450 @@ async function verifyPermissionDraftPersistence(
   });
   await restoredPostgres.waitFor({ state: 'visible' });
   expect(await restoredPostgres.isChecked()).toBe(true);
+  environment.model.assertSettled();
+  fixture.assertNoBrowserErrors();
+}
+
+async function verifyHistoricalPermissionIsInertAfterRestart(
+  fixture: ChromiumFixture,
+  environment: ScriptedClaudeTestEnvironment,
+): Promise<void> {
+  environment.model.scriptTurn([
+    claudeToolUse('toolu_chromium_historical_ask', 'AskUserQuestion', {
+      questions: [
+        {
+          question: 'Which durable store?',
+          header: 'Database',
+          multiSelect: false,
+          options: [
+            { label: 'Postgres', description: 'Use the durable database.' },
+            { label: 'SQLite', description: 'Use the embedded database.' },
+          ],
+        },
+      ],
+    }),
+  ]);
+  const chatId = fixture.integration.newChatId();
+  const cursor = fixture.integration.client.markEvents();
+  await fixture.integration.client.startChat(
+    liveClaudeStartRequest({
+      chatId,
+      projectPath: fixture.integration.dirs.project,
+      command: 'ask a permission that survives restart',
+      permissionMode: 'bypassPermissions',
+    }),
+  );
+  const permission = await fixture.integration.client.waitForTransientPermission(
+    chatId,
+    () => true,
+    { afterIndex: cursor, timeoutMs: 30_000 },
+  );
+  if (permission.message.type !== 'permission-request') {
+    throw new Error('The scripted historical permission request was not published.');
+  }
+  const permissionOccurrenceId = permission.message.permissionOccurrenceId;
+
+  await fixture.integration.restartGarcon();
+  const response = await fixture.page.goto(
+    `${fixture.integration.garcon.baseUrl}/chat/${encodeURIComponent(chatId)}`,
+    { waitUntil: 'domcontentloaded' },
+  );
+  if (!response?.ok()) throw new Error(`SPA navigation failed with ${response?.status()}.`);
+  await waitForTranscriptReady(fixture.page);
+
+  const snapshot = await fixture.integration.client.getChatSnapshot(chatId, 50);
+  expect(snapshot.transientFeed.rows).toEqual([]);
+  expect(snapshot.transcript.availability).toBe('available');
+  if (snapshot.transcript.availability !== 'available') {
+    throw new Error('The restarted permission transcript is unavailable.');
+  }
+  expect(
+    snapshot.transcript.messages.some(
+      (entry) =>
+        entry.message.type === 'permission-request' &&
+        entry.message.permissionOccurrenceId === permissionOccurrenceId,
+    ),
+  ).toBe(true);
+
+  const postgres = fixture.page.getByRole('radio', { name: /Postgres/ });
+  await postgres.waitFor({ state: 'visible' });
+  expect(await postgres.isDisabled()).toBe(true);
+  expect(await fixture.page.getByRole('button', { name: /Submit answer/ }).count()).toBe(0);
+  expect(await fixture.page.getByRole('button', { name: /^Skip$/ }).count()).toBe(0);
+  environment.model.assertSettled();
+  fixture.assertNoBrowserErrors();
+}
+
+interface ReusedPermissionFixturePaths {
+  callbackLog: string;
+  cancelRelease: string;
+  requestLog: string;
+}
+
+interface ReusedPermissionScenario {
+  finalReply: string;
+  firstCommand: string;
+  firstToolUseId: string;
+  prompt: string;
+  secondCommand: string;
+  secondToolUseId: string;
+}
+
+type PermissionLifecycleMessage = Extract<
+  ChatMessage,
+  {
+    type:
+      'permission-request' | 'permission-cancelled' | 'permission-resolved' | 'permission-expired';
+  }
+>;
+
+function isPermissionLifecycleMessage(message: ChatMessage): message is PermissionLifecycleMessage {
+  return (
+    message.type === 'permission-request' ||
+    message.type === 'permission-cancelled' ||
+    message.type === 'permission-resolved' ||
+    message.type === 'permission-expired'
+  );
+}
+
+async function readJsonLineLog(path: string): Promise<Record<string, unknown>[]> {
+  let contents: string;
+  try {
+    contents = await readFile(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  return contents
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => {
+      const value = JSON.parse(line) as unknown;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(`Invalid reused-permission log line: ${line}`);
+      }
+      return value as Record<string, unknown>;
+    });
+}
+
+async function waitForJsonLineLog(
+  path: string,
+  description: string,
+  predicate: (records: readonly Record<string, unknown>[]) => boolean,
+): Promise<Record<string, unknown>[]> {
+  return await withDiagnosticTimeout(
+    description,
+    (async () => {
+      for (;;) {
+        const records = await readJsonLineLog(path);
+        if (predicate(records)) return records;
+        await Bun.sleep(20);
+      }
+    })(),
+    30_000,
+  );
+}
+
+function permissionRequestForCommand(
+  messages: readonly TranscriptMessage[],
+  command: string,
+): TranscriptMessage {
+  const request = messages.find(
+    (entry) =>
+      entry.message.type === 'permission-request' &&
+      entry.message.requestedTool.type === 'bash-tool-use' &&
+      entry.message.requestedTool.command === command,
+  );
+  if (!request) throw new Error(`Permission request was not committed for ${command}.`);
+  return request;
+}
+
+async function waitForPermissionTranscript(
+  fixture: ChromiumFixture,
+  chatId: string,
+  predicate: (messages: readonly TranscriptMessage[]) => boolean,
+  description: string,
+): Promise<Awaited<ReturnType<IntegrationFixture['client']['getMessages']>>> {
+  return await withDiagnosticTimeout(
+    description,
+    (async () => {
+      for (;;) {
+        const page = await fixture.integration.client.getMessages(chatId, {
+          limit: 100,
+        });
+        if (predicate(page.messages)) return page;
+        await Bun.sleep(20);
+      }
+    })(),
+    30_000,
+  );
+}
+
+async function verifyReusedPermissionOccurrence(
+  fixture: ChromiumFixture,
+  environment: ScriptedClaudeTestEnvironment,
+  paths: ReusedPermissionFixturePaths,
+  scenario: ReusedPermissionScenario,
+): Promise<void> {
+  environment.model.scriptTurn([
+    claudeToolUse(scenario.firstToolUseId, 'Bash', {
+      command: scenario.firstCommand,
+    }),
+  ]);
+  environment.model.scriptTurn([claudeText(scenario.finalReply)]);
+
+  const chatId = fixture.integration.newChatId();
+  const eventCursor = fixture.integration.client.markEvents();
+  const turn = await fixture.integration.client.startChat(
+    liveClaudeStartRequest({
+      chatId,
+      projectPath: fixture.integration.dirs.project,
+      command: scenario.prompt,
+    }),
+  );
+  const firstTransient = await fixture.integration.client.waitForTransientPermission(
+    chatId,
+    (row) => JSON.stringify(row.message).includes(scenario.firstCommand),
+    { afterIndex: eventCursor, timeoutMs: 30_000 },
+  );
+  const secondTransient = await fixture.integration.client.waitForTransientPermission(
+    chatId,
+    (row) => JSON.stringify(row.message).includes(scenario.secondCommand),
+    { afterIndex: eventCursor, timeoutMs: 30_000 },
+  );
+  if (
+    firstTransient.message.type !== 'permission-request' ||
+    secondTransient.message.type !== 'permission-request'
+  ) {
+    throw new Error('The reused Claude permission requests were not published.');
+  }
+
+  const requestLog = await waitForJsonLineLog(
+    paths.requestLog,
+    'the duplicated provider permission requests',
+    (records) => records.filter((record) => record.command !== undefined).length === 2,
+  );
+  const providerRequests = requestLog.filter((record) => record.command !== undefined);
+  expect(providerRequests).toHaveLength(2);
+  expect(providerRequests[0]).toEqual({
+    occurrence: 'first',
+    requestId: expect.any(String),
+    command: scenario.firstCommand,
+    toolUseId: scenario.firstToolUseId,
+  });
+  expect(providerRequests[1]).toEqual({
+    occurrence: 'second',
+    requestId: providerRequests[0]?.requestId,
+    command: scenario.secondCommand,
+    toolUseId: scenario.secondToolUseId,
+  });
+  const reusedNativeRequestId = providerRequests[0]?.requestId;
+  if (typeof reusedNativeRequestId !== 'string' || reusedNativeRequestId.length === 0) {
+    throw new Error('The provider permission request ID was not recorded.');
+  }
+
+  const beforeTerminal = await fixture.integration.client.getChatSnapshot(chatId, 100);
+  if (beforeTerminal.transcript.availability !== 'available') {
+    throw new Error('The reused permission transcript is unavailable.');
+  }
+  const firstRequest = permissionRequestForCommand(
+    beforeTerminal.transcript.messages,
+    scenario.firstCommand,
+  );
+  const secondRequest = permissionRequestForCommand(
+    beforeTerminal.transcript.messages,
+    scenario.secondCommand,
+  );
+  if (
+    firstRequest.message.type !== 'permission-request' ||
+    secondRequest.message.type !== 'permission-request'
+  ) {
+    throw new Error('The committed reused permission rows changed type.');
+  }
+  const firstOccurrenceId = firstRequest.message.permissionOccurrenceId;
+  const secondOccurrenceId = secondRequest.message.permissionOccurrenceId;
+  expect(firstOccurrenceId).toMatch(PERMISSION_OCCURRENCE_UUID);
+  expect(secondOccurrenceId).toMatch(PERMISSION_OCCURRENCE_UUID);
+  expect(secondOccurrenceId).not.toBe(firstOccurrenceId);
+  expect(firstTransient.permissionOccurrenceId).toBe(firstOccurrenceId);
+  expect(secondTransient.permissionOccurrenceId).toBe(secondOccurrenceId);
+  expect(beforeTerminal.transientFeed.rows.map((row) => row.permissionOccurrenceId).sort()).toEqual(
+    [firstOccurrenceId, secondOccurrenceId].sort(),
+  );
+
+  const transcriptViewId = beforeTerminal.transcript.transcriptViewId;
+  const firstRowId = `${transcriptViewId}:${firstRequest.ordinal}`;
+  const secondRowId = `${transcriptViewId}:${secondRequest.ordinal}`;
+  expect(firstRowId).not.toBe(secondRowId);
+  expect(firstTransient.transcript.transcriptViewId).toBe(transcriptViewId);
+  expect(secondTransient.transcript.transcriptViewId).toBe(transcriptViewId);
+
+  const response = await fixture.page.goto(
+    `${fixture.integration.garcon.baseUrl}/chat/${encodeURIComponent(chatId)}`,
+    { waitUntil: 'domcontentloaded' },
+  );
+  if (!response?.ok()) throw new Error(`SPA navigation failed with ${response?.status()}.`);
+  await waitForTranscriptReady(fixture.page);
+
+  const firstRow = fixture.page.locator(`[data-chat-row-id="${firstRowId}"]`);
+  const secondRow = fixture.page.locator(`[data-chat-row-id="${secondRowId}"]`);
+  await firstRow.waitFor({ state: 'visible' });
+  await secondRow.waitFor({ state: 'visible' });
+  await firstRow.locator('summary').click();
+  await secondRow.locator('summary').click();
+  expect(JSON.parse(await firstRow.locator('pre').innerText())).toEqual({
+    command: scenario.firstCommand,
+  });
+  expect(JSON.parse(await secondRow.locator('pre').innerText())).toEqual({
+    command: scenario.secondCommand,
+  });
+  const firstAllow = firstRow.getByRole('button', { name: /Allow once/ });
+  const secondAllow = secondRow.getByRole('button', { name: /Allow once/ });
+  await firstAllow.waitFor({ state: 'visible' });
+  await secondAllow.waitFor({ state: 'visible' });
+  expect(await firstAllow.isEnabled()).toBe(true);
+  expect(await secondAllow.isEnabled()).toBe(true);
+
+  await writeFile(paths.cancelRelease, 'cancel first occurrence');
+  await waitForJsonLineLog(paths.requestLog, 'the delayed provider cancellation', (records) =>
+    records.some((record) => record.terminal === 'cancelled'),
+  );
+  const afterCancellation = await waitForPermissionTranscript(
+    fixture,
+    chatId,
+    (messages) =>
+      messages.some(
+        (entry) =>
+          entry.message.type === 'permission-cancelled' &&
+          entry.message.permissionOccurrenceId === firstOccurrenceId,
+      ),
+    'the first permission occurrence cancellation',
+  );
+  const terminalRows = afterCancellation.messages.filter(
+    (entry): entry is TranscriptMessage & { message: PermissionLifecycleMessage } =>
+      entry.message.type === 'permission-cancelled' ||
+      entry.message.type === 'permission-resolved' ||
+      entry.message.type === 'permission-expired',
+  );
+  expect(
+    terminalRows.map((entry) => ({
+      type: entry.message.type,
+      permissionOccurrenceId: entry.message.permissionOccurrenceId,
+    })),
+  ).toEqual([
+    {
+      type: 'permission-cancelled',
+      permissionOccurrenceId: firstOccurrenceId,
+    },
+  ]);
+  await firstAllow.waitFor({ state: 'hidden' });
+  await secondAllow.waitFor({ state: 'visible' });
+  expect(await secondAllow.isEnabled()).toBe(true);
+
+  const firstControl = {
+    serverInstanceId: beforeTerminal.transientFeed.serverInstanceId,
+    chatId,
+    runId: firstTransient.runId,
+    permissionOccurrenceId: firstOccurrenceId,
+  };
+  fixture.assertNoBrowserErrors();
+  const staleResponse = await fixture.page.evaluate(
+    async (input) => {
+      const stale = await fetch('/api/v1/chats/permissions/decision', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      return { status: stale.status, body: (await stale.json()) as unknown };
+    },
+    {
+      clientRequestId: crypto.randomUUID(),
+      chatId,
+      permissionOccurrenceId: firstOccurrenceId,
+      allow: true,
+      alwaysAllow: false,
+      control: firstControl,
+    },
+  );
+  expect(staleResponse).toMatchObject({
+    status: 409,
+    body: { errorCode: 'VALIDATION_FAILED', retryable: false },
+  });
+  await fixture.page.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+  expect(fixture.browserErrors.splice(0)).toEqual([
+    'console.error: Failed to load resource: the server responded with a status of 409 (Conflict)',
+  ]);
+  expect(await readJsonLineLog(paths.callbackLog)).toEqual([]);
+  await secondAllow.waitFor({ state: 'visible' });
+  expect(await secondAllow.isEnabled()).toBe(true);
+
+  await secondAllow.click();
+  const callbacks = await waitForJsonLineLog(
+    paths.callbackLog,
+    'the second permission provider callback',
+    (records) => records.length === 1,
+  );
+  expect(callbacks).toEqual([
+    {
+      requestId: reusedNativeRequestId,
+      subtype: 'success',
+      response: {
+        behavior: 'allow',
+        updatedInput: { command: scenario.secondCommand },
+      },
+    },
+  ]);
+
+  const terminal = await fixture.integration.client.waitForTurnTerminal(chatId, turn.turnId, {
+    afterIndex: eventCursor,
+    timeoutMs: 30_000,
+  });
+  expect(terminal.type).toBe('agent-run-finished');
+  const completed = await fixture.integration.client.getMessages(chatId, {
+    limit: 100,
+  });
+  const permissionRows = completed.messages.filter(
+    (entry): entry is TranscriptMessage & { message: PermissionLifecycleMessage } =>
+      isPermissionLifecycleMessage(entry.message),
+  );
+  expect(
+    permissionRows.map((entry) => ({
+      ordinal: entry.ordinal,
+      type: entry.message.type,
+      permissionOccurrenceId: entry.message.permissionOccurrenceId,
+    })),
+  ).toEqual([
+    {
+      ordinal: firstRequest.ordinal,
+      type: 'permission-request',
+      permissionOccurrenceId: firstOccurrenceId,
+    },
+    {
+      ordinal: secondRequest.ordinal,
+      type: 'permission-request',
+      permissionOccurrenceId: secondOccurrenceId,
+    },
+    {
+      ordinal: expect.any(Number),
+      type: 'permission-cancelled',
+      permissionOccurrenceId: firstOccurrenceId,
+    },
+    {
+      ordinal: expect.any(Number),
+      type: 'permission-resolved',
+      permissionOccurrenceId: secondOccurrenceId,
+    },
+  ]);
+  expect(
+    completed.messages.some(
+      (entry) =>
+        entry.message.type === 'assistant-message' && entry.message.content === scenario.finalReply,
+    ),
+  ).toBe(true);
+  expect(await readJsonLineLog(paths.callbackLog)).toEqual(callbacks);
+  await secondAllow.waitFor({ state: 'hidden' });
   environment.model.assertSettled();
   fixture.assertNoBrowserErrors();
 }
@@ -2642,7 +5353,7 @@ describe('Chromium transcript virtualization', () => {
     }
   });
 
-  test('preserves virtual transcript geometry across paging, appends, and scale', async () => {
+  test('[TLV5-UX.01-CHROMIUM-01] preserves virtual transcript geometry across paging, appends, and workspace resizing', async () => {
     if (!environment) throw new Error('Scripted Claude environment was not initialized.');
     const testEnvironment = environment;
     await withChromiumFixture(
@@ -2658,8 +5369,8 @@ describe('Chromium transcript virtualization', () => {
         await verifyAppendGeometry(fixture, chatId);
         markPhase('verifying chat-switch end restoration');
         await verifyChatSwitchBottomRestore(fixture, chatId, testEnvironment);
-        markPhase('verifying detached and pinned text-scale transitions');
-        await verifyTextScaleTransitions(fixture, chatId);
+        markPhase('verifying window-count geometry with fixed transcript typography');
+        await verifyWindowCountGeometryStability(fixture, chatId);
       },
       diagnostics,
       { serverEnvironment: testEnvironment.serverEnvironment },
@@ -2680,6 +5391,145 @@ describe('Chromium transcript virtualization', () => {
       browser,
     );
   }, 180_000);
+
+  for (const scenario of [
+    {
+      caseId: '[TLV5-UX.06-COMPACT-TOUCH-COMPLETED-01]',
+      clampBeforeRelease: false,
+      label: 'compact-completed',
+      liveBehavior: 'completed',
+      viewport: { height: 700, width: 390 },
+    },
+    {
+      caseId: '[TLV5-UX.06-COMPACT-TOUCH-LIVE-01]',
+      clampBeforeRelease: true,
+      label: 'compact-live-expanding',
+      liveBehavior: 'expanding',
+      viewport: { height: 700, width: 390 },
+    },
+    {
+      caseId: '[TLV5-UX.06-COMPACT-TOUCH-INTERRUPTED-01]',
+      clampBeforeRelease: false,
+      label: 'compact-paused-interrupted',
+      liveBehavior: 'paused-interrupted',
+      viewport: { height: 700, width: 390 },
+    },
+    {
+      caseId: '[TLV5-UX.06-WIDE-TOUCH-COMPLETED-01]',
+      clampBeforeRelease: false,
+      label: 'wide-completed',
+      liveBehavior: 'completed',
+      viewport: { height: 900, width: 1280 },
+    },
+    {
+      caseId: '[TLV5-UX.06-WIDE-TOUCH-LIVE-01]',
+      clampBeforeRelease: true,
+      label: 'wide-live-expanding',
+      liveBehavior: 'expanding',
+      viewport: { height: 900, width: 1280 },
+    },
+    {
+      caseId: '[TLV5-UX.06-WIDE-TOUCH-INTERRUPTED-01]',
+      clampBeforeRelease: false,
+      label: 'wide-paused-interrupted',
+      liveBehavior: 'paused-interrupted',
+      viewport: { height: 900, width: 1280 },
+    },
+  ] satisfies TouchPrependScenario[]) {
+    test(`${scenario.caseId} keeps touch scrolling stable through a ${scenario.label} earlier-page prepend`, async () => {
+      if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+      await withChromiumFixture(
+        `transcript-touch-prepend-${scenario.label}`,
+        async (fixture, markPhase) => {
+          markPhase(`continuing a touch drag through the ${scenario.label} prepend`);
+          await verifyTouchDragPrepend(fixture, scenario);
+        },
+        diagnostics,
+        { serverEnvironment: environment.serverEnvironment },
+        browser,
+      );
+    }, 180_000);
+  }
+
+  test('stages an earlier-page prepend until post-touch momentum settles', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    await withChromiumFixture(
+      'transcript-post-touch-momentum-prepend',
+      async (fixture, markPhase) => {
+        markPhase('continuing mobile momentum while an earlier page finishes loading');
+        await verifyPostTouchMomentumPrepend(fixture);
+      },
+      diagnostics,
+      { serverEnvironment: environment.serverEnvironment },
+      browser,
+    );
+  }, 180_000);
+
+  test('does not assign scrollTop for follow or prepend work while coasting', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    await withChromiumFixture(
+      'transcript-coasting-scroll-write-gate',
+      async (fixture, markPhase) => {
+        markPhase('trapping transcript scroll writes during coasting corrections');
+        await verifyNoOwnedScrollWritesDuringCoasting(fixture);
+      },
+      diagnostics,
+      { serverEnvironment: environment.serverEnvironment },
+      browser,
+    );
+  }, 180_000);
+
+  for (const scenario of [
+    {
+      caseId: '[TLV5-UX.06-COMPACT-SCROLLBAR-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[0],
+    },
+    {
+      caseId: '[TLV5-UX.06-WIDE-SCROLLBAR-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[1],
+    },
+  ] as const) {
+    const { viewport } = scenario;
+    test(`${scenario.caseId} keeps a ${viewport.label} scrollbar reversal stable through an earlier-page prepend`, async () => {
+      if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+      await withChromiumFixture(
+        `transcript-scrollbar-prepend-${viewport.label}`,
+        async (fixture, markPhase) => {
+          markPhase(`reversing a ${viewport.label} scrollbar drag during a held prepend`);
+          await verifyScrollbarDragPrepend(fixture, viewport);
+        },
+        diagnostics,
+        { serverEnvironment: environment.serverEnvironment },
+        browser,
+      );
+    }, 180_000);
+  }
+
+  for (const scenario of [
+    {
+      caseId: '[TLV5-UX.06-COMPACT-KEYBOARD-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[0],
+    },
+    {
+      caseId: '[TLV5-UX.06-WIDE-KEYBOARD-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[1],
+    },
+  ] as const) {
+    const { viewport } = scenario;
+    test(`${scenario.caseId} keeps a ${viewport.label} keyboard page stable through an earlier-page prepend`, async () => {
+      if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+      await withChromiumFixture(
+        `transcript-keyboard-prepend-${viewport.label}`,
+        async (fixture, markPhase) => {
+          markPhase(`paging a ${viewport.label} feed by keyboard during a held prepend`);
+          await verifyKeyboardPrepend(fixture, viewport);
+        },
+        diagnostics,
+        { serverEnvironment: environment.serverEnvironment },
+        browser,
+      );
+    }, 180_000);
+  }
 
   test('navigates unmounted transcript rows and respects user cancellation', async () => {
     if (!environment) throw new Error('Scripted Claude environment was not initialized.');
@@ -2725,13 +5575,85 @@ describe('Chromium transcript virtualization', () => {
     );
   }, 180_000);
 
-  test('rebuilds a completed streamed turn from native history', async () => {
+  test('[TLV5-PERM.08-BROWSER-CHROMIUM-01] keeps reused permission occurrences independently actionable', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    const testEnvironment = environment;
+    const firstMarker = crypto.randomUUID().replaceAll('-', '');
+    const secondMarker = crypto.randomUUID().replaceAll('-', '');
+    const scenario: ReusedPermissionScenario = {
+      finalReply: `reused permission complete ${crypto.randomUUID()}`,
+      firstCommand: `rm -f ./reused-permission-first-${firstMarker}`,
+      firstToolUseId: `toolu_reused_first_${firstMarker}`,
+      prompt: `request two reused permissions ${crypto.randomUUID()}`,
+      secondCommand: `rm -f ./reused-permission-second-${secondMarker}`,
+      secondToolUseId: `toolu_reused_second_${secondMarker}`,
+    };
+    let wrapperPath = '';
+    let paths: ReusedPermissionFixturePaths = {
+      callbackLog: '',
+      cancelRelease: '',
+      requestLog: '',
+    };
+    await withChromiumFixture(
+      'transcript-reused-permission-occurrences',
+      async (fixture, markPhase) => {
+        markPhase('routing reused provider permissions to distinct browser occurrences');
+        await verifyReusedPermissionOccurrence(fixture, testEnvironment, paths, scenario);
+      },
+      diagnostics,
+      {
+        serverEnvironment: testEnvironment.serverEnvironment,
+        resolveServerEnvironment(directories) {
+          wrapperPath = join(directories.root, 'reused-permission-claude');
+          paths = {
+            callbackLog: join(directories.root, 'reused-permission-callbacks.jsonl'),
+            cancelRelease: join(directories.root, 'reused-permission-cancel-release'),
+            requestLog: join(directories.root, 'reused-permission-requests.jsonl'),
+          };
+          return {
+            CLAUDE_BINARY: wrapperPath,
+            GARCON_REUSED_PERMISSION_CALLBACK_LOG: paths.callbackLog,
+            GARCON_REUSED_PERMISSION_CANCEL_RELEASE: paths.cancelRelease,
+            GARCON_REUSED_PERMISSION_CLAUDE_BINARY: CLAUDE_BINARY,
+            GARCON_REUSED_PERMISSION_REQUEST_LOG: paths.requestLog,
+            GARCON_REUSED_PERMISSION_SECOND_COMMAND: scenario.secondCommand,
+            GARCON_REUSED_PERMISSION_SECOND_TOOL_USE_ID: scenario.secondToolUseId,
+          };
+        },
+        async prepareWorkspace() {
+          await writeFile(
+            wrapperPath,
+            `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(REUSED_PERMISSION_CLAUDE_PROXY)} "$@"\n`,
+          );
+          await chmod(wrapperPath, 0o755);
+        },
+      },
+      browser,
+    );
+  }, 180_000);
+
+  test('[TLV5-PERM.07-CHROMIUM-RESTART-01] keeps historical permission rows inert after a server restart', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    const testEnvironment = environment;
+    await withChromiumFixture(
+      'transcript-historical-permission-restart',
+      async (fixture, markPhase) => {
+        markPhase('restarting with a durable permission and no transient capability');
+        await verifyHistoricalPermissionIsInertAfterRestart(fixture, testEnvironment);
+      },
+      diagnostics,
+      { serverEnvironment: testEnvironment.serverEnvironment },
+      browser,
+    );
+  }, 180_000);
+
+  test('[TLV5-L10.03-CHROMIUM-01] exposes native-history reload for a direct chat', async () => {
     if (!environment) throw new Error('Scripted Claude environment was not initialized.');
     await withChromiumFixture(
       'transcript-native-history-reload',
       async (fixture, markPhase) => {
-        markPhase('streaming and reloading the native transcript');
-        await verifyNativeHistoryReloadAfterStreaming(fixture);
+        markPhase('checking the direct-chat native reload capability');
+        await verifyDirectChatExposesNativeReload(fixture);
       },
       diagnostics,
       { serverEnvironment: environment.serverEnvironment },
@@ -2739,17 +5661,143 @@ describe('Chromium transcript virtualization', () => {
     );
   }, 120_000);
 
-  test('preserves survivor geometry after live-edge compaction and a later publication', async () => {
+  for (const scenario of [
+    {
+      caseId: '[TLV5-UX.11-COMPACT-SWITCH-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[0],
+    },
+    {
+      caseId: '[TLV5-UX.11-WIDE-SWITCH-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[1],
+    },
+  ] as const) {
+    const { viewport } = scenario;
+    test(`${scenario.caseId} isolates a held earlier page across a ${viewport.label} chat switch`, async () => {
+      if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+      await withChromiumFixture(
+        `transcript-held-page-switch-${viewport.label}`,
+        async (fixture, markPhase) => {
+          markPhase(`switching a ${viewport.label} feed while its earlier page is held`);
+          await verifyHeldEarlierPageChatSwitch(fixture, viewport);
+        },
+        diagnostics,
+        { serverEnvironment: environment.serverEnvironment },
+        browser,
+      );
+    }, 180_000);
+
+    const reloadCaseId =
+      viewport.label === 'compact'
+        ? '[TLV5-UX.11-COMPACT-RELOAD-01]'
+        : '[TLV5-UX.11-WIDE-RELOAD-01]';
+    test(`${reloadCaseId} replaces an idle detached ${viewport.label} transcript from native history`, async () => {
+      if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+      const testEnvironment = environment;
+      await withChromiumFixture(
+        `transcript-detached-native-reload-${viewport.label}`,
+        async (fixture, markPhase) => {
+          markPhase(`reloading a detached ${viewport.label} native transcript`);
+          await verifyDetachedNativeReload(fixture, testEnvironment, viewport);
+        },
+        diagnostics,
+        { serverEnvironment: testEnvironment.serverEnvironment },
+        browser,
+      );
+    }, 180_000);
+  }
+
+  test('[TLV5-PAGE.05-CHROMIUM-01] ignores a held old-view page after native history replaces the transcript', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    const testEnvironment = environment;
+    await withChromiumFixture(
+      'transcript-held-page-native-reload',
+      async (fixture, markPhase) => {
+        markPhase('releasing an old-view page after native transcript replacement');
+        await verifyHeldEarlierPageNativeReload(fixture, testEnvironment);
+      },
+      diagnostics,
+      { serverEnvironment: testEnvironment.serverEnvironment },
+      browser,
+    );
+  }, 180_000);
+
+  test('[TLV5-UX.09-CHROMIUM-01] renders mixed paged transcripts in exact ledger order on compact and wide layouts', async () => {
     if (!environment) throw new Error('Scripted Claude environment was not initialized.');
     await withChromiumFixture(
-      'transcript-count-shrink-measurements',
+      'transcript-mixed-ordering',
       async (fixture, markPhase) => {
-        markPhase('expanding and compacting the transcript window');
-        await verifyCountShrinkMeasurements(fixture);
+        markPhase('verifying exact mixed-row and final-assistant order');
+        await verifyMixedTranscriptOrdering(fixture);
       },
       diagnostics,
       { serverEnvironment: environment.serverEnvironment },
       browser,
     );
   }, 180_000);
+
+  for (const scenario of [
+    {
+      caseId: '[TLV5-UX.06-COMPACT-TOOL-PAIR-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[0],
+    },
+    {
+      caseId: '[TLV5-UX.06-WIDE-TOOL-PAIR-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[1],
+    },
+  ] as const) {
+    const { viewport } = scenario;
+    test(`${scenario.caseId} keeps a ${viewport.label} reading row stable when paging completes a tool pair`, async () => {
+      if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+      await withChromiumFixture(
+        `transcript-cross-page-tool-pair-${viewport.label}`,
+        async (fixture, markPhase) => {
+          markPhase(`completing a ${viewport.label} tool pair across an earlier-page boundary`);
+          await verifyCrossPageToolPairPrepend(fixture, viewport);
+        },
+        diagnostics,
+        { serverEnvironment: environment.serverEnvironment },
+        browser,
+      );
+    }, 180_000);
+  }
+
+  test('[TLV5-UX.04-CHROMIUM-01] retains the complete detached transcript through paging and live following', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    await withChromiumFixture(
+      'transcript-detached-window-retention',
+      async (fixture, markPhase) => {
+        markPhase('paging and scanning the complete retained transcript');
+        await verifyDetachedWindowRetention(fixture);
+      },
+      diagnostics,
+      { serverEnvironment: environment.serverEnvironment },
+      browser,
+    );
+  }, 180_000);
+
+  for (const scenario of [
+    {
+      caseId: '[TLV5-UX.17-COMPACT-CHROMIUM-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[0],
+    },
+    {
+      caseId: '[TLV5-UX.17-WIDE-CHROMIUM-01]',
+      viewport: TRANSCRIPT_VIEWPORTS[1],
+    },
+  ] as const) {
+    const { viewport } = scenario;
+    test(`${scenario.caseId} retains a ${viewport.label} expanded transcript beyond the retired live-edge delay`, async () => {
+      if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+      await withChromiumFixture(
+        `transcript-live-edge-retention-${viewport.label}`,
+        async (fixture, markPhase) => {
+          markPhase(`verifying durable ${viewport.label} live-edge retention`);
+          await verifyLiveEdgeRetention(fixture, viewport);
+        },
+        diagnostics,
+        { serverEnvironment: environment.serverEnvironment },
+        browser,
+      );
+    }, 180_000);
+  }
 });

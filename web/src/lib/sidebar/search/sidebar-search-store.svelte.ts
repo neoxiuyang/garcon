@@ -9,7 +9,10 @@ import {
 	updateSavedSearch as updateSavedSearchApi,
 	type SavedChatSearch,
 } from '$lib/api/settings';
-import { searchChatTranscripts as searchChatTranscriptsApi } from '$lib/api/chats';
+import {
+	navigateToSearchResult as navigateToSearchResultApi,
+	searchChatTranscripts as searchChatTranscriptsApi,
+} from '$lib/api/chats';
 import { ApiError } from '$lib/api/client';
 import {
 	isEmptyFilter,
@@ -25,6 +28,7 @@ import type {
 	ChatSearchRequest,
 	ChatSearchResult,
 	ChatSearchResponse,
+	TranscriptSearchStatusV1,
 } from '$shared/chat-search';
 
 export interface SavedSearchEditorState {
@@ -62,11 +66,12 @@ export interface SidebarSearchStoreDeps {
 		request: ChatSearchRequest,
 		options?: { signal?: AbortSignal },
 	) => Promise<ChatSearchResponse>;
+	navigateToSearchResult?: typeof navigateToSearchResultApi;
 	waitForTranscriptIndexRetry?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 }
 
-const TRANSCRIPT_SEARCH_MAX_ATTEMPTS = 4;
-const TRANSCRIPT_SEARCH_RETRY_DELAY_MS = 250;
+const TRANSCRIPT_SEARCH_MAX_ATTEMPTS = 2;
+const TRANSCRIPT_SEARCH_RETRY_DELAY_MS = 1_000;
 
 export class SidebarSearchStore {
 	activeQuery = $state('');
@@ -87,11 +92,14 @@ export class SidebarSearchStore {
 	transcriptSearchLoading = $state(false);
 	transcriptSearchIndexing = $state(false);
 	transcriptSearchError = $state<string | null>(null);
+	transcriptSearchStatus = $state<TranscriptSearchStatusV1 | null>(null);
 
 	private managerOrigin = $state<'search-dialog' | null>(null);
 	private editorOrigin = $state<SavedSearchDialogOrigin | null>(null);
 	private loadPromise: Promise<void> | null = null;
 	private transcriptSearchRequestId = 0;
+	private lastRefreshIndexedCount = -1;
+	private statusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(private readonly deps: SidebarSearchStoreDeps) {}
 
@@ -125,6 +133,37 @@ export class SidebarSearchStore {
 
 	get transcriptSearchResultsByChatId(): Map<string, ChatSearchResult> {
 		return new Map(this.transcriptSearchResults.map((result) => [result.chatId, result]));
+	}
+
+	// Revalidates the transcript view before scrolling to a durable row.
+	async openTranscriptResult(
+		chatId: string,
+		onOpen: (chatId: string, seq: number | null) => void,
+	): Promise<void> {
+		const result = this.transcriptSearchResultsByChatId.get(chatId);
+		const snippet = result?.snippets[0];
+		if (!result || !snippet) {
+			onOpen(chatId, null);
+			return;
+		}
+		try {
+			const resolved = await (this.deps.navigateToSearchResult ?? navigateToSearchResultApi)({
+				chatId,
+				transcriptViewId: result.transcriptViewId,
+				ordinal: snippet.ordinal,
+			});
+			onOpen(chatId, resolved.ordinal);
+		} catch (error) {
+			if (error instanceof ApiError && error.errorCode === 'SEARCH_RESULT_STALE') {
+				this.transcriptSearchResults = this.transcriptSearchResults.filter(
+					(entry) => entry.chatId !== chatId,
+				);
+				void this.refreshTranscriptSearch(this.transcriptSearchQuery);
+			} else {
+				this.deps.logError?.('Search result navigation failed', error);
+			}
+			onOpen(chatId, null);
+		}
 	}
 
 	get isFiltered(): boolean {
@@ -339,6 +378,7 @@ export class SidebarSearchStore {
 	}
 
 	clearTranscriptSearch(): void {
+		this.clearStatusRefreshTimer();
 		this.transcriptSearchRequestId += 1;
 		this.transcriptSearchQuery = '';
 		this.transcriptSearchResults = [];
@@ -346,10 +386,32 @@ export class SidebarSearchStore {
 		this.transcriptSearchLoading = false;
 		this.transcriptSearchIndexing = false;
 		this.transcriptSearchError = null;
+		this.lastRefreshIndexedCount = -1;
+	}
+
+	applyTranscriptSearchStatus(status: TranscriptSearchStatusV1): void {
+		this.transcriptSearchStatus = status;
+		if (!this.transcriptSearchIndexing || !this.transcriptSearchQuery) return;
+		const terminal = status.phase === 'ready'
+			|| status.phase === 'degraded'
+			|| status.phase === 'failed';
+		const progressed = status.chats.indexed > this.lastRefreshIndexedCount;
+		if (!terminal && !progressed) return;
+		if (this.statusRefreshTimer) return;
+		this.statusRefreshTimer = setTimeout(() => {
+			this.statusRefreshTimer = null;
+			this.lastRefreshIndexedCount = this.transcriptSearchStatus?.chats.indexed ?? -1;
+			void this.refreshTranscriptSearch(this.transcriptSearchQuery);
+		}, terminal ? 0 : 1_000);
+	}
+
+	destroy(): void {
+		this.transcriptSearchRequestId += 1;
+		this.clearStatusRefreshTimer();
 	}
 
 	async refreshTranscriptSearch(
-		query: string,
+		query = this.transcriptSearchQuery,
 		options: { signal?: AbortSignal } = {},
 	): Promise<void> {
 		if (!this.deps.getTranscriptSearchEnabled()) {
@@ -371,12 +433,15 @@ export class SidebarSearchStore {
 		this.transcriptSearchLoading = false;
 		this.transcriptSearchIndexing = false;
 		this.transcriptSearchError = null;
+		this.clearStatusRefreshTimer();
 		if (candidateIds.length === 0) {
 			this.transcriptSearchIndex = {
 				indexedChatCount: 0,
 				pendingChatCount: 0,
 				failedChatCount: 0,
+				unindexedChatCount: 0,
 				unsupportedChatCount: 0,
+				resultsTruncated: false,
 			};
 			return;
 		}
@@ -402,11 +467,12 @@ export class SidebarSearchStore {
 					const retryableIndexError = error instanceof ApiError
 						&& error.retryable
 						&& (error.errorCode === 'SEARCH_INDEX_BUSY'
-							|| error.errorCode === 'SEARCH_INDEX_UNAVAILABLE');
+							|| error.errorCode === 'SEARCH_INDEX_UNAVAILABLE'
+							|| error.errorCode === 'SEARCH_TIMEOUT');
 					if (!retryableIndexError || attempt === TRANSCRIPT_SEARCH_MAX_ATTEMPTS - 1) throw error;
 					this.transcriptSearchLoading = false;
 					this.transcriptSearchIndexing = true;
-					await waitForRetry(TRANSCRIPT_SEARCH_RETRY_DELAY_MS * 2 ** attempt, options.signal);
+					await waitForRetry(TRANSCRIPT_SEARCH_RETRY_DELAY_MS, options.signal);
 					if (!this.isCurrentTranscriptRequest(requestId, options.signal)) return;
 					continue;
 				}
@@ -417,13 +483,15 @@ export class SidebarSearchStore {
 				}
 				this.transcriptSearchResults = result.results;
 				this.transcriptSearchIndex = result.index;
-				if (result.index.pendingChatCount === 0 || attempt === TRANSCRIPT_SEARCH_MAX_ATTEMPTS - 1) {
+				this.lastRefreshIndexedCount = result.index.indexedChatCount;
+				if (result.index.pendingChatCount === 0
+					&& result.index.unindexedChatCount === 0) {
+					this.transcriptSearchIndexing = false;
 					return;
 				}
 				this.transcriptSearchLoading = false;
 				this.transcriptSearchIndexing = true;
-				await waitForRetry(TRANSCRIPT_SEARCH_RETRY_DELAY_MS * 2 ** attempt, options.signal);
-				if (!this.isCurrentTranscriptRequest(requestId, options.signal)) return;
+				return;
 			}
 		} catch (error) {
 			if (isAbortError(error) || !this.isCurrentTranscriptRequest(requestId, options.signal))
@@ -434,14 +502,20 @@ export class SidebarSearchStore {
 			}
 			this.transcriptSearchResults = [];
 			this.transcriptSearchIndex = null;
+			this.transcriptSearchIndexing = false;
 			this.transcriptSearchError = m.sidebar_search_transcript_error();
 			this.deps.logError?.('Failed to search chat transcripts:', error);
 		} finally {
 			if (this.isCurrentTranscriptRequest(requestId, options.signal)) {
 				this.transcriptSearchLoading = false;
-				this.transcriptSearchIndexing = false;
 			}
 		}
+	}
+
+	private clearStatusRefreshTimer(): void {
+		if (!this.statusRefreshTimer) return;
+		clearTimeout(this.statusRefreshTimer);
+		this.statusRefreshTimer = null;
 	}
 
 	private isCurrentTranscriptRequest(requestId: number, signal?: AbortSignal): boolean {
@@ -518,6 +592,8 @@ export function transcriptSearchFacetSignature(chats: ChatSessionRecord[]): stri
 			chat.lastActivityAt,
 			chat.isProcessing,
 			chat.isUnread,
+			chat.isPinned,
+			chat.isArchived,
 			chat.tags,
 		]),
 	);

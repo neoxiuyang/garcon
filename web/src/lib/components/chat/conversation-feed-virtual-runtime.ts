@@ -1,24 +1,20 @@
 import { tick } from 'svelte';
-import {
-	observeElementRect,
-	type Rect,
-	type SvelteVirtualizer,
-	type VirtualItem,
-	type Virtualizer,
-} from '@tanstack/svelte-virtual';
+import type {
+	VirtualItem,
+	VirtualListSnapshot,
+	VirtualViewportPosition,
+} from '$lib/virt/virtual-list-types.js';
 import {
 	attainableConversationTargetOffset,
 	CHAT_GEOMETRY_END_THRESHOLD_PX,
-	isConversationVirtualViewportCovered,
+	classifyMeasuredConversationViewportFill,
 	isConversationTargetLayoutReady,
-	resolveConversationViewportRect,
-	selectConversationReadingAnchor,
+	isConversationVirtualViewportCovered,
 } from './conversation-feed-viewport-geometry.js';
 
 const HIDDEN_ANCHOR_FALLBACK_RADIUS = 8;
 const MAX_END_RESTORE_ITERATIONS = 60;
 const MAX_EARLY_END_RESTORE_ITERATIONS = 8;
-const MAX_ANCHOR_SETTLE_ITERATIONS = 8;
 const MAX_TARGET_SETTLE_ITERATIONS = 180;
 const REQUIRED_END_STABLE_FRAMES = 2;
 const GEOMETRY_TOLERANCE_PX = 0.5;
@@ -29,16 +25,42 @@ export interface ConversationVirtualAnchor {
 	fallbackKeys: readonly string[];
 }
 
-// Keeps prepend provenance with the keyed restore instead of the latest geometry snapshot. The clamped
-// latch lasts only for the bounded eight-iteration anchor restore, so coasting survives its offset writes.
-// Source-aware intent can later let a discrete track jump override the latch without weakening coasting.
 export class ConversationEarlierPrependAnchorOwnership {
 	#anchor: ConversationVirtualAnchor | null = null;
 	#clamped = false;
+	#publicationBeganClamped = false;
+	#blocksScrollbarDrag = false;
+	#retainedMountedRowKeys: Set<string> | null = null;
 
 	clear(): void {
 		this.#anchor = null;
 		this.#clamped = false;
+		this.#publicationBeganClamped = false;
+		this.#blocksScrollbarDrag = false;
+		this.#retainedMountedRowKeys = null;
+	}
+
+	beginMountedRowRetention(
+		keys: Iterable<string>,
+		beganClamped = false,
+		scrollbarDragActive = false,
+	): void {
+		this.#retainedMountedRowKeys = new Set(keys);
+		this.#publicationBeganClamped = beganClamped;
+		this.#blocksScrollbarDrag ||= beganClamped && scrollbarDragActive;
+	}
+
+	retainMountedRow(key: string): void {
+		this.#retainedMountedRowKeys?.add(key);
+	}
+
+	retainedIndexes(base: readonly number[], indexByKey: ReadonlyMap<string, number>): number[] {
+		const indexes = [...base];
+		for (const key of this.#retainedMountedRowKeys ?? []) {
+			const index = indexByKey.get(key);
+			if (index !== undefined) indexes.push(index);
+		}
+		return indexes;
 	}
 
 	carry(anchor: ConversationVirtualAnchor | null, isEarlierPublication: boolean): void {
@@ -47,120 +69,50 @@ export class ConversationEarlierPrependAnchorOwnership {
 			return;
 		}
 		if (isEarlierPublication) {
-			if (this.#anchor !== anchor) {
-				this.#clamped = false;
-			}
+			if (this.#anchor !== anchor) this.#clamped = this.#publicationBeganClamped;
+			else if (this.#publicationBeganClamped) this.#clamped = true;
+			this.#publicationBeganClamped = false;
 			this.#anchor = anchor;
-		} else if (this.#anchor !== anchor) {
+		} else if (this.#anchor?.key !== anchor.key) {
 			this.clear();
 		}
 	}
 
 	preserves(
 		direction: 'earlier' | 'later' | null,
-		anchor: ConversationVirtualAnchor | null,
-		scrollTop: number,
+		position: { distanceFromStart: number; leadingContentReachable: boolean } | null,
+		source: 'viewport' | 'scrollbar-drag' = 'viewport',
 	): boolean {
-		if (!anchor || this.#anchor !== anchor) return false;
-		// A directionless press is stateless; its movement is classified before scrolling.
+		if (source === 'scrollbar-drag' && this.#blocksScrollbarDrag) {
+			if (direction !== 'later') return true;
+			this.#blocksScrollbarDrag = false;
+		}
+		if (!this.#anchor) return this.#publicationBeganClamped && direction !== 'later';
 		if (direction === null) return true;
 		if (direction !== 'earlier') return false;
-		if (!this.#clamped && scrollTop > CHAT_GEOMETRY_END_THRESHOLD_PX) {
-			return false;
-		}
+		const atLeadingWall = Boolean(
+			position &&
+			(!position.leadingContentReachable ||
+				position.distanceFromStart <= CHAT_GEOMETRY_END_THRESHOLD_PX),
+		);
+		if (!this.#clamped && !atLeadingWall) return false;
 		this.#clamped = true;
 		return true;
 	}
 
-	complete(anchor: ConversationVirtualAnchor): void {
-		if (this.#anchor === anchor) this.clear();
-	}
-}
-
-// TanStack includes scrollMargin in item.start while the rendered row transform removes it.
-export function conversationAnchorViewportOffset(
-	itemStart: number,
-	scrollMargin: number,
-	scrollOffset: number,
-): number {
-	return itemStart - scrollMargin - scrollOffset;
-}
-
-export function conversationAnchorScrollOffset(
-	itemStart: number,
-	scrollMargin: number,
-	viewportOffset: number,
-): number {
-	return itemStart - scrollMargin - viewportOffset;
-}
-
-export function positionCommittedConversationAnchor(input: {
-	element: HTMLElement;
-	viewport: HTMLElement;
-	viewportOffset: number;
-	scrollToOffset(offset: number): void;
-}): void {
-	const elementOffset =
-		input.element.getBoundingClientRect().top - input.viewport.getBoundingClientRect().top;
-	const correction = elementOffset - input.viewportOffset;
-	if (Math.abs(correction) <= GEOMETRY_TOLERANCE_PX) return;
-	input.scrollToOffset(Math.max(0, input.viewport.scrollTop + correction));
-}
-
-export function positionPendingConversationAnchor(input: {
-	anchor: ConversationVirtualAnchor | null;
-	element: HTMLElement;
-	virtualItem: { key: unknown; index: number };
-	indexByKey: ReadonlyMap<string, number>;
-	viewport: HTMLElement | null;
-	scrollToOffset(offset: number): void;
-}): void {
-	if (!input.anchor || !input.viewport) return;
-	const key = [input.anchor.key, ...input.anchor.fallbackKeys].find((candidate) =>
-		input.indexByKey.has(candidate),
-	);
-	if (
-		!input.element.isConnected ||
-		key !== String(input.virtualItem.key) ||
-		input.indexByKey.get(key) !== input.virtualItem.index ||
-		input.element.dataset.chatVirtualItem !== key ||
-		Number(input.element.dataset.index) !== input.virtualItem.index
-	) {
-		return;
-	}
-	positionCommittedConversationAnchor({
-		element: input.element,
-		viewport: input.viewport,
-		viewportOffset: key === input.anchor.key ? input.anchor.viewportOffset : 0,
-		scrollToOffset: input.scrollToOffset,
-	});
-}
-
-export class ConversationPreCommitAnchorBuffer {
-	#revision: number | null = null;
-	#nearest: ConversationVirtualAnchor | null = null;
-	#transcript: ConversationVirtualAnchor | null = null;
-
-	capture(
-		revision: number,
-		captureAnchor: (preferTranscript: boolean) => ConversationVirtualAnchor | null,
-	): void {
-		this.#revision = revision;
-		this.#nearest = captureAnchor(false);
-		this.#transcript = captureAnchor(true);
+	blocksViewportMutation(source: 'viewport' | 'scrollbar-drag'): boolean {
+		return source === 'scrollbar-drag' && this.#blocksScrollbarDrag;
 	}
 
-	take(revision: number, preferTranscript: boolean): ConversationVirtualAnchor | null {
-		const anchor =
-			revision === this.#revision ? (preferTranscript ? this.#transcript : this.#nearest) : null;
-		this.clear();
-		return anchor;
+	finishScrollbarDrag(): void {
+		this.#blocksScrollbarDrag = false;
 	}
 
-	clear(): void {
-		this.#revision = null;
-		this.#nearest = null;
-		this.#transcript = null;
+	complete(): void {
+		this.#anchor = null;
+		this.#clamped = false;
+		this.#publicationBeganClamped = false;
+		this.#retainedMountedRowKeys = null;
 	}
 }
 
@@ -179,17 +131,6 @@ export class ConversationMountedVirtualItems {
 		this.#elements.clear();
 	}
 
-	committedVirtualItem(
-		instance: SvelteVirtualizer<HTMLElement, HTMLDivElement>,
-		configuredKeys: readonly string[],
-		key: string,
-	): VirtualItem | undefined {
-		const committedByIndex = this.#keysByIndex(configuredKeys);
-		return instance
-			.getVirtualItems()
-			.find((item) => String(item.key) === key && committedByIndex.get(item.index) === key);
-	}
-
 	transcriptKeys(
 		configuredKeys: readonly string[],
 		eligibleKeys: ReadonlySet<string>,
@@ -201,29 +142,66 @@ export class ConversationMountedVirtualItems {
 		return keys;
 	}
 
-	committedViewportRangeSignature(
-		instance: SvelteVirtualizer<HTMLElement, HTMLDivElement>,
-		configuredKeys: readonly string[],
-		viewport: HTMLDivElement | null,
-	): string | null {
-		if (!viewport) return null;
-		const virtualItems = instance.getVirtualItems();
-		if (virtualItems.length === 0 && configuredKeys.length > 0) return null;
-		const committedByIndex = this.#keysByIndex(configuredKeys);
-		for (const item of virtualItems) {
-			if (committedByIndex.get(item.index) !== String(item.key)) return null;
+	visibleAnchor(input: {
+		viewport: HTMLElement;
+		configuredKeys: readonly string[];
+		eligibleKeys: ReadonlySet<string>;
+	}): ConversationVirtualAnchor | null {
+		const viewportRect = input.viewport.getBoundingClientRect();
+		let anchor: { key: string; index: number; offset: number } | null = null;
+		for (const element of this.#elements) {
+			if (!element.isConnected) continue;
+			const index = Number(element.dataset.index);
+			const key = element.dataset.chatVirtualItem;
+			if (
+				!Number.isInteger(index) ||
+				key === undefined ||
+				input.configuredKeys[index] !== key ||
+				!input.eligibleKeys.has(key)
+			) continue;
+			const rect = element.getBoundingClientRect();
+			if (
+				rect.bottom <= viewportRect.top + CHAT_GEOMETRY_END_THRESHOLD_PX ||
+				rect.top >= viewportRect.bottom - CHAT_GEOMETRY_END_THRESHOLD_PX
+			) continue;
+			const offset = rect.top - viewportRect.top;
+			if (!anchor || offset < anchor.offset) anchor = { key, index, offset };
 		}
+		return anchor
+			? {
+					key: anchor.key,
+					viewportOffset: anchor.offset,
+					fallbackKeys: conversationAnchorFallbackKeys(input.configuredKeys, anchor.index),
+				}
+			: null;
+	}
+
+	committedViewportRangeSignature(input: {
+		snapshot: VirtualListSnapshot;
+		configuredKeys: readonly string[];
+		position: VirtualViewportPosition | null;
+		viewportSize: number;
+	}): string | null {
+		if (!input.position) return null;
+		const committedByIndex = this.#keysByIndex(input.configuredKeys);
+		const items: VirtualItem[] = [];
+		for (const [index, key] of committedByIndex) {
+			const item = input.snapshot.positions.itemAt(index);
+			if (!item || item.key !== key) return null;
+			items.push(item);
+		}
+		items.sort((left, right) => left.index - right.index);
+		if (items.length === 0 && input.configuredKeys.length > 0) return null;
 		if (
-			!isConversationVirtualViewportCovered(virtualItems, {
-				scrollOffset: viewport.scrollTop,
-				viewportSize: viewport.clientHeight,
-				scrollMargin: instance.options.scrollMargin,
-				totalSize: instance.getTotalSize(),
+			!isConversationVirtualViewportCovered(items, {
+				paintedOffset: input.position.paintedOffset,
+				viewportSize: input.viewportSize,
+				sizerSize: input.snapshot.sizerSize,
 			})
 		) {
 			return null;
 		}
-		return virtualItems.map((item) => `${item.index}:${String(item.key)}`).join('|');
+		return items.map((item) => `${item.index}:${item.key}`).join('|');
 	}
 
 	#keysByIndex(configuredKeys: readonly string[]): Map<number, string> {
@@ -239,117 +217,39 @@ export class ConversationMountedVirtualItems {
 	}
 }
 
-export async function settleConversationVirtualAnchor(input: {
-	instance: SvelteVirtualizer<HTMLElement, HTMLDivElement>;
-	mountedItems: ConversationMountedVirtualItems;
-	configuredKeys: readonly string[];
-	key: string;
-	index: number;
-	viewportOffset: number;
-	readScrollOffset(): number | null;
-	isCurrent(): boolean;
-}): Promise<boolean> {
-	for (let attempt = 0; attempt < MAX_ANCHOR_SETTLE_ITERATIONS; attempt += 1) {
-		await nextConversationLayoutFrame();
-		if (!input.isCurrent()) return false;
-		const item = input.mountedItems.committedVirtualItem(
-			input.instance,
-			input.configuredKeys,
-			input.key,
-		);
-		if (!item) {
-			// An index target remains valid while an offscreen or retained wrapper materializes.
-			input.instance.scrollToIndex(input.index, { align: 'start', behavior: 'auto' });
-			continue;
-		}
-		const scrollOffset = conversationAnchorScrollOffset(
-			item.start,
-			input.instance.options.scrollMargin,
-			input.viewportOffset,
-		);
-		input.instance.scrollToOffset(scrollOffset, { behavior: 'auto' });
-		await nextConversationAnimationFrame();
-		if (!input.isCurrent()) return false;
-		const settledItem = input.instance
-			.getVirtualItems()
-			.find((candidate) => candidate.key === input.key);
-		const settledOffset = input.readScrollOffset();
-		if (
-			settledItem &&
-			settledOffset != null &&
-			Math.abs(
-				settledOffset -
-					conversationAnchorScrollOffset(
-						settledItem.start,
-						input.instance.options.scrollMargin,
-						input.viewportOffset,
-					),
-			) <= GEOMETRY_TOLERANCE_PX
-		) {
-			return true;
-		}
-	}
-	return false;
-}
-
 export function captureConversationVirtualAnchor(input: {
-	instance: SvelteVirtualizer<HTMLElement, HTMLDivElement>;
-	viewport: HTMLDivElement | null;
+	snapshot: VirtualListSnapshot;
+	position: VirtualViewportPosition | null;
 	keys: readonly string[];
 	transcriptKeys: ReadonlySet<string>;
 	preferTranscript: boolean;
 }): ConversationVirtualAnchor | null {
-	const offset = input.viewport?.scrollTop ?? input.instance.scrollOffset ?? 0;
-	// Prefix controls occupy offset zero, so history prepends preserve the nearest message instead.
-	const item = input.preferTranscript
-		? selectConversationReadingAnchor(
-				input.instance.getVirtualItems(),
-				offset,
-				input.transcriptKeys,
-			)
-		: input.instance.getVirtualItemForOffset(offset);
-	if (!item || typeof item.key !== 'string') return null;
+	const paintedOffset = input.position?.paintedOffset ?? 0;
+	let item: VirtualItem | undefined;
+	if (input.preferTranscript) {
+		const positions = input.snapshot.positions;
+		const threshold = paintedOffset + CHAT_GEOMETRY_END_THRESHOLD_PX;
+		const firstCandidate = positions.itemAtOffset(threshold);
+		for (let index = firstCandidate?.index ?? 0; index < positions.count; index += 1) {
+			const candidate = positions.itemAt(index);
+			if (candidate && candidate.end > threshold && input.transcriptKeys.has(candidate.key)) {
+				item = candidate;
+				break;
+			}
+		}
+		for (let index = positions.count - 1; !item && index >= 0; index -= 1) {
+			const candidate = positions.itemAt(index);
+			if (candidate && input.transcriptKeys.has(candidate.key)) item = candidate;
+		}
+	} else {
+		item = input.snapshot.positions.itemAtOffset(paintedOffset);
+	}
+	if (!item) return null;
 	const index = input.keys.indexOf(item.key);
-	const fallbackKeys = index < 0 ? [] : conversationAnchorFallbackKeys(input.keys, index);
 	return {
 		key: item.key,
-		viewportOffset: conversationAnchorViewportOffset(
-			item.start,
-			input.instance.options.scrollMargin,
-			offset,
-		),
-		fallbackKeys,
-	};
-}
-
-export function observeConversationRootOffset(
-	viewport: HTMLDivElement,
-	root: HTMLDivElement,
-	applyMargin: (margin: number) => void,
-): (() => void) | undefined {
-	const update = (): void =>
-		applyMargin(
-			root.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop,
-		);
-	update();
-	if (typeof ResizeObserver === 'undefined') return;
-	const observer = new ResizeObserver(update);
-	observer.observe(viewport);
-	observer.observe(root);
-	return () => observer.disconnect();
-}
-
-export function createConversationElementRectObserver(initialRect: Rect) {
-	let lastRect = initialRect;
-	return (
-		instance: Virtualizer<HTMLElement, HTMLDivElement>,
-		callback: (rect: Rect) => void,
-	): (() => void) => {
-		const cleanup = observeElementRect(instance, (rect) => {
-			lastRect = resolveConversationViewportRect(lastRect, rect);
-			callback(lastRect);
-		});
-		return cleanup ?? (() => {});
+		viewportOffset: item.start - paintedOffset,
+		fallbackKeys: index < 0 ? [] : conversationAnchorFallbackKeys(input.keys, index),
 	};
 }
 
@@ -405,7 +305,7 @@ export async function nextConversationLayoutFrame(): Promise<void> {
 
 interface ConversationEndRestoreGeometry {
 	scrollHeight: number;
-	totalSize: number;
+	sizerSize: number;
 	virtualRange: string | null;
 }
 
@@ -426,7 +326,7 @@ export async function settleConversationEndRestore(input: {
 		const unchanged =
 			previousGeometry !== null &&
 			Math.abs(geometry.scrollHeight - previousGeometry.scrollHeight) <= GEOMETRY_TOLERANCE_PX &&
-			Math.abs(geometry.totalSize - previousGeometry.totalSize) <= GEOMETRY_TOLERANCE_PX &&
+			Math.abs(geometry.sizerSize - previousGeometry.sizerSize) <= GEOMETRY_TOLERANCE_PX &&
 			geometry.virtualRange === previousGeometry.virtualRange;
 		stableEndFrames =
 			input.isAtEnd() && geometry.virtualRange !== null && unchanged ? stableEndFrames + 1 : 0;
@@ -434,65 +334,56 @@ export async function settleConversationEndRestore(input: {
 			input.complete();
 			return;
 		}
-		// Core updates before Svelte commits the enlarged sizer and rows, so reveal waits
-		// for stable geometry and an attached wrapper for every item in the current range.
 		if (!input.isAtEnd()) input.scrollToEnd();
 		previousGeometry = geometry;
 		if (attempt + 1 >= MAX_EARLY_END_RESTORE_ITERATIONS && geometry.virtualRange !== null) {
-			// Streaming may prevent equal sizes indefinitely. A committed range can reveal
-			// after one final physical-end write without exposing a gap.
 			input.scrollToEnd();
 			input.complete();
 			return;
 		}
 	}
 	if (!input.isCurrent()) return;
-	// A broken row commit cannot conceal the conversation indefinitely. The extended
-	// bound gives Svelte a full second at 60 Hz before the final liveness fallback.
 	input.scrollToEnd();
 	input.complete();
 }
 
-export async function settleConversationScroll(input: {
+export async function measureConversationViewportFill(input: {
+	keys: readonly string[];
+	measuredSize(key: string): number | undefined;
+	viewport(): HTMLDivElement | null;
 	isCurrent(): boolean;
-	readOffset(): number | null;
-}): Promise<void> {
-	let previousOffset: number | null = null;
+	restoreEnd: boolean;
+	readingAnchor: ConversationVirtualAnchor | null;
+	restoreReadingAnchor(anchor: ConversationVirtualAnchor): boolean;
+	scrollToIndex(index: number): void;
+	scrollToEnd(): void;
+}): Promise<'overflow' | 'underfilled' | 'unsettled'> {
 	for (let attempt = 0; attempt < MAX_EARLY_END_RESTORE_ITERATIONS; attempt += 1) {
 		await nextConversationLayoutFrame();
-		if (!input.isCurrent()) return;
-		const offset = input.readOffset();
-		if (
-			offset === null ||
-			(previousOffset !== null && Math.abs(previousOffset - offset) <= GEOMETRY_TOLERANCE_PX)
-		) {
-			return;
-		}
-		previousOffset = offset;
-	}
-}
-
-export async function performConversationOwnedScroll(input: {
-	begin(): number;
-	finish(epoch: number): void;
-	isCurrent(epoch: number): boolean;
-	isValid(): boolean;
-	readOffset(): number | null;
-	write(): void;
-}): Promise<boolean> {
-	if (!input.isValid()) return false;
-	const epoch = input.begin();
-	try {
-		if (!input.isValid() || !input.isCurrent(epoch)) return false;
-		input.write();
-		await settleConversationScroll({
-			isCurrent: () => input.isValid() && input.isCurrent(epoch),
-			readOffset: input.readOffset,
+		if (!input.isCurrent()) return 'unsettled';
+		const viewport = input.viewport();
+		if (!viewport) return 'unsettled';
+		const classification = classifyMeasuredConversationViewportFill({
+			keys: input.keys,
+			measuredSizes: { get: input.measuredSize },
+			viewportHeight: viewport.clientHeight,
 		});
-		return true;
-	} finally {
-		input.finish(epoch);
+		if (classification) {
+			if (input.restoreEnd) input.scrollToEnd();
+			else if (input.readingAnchor && !input.restoreReadingAnchor(input.readingAnchor)) {
+				return 'unsettled';
+			}
+			return classification;
+		}
+		const nextUnmeasuredIndex = input.keys.findIndex(
+			(key) => input.measuredSize(key) === undefined,
+		);
+		if (nextUnmeasuredIndex < 0) return 'unsettled';
+		input.scrollToIndex(nextUnmeasuredIndex);
 	}
+	if (input.restoreEnd && input.isCurrent()) input.scrollToEnd();
+	else if (input.readingAnchor) input.restoreReadingAnchor(input.readingAnchor);
+	return 'unsettled';
 }
 
 export async function settleConversationTarget(input: {
@@ -500,9 +391,11 @@ export async function settleConversationTarget(input: {
 	rowId: string;
 	viewport(): HTMLDivElement | null;
 	align: 'center' | 'start' | 'end';
+	viewportOffset?: number;
 	isCurrent(): boolean;
 	isReady(): boolean;
-	scrollToOffset(offset: number): void;
+	scrollBy(delta: number): void;
+	onSettledNode(node: HTMLElement): void;
 }): Promise<'completed' | 'cancelled' | 'not-ready'> {
 	let previousRect: { top: number; height: number } | null = null;
 	let stableFrames = 0;
@@ -517,21 +410,27 @@ export async function settleConversationTarget(input: {
 			stableFrames = 0;
 			continue;
 		}
+		input.onSettledNode(node);
 		const viewport = input.viewport();
 		if (!viewport) return 'not-ready';
+		const nodeRect = node.getBoundingClientRect();
+		const viewportRect = viewport.getBoundingClientRect();
+		const alignmentDelta =
+			input.viewportOffset === undefined
+				? conversationTargetAlignmentDelta(viewport, node, input.align)
+				: nodeRect.top - viewportRect.top - input.viewportOffset;
 		const attainableOffset = attainableConversationTargetOffset({
 			currentOffset: viewport.scrollTop,
-			alignmentDelta: conversationTargetAlignmentDelta(viewport, node, input.align),
+			alignmentDelta,
 			maximumOffset: Math.max(viewport.scrollHeight - viewport.clientHeight, 0),
 		});
-		if (Math.abs(attainableOffset - viewport.scrollTop) > CHAT_GEOMETRY_END_THRESHOLD_PX) {
-			input.scrollToOffset(attainableOffset);
+		const attainableDelta = attainableOffset - viewport.scrollTop;
+		if (Math.abs(attainableDelta) > CHAT_GEOMETRY_END_THRESHOLD_PX) {
+			input.scrollBy(attainableDelta);
 			previousRect = null;
 			stableFrames = 0;
 			continue;
 		}
-		const nodeRect = node.getBoundingClientRect();
-		const viewportRect = viewport.getBoundingClientRect();
 		const currentRect = { top: nodeRect.top - viewportRect.top, height: nodeRect.height };
 		const stable =
 			previousRect !== null &&
@@ -542,22 +441,4 @@ export async function settleConversationTarget(input: {
 		if (stableFrames >= 2) return 'completed';
 	}
 	return 'not-ready';
-}
-
-export function sameConversationNumberArrays(
-	left: readonly number[],
-	right: readonly number[],
-): boolean {
-	return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-export function scrollConversationToPhysicalEnd(
-	instance: SvelteVirtualizer<HTMLElement, HTMLDivElement>,
-	viewport: HTMLDivElement | null,
-): void {
-	if (!viewport) return;
-	// Count growth can turn TanStack's retained last-index target into an interior target.
-	instance.scrollToOffset(Math.max(viewport.scrollHeight - viewport.clientHeight, 0), {
-		behavior: 'auto',
-	});
 }

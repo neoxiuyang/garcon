@@ -13,7 +13,11 @@
 	import * as m from '$lib/paraglide/messages.js';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
 	import type { SavedChatSearch } from '$lib/api/settings';
-	import type { ChatSearchIndexStatus, ChatSearchResult } from '$shared/chat-search';
+	import type {
+		ChatSearchIndexStatus,
+		ChatSearchResult,
+		TranscriptSearchStatusV1,
+	} from '$shared/chat-search';
 
 	interface SidebarSearchDialogProps {
 		open: boolean;
@@ -25,6 +29,7 @@
 		transcriptSearchLoading?: boolean;
 		transcriptSearchIndexing?: boolean;
 		transcriptSearchIndex?: ChatSearchIndexStatus | null;
+		transcriptSearchStatus?: TranscriptSearchStatusV1 | null;
 		transcriptSearchError?: string | null;
 		currentTime: Date;
 		highlightedIndex: number;
@@ -53,6 +58,7 @@
 		transcriptSearchLoading = false,
 		transcriptSearchIndexing = false,
 		transcriptSearchIndex = null,
+		transcriptSearchStatus = null,
 		transcriptSearchError = null,
 		currentTime,
 		highlightedIndex,
@@ -72,6 +78,7 @@
 	}: SidebarSearchDialogProps = $props();
 
 	let inputRef = $state<HTMLInputElement | null>(null);
+	let dialogRef = $state<HTMLDivElement | null>(null);
 	let helpDialogOpen = $state(false);
 	let highlightRevealVersion = $state(0);
 	let trimmedQuery = $derived(query.trim());
@@ -82,7 +89,41 @@
 		onQueryChange(target.value);
 	}
 
+	function moveHighlight(offset: -1 | 1) {
+		if (filteredChats.length === 0) return;
+		const currentIndex = Math.min(Math.max(highlightedIndex, 0), filteredChats.length - 1);
+		onHighlightChange(Math.min(Math.max(currentIndex + offset, 0), filteredChats.length - 1));
+		highlightRevealVersion += 1;
+	}
+
+	function isVisibleFocusableElement(element: HTMLElement): boolean {
+		if (element.hidden) return false;
+		const style = window.getComputedStyle(element);
+		return style.display !== 'none' && style.visibility !== 'hidden';
+	}
+
+	function trapDialogFocus(e: KeyboardEvent): boolean {
+		if (contentRole !== 'dialog' || e.key !== 'Tab' || !dialogRef) return false;
+		const focusable = Array.from(
+			dialogRef.querySelectorAll<HTMLElement>(
+				'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+			),
+		).filter(isVisibleFocusableElement);
+		if (focusable.length === 0) {
+			e.preventDefault();
+			return true;
+		}
+		const currentIndex = focusable.indexOf(document.activeElement as HTMLElement);
+		const atBoundary =
+			currentIndex === -1 || (e.shiftKey ? currentIndex === 0 : currentIndex === focusable.length - 1);
+		if (!atBoundary) return false;
+		e.preventDefault();
+		focusable[e.shiftKey ? focusable.length - 1 : 0]?.focus();
+		return true;
+	}
+
 	function handleDialogKeydown(e: KeyboardEvent) {
+		if (trapDialogFocus(e)) return;
 		const key = e.key.toLowerCase();
 
 		if ((e.ctrlKey || e.metaKey) && key === 's') {
@@ -92,17 +133,15 @@
 			return;
 		}
 
-		if (e.ctrlKey && key === 'j') {
+		if ((e.target === inputRef && key === 'arrowdown') || (e.ctrlKey && key === 'j')) {
 			e.preventDefault();
-			onHighlightChange(Math.min(highlightedIndex + 1, filteredChats.length - 1));
-			highlightRevealVersion += 1;
+			moveHighlight(1);
 			return;
 		}
 
-		if (e.ctrlKey && key === 'k') {
+		if ((e.target === inputRef && key === 'arrowup') || (e.ctrlKey && key === 'k')) {
 			e.preventDefault();
-			onHighlightChange(Math.max(highlightedIndex - 1, 0));
-			highlightRevealVersion += 1;
+			moveHighlight(-1);
 			return;
 		}
 
@@ -168,6 +207,7 @@
 			onclick={handleContainerClick}
 		>
 			<div
+				bind:this={dialogRef}
 				data-slot="search-dialog-content"
 				class="flex h-dvh w-screen min-w-0 flex-col overflow-hidden bg-background shadow-2xl sm:h-[min(44rem,calc(100dvh-8rem))] sm:w-full sm:max-w-3xl sm:rounded-2xl sm:border sm:border-border"
 				role={contentRole}
@@ -263,6 +303,7 @@
 					loading={transcriptSearchLoading}
 					indexing={transcriptSearchIndexing}
 					index={transcriptSearchIndex}
+					status={transcriptSearchStatus}
 					error={transcriptSearchError}
 					onRetry={onRetryTranscriptSearch}
 				/>
@@ -320,6 +361,10 @@
 						>status:X</code
 					>
 					<span class="text-muted-foreground">{m.sidebar_search_legend_status()}</span>
+				</div>
+				<div class="flex gap-3">
+					<code class="shrink-0 rounded bg-muted/60 px-1.5 py-0.5 text-muted-foreground">is:X</code>
+					<span class="text-muted-foreground">{m.sidebar_search_legend_order_group()}</span>
 				</div>
 				<div class="flex gap-3">
 					<code class="shrink-0 rounded bg-muted/60 px-1.5 py-0.5 text-muted-foreground"

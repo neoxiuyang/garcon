@@ -1,8 +1,14 @@
 <script lang="ts">
 	import SidebarChatItem from '../SidebarChatItem.svelte';
-	import { setAppShell, setModelCatalog, setSplitLayout } from '$lib/context';
-	import type { SidebarDisplayOptions } from '../sidebar-display-options';
+	import { setAppShell, setModelCatalog } from '$lib/context';
+	import { setWorkspaceWindowDndTestContext } from './workspace-window-dnd-test-context.js';
+	import {
+		DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
+		type SidebarDisplayOptions,
+	} from '../sidebar-display-options';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 
 	interface SidebarChatItemHostProps {
 		session: ChatSessionRecord;
@@ -11,14 +17,20 @@
 		isPinned?: boolean;
 		isArchived?: boolean;
 		isMobile?: boolean;
+		isMultiSelectMode?: boolean;
+		isMultiSelected?: boolean;
 		enableNativeDrag?: boolean;
-		displayOptions?: SidebarDisplayOptions;
+		displayOptions?: Partial<SidebarDisplayOptions>;
 		onTagClick?: (tag: string) => void;
 		onManageTags?: (chat: ChatSessionRecord) => void;
 		onEnterMultiSelect?: (chatId: string) => void;
+		onMultiSelectToggle?: (chatId: string, shiftKey: boolean) => void;
 		onMoveToTop?: () => void;
 		onMoveToBottom?: () => void;
+		onSortChatOrder?: (sortKey: ChatOrderSortKey) => void;
 		onForkChat?: (sourceChatId: string) => void;
+		onOpenInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
+		newWindowBlocked?: boolean;
 		supportsFork?: boolean;
 		supportsForkWhileRunning?: boolean;
 	}
@@ -30,22 +42,29 @@
 		isPinned = false,
 		isArchived = false,
 		isMobile = false,
+		isMultiSelectMode = false,
+		isMultiSelected = false,
 		enableNativeDrag = true,
-		displayOptions = {
-			groupByProject: false,
-			groupNestedProjectPaths: false,
-			compactChatItems: false,
-			sortMode: 'manual',
-		},
+		displayOptions: displayOptionsInput = {},
 		onTagClick,
 		onManageTags,
 		onEnterMultiSelect,
+		onMultiSelectToggle,
 		onMoveToTop,
 		onMoveToBottom,
+		onSortChatOrder,
 		onForkChat = () => {},
+		onOpenInNewWindow,
+		newWindowBlocked = false,
 		supportsFork = true,
 		supportsForkWhileRunning = false,
 	}: SidebarChatItemHostProps = $props();
+
+	let displayOptions = $derived({
+		...DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
+		grouping: 'none' as const,
+		...displayOptionsInput,
+	});
 
 	setAppShell({
 		onSidebarRecenterRequested() {
@@ -65,11 +84,7 @@
 		},
 	} as never);
 
-	setSplitLayout({
-		isEnabled: false,
-		startDrag() {},
-		endDrag() {},
-	} as never);
+	setWorkspaceWindowDndTestContext();
 </script>
 
 <SidebarChatItem
@@ -79,6 +94,8 @@
 	{isPinned}
 	{isArchived}
 	{isMobile}
+	{isMultiSelectMode}
+	{isMultiSelected}
 	{enableNativeDrag}
 	{displayOptions}
 	onChatSelect={() => {}}
@@ -92,6 +109,10 @@
 	{onTagClick}
 	{onManageTags}
 	{onEnterMultiSelect}
+	{onMultiSelectToggle}
 	{onMoveToTop}
 	{onMoveToBottom}
+	{onSortChatOrder}
+	{onOpenInNewWindow}
+	{newWindowBlocked}
 />

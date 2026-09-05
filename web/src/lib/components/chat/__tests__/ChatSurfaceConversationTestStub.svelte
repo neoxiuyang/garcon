@@ -3,11 +3,13 @@
 
 	let {
 		subagentToolbar,
-		reserveTopFloatingToolbar,
+		reserveMobileToolbar,
+		isVisible,
 		onRegisterPrepareHide,
 	}: {
 		subagentToolbar: SubagentToolbarState;
-		reserveTopFloatingToolbar: boolean;
+		reserveMobileToolbar: boolean;
+		isVisible: boolean;
 		onRegisterPrepareHide?: (prepare: (() => void) | null) => void;
 	} = $props();
 
@@ -23,6 +25,7 @@
 <div
 	data-testid="conversation-workspace-stub"
 	data-has-subagent-toolbar={Boolean(subagentToolbar)}
-	data-reserve-top-floating-toolbar={reserveTopFloatingToolbar}
+	data-reserve-mobile-toolbar={reserveMobileToolbar}
+	data-visible={isVisible}
 	data-prepare-hide-count={prepareHideCount}
 ></div>

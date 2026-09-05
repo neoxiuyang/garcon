@@ -1,11 +1,13 @@
 import { describe, it, expect } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { GitDomainError } from "../git-types.js";
 import { createGitService as createProductionGitService } from "../git-service.js";
+import { runGitWithStdin } from "../run.js";
+import { resolveNetworkGitTimeoutMs } from "../status.js";
 import { generateCommitMessage } from "../commit-message.js";
 import { collectCommitMessageDiffContext } from "../status.js";
 import { runGitTraced } from "../run.js";
@@ -16,7 +18,10 @@ import {
 } from "../comparison-errors.js";
 import { GIT_REVIEW_DOCUMENT_LIMITS } from "../types.js";
 import { parseUnifiedPatchToRenderedRows } from "../rendered-diff.js";
-import { serializeWorktreeMtime } from "../worktrees.js";
+import {
+  createWorktreeOperations,
+  serializeWorktreeMtime,
+} from "../worktrees.js";
 
 // Minimal classifier stub for toHttpError tests
 function mockClassifyGitError(error) {
@@ -111,11 +116,12 @@ function createGitService(options) {
   };
 }
 
-async function runGitCommand(cwd, args) {
+async function runGitCommand(cwd, args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn("git", args, {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
+      ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
     });
     let stdout = "";
     let stderr = "";
@@ -136,6 +142,28 @@ async function runGitCommand(cwd, args) {
     });
   });
 }
+
+function detectReftableSupport() {
+  const probePath = mkdtempSync(path.join(os.tmpdir(), "garcon-reftable-probe-"));
+  try {
+    const result = spawnSync(
+      "git",
+      ["init", "--ref-format=reftable", probePath],
+      { encoding: "utf8" },
+    );
+    if (result.status === 0) return true;
+
+    const output = `${result.stderr || ""}${result.stdout || ""}`;
+    if (/unknown option|unknown ref storage format|unsupported/i.test(output)) {
+      return false;
+    }
+    throw new Error(`Git reftable capability probe failed: ${output}`);
+  } finally {
+    rmSync(probePath, { recursive: true, force: true });
+  }
+}
+
+const supportsReftable = detectReftableSupport();
 
 function mutateDuringComparisonValidations(filePath, contents) {
   const trace = [];
@@ -167,6 +195,43 @@ async function initRepoWithCommit(projectPath) {
   await fs.writeFile(path.join(projectPath, "a.txt"), "one\n", "utf-8");
   await runGitCommand(projectPath, ["add", "a.txt"]);
   await runGitCommand(projectPath, ["commit", "-m", "initial"]);
+}
+
+async function waitForPath(filePath) {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    try {
+      await fs.access(filePath);
+      return;
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error(`Timed out waiting for ${filePath}`);
+}
+
+async function initRepoWithLinkedFeature(projectPath, linkedPath) {
+  await initRepoWithCommit(projectPath);
+  await runGitCommand(projectPath, [
+    "worktree",
+    "add",
+    "-b",
+    "feature",
+    linkedPath,
+  ]);
+}
+
+async function commitFileAt(projectPath, file, contents, message, timestamp) {
+  await fs.writeFile(path.join(projectPath, file), contents, "utf-8");
+  await runGitCommand(projectPath, ["add", file]);
+  await runGitCommand(projectPath, ["commit", "-m", message], {
+    env: {
+      GIT_AUTHOR_DATE: timestamp,
+      GIT_COMMITTER_DATE: timestamp,
+    },
+  });
+  const { stdout } = await runGitCommand(projectPath, ["rev-parse", "HEAD"]);
+  return stdout.trim();
 }
 
 function findTreeNode(nodes, nodePath) {
@@ -229,8 +294,6 @@ describe("createGitService", () => {
   it("returns an object with all expected service methods", () => {
     const expectedMethods = [
       "getStatus",
-      "getDiff",
-      "getFileWithDiff",
       "initialCommit",
       "commit",
       "getBranches",
@@ -345,6 +408,858 @@ describe("stage path operations", () => {
   });
 });
 
+describe("selected-file commits", () => {
+  it("excludes unrelated staged changes", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-selected-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "selected\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "new.txt"), "new\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "HEAD"), "untracked\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "unrelated.txt"), "staged\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "unrelated.txt"]);
+
+      const result = await git.commit({
+        projectPath,
+        message: "selected change",
+        files: ["a.txt", "new.txt"],
+      });
+
+      const committed = await runGitCommand(projectPath, [
+        "show",
+        "--format=",
+        "--name-only",
+        "HEAD",
+        "--",
+      ]);
+      const staged = await runGitCommand(projectPath, [
+        "diff",
+        "--cached",
+        "--name-only",
+      ]);
+      expect(result.commitScope).toBe("selected-files");
+      expect(result.indexSynchronized).toBe(true);
+      expect(committed.stdout.trim().split("\n")).toEqual(["a.txt", "new.txt"]);
+      expect(staged.stdout.trim()).toBe("unrelated.txt");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent selected-file commits", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-concurrent-selected-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "first\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "b.txt"), "second\n", "utf-8");
+      const hookPath = path.join(projectPath, ".git", "hooks", "pre-commit");
+      await fs.writeFile(hookPath, "#!/bin/sh\nsleep 0.2\n", "utf-8");
+      await fs.chmod(hookPath, 0o755);
+
+      await Promise.all([
+        git.commit({ projectPath, message: "first change", files: ["a.txt"] }),
+        git.commit({ projectPath, message: "second change", files: ["b.txt"] }),
+      ]);
+
+      const { stdout } = await runGitCommand(projectPath, ["log", "-2", "--format=%H"]);
+      const commits = await Promise.all(stdout.trim().split("\n").map(async (commit) => {
+        const result = await runGitCommand(projectPath, [
+          "show",
+          "--format=%s",
+          "--name-only",
+          commit,
+        ]);
+        return result.stdout.trim().split("\n").filter(Boolean);
+      }));
+      expect(commits.sort((left, right) => left[0].localeCompare(right[0]))).toEqual([
+        ["first change", "a.txt"],
+        ["second change", "b.txt"],
+      ]);
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a durable commit with failed index synchronization", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-locked-index-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+    const indexLockPath = path.join(projectPath, ".git", "index.lock");
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "selected\n", "utf-8");
+      await fs.writeFile(indexLockPath, "locked\n", "utf-8");
+
+      await expect(git.commit({
+        projectPath,
+        message: "selected change",
+        files: ["a.txt"],
+      })).resolves.toMatchObject({
+        success: true,
+        commitScope: "selected-files",
+        indexSynchronized: false,
+      });
+
+      const committed = await runGitCommand(projectPath, ["show", "HEAD:a.txt"]);
+      expect(committed.stdout).toBe("selected\n");
+    } finally {
+      await fs.rm(indexLockPath, { force: true });
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("removes stale temporary index files before committing", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-stale-index-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "selected\n", "utf-8");
+      const staleIndexPath = path.join(projectPath, ".git", ".garcon-index-stale");
+      const staleLockPath = `${staleIndexPath}.lock`;
+      await fs.writeFile(staleIndexPath, "stale\n", "utf-8");
+      await fs.writeFile(staleLockPath, "stale\n", "utf-8");
+      const staleTime = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      await Promise.all([
+        fs.utimes(staleIndexPath, staleTime, staleTime),
+        fs.utimes(staleLockPath, staleTime, staleTime),
+      ]);
+
+      await git.commit({
+        projectPath,
+        message: "selected change",
+        files: ["a.txt"],
+      });
+
+      await expect(fs.access(staleIndexPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(fs.access(staleLockPath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the real index when a selected-file commit fails", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-failed-selected-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "selected\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "unrelated.txt"), "staged\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "unrelated.txt"]);
+      const hookPath = path.join(projectPath, ".git", "hooks", "pre-commit");
+      await fs.writeFile(hookPath, "#!/bin/sh\nexit 1\n", "utf-8");
+      await fs.chmod(hookPath, 0o755);
+
+      await expect(git.commit({
+        projectPath,
+        message: "selected change",
+        files: ["a.txt"],
+      })).rejects.toThrow();
+
+      const staged = await runGitCommand(projectPath, [
+        "diff",
+        "--cached",
+        "--name-only",
+      ]);
+      expect(staged.stdout.trim()).toBe("unrelated.txt");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("synchronizes hook-restaged files after a selected-file commit", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-hook-selected-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "selected\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "unrelated.txt"), "staged\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "unrelated.txt"]);
+      const hookPath = path.join(projectPath, ".git", "hooks", "pre-commit");
+      await fs.writeFile(
+        hookPath,
+        "#!/bin/sh\nprintf 'formatted\\n' > a.txt\ngit add -- a.txt\n",
+        "utf-8",
+      );
+      await fs.chmod(hookPath, 0o755);
+
+      await git.commit({
+        projectPath,
+        message: "selected change",
+        files: ["a.txt"],
+      });
+
+      const committed = await runGitCommand(projectPath, ["show", "HEAD:a.txt"]);
+      const staged = await runGitCommand(projectPath, [
+        "diff",
+        "--cached",
+        "--name-only",
+      ]);
+      expect(committed.stdout).toBe("formatted\n");
+      expect(await fs.readFile(path.join(projectPath, "a.txt"), "utf-8"))
+        .toBe("formatted\n");
+      expect(staged.stdout.trim()).toBe("unrelated.txt");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("synchronizes unselected paths added by a pre-commit hook", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-hook-added-path-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "selected\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "extra.txt"), "hooked\n", "utf-8");
+      const hookPath = path.join(projectPath, ".git", "hooks", "pre-commit");
+      await fs.writeFile(hookPath, "#!/bin/sh\ngit add -- extra.txt\n", "utf-8");
+      await fs.chmod(hookPath, 0o755);
+
+      const result = await git.commit({
+        projectPath,
+        message: "selected change",
+        files: ["a.txt"],
+      });
+
+      const committed = await runGitCommand(projectPath, [
+        "show",
+        "--format=",
+        "--name-only",
+        "HEAD",
+      ]);
+      const status = await runGitCommand(projectPath, ["status", "--porcelain"]);
+      expect(result.indexSynchronized).toBe(true);
+      expect(committed.stdout.trim().split("\n")).toEqual(["a.txt", "extra.txt"]);
+      expect(status.stdout).toBe("");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes whole-index commits behind selected-file synchronization", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-serialized-index-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+    const selectedHookPath = path.join(projectPath, ".selected-hook-entered");
+    const realHookPath = path.join(projectPath, ".real-hook-entered");
+    const releaseHookPath = path.join(projectPath, ".release-hook");
+    let selectedCommit;
+    let indexCommitOutcome;
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "selected\n", "utf-8");
+      const hookPath = path.join(projectPath, ".git", "hooks", "post-commit");
+      await fs.writeFile(
+        hookPath,
+        [
+          "#!/bin/sh",
+          "case \"$GIT_INDEX_FILE\" in",
+          "  *.garcon-index-*) touch .selected-hook-entered ;;",
+          "  *) touch .real-hook-entered ;;",
+          "esac",
+          "while [ ! -f .release-hook ]; do sleep 0.01; done",
+          "",
+        ].join("\n"),
+        "utf-8",
+      );
+      await fs.chmod(hookPath, 0o755);
+
+      selectedCommit = git.commit({
+        projectPath,
+        message: "selected change",
+        files: ["a.txt"],
+      });
+      await waitForPath(selectedHookPath);
+      indexCommitOutcome = git.commitIndex({
+        projectPath,
+        message: "stale index",
+      }).then(
+        (result) => ({ status: "fulfilled", result }),
+        (error) => ({ status: "rejected", error }),
+      );
+
+      await Bun.sleep(500);
+      await expect(fs.access(realHookPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await fs.writeFile(releaseHookPath, "released\n", "utf-8");
+      await selectedCommit;
+      const outcome = await indexCommitOutcome;
+      expect(outcome.status).toBe("rejected");
+      expect(outcome.error?.message).toMatch(/nothing (?:added )?to commit/);
+
+      const log = await runGitCommand(projectPath, ["log", "--format=%s"]);
+      expect(log.stdout.trim().split("\n")).toEqual(["selected change", "initial"]);
+    } finally {
+      await fs.writeFile(releaseHookPath, "released\n", "utf-8").catch(() => undefined);
+      await Promise.allSettled([selectedCommit, indexCommitOutcome].filter(Boolean));
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  it("rejects paths outside the project root as invalid input", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-outside-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      let rejection;
+      try {
+        await git.commit({
+          projectPath,
+          message: "outside change",
+          files: ["../outside.txt"],
+        });
+      } catch (error) {
+        rejection = error;
+      }
+
+      expect(rejection).toBeInstanceOf(GitDomainError);
+      const response = git.toHttpError(rejection);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: "Pathspecs must resolve inside the project root.",
+      });
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("completes a conflicted merge with the resolved index", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-merge-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await runGitCommand(projectPath, ["checkout", "-b", "feature"]);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "feature\n", "utf-8");
+      await runGitCommand(projectPath, ["commit", "-am", "feature"]);
+      await runGitCommand(projectPath, ["checkout", "master"]);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "main\n", "utf-8");
+      await runGitCommand(projectPath, ["commit", "-am", "main"]);
+      await expect(runGitCommand(projectPath, ["merge", "feature"]))
+        .rejects.toThrow("CONFLICT");
+      await fs.writeFile(path.join(projectPath, "a.txt"), "resolved\n", "utf-8");
+
+      const result = await git.commit({
+        projectPath,
+        message: "merge feature",
+        files: ["a.txt"],
+      });
+
+      const parents = await runGitCommand(projectPath, ["show", "-s", "--format=%P", "HEAD"]);
+      expect(result.commitScope).toBe("whole-index");
+      expect(parents.stdout.trim().split(" ")).toHaveLength(2);
+      const status = await runGitCommand(projectPath, ["status", "--porcelain"]);
+      expect(status.stdout).toBe("");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("completes a conflicted cherry-pick with the resolved index", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-cherry-pick-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await runGitCommand(projectPath, ["checkout", "-b", "feature"]);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "feature\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "b.txt"), "feature\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "a.txt", "b.txt"]);
+      await runGitCommand(projectPath, ["commit", "-m", "feature change"]);
+      const featureCommit = await runGitCommand(projectPath, ["rev-parse", "HEAD"]);
+
+      await runGitCommand(projectPath, ["checkout", "master"]);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "main\n", "utf-8");
+      await runGitCommand(projectPath, ["commit", "-am", "main change"]);
+      await expect(
+        runGitCommand(projectPath, ["cherry-pick", featureCommit.stdout.trim()]),
+      ).rejects.toThrow();
+      await fs.writeFile(path.join(projectPath, "a.txt"), "resolved\n", "utf-8");
+
+      await git.commit({
+        projectPath,
+        message: "feature change",
+        files: ["a.txt"],
+      });
+
+      const committed = await runGitCommand(projectPath, [
+        "show",
+        "--format=",
+        "--name-only",
+        "HEAD",
+      ]);
+      expect(committed.stdout.trim().split("\n")).toEqual(["a.txt", "b.txt"]);
+      const status = await runGitCommand(projectPath, ["status", "--porcelain"]);
+      expect(status.stdout).toBe("");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("completes a conflicted revert with the resolved index", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-revert-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "target\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "b.txt"), "target\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "a.txt", "b.txt"]);
+      await runGitCommand(projectPath, ["commit", "-m", "two-file change"]);
+      const reverted = await runGitCommand(projectPath, ["rev-parse", "HEAD"]);
+
+      await fs.writeFile(path.join(projectPath, "a.txt"), "later\n", "utf-8");
+      await runGitCommand(projectPath, ["commit", "-am", "later change"]);
+      await expect(runGitCommand(projectPath, ["revert", reverted.stdout.trim()]))
+        .rejects.toThrow("could not revert");
+      await fs.writeFile(path.join(projectPath, "a.txt"), "one\n", "utf-8");
+
+      await git.commit({
+        projectPath,
+        message: "revert two-file change",
+        files: ["a.txt"],
+      });
+
+      const committed = await runGitCommand(projectPath, [
+        "show",
+        "--format=",
+        "--name-only",
+        "HEAD",
+      ]);
+      expect(committed.stdout.trim().split("\n")).toEqual(["a.txt", "b.txt"]);
+      const status = await runGitCommand(projectPath, ["status", "--porcelain"]);
+      expect(status.stdout).toBe("");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("completes a conflicted rebase with the resolved index", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-rebase-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await runGitCommand(projectPath, ["checkout", "-b", "feature"]);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "feature\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "b.txt"), "feature\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "a.txt", "b.txt"]);
+      await runGitCommand(projectPath, ["commit", "-m", "feature change"]);
+
+      await runGitCommand(projectPath, ["checkout", "master"]);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "main\n", "utf-8");
+      await runGitCommand(projectPath, ["commit", "-am", "main change"]);
+      await runGitCommand(projectPath, ["checkout", "feature"]);
+      await expect(runGitCommand(projectPath, ["rebase", "master"]))
+        .rejects.toThrow("could not apply");
+      await fs.writeFile(path.join(projectPath, "a.txt"), "resolved\n", "utf-8");
+
+      await git.commit({
+        projectPath,
+        message: "feature change",
+        files: ["a.txt"],
+      });
+
+      const committed = await runGitCommand(projectPath, [
+        "show",
+        "--format=",
+        "--name-only",
+        "HEAD",
+      ]);
+      expect(committed.stdout.trim().split("\n")).toEqual(["a.txt", "b.txt"]);
+      await runGitCommand(projectPath, ["rebase", "--continue"]);
+      const commitCount = await runGitCommand(projectPath, ["rev-list", "--count", "HEAD"]);
+      expect(commitCount.stdout.trim()).toBe("3");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("completes an apply-backend rebase conflict with the resolved index", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-rebase-apply-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await runGitCommand(projectPath, ["checkout", "-b", "feature"]);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "feature\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "b.txt"), "feature\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "a.txt", "b.txt"]);
+      await runGitCommand(projectPath, ["commit", "-m", "feature change"]);
+
+      await runGitCommand(projectPath, ["checkout", "master"]);
+      await fs.writeFile(path.join(projectPath, "a.txt"), "main\n", "utf-8");
+      await runGitCommand(projectPath, ["commit", "-am", "main change"]);
+      await runGitCommand(projectPath, ["checkout", "feature"]);
+      await expect(
+        runGitCommand(projectPath, ["rebase", "--apply", "master"]),
+      ).rejects.toThrow();
+      await fs.access(path.join(projectPath, ".git", "rebase-apply"));
+      await fs.writeFile(path.join(projectPath, "a.txt"), "resolved\n", "utf-8");
+
+      await git.commit({
+        projectPath,
+        message: "feature change",
+        files: ["a.txt"],
+      });
+
+      const committed = await runGitCommand(projectPath, [
+        "show",
+        "--format=",
+        "--name-only",
+        "HEAD",
+      ]);
+      expect(committed.stdout.trim().split("\n")).toEqual(["a.txt", "b.txt"]);
+      const status = await runGitCommand(projectPath, ["status", "--porcelain"]);
+      expect(status.stdout).toBe("");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps selected-file isolation at an interactive rebase edit stop", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-rebase-edit-commit-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await runGitCommand(projectPath, ["checkout", "-b", "feature"]);
+      await fs.writeFile(path.join(projectPath, "feature.txt"), "feature\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "feature.txt"]);
+      await runGitCommand(projectPath, ["commit", "-m", "feature change"]);
+
+      await runGitCommand(projectPath, ["checkout", "master"]);
+      await fs.writeFile(path.join(projectPath, "main.txt"), "main\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "main.txt"]);
+      await runGitCommand(projectPath, ["commit", "-m", "main change"]);
+      await runGitCommand(projectPath, ["checkout", "feature"]);
+
+      const sequenceEditorPath = path.join(projectPath, ".git", "sequence-editor.cjs");
+      await fs.writeFile(
+        sequenceEditorPath,
+        [
+          "const fs = require('node:fs');",
+          "const todoPath = process.argv.at(-1);",
+          "const todo = fs.readFileSync(todoPath, 'utf8');",
+          "fs.writeFileSync(todoPath, todo.replace(/^pick /m, 'edit '));",
+        ].join("\n"),
+        "utf-8",
+      );
+      await runGitCommand(projectPath, ["rebase", "-i", "master"], {
+        env: {
+          GIT_SEQUENCE_EDITOR: `${JSON.stringify(process.execPath)} ${JSON.stringify(sequenceEditorPath)}`,
+        },
+      });
+      await fs.access(path.join(projectPath, ".git", "rebase-merge", "amend"));
+
+      await fs.writeFile(path.join(projectPath, "a.txt"), "selected\n", "utf-8");
+      await fs.writeFile(path.join(projectPath, "unrelated.txt"), "unrelated\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "unrelated.txt"]);
+
+      await git.commit({
+        projectPath,
+        message: "selected change",
+        files: ["a.txt"],
+      });
+
+      const committed = await runGitCommand(projectPath, [
+        "show",
+        "--format=",
+        "--name-only",
+        "HEAD",
+      ]);
+      expect(committed.stdout.trim()).toBe("a.txt");
+      const status = await runGitCommand(projectPath, ["status", "--porcelain"]);
+      expect(status.stdout.trim()).toBe("A  unrelated.txt");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("network git timeout", () => {
+  it("caps at the runner default, tightens with the idle budget, and keeps a floor", () => {
+    expect(resolveNetworkGitTimeoutMs(120)).toBe(30_000);
+    expect(resolveNetworkGitTimeoutMs(20)).toBe(18_000);
+    expect(resolveNetworkGitTimeoutMs(2)).toBe(1_000);
+  });
+
+  it("does not tighten when the idle budget is disabled", () => {
+    expect(resolveNetworkGitTimeoutMs(0)).toBe(30_000);
+  });
+});
+
+describe("discard", () => {
+  const git = createProductionGitService({
+    agents: mockAgents,
+    classifyGitError: mockClassifyGitError,
+  });
+  it("discards only worktree edits for staged-added files, keeping the addition", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-discard-"),
+    );
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "added.txt"), "staged\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "added.txt"]);
+      await fs.writeFile(path.join(projectPath, "added.txt"), "staged\nmodified\n", "utf-8");
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("AM added.txt");
+
+      await git.discard({ projectPath, file: "added.txt" });
+
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("A  added.txt");
+      expect(await fs.readFile(path.join(projectPath, "added.txt"), "utf-8"))
+        .toBe("staged\n");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("restores worktree-deleted staged-added files instead of dropping the addition", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-discard-"),
+    );
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "added.txt"), "staged\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "added.txt"]);
+      await fs.rm(path.join(projectPath, "added.txt"));
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("AD added.txt");
+
+      await git.discard({ projectPath, file: "added.txt" });
+
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("A  added.txt");
+      expect(await fs.readFile(path.join(projectPath, "added.txt"), "utf-8"))
+        .toBe("staged\n");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("restores typechanged staged-added files instead of silently no-opping", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-discard-"),
+    );
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "added.txt"), "staged\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "added.txt"]);
+      await fs.rm(path.join(projectPath, "added.txt"));
+      await fs.symlink("elsewhere.txt", path.join(projectPath, "added.txt"));
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("AT added.txt");
+
+      await git.discard({ projectPath, file: "added.txt" });
+
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("A  added.txt");
+      const stats = await fs.lstat(path.join(projectPath, "added.txt"));
+      expect(stats.isSymbolicLink()).toBe(false);
+      expect(await fs.readFile(path.join(projectPath, "added.txt"), "utf-8"))
+        .toBe("staged\n");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("restores unstaged typechanges on tracked files", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-discard-"),
+    );
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.rm(path.join(projectPath, "a.txt"));
+      await fs.symlink("elsewhere.txt", path.join(projectPath, "a.txt"));
+      // Strips only the trailing newline: trim() would eat the leading space
+      // that carries the unstaged half of the status.
+      const porcelain = async () =>
+        (await runGitCommand(projectPath, ["status", "--porcelain"])).stdout
+          .replace(/\n$/, "");
+      expect(await porcelain()).toBe(" T a.txt");
+
+      await git.discard({ projectPath, file: "a.txt" });
+
+      expect(await porcelain()).toBe("");
+      const stats = await fs.lstat(path.join(projectPath, "a.txt"));
+      expect(stats.isSymbolicLink()).toBe(false);
+      expect(await fs.readFile(path.join(projectPath, "a.txt"), "utf-8"))
+        .toBe("one\n");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("unstages index-only staged additions, which have no worktree changes to restore", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-discard-"),
+    );
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "added.txt"), "staged\n", "utf-8");
+      await runGitCommand(projectPath, ["add", "added.txt"]);
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("A  added.txt");
+
+      await git.discard({ projectPath, file: "added.txt" });
+
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("?? added.txt");
+      expect(await fs.readFile(path.join(projectPath, "added.txt"), "utf-8"))
+        .toBe("staged\n");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves unmerged added-by-them files instead of silently no-opping", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-discard-"),
+    );
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "u.txt"), "theirs\n", "utf-8");
+      const { stdout: hash } = await runGitCommand(
+        projectPath,
+        ["hash-object", "-w", "u.txt"],
+      );
+      // Plants a stage-3-only index entry, the layout behind UA status.
+      await runGitWithStdin(
+        projectPath,
+        ["update-index", "--index-info"],
+        `100644 ${hash.trim()} 3\tu.txt\n`,
+      );
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("UA u.txt");
+
+      await git.discard({ projectPath, file: "u.txt" });
+
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("?? u.txt");
+      expect(await fs.readFile(path.join(projectPath, "u.txt"), "utf-8"))
+        .toBe("theirs\n");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves unmerged added-by-us files instead of silently no-opping", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-discard-"),
+    );
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, "ours.txt"), "ours\n", "utf-8");
+      const { stdout: hash } = await runGitCommand(
+        projectPath,
+        ["hash-object", "-w", "ours.txt"],
+      );
+      // Plants a stage-2-only index entry, the layout behind AU status.
+      await runGitWithStdin(
+        projectPath,
+        ["update-index", "--index-info"],
+        `100644 ${hash.trim()} 2\tours.txt\n`,
+      );
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("AU ours.txt");
+
+      await git.discard({ projectPath, file: "ours.txt" });
+
+      expect((await runGitCommand(projectPath, ["status", "--porcelain"])).stdout.trim())
+        .toBe("?? ours.txt");
+      expect(await fs.readFile(path.join(projectPath, "ours.txt"), "utf-8"))
+        .toBe("ours\n");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("commit message generation", () => {
   it("builds the staged diff with one batched pathspec command for normal selections", async () => {
     const calls = [];
@@ -402,6 +1317,26 @@ describe("commit message generation", () => {
 
     expect(diffExcerpt).toHaveLength(80_000);
     expect(diffExcerpt).not.toContain(marker);
+  });
+
+  it("preserves replacement metacharacters in commit context", async () => {
+    let capturedPrompt = "";
+
+    await generateCommitMessage(
+      ["src/$&-$1.ts"],
+      "diff with $& and $1 and $$",
+      "claude",
+      "/tmp",
+      (prompt) => {
+        capturedPrompt = prompt;
+        return Promise.resolve("chore: stub");
+      },
+      { customPrompt: "Files:\n{{files}}\nDiff:\n{{diff}}" },
+    );
+
+    expect(capturedPrompt).toBe(
+      "Files:\n- src/$&-$1.ts\nDiff:\ndiff with $& and $1 and $$",
+    );
   });
 
   it("returns the server-applied directory prefix with generated messages", async () => {
@@ -2203,8 +3138,8 @@ describe("worktree listing metadata", () => {
     const projectPath = await fs.realpath(
       await fs.mkdtemp(path.join(os.tmpdir(), "garcon-worktree-times-")),
     );
-    const linkedPath = `${projectPath}-feature`;
-    const missingPath = `${projectPath}-missing`;
+    const linkedPath = `${projectPath}-Zed`;
+    const missingPath = `${projectPath}-apple`;
     const git = createGitService({
       agents: mockAgents,
       classifyGitError: mockClassifyGitError,
@@ -2212,6 +3147,7 @@ describe("worktree listing metadata", () => {
 
     try {
       await initRepoWithCommit(projectPath);
+      await runGitCommand(projectPath, ["config", "core.ignorecase", "true"]);
       await runGitCommand(projectPath, [
         "worktree",
         "add",
@@ -2231,7 +3167,16 @@ describe("worktree listing metadata", () => {
       await fs.utimes(linkedPath, modifiedAt, modifiedAt);
       await fs.rm(missingPath, { recursive: true, force: true });
 
-      const { worktrees } = await git.getWorktrees({ projectPath });
+      const trace = [];
+      const { worktrees } = await git.getWorktrees({ projectPath, trace });
+      const gitTrace = [];
+      const gitSourceOperations = createWorktreeOperations({ source: "git" });
+      const gitResult = await gitSourceOperations.getWorktrees({
+        projectPath,
+        trace: gitTrace,
+      });
+      // Source parity complements the absolute assertions below and the HTTP contract test.
+      expect(gitResult).toEqual({ worktrees });
       expect(worktrees.map((worktree) => worktree.path)).toEqual([
         projectPath,
         linkedPath,
@@ -2253,6 +3198,21 @@ describe("worktree listing metadata", () => {
         isPathMissing: true,
         lastModifiedAt: null,
       });
+      const automaticUsedGit = trace.some((entry) =>
+        entry.args.includes("worktree"),
+      );
+      const { stdout: refFormat } = await runGitCommand(projectPath, [
+        "rev-parse",
+        "--show-ref-format",
+      ]);
+      expect(automaticUsedGit).toBe(refFormat.trim() !== "files");
+      if (!automaticUsedGit) {
+        expect(trace).toHaveLength(1);
+        expect(trace[0].args).toContain("--show-ref-format");
+      }
+      expect(gitTrace.some((entry) => entry.args.includes("worktree"))).toBe(
+        true,
+      );
 
       await fs.rm(linkedPath, { recursive: true, force: true });
       await fs.writeFile(linkedPath, "not a directory");
@@ -2266,7 +3226,23 @@ describe("worktree listing metadata", () => {
         lastModifiedAt: null,
       });
 
-      const { targets } = await git.getTargetCandidates({ projectPath });
+      const targetTrace = [];
+      const { targets } = await git.getTargetCandidates({
+        projectPath,
+        trace: targetTrace,
+      });
+      const gitSourceTargetTrace = [];
+      const gitSourceTargets = await gitSourceOperations.getTargetCandidates({
+        projectPath,
+        trace: gitSourceTargetTrace,
+      });
+      expect(gitSourceTargets).toEqual({ targets });
+      expect(targetTrace.some((entry) => entry.args.includes("worktree"))).toBe(
+        automaticUsedGit,
+      );
+      expect(
+        gitSourceTargetTrace.some((entry) => entry.args.includes("worktree")),
+      ).toBe(true);
       expect(
         targets.find((target) => target.worktreePath === missingPath),
       ).toMatchObject({
@@ -2283,6 +3259,164 @@ describe("worktree listing metadata", () => {
   it("returns null when an mtime cannot be represented as ISO-8601", () => {
     expect(serializeWorktreeMtime(new Date(Number.NaN))).toBeNull();
   });
+
+  it("uses porcelain for a separate Git directory", async () => {
+    const fixtureRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-worktree-separate-git-dir-"),
+    );
+    const projectPath = path.join(fixtureRoot, "project");
+    const gitDir = path.join(fixtureRoot, "repository.git");
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await fs.mkdir(projectPath);
+      await runGitCommand(projectPath, [
+        "init",
+        "--separate-git-dir",
+        gitDir,
+      ]);
+      const trace = [];
+      const { worktrees } = await git.getWorktrees({ projectPath, trace });
+
+      expect(worktrees).toHaveLength(1);
+      expect(trace.some((entry) => entry.args.includes("worktree"))).toBe(true);
+    } finally {
+      await fs.rm(fixtureRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("uses porcelain when worktree admin metadata is unreadable", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-worktree-invalid-admin-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await fs.writeFile(path.join(projectPath, ".git", "worktrees"), "invalid");
+      const trace = [];
+      const { worktrees } = await git.getWorktrees({ projectPath, trace });
+
+      expect(worktrees).toHaveLength(1);
+      expect(trace.some((entry) => entry.args.includes("worktree"))).toBe(true);
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("uses porcelain for linked symlink-based HEAD refs", async () => {
+    const projectPath = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "garcon-worktree-symlink-head-")),
+    );
+    const linkedPath = `${projectPath}-linked`;
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithLinkedFeature(projectPath, linkedPath);
+      const { stdout } = await runGitCommand(linkedPath, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "HEAD",
+      ]);
+      const linkedHeadPath = stdout.trim();
+      await fs.rm(linkedHeadPath);
+      await fs.symlink("refs/heads/feature", linkedHeadPath);
+
+      const trace = [];
+      const { worktrees } = await git.getWorktrees({
+        projectPath: linkedPath,
+        trace,
+      });
+
+      expect(
+        worktrees.find((worktree) => worktree.path === linkedPath),
+      ).toMatchObject({ branch: "feature", name: "feature" });
+      expect(trace.some((entry) => entry.args.includes("worktree"))).toBe(true);
+    } finally {
+      await fs.rm(linkedPath, { recursive: true, force: true });
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("uses porcelain when the main repository is configured as bare", async () => {
+    const projectPath = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "garcon-worktree-bare-main-")),
+    );
+    const linkedPath = `${projectPath}-linked`;
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithLinkedFeature(projectPath, linkedPath);
+      await runGitCommand(projectPath, ["config", "core.bare", "true"]);
+
+      const trace = [];
+      const { worktrees } = await git.getWorktrees({
+        projectPath: linkedPath,
+        trace,
+      });
+
+      expect(worktrees[0]).toMatchObject({
+        path: projectPath,
+        branch: "",
+        name: path.basename(projectPath),
+      });
+      expect(trace.some((entry) => entry.args.includes("worktree"))).toBe(true);
+    } finally {
+      await fs.rm(linkedPath, { recursive: true, force: true });
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!supportsReftable)(
+    "uses porcelain when Git reports a non-files ref backend",
+    async () => {
+      const projectPath = await fs.mkdtemp(
+        path.join(os.tmpdir(), "garcon-worktree-reftable-"),
+      );
+      const git = createGitService({
+        agents: mockAgents,
+        classifyGitError: mockClassifyGitError,
+      });
+
+      try {
+        await runGitCommand(projectPath, ["init", "--ref-format=reftable"]);
+        await runGitCommand(projectPath, [
+          "config",
+          "user.email",
+          "test@example.com",
+        ]);
+        await runGitCommand(projectPath, [
+          "config",
+          "user.name",
+          "Test User",
+        ]);
+        await fs.writeFile(path.join(projectPath, "a.txt"), "one\n", "utf-8");
+        await runGitCommand(projectPath, ["add", "a.txt"]);
+        await runGitCommand(projectPath, ["commit", "-m", "initial"]);
+
+        const trace = [];
+        const { worktrees } = await git.getWorktrees({ projectPath, trace });
+
+        expect(worktrees[0].branch).not.toBe(".invalid");
+        expect(trace.some((entry) => entry.args.includes("worktree"))).toBe(true);
+      } finally {
+        await fs.rm(projectPath, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("worktree creation", () => {
@@ -3397,6 +4531,7 @@ describe("git ref checkout and branch creation", () => {
         name: "main",
         ref: "refs/heads/main",
         kind: "local-branch",
+        updatedAt: expect.any(String),
         isCurrent: true,
       });
       expect(refs.some((ref) => ref.kind === "remote-branch")).toBe(false);
@@ -3410,6 +4545,7 @@ describe("git ref checkout and branch creation", () => {
         name: "origin/main",
         ref: "refs/remotes/origin/main",
         kind: "remote-branch",
+        updatedAt: expect.any(String),
       });
       expect(remoteRefs.some((ref) => ref.name === "origin/HEAD")).toBe(false);
 
@@ -3421,6 +4557,7 @@ describe("git ref checkout and branch creation", () => {
         name: "v1.0.0",
         ref: "refs/tags/v1.0.0",
         kind: "tag",
+        updatedAt: expect.any(String),
       });
     } finally {
       await fs.rm(projectPath, { recursive: true, force: true });
@@ -3462,6 +4599,443 @@ describe("git ref checkout and branch creation", () => {
 
       expect(refs).toHaveLength(1);
       expect(refs[0].name).toContain("main");
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("sorts before limiting and reports branch and tag creator timestamps", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-ref-sorting-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+    const oldTimestamp = "2024-01-01T00:00:00Z";
+    const newTimestamp = "2024-03-01T00:00:00Z";
+    const tagTimestamp = "2024-04-01T00:00:00Z";
+
+    try {
+      await runGitCommand(projectPath, ["init"]);
+      await runGitCommand(projectPath, [
+        "config",
+        "user.email",
+        "test@example.com",
+      ]);
+      await runGitCommand(projectPath, ["config", "user.name", "Test User"]);
+      const oldHash = await commitFileAt(
+        projectPath,
+        "dated.txt",
+        "old\n",
+        "old",
+        oldTimestamp,
+      );
+      await runGitCommand(projectPath, ["branch", "-M", "main"]);
+      await runGitCommand(projectPath, ["branch", "candidate-old", oldHash]);
+      const newHash = await commitFileAt(
+        projectPath,
+        "dated.txt",
+        "new\n",
+        "new",
+        newTimestamp,
+      );
+      await runGitCommand(projectPath, ["branch", "candidate-new", newHash]);
+      await runGitCommand(projectPath, ["branch", "tie-b", newHash]);
+      await runGitCommand(projectPath, ["branch", "tie-a", newHash]);
+      await runGitCommand(projectPath, [
+        "update-ref",
+        "refs/remotes/origin/candidate-new",
+        newHash,
+      ]);
+      await runGitCommand(projectPath, ["tag", "release-light", oldHash]);
+      await runGitCommand(
+        projectPath,
+        ["tag", "-a", "release-annotated", oldHash, "-m", "release"],
+        {
+          env: {
+            GIT_AUTHOR_DATE: tagTimestamp,
+            GIT_COMMITTER_DATE: tagTimestamp,
+          },
+        },
+      );
+      await fs.writeFile(path.join(projectPath, "artifact.bin"), "artifact\n");
+      const { stdout: blobHash } = await runGitCommand(projectPath, [
+        "hash-object",
+        "-w",
+        "artifact.bin",
+      ]);
+      await runGitCommand(projectPath, [
+        "update-ref",
+        "refs/tags/artifact-blob",
+        blobHash.trim(),
+      ]);
+      await runGitCommand(projectPath, [
+        "update-ref",
+        "refs/tags/artifact-commit",
+        oldHash,
+      ]);
+
+      const defaultName = await git.getRefs({
+        projectPath,
+        query: "candidate",
+      });
+      expect(
+        defaultName.refs
+          .filter((ref) => ref.kind === "local-branch")
+          .map((ref) => ref.name),
+      ).toEqual(["candidate-new", "candidate-old"]);
+
+      const descendingName = await git.getRefs({
+        projectPath,
+        query: "candidate",
+        sort: { key: "name", direction: "desc" },
+      });
+      expect(
+        descendingName.refs
+          .filter((ref) => ref.kind === "local-branch")
+          .map((ref) => ref.name),
+      ).toEqual(["candidate-old", "candidate-new"]);
+
+      const newest = await git.getRefs({
+        projectPath,
+        query: "candidate",
+        limit: 1,
+        sort: { key: "updated", direction: "desc" },
+      });
+      expect(newest.refs).toMatchObject([
+        {
+          name: "candidate-new",
+          updatedAt: "2024-03-01T00:00:00.000Z",
+        },
+      ]);
+
+      const oldestFirst = await git.getRefs({
+        projectPath,
+        query: "candidate",
+        sort: { key: "updated", direction: "asc" },
+      });
+      const oldestLocalBranches = oldestFirst.refs.filter(
+        (ref) => ref.kind === "local-branch",
+      );
+      expect(oldestLocalBranches.map((ref) => ref.name)).toEqual([
+        "candidate-old",
+        "candidate-new",
+      ]);
+      expect(oldestLocalBranches.map((ref) => ref.updatedAt)).toEqual([
+        "2024-01-01T00:00:00.000Z",
+        "2024-03-01T00:00:00.000Z",
+      ]);
+
+      const tied = await git.getRefs({
+        projectPath,
+        query: "tie",
+        sort: { key: "updated", direction: "desc" },
+      });
+      expect(tied.refs.map((ref) => ref.name)).toEqual(["tie-a", "tie-b"]);
+
+      const remote = await git.getRefs({
+        projectPath,
+        query: "origin/candidate-new",
+        sort: { key: "updated", direction: "desc" },
+      });
+      expect(remote.refs).toMatchObject([
+        {
+          kind: "remote-branch",
+          updatedAt: "2024-03-01T00:00:00.000Z",
+        },
+      ]);
+
+      const tags = await git.getRefs({
+        projectPath,
+        query: "release",
+        sort: { key: "updated", direction: "desc" },
+      });
+      expect(
+        tags.refs.map(({ name, updatedAt }) => ({ name, updatedAt })),
+      ).toEqual([
+        {
+          name: "release-annotated",
+          updatedAt: "2024-04-01T00:00:00.000Z",
+        },
+        {
+          name: "release-light",
+          updatedAt: "2024-01-01T00:00:00.000Z",
+        },
+      ]);
+
+      const artifactsAscending = await git.getRefs({
+        projectPath,
+        query: "artifact",
+        sort: { key: "updated", direction: "asc" },
+      });
+      expect(
+        artifactsAscending.refs.map(({ name, updatedAt }) => ({
+          name,
+          updatedAt,
+        })),
+      ).toEqual([
+        { name: "artifact-blob", updatedAt: null },
+        {
+          name: "artifact-commit",
+          updatedAt: "2024-01-01T00:00:00.000Z",
+        },
+      ]);
+      const artifactsDescending = await git.getRefs({
+        projectPath,
+        query: "artifact",
+        sort: { key: "updated", direction: "desc" },
+      });
+      expect(artifactsDescending.refs.map((ref) => ref.name)).toEqual([
+        "artifact-commit",
+        "artifact-blob",
+      ]);
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("returns refs without a HEAD identity in an unborn repository", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-ref-unborn-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await runGitCommand(projectPath, ["init"]);
+      await fs.writeFile(path.join(projectPath, "artifact.bin"), "artifact\n");
+      const { stdout: blobHash } = await runGitCommand(projectPath, [
+        "hash-object",
+        "-w",
+        "artifact.bin",
+      ]);
+      await runGitCommand(projectPath, [
+        "update-ref",
+        "refs/tags/artifact",
+        blobHash.trim(),
+      ]);
+
+      const { refs } = await git.getRefs({ projectPath, query: "artifact" });
+
+      expect(refs).toEqual([
+        {
+          name: "artifact",
+          ref: "refs/tags/artifact",
+          kind: "tag",
+          updatedAt: null,
+        },
+      ]);
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("marks matching refs as current while HEAD is detached", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-ref-detached-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await runGitCommand(projectPath, ["branch", "-M", "main"]);
+      const { stdout: head } = await runGitCommand(projectPath, [
+        "rev-parse",
+        "HEAD",
+      ]);
+      await runGitCommand(projectPath, ["branch", "shared", head.trim()]);
+      await runGitCommand(projectPath, ["tag", "shared", head.trim()]);
+      await runGitCommand(projectPath, [
+        "update-ref",
+        "refs/remotes/origin/shared",
+        head.trim(),
+      ]);
+      await runGitCommand(projectPath, ["checkout", "--detach", head.trim()]);
+
+      const { refs } = await git.getRefs({ projectPath, query: "shared" });
+
+      expect(refs).toHaveLength(3);
+      expect(refs.map((ref) => ref.kind).sort()).toEqual([
+        "local-branch",
+        "remote-branch",
+        "tag",
+      ]);
+      expect(
+        refs.find((ref) => ref.kind === "local-branch")?.isCurrent,
+      ).toBeUndefined();
+      expect(refs.find((ref) => ref.kind === "remote-branch")?.isCurrent).toBe(
+        true,
+      );
+      expect(refs.find((ref) => ref.kind === "tag")?.isCurrent).toBe(true);
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves repository validation errors while ref operations run concurrently", async () => {
+    const fixtureRoot = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-ref-validation-"),
+    );
+    const nonRepositoryPath = path.join(fixtureRoot, "non-repository");
+    const repositoryPath = path.join(fixtureRoot, "repository");
+    const missingPath = path.join(fixtureRoot, "missing");
+    const notRepositoryMessage =
+      'Git is not initialized in this directory. Initialize a repository with "git init" before using source control actions.';
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await fs.mkdir(nonRepositoryPath);
+      await fs.mkdir(repositoryPath);
+      await initRepoWithCommit(repositoryPath);
+
+      await expect(
+        git.getRefs({ projectPath: nonRepositoryPath }),
+      ).rejects.toThrow(notRepositoryMessage);
+      await expect(
+        git.getRefs({ projectPath: nonRepositoryPath, query: "invalid query" }),
+      ).rejects.toThrow(notRepositoryMessage);
+      await expect(git.getRefs({ projectPath: missingPath })).rejects.toThrow(
+        `Unable to access project directory: ${missingPath}`,
+      );
+      await expect(
+        git.getRefs({ projectPath: path.join(repositoryPath, ".git") }),
+      ).rejects.toThrow(
+        "The target path exists but is not inside a Git working tree.",
+      );
+    } finally {
+      await fs.rm(fixtureRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects cleanly when concurrent ref operations are aborted", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-ref-abort-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      const controller = new AbortController();
+      const request = git.getRefs({ projectPath, signal: controller.signal });
+      controller.abort();
+
+      await expect(request).rejects.toThrow();
+    } finally {
+      await fs.rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
+  it("streams default branch order and retains explicit sort paths", async () => {
+    const projectPath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "garcon-git-ref-commands-"),
+    );
+    const git = createGitService({
+      agents: mockAgents,
+      classifyGitError: mockClassifyGitError,
+    });
+
+    try {
+      await initRepoWithCommit(projectPath);
+      await runGitCommand(projectPath, ["branch", "-M", "main"]);
+      for (const branch of [
+        "zeta",
+        "alpha/x-y",
+        "alpha/x",
+        "alpha.x",
+        "alpha-x",
+      ]) {
+        await runGitCommand(projectPath, ["branch", branch]);
+      }
+      await runGitCommand(projectPath, ["pack-refs", "--all"]);
+      await runGitCommand(projectPath, ["branch", "alpha-w"]);
+      await runGitCommand(projectPath, ["branch", "alpha/x-w"]);
+
+      async function runCapturedRefQuery(options) {
+        const commands = [];
+        const originalSpawn = Bun.spawn;
+        Bun.spawn = (command, spawnOptions) => {
+          if (command[0] === "git") commands.push(command.slice(1));
+          return originalSpawn(command, spawnOptions);
+        };
+        try {
+          const { refs } = await git.getRefs({ projectPath, ...options });
+          const refCommand = commands.find(
+            ([name]) => name === "for-each-ref",
+          );
+          return { commands, refCommand, refs };
+        } finally {
+          Bun.spawn = originalSpawn;
+        }
+      }
+
+      const defaultQuery = await runCapturedRefQuery({ limit: 4 });
+      expect(defaultQuery.commands).toHaveLength(3);
+      expect(defaultQuery.commands).toContainEqual([
+        "rev-parse",
+        "--is-inside-work-tree",
+      ]);
+      expect(defaultQuery.commands).toContainEqual([
+        "rev-parse",
+        "HEAD",
+        "--symbolic-full-name",
+        "HEAD",
+      ]);
+      expect(
+        defaultQuery.refCommand?.some((argument) =>
+          argument.startsWith("--sort="),
+        ),
+      ).toBe(false);
+      expect(defaultQuery.refs.map((ref) => ref.name)).toEqual([
+        "alpha-w",
+        "alpha-x",
+        "alpha.x",
+        "alpha/x",
+      ]);
+
+      const searchedQuery = await runCapturedRefQuery({ query: "alpha/" });
+      expect(searchedQuery.commands).toHaveLength(3);
+      expect(searchedQuery.refCommand).toContain("--sort=refname");
+      expect(searchedQuery.refCommand).toContain("--sort=refname:lstrip=2");
+      expect(searchedQuery.refs.map((ref) => ref.name)).toEqual([
+        "alpha/x",
+        "alpha/x-w",
+        "alpha/x-y",
+      ]);
+
+      const descendingQuery = await runCapturedRefQuery({
+        limit: 4,
+        sort: { key: "name", direction: "desc" },
+      });
+      expect(descendingQuery.commands).toHaveLength(3);
+      expect(descendingQuery.refCommand).toContain("--sort=refname");
+      expect(descendingQuery.refCommand).toContain(
+        "--sort=-refname:lstrip=2",
+      );
+      expect(descendingQuery.refs.map((ref) => ref.name)).toEqual([
+        "zeta",
+        "main",
+        "alpha/x-y",
+        "alpha/x-w",
+      ]);
+
+      const updatedQuery = await runCapturedRefQuery({
+        sort: { key: "updated", direction: "desc" },
+      });
+      expect(updatedQuery.commands).toHaveLength(3);
+      expect(updatedQuery.refCommand).toContain("--sort=refname");
+      expect(updatedQuery.refCommand).toContain("--sort=-creatordate");
     } finally {
       await fs.rm(projectPath, { recursive: true, force: true });
     }

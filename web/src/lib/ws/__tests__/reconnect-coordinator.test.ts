@@ -4,12 +4,18 @@ import { render } from '@testing-library/svelte';
 import {
 	ChatReconnectCoordinator,
 	type ChatReconnectCoordinatorOptions,
-	type ReconnectTranscriptState,
+	type ReconnectPanelRegistryPort,
 } from '../reconnect-coordinator.svelte';
 import type { ChatExecutionControlState } from '$shared/chat-execution-control';
 import ReconnectCoordinatorTestHost from './ReconnectCoordinatorTestHost.svelte';
 import { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
+import { AssistantMessage } from '$shared/chat-types';
 import type { WsMessageConsumer } from '../connection.svelte.js';
+import type { ResendCandidate, TranscriptMessage } from '$shared/chat-view';
+import { ChatTranscriptCache } from '$lib/chat/transcript/chat-transcript-cache.svelte.js';
+import { ConversationTranscriptOverlayStore } from '$lib/chat/transcript/conversation-transcript-overlay-store.svelte.js';
+import { ConversationLifecycleState } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
+import { ConversationPanelRegistry } from '$lib/chat/conversation/conversation-panel-registry.svelte.js';
 
 const TS = '2024-01-01T00:00:00.000Z';
 
@@ -31,7 +37,6 @@ function controlState(
 						},
 					]
 				: [],
-			dispatchingEntryId: null,
 			steeringEntryId: null,
 			recentlyDispatched: [],
 			pause: paused ? { id: 'pause-1', kind: 'manual', pausedAt: TS } : null,
@@ -42,10 +47,20 @@ function controlState(
 	};
 }
 
-function messageJson(seq: number, content: string) {
+function messageJson(ordinal: number, content: string) {
 	return {
-		seq,
+		ordinal,
 		message: { type: 'assistant-message', timestamp: TS, content },
+	};
+}
+
+function transientFeed(chatId: string, transcriptViewId: string) {
+	return {
+		serverInstanceId: 'server-instance-test',
+		chatId,
+		transcriptViewId,
+		transientRevision: 0,
+		rows: [],
 	};
 }
 
@@ -73,36 +88,68 @@ function reconnectStateResponse(
 
 function deltaResponse(
 	chatId: string,
-	generationId = `generation-${chatId}`,
+	transcriptViewId = `generation-${chatId}`,
 	messages: unknown[] = [],
-	pendingUserInputs: unknown[] = [],
+	emptyAfterOrdinal = 2,
 ) {
-	const last = messages.at(-1) as { seq?: unknown } | undefined;
+	const first = messages[0] as { ordinal?: unknown } | undefined;
+	const last = messages.at(-1) as { ordinal?: unknown } | undefined;
+	const firstOrdinal = typeof first?.ordinal === 'number' ? first.ordinal : emptyAfterOrdinal + 1;
+	const lastOrdinal = typeof last?.ordinal === 'number' ? last.ordinal : emptyAfterOrdinal;
 	return {
 		type: 'chat-subscribed',
 		clientRequestId: `req-${chatId}`,
 		chatId,
-		generationId,
-		mode: 'delta',
+		transcriptViewId,
 		messages,
-		lastSeq: typeof last?.seq === 'number' ? last.seq : 0,
-		pendingUserInputs,
+		firstOrdinal,
+		lastOrdinal,
+		nextAfterOrdinal: lastOrdinal,
+		throughOrdinal: lastOrdinal,
+		hasMore: false,
+		resendCandidates: [],
+		transientFeed: transientFeed(chatId, transcriptViewId),
+	};
+}
+
+function boundedReplayResponse(options: {
+	chatId?: string;
+	transcriptViewId?: string;
+	afterOrdinal: number;
+	nextAfterOrdinal: number;
+	throughOrdinal: number;
+	hasMore: boolean;
+	messages?: unknown[];
+}) {
+	const chatId = options.chatId ?? 'chat-1';
+	const transcriptViewId = options.transcriptViewId ?? 'generation-selected';
+	return {
+		...deltaResponse(chatId, transcriptViewId, options.messages ?? []),
+		firstOrdinal: options.afterOrdinal + 1,
+		lastOrdinal: options.nextAfterOrdinal,
+		nextAfterOrdinal: options.nextAfterOrdinal,
+		throughOrdinal: options.throughOrdinal,
+		hasMore: options.hasMore,
 	};
 }
 
 function snapshotRequiredResponse(
 	chatId: string,
-	generationId: string | null = `generation-${chatId}`,
+	transcriptViewId: string | null = `generation-${chatId}`,
 ) {
 	return {
 		type: 'chat-subscribed',
 		clientRequestId: `req-${chatId}`,
 		chatId,
-		generationId,
-		mode: 'snapshot-required',
+		transcriptViewId,
 		messages: [],
-		lastSeq: 0,
-		pendingUserInputs: [],
+		firstOrdinal: 1,
+		lastOrdinal: 0,
+		nextAfterOrdinal: 0,
+		throughOrdinal: 0,
+		hasMore: false,
+		resendCandidates: [],
+		transientFeed: transientFeed(chatId, transcriptViewId ?? `pending:${chatId}`),
 	};
 }
 
@@ -129,18 +176,14 @@ function createReconnectDeps(
 		selectedChatId?: string | null;
 		runningIds?: string[];
 		subscribeResponses?: Record<string, Record<string, unknown>>;
-		backgroundCursors?: Array<{ chatId: string; generationId: string; lastSeq: number }>;
-		visibleChatIds?: string[];
+		backgroundCursors?: Array<{ chatId: string; transcriptViewId: string; lastOrdinal: number }>;
 		controlChatIds?: string[];
 		controlStates?: Record<string, ChatExecutionControlState>;
-		visibleCursors?: Record<
-			string,
-			{ chatId: string; generationId: string; lastSeq: number } | null
-		>;
 	} = {},
 ) {
 	const selectedChatId = options.selectedChatId ?? 'chat-1';
-	let selectedCursor = { generationId: 'generation-selected', lastSeq: 2 };
+	let selectedCursor = { transcriptViewId: 'generation-selected', lastOrdinal: 2 };
+	let reconnectReplayToken = 0;
 	const sendRequest = vi.fn(async (request: object) => {
 		if (!('type' in request)) throw new Error('Request is missing a type');
 		if (request.type === 'reconnect-state-query') {
@@ -156,54 +199,144 @@ function createReconnectDeps(
 		}
 		throw new Error(`Unexpected request: ${String(request.type)}`);
 	});
+	const applyMessages = vi.fn(
+		(
+			_chatId: string,
+			transcriptViewId: string,
+			_messages: TranscriptMessage[],
+			_firstOrdinal: number,
+			lastOrdinal: number,
+		) => {
+			selectedCursor = { transcriptViewId, lastOrdinal };
+			return 'applied' as const;
+		},
+	);
 	const chatState = {
 		getCursor: vi.fn(() => selectedCursor),
-		applyMessages: vi.fn(
-			(_chatId: string, generationId: string, messages: Array<{ seq?: unknown }>) => {
-				const last = messages.at(-1);
-				if (typeof last?.seq === 'number') {
-					selectedCursor = { generationId, lastSeq: last.seq };
-				}
-				return 'applied' as const;
-			},
+		applyMessages,
+		beginReconnectReplay: vi.fn(
+			(_chatId: string, _transcriptViewId: string) => ++reconnectReplayToken,
 		),
-		setPendingUserInputs: vi.fn(),
-		loadMessages: vi.fn(async () => []),
+		applyReconnectReplayPage: vi.fn(
+			(
+				_token: number,
+				chatId: string,
+				transcriptViewId: string,
+				messages: TranscriptMessage[],
+				firstOrdinal: number,
+				lastOrdinal: number,
+				_resendCandidates: ResendCandidate[],
+			) => applyMessages(chatId, transcriptViewId, messages, firstOrdinal, lastOrdinal),
+		),
+		finishReconnectReplay: vi.fn((_token: number, _chatId: string) => 'applied' as const),
+		abortReconnectReplay: vi.fn((_token: number) => undefined),
+		loadMessages: vi.fn(async (_chatId: string) => []),
 		transcriptCache: {
 			markStale: vi.fn(),
 			markValidated: vi.fn(),
 		},
-	} satisfies ReconnectTranscriptState;
+	};
 	const conversationUi = {
 		executionControlChatIds: options.controlChatIds ?? [],
 		removeExecutionControl: vi.fn(),
 		setExecutionControlFromRefresh: vi.fn(),
 		markExecutionControlSocketDisconnected: vi.fn(),
 		confirmExecutionControlSocketInstance: vi.fn(),
+		setTransientFeedFromSnapshot: vi.fn(),
 	};
 	const addMessageConsumer = vi.fn<(consumer: WsMessageConsumer) => () => void>(() => vi.fn());
-
-	return {
-		ws: { isConnected: true as boolean, sendRequest, addMessageConsumer },
-		chatState,
-		conversationUi,
-		sessions: {
-			selectedChatId,
-			quietRefreshChats: vi.fn(async () => undefined),
+	const sessions = {
+		selectedChatId,
+		quietRefreshChats: vi.fn(async () => undefined),
+	};
+	const replayTokens = new Map<string, number>();
+	const panels = {
+		transcriptCache: {
+			readAppliedCursor: vi.fn((chatId: string) =>
+				chatId === sessions.selectedChatId ? { ...selectedCursor, stale: false } : null,
+			),
+			markValidated: chatState.transcriptCache.markValidated,
 		},
+		visibleChatIds: vi.fn(() => (sessions.selectedChatId ? [sessions.selectedChatId] : [])),
+		panelsForChat: vi.fn((chatId: string) => (chatId === sessions.selectedChatId ? [{}] : [])),
+		markChatStale: vi.fn((chatId: string) => chatState.transcriptCache.markStale(chatId)),
+		loadChatSnapshot: vi.fn(async (chatId: string) => {
+			await chatState.loadMessages(chatId);
+			return true;
+		}),
+		beginReconnectReplay: vi.fn((chatId: string, transcriptViewId: string) => {
+			const token = chatState.beginReconnectReplay(chatId, transcriptViewId);
+			replayTokens.set(chatId, token);
+			return token;
+		}),
+		applyReconnectReplayPage: vi.fn(
+			(
+				token: number,
+				chatId: string,
+				batch: Parameters<ReconnectPanelRegistryPort['applyReconnectReplayPage']>[2],
+			) =>
+				chatState.applyReconnectReplayPage(
+					token,
+					chatId,
+					batch.transcriptViewId,
+					batch.messages,
+					batch.firstOrdinal,
+					batch.lastOrdinal,
+					batch.resendCandidates,
+				),
+		),
+		finishReconnectReplay: vi.fn((token: number, chatId: string) => {
+			const result = chatState.finishReconnectReplay(token, chatId);
+			if (replayTokens.get(chatId) === token) replayTokens.delete(chatId);
+			return result;
+		}),
+		abortReconnectReplay: vi.fn((token: number, chatId: string) => {
+			chatState.abortReconnectReplay(token);
+			if (replayTokens.get(chatId) === token) replayTokens.delete(chatId);
+		}),
+		abortReconnectReplays: vi.fn(() => {
+			for (const token of replayTokens.values()) chatState.abortReconnectReplay(token);
+			replayTokens.clear();
+		}),
+		noticeRevisionFor: vi.fn(() => 0),
+		applyCommittedBatch: vi.fn(
+			(batch: Parameters<ReconnectPanelRegistryPort['applyCommittedBatch']>[0]) => {
+				const result = chatState.applyMessages(
+					batch.chatId,
+					batch.transcriptViewId,
+					batch.messages,
+					batch.firstOrdinal,
+					batch.lastOrdinal,
+				);
+				if (result === 'applied') {
+					return { kind: 'applied' as const, localRecoverySurfaceIds: [] };
+				}
+				return {
+					kind: 'chat-recovery-required' as const,
+					outcome:
+						result === 'view-changed'
+							? { status: 'view-changed' as const }
+							: { status: 'gap-detected' as const, expectedOrdinal: 0, receivedOrdinal: 0 },
+				};
+			},
+		),
+	} satisfies ReconnectPanelRegistryPort;
+
+	const deps = {
+		ws: { isConnected: true as boolean, sendRequest, addMessageConsumer },
+		panels,
+		conversationUi,
+		sessions,
 		getExecutionControl: vi.fn(
 			async (_chatId: string): Promise<{ control: ChatExecutionControlState }> => ({
 				control: controlState(false),
 			}),
 		),
 		getBackgroundCursors: vi.fn(() => options.backgroundCursors ?? []),
-		getVisibleChatIds: vi.fn(() => options.visibleChatIds ?? []),
-		getVisibleChatCursor: vi.fn((chatId: string) => options.visibleCursors?.[chatId] ?? null),
-		loadVisibleChatSnapshot: vi.fn(async () => undefined),
-		onVisibleChatMessages: vi.fn(),
-		loadBackgroundSnapshot: vi.fn(async () => undefined),
+		markBackgroundStale: vi.fn(),
 		onBackgroundMessages: vi.fn(),
 	} satisfies ChatReconnectCoordinatorOptions;
+	return { ...deps, chatState };
 }
 
 function clearConnectionCalls(deps: ReturnType<typeof createReconnectDeps>): void {
@@ -211,10 +344,25 @@ function clearConnectionCalls(deps: ReturnType<typeof createReconnectDeps>): voi
 		deps.ws.sendRequest,
 		deps.chatState.getCursor,
 		deps.chatState.applyMessages,
-		deps.chatState.setPendingUserInputs,
+		deps.chatState.beginReconnectReplay,
+		deps.chatState.applyReconnectReplayPage,
+		deps.chatState.finishReconnectReplay,
+		deps.chatState.abortReconnectReplay,
 		deps.chatState.loadMessages,
 		deps.chatState.transcriptCache.markStale,
 		deps.chatState.transcriptCache.markValidated,
+		deps.panels.transcriptCache.readAppliedCursor,
+		deps.panels.visibleChatIds,
+		deps.panels.panelsForChat,
+		deps.panels.markChatStale,
+		deps.panels.loadChatSnapshot,
+		deps.panels.beginReconnectReplay,
+		deps.panels.applyReconnectReplayPage,
+		deps.panels.finishReconnectReplay,
+		deps.panels.abortReconnectReplay,
+		deps.panels.abortReconnectReplays,
+		deps.panels.noticeRevisionFor,
+		deps.panels.applyCommittedBatch,
 		deps.conversationUi.removeExecutionControl,
 		deps.conversationUi.setExecutionControlFromRefresh,
 		deps.conversationUi.markExecutionControlSocketDisconnected,
@@ -222,11 +370,7 @@ function clearConnectionCalls(deps: ReturnType<typeof createReconnectDeps>): voi
 		deps.getExecutionControl,
 		deps.sessions.quietRefreshChats,
 		deps.getBackgroundCursors,
-		deps.getVisibleChatIds,
-		deps.getVisibleChatCursor,
-		deps.loadVisibleChatSnapshot,
-		deps.onVisibleChatMessages,
-		deps.loadBackgroundSnapshot,
+		deps.markBackgroundStale,
 		deps.onBackgroundMessages,
 	]) {
 		fn.mockClear();
@@ -244,6 +388,231 @@ async function reconnectAfterFirstConnection(
 }
 
 describe('ChatReconnectCoordinator', () => {
+	it('deduplicates snapshot recovery for duplicate rendered panels', async () => {
+		const deps = createReconnectDeps();
+		const cache = new ChatTranscriptCache({ limit: 100, persistenceDelayMs: 60_000 });
+		cache.replace(
+			'chat-1',
+			'generation-selected',
+			[
+				{ ordinal: 1, message: new AssistantMessage(TS, 'one') },
+				{ ordinal: 2, message: new AssistantMessage(TS, 'two') },
+			],
+			2,
+			null,
+		);
+		const lifecycle = new ConversationLifecycleState();
+		lifecycle.setCurrentChatId('chat-1');
+		const panels = new ConversationPanelRegistry({
+			cache,
+			overlays: new ConversationTranscriptOverlayStore(),
+			lifecycle: {
+				forChat: () => lifecycle,
+				remove: vi.fn(),
+			},
+			getComposerAnchorSurfaceId: () => null,
+			getSelectedChatId: () => null,
+		});
+		panels.reconcile([
+			{
+				surfaceId: 'chat-view:window-left',
+				chatId: 'chat-1',
+				snapshotAdmission: 'admitted',
+				presentation: 'window-left',
+				windowId: 'window-left',
+			},
+			{
+				surfaceId: 'chat-view:window-right',
+				chatId: 'chat-1',
+				snapshotAdmission: 'admitted',
+				presentation: 'window-right',
+				windowId: 'window-right',
+			},
+		]);
+		const loadChatSnapshot = vi.spyOn(panels, 'loadChatSnapshot').mockResolvedValue(true);
+		const markValidated = vi.spyOn(cache, 'markValidated');
+		const coordinator = new ChatReconnectCoordinator({ ...deps, panels });
+
+		await coordinator.handleConnectionState(true);
+		clearConnectionCalls(deps);
+		await coordinator.handleConnectionState(false);
+		await coordinator.handleConnectionState(true);
+
+		expect(loadChatSnapshot).toHaveBeenCalledOnce();
+		expect(loadChatSnapshot).toHaveBeenCalledWith('chat-1');
+		expect(markValidated).toHaveBeenCalledWith('chat-1');
+		panels.destroy();
+		cache.flush();
+	});
+
+	it('[TLV5-REPLAY.05-WEB-UNIT-01] holds rendered live rows until a fixed reconnect replay completes', async () => {
+		const cache = new ChatTranscriptCache({ limit: 100, persistenceDelayMs: 60_000 });
+		cache.replace(
+			'chat-1',
+			'generation-selected',
+			[
+				{ ordinal: 1, message: new AssistantMessage(TS, 'initial-one') },
+				{ ordinal: 2, message: new AssistantMessage(TS, 'initial-two') },
+			],
+			2,
+			null,
+		);
+		const lifecycle = new ConversationLifecycleState();
+		lifecycle.setCurrentChatId('chat-1');
+		const panels = new ConversationPanelRegistry({
+			cache,
+			overlays: new ConversationTranscriptOverlayStore(),
+			lifecycle: {
+				forChat: () => lifecycle,
+				remove: vi.fn(),
+			},
+			getComposerAnchorSurfaceId: () => null,
+			getSelectedChatId: () => null,
+		});
+		panels.reconcile([
+			{
+				surfaceId: 'chat-view:window-left',
+				chatId: 'chat-1',
+				snapshotAdmission: 'admitted',
+				presentation: 'window-left',
+				windowId: 'window-left',
+			},
+			{
+				surfaceId: 'chat-view:window-right',
+				chatId: 'chat-1',
+				snapshotAdmission: 'admitted',
+				presentation: 'window-right',
+				windowId: 'window-right',
+			},
+		]);
+
+		const heldContinuation = deferred<Record<string, unknown>>();
+		const deps = createReconnectDeps();
+		let subscribeCount = 0;
+		deps.ws.sendRequest.mockImplementation(async (rawRequest: object) => {
+			const request = rawRequest as Record<string, unknown>;
+			if (request.type === 'reconnect-state-query') {
+				return reconnectStateResponse([], ['chat-1']);
+			}
+			if (request.type !== 'chat-subscribe') {
+				throw new Error(`Unexpected request: ${String(request.type)}`);
+			}
+			subscribeCount += 1;
+			if (subscribeCount === 1) {
+				return boundedReplayResponse({
+					afterOrdinal: 2,
+					nextAfterOrdinal: 4,
+					throughOrdinal: 6,
+					hasMore: true,
+					messages: [messageJson(3, 'replay-three'), messageJson(4, 'replay-four')],
+				});
+			}
+			if (subscribeCount === 2) return heldContinuation.promise;
+			throw new Error('The coordinator requested beyond the fixed watermark.');
+		});
+		const loadChatSnapshot = vi.spyOn(panels, 'loadChatSnapshot');
+		const coordinator = new ChatReconnectCoordinator({ ...deps, panels });
+
+		await coordinator.handleConnectionState(true);
+		await coordinator.handleConnectionState(false);
+		const reconnect = coordinator.handleConnectionState(true);
+		await flushUntil(() => subscribeCount === 2);
+
+		expect(
+			panels.applyCommittedBatch({
+				chatId: 'chat-1',
+				transcriptViewId: 'generation-selected',
+				messages: [{ ordinal: 7, message: new AssistantMessage(TS, 'live-seven') }],
+				firstOrdinal: 7,
+				lastOrdinal: 7,
+				resendCandidates: [],
+				noticeRevision: 0,
+			}),
+		).toEqual({ kind: 'applied', localRecoverySurfaceIds: [] });
+		expect(cache.readAppliedCursor('chat-1')?.lastOrdinal).toBe(4);
+
+		heldContinuation.resolve(
+			boundedReplayResponse({
+				afterOrdinal: 4,
+				nextAfterOrdinal: 6,
+				throughOrdinal: 6,
+				hasMore: false,
+				messages: [messageJson(5, 'replay-five'), messageJson(6, 'replay-six')],
+			}),
+		);
+		await reconnect;
+
+		expect(loadChatSnapshot).not.toHaveBeenCalled();
+		expect(cache.readAppliedCursor('chat-1')?.lastOrdinal).toBe(7);
+		for (const surfaceId of ['chat-view:window-left', 'chat-view:window-right'] as const) {
+			expect(
+				panels
+					.panel(surfaceId)
+					?.transcript.entries.map((entry) =>
+						'content' in entry.message ? entry.message.content : entry.message.type,
+					),
+			).toEqual([
+				'initial-one',
+				'initial-two',
+				'replay-three',
+				'replay-four',
+				'replay-five',
+				'replay-six',
+				'live-seven',
+			]);
+		}
+		panels.destroy();
+		cache.flush();
+	});
+
+	it('keeps reconnect reconciliation resolved when a rendered snapshot load fails', async () => {
+		const deps = createReconnectDeps();
+		const cache = new ChatTranscriptCache({ limit: 100, persistenceDelayMs: 60_000 });
+		cache.replace(
+			'chat-1',
+			'generation-selected',
+			[
+				{ ordinal: 1, message: new AssistantMessage(TS, 'one') },
+				{ ordinal: 2, message: new AssistantMessage(TS, 'two') },
+			],
+			2,
+			null,
+		);
+		const lifecycle = new ConversationLifecycleState();
+		lifecycle.setCurrentChatId('chat-1');
+		const panels = new ConversationPanelRegistry({
+			cache,
+			overlays: new ConversationTranscriptOverlayStore(),
+			lifecycle: {
+				forChat: () => lifecycle,
+				remove: vi.fn(),
+			},
+			getComposerAnchorSurfaceId: () => null,
+			getSelectedChatId: () => null,
+		});
+		panels.reconcile([
+			{
+				surfaceId: 'chat-view:window-left',
+				chatId: 'chat-1',
+				snapshotAdmission: 'admitted',
+				presentation: 'window-left',
+				windowId: 'window-left',
+			},
+		]);
+		vi.spyOn(panels, 'loadChatSnapshot').mockRejectedValue(new Error('snapshot unavailable'));
+		const coordinator = new ChatReconnectCoordinator({ ...deps, panels });
+
+		await coordinator.handleConnectionState(true);
+		clearConnectionCalls(deps);
+		await coordinator.handleConnectionState(false);
+		await expect(coordinator.handleConnectionState(true)).resolves.toBeUndefined();
+
+		expect(cache.readAppliedCursor('chat-1')?.stale).toBe(true);
+		expect(deps.sessions.quietRefreshChats).toHaveBeenCalled();
+		panels.destroy();
+		cache.flush();
+	});
+
 	it('confirms identified pongs and unregisters the authority consumer on cleanup', async () => {
 		const deps = createReconnectDeps();
 		deps.ws.isConnected = false;
@@ -366,7 +735,7 @@ describe('ChatReconnectCoordinator', () => {
 
 	it('does not reject background resume when its follow-up chat-list refresh fails', async () => {
 		const deps = createReconnectDeps({
-			backgroundCursors: [{ chatId: 'chat-2', generationId: 'generation-2', lastSeq: 2 }],
+			backgroundCursors: [{ chatId: 'chat-2', transcriptViewId: 'generation-2', lastOrdinal: 2 }],
 			subscribeResponses: {
 				'chat-1': deltaResponse('chat-1', 'generation-selected'),
 				'chat-2': deltaResponse('chat-2', 'generation-2', [messageJson(3, 'later')]),
@@ -381,6 +750,7 @@ describe('ChatReconnectCoordinator', () => {
 				'chat-2',
 				'generation-2',
 				expect.any(Array),
+				3,
 				3,
 			);
 			expect(warn).toHaveBeenCalled();
@@ -413,14 +783,16 @@ describe('ChatReconnectCoordinator', () => {
 			expect.objectContaining({
 				type: 'chat-subscribe',
 				chatId: 'chat-1',
-				generationId: 'generation-selected',
-				afterSeq: 2,
+				transcriptViewId: 'generation-selected',
+				afterOrdinal: 2,
 			}),
 		);
 		expect(deps.chatState.applyMessages).toHaveBeenCalledWith(
 			'chat-1',
 			'generation-selected',
-			expect.arrayContaining([expect.objectContaining({ seq: 3 })]),
+			expect.arrayContaining([expect.objectContaining({ ordinal: 3 })]),
+			3,
+			3,
 		);
 	});
 
@@ -447,7 +819,9 @@ describe('ChatReconnectCoordinator', () => {
 		expect(deps.chatState.applyMessages).toHaveBeenCalledWith(
 			'chat-1',
 			'generation-selected',
-			expect.arrayContaining([expect.objectContaining({ seq: 3 })]),
+			expect.arrayContaining([expect.objectContaining({ ordinal: 3 })]),
+			3,
+			3,
 		);
 
 		controlState.resolve(reconnectStateResponse([], ['chat-1']));
@@ -475,12 +849,11 @@ describe('ChatReconnectCoordinator', () => {
 
 		await flushUntil(
 			() =>
-				deps.conversationUi.setExecutionControlFromRefresh.mock.calls.length === 1
-				&& deps.sessions.quietRefreshChats.mock.calls.length === 1,
+				deps.conversationUi.setExecutionControlFromRefresh.mock.calls.length === 1 &&
+				deps.sessions.quietRefreshChats.mock.calls.length === 1,
 		);
 		expect(deps.sessions.quietRefreshChats).toHaveBeenCalledOnce();
 		expect(deps.getExecutionControl).not.toHaveBeenCalled();
-		expect(deps.getVisibleChatIds).toHaveBeenCalled();
 
 		selectedSubscribe.resolve(deltaResponse('chat-1'));
 		await reconnect;
@@ -764,14 +1137,9 @@ describe('ChatReconnectCoordinator', () => {
 		const deps = createReconnectDeps({
 			selectedChatId: 'chat-1',
 			controlChatIds: ['chat-2'],
-			visibleChatIds: ['chat-3'],
-			visibleCursors: {
-				'chat-3': { chatId: 'chat-3', generationId: 'generation-3', lastSeq: 1 },
-			},
-			backgroundCursors: [{ chatId: 'chat-4', generationId: 'generation-4', lastSeq: 1 }],
+			backgroundCursors: [{ chatId: 'chat-4', transcriptViewId: 'generation-4', lastOrdinal: 1 }],
 			subscribeResponses: {
 				'chat-1': deltaResponse('chat-1', 'generation-selected'),
-				'chat-3': deltaResponse('chat-3', 'generation-3', [messageJson(2, 'visible')]),
 				'chat-4': deltaResponse('chat-4', 'generation-4', [messageJson(2, 'background')]),
 			},
 		});
@@ -783,7 +1151,7 @@ describe('ChatReconnectCoordinator', () => {
 				if (request.type === 'reconnect-state-query') return heldControlState.promise;
 				if (request.type === 'chat-subscribe') {
 					const chatId = String(request.chatId ?? '');
-					return deps.getVisibleChatIds().includes(chatId) || chatId === 'chat-4'
+					return chatId === 'chat-4'
 						? deltaResponse(chatId, `generation-${chatId.slice(-1)}`, [messageJson(2, chatId)])
 						: deltaResponse(chatId, 'generation-selected');
 				}
@@ -799,9 +1167,10 @@ describe('ChatReconnectCoordinator', () => {
 
 		await flushUntil(
 			() =>
-				deps.onVisibleChatMessages.mock.calls.length === 1 &&
-				deps.onBackgroundMessages.mock.calls.length === 1,
+				deps.onBackgroundMessages.mock.calls.length === 1 &&
+				deps.chatState.transcriptCache.markValidated.mock.calls.length === 1,
 		);
+		expect(deps.chatState.transcriptCache.markValidated).toHaveBeenCalledWith('chat-1');
 		expect(reconnectSettled).toBe(false);
 
 		heldControlState.resolve(reconnectStateResponse([], ['chat-1', 'chat-2']));
@@ -817,7 +1186,7 @@ describe('ChatReconnectCoordinator', () => {
 
 		await reconnectAfterFirstConnection(deps);
 
-		expect(deps.chatState.loadMessages).toHaveBeenCalledWith('chat-1');
+		expect(deps.panels.loadChatSnapshot).toHaveBeenCalledWith('chat-1');
 		expect(deps.chatState.transcriptCache.markValidated).toHaveBeenCalledWith('chat-1');
 	});
 
@@ -831,24 +1200,477 @@ describe('ChatReconnectCoordinator', () => {
 
 		await reconnectAfterFirstConnection(deps);
 
-		expect(deps.chatState.loadMessages).toHaveBeenCalledWith('chat-1');
+		expect(deps.panels.loadChatSnapshot).toHaveBeenCalledWith('chat-1');
 		expect(deps.chatState.transcriptCache.markValidated).toHaveBeenCalledWith('chat-1');
 	});
 
-	it('falls back to selected snapshot when reconnect delta lastSeq stays ahead after apply', async () => {
+	it('advances selected coverage through hidden reconnect rows without loading a snapshot', async () => {
 		const deps = createReconnectDeps({
 			subscribeResponses: {
 				'chat-1': {
 					...deltaResponse('chat-1', 'generation-selected', [messageJson(3, 'partial')]),
-					lastSeq: 4,
+					lastOrdinal: 4,
+					nextAfterOrdinal: 4,
+					throughOrdinal: 4,
+					hasMore: false,
 				},
 			},
 		});
 
 		await reconnectAfterFirstConnection(deps);
 
-		expect(deps.chatState.loadMessages).toHaveBeenCalledWith('chat-1');
+		expect(deps.panels.loadChatSnapshot).not.toHaveBeenCalled();
 		expect(deps.chatState.transcriptCache.markValidated).toHaveBeenCalledWith('chat-1');
+	});
+
+	it('applies bounded replay pages in order before validating the selected transcript', async () => {
+		const pages = [
+			boundedReplayResponse({
+				afterOrdinal: 2,
+				nextAfterOrdinal: 4,
+				throughOrdinal: 7,
+				hasMore: true,
+				messages: [messageJson(3, 'page-one')],
+			}),
+			boundedReplayResponse({
+				afterOrdinal: 4,
+				nextAfterOrdinal: 6,
+				throughOrdinal: 7,
+				hasMore: true,
+			}),
+			boundedReplayResponse({
+				afterOrdinal: 6,
+				nextAfterOrdinal: 7,
+				throughOrdinal: 7,
+				hasMore: false,
+				messages: [messageJson(7, 'page-three')],
+			}),
+		];
+		const deps = createReconnectDeps();
+		let pageIndex = 0;
+		(deps.ws.sendRequest as ReturnType<typeof vi.fn>).mockImplementation(
+			async (request: Record<string, unknown>) => {
+				if (request.type === 'reconnect-state-query') {
+					return reconnectStateResponse([], ['chat-1']);
+				}
+				if (request.type === 'chat-subscribe') {
+					if (pageIndex > 0) {
+						expect(deps.chatState.applyMessages).toHaveBeenCalledTimes(pageIndex);
+					}
+					const response = pages[pageIndex];
+					if (!response) throw new Error('The coordinator requested beyond the fixed watermark.');
+					pageIndex += 1;
+					return response;
+				}
+				throw new Error(`Unexpected request: ${String(request.type)}`);
+			},
+		);
+
+		await reconnectAfterFirstConnection(deps);
+
+		const subscribeRequests = deps.ws.sendRequest.mock.calls
+			.map(([request]) => request as Record<string, unknown>)
+			.filter((request) => request.type === 'chat-subscribe');
+		expect(subscribeRequests).toHaveLength(3);
+		expect(subscribeRequests[0]).toMatchObject({
+			chatId: 'chat-1',
+			transcriptViewId: 'generation-selected',
+			afterOrdinal: 2,
+		});
+		expect(subscribeRequests[0]).not.toHaveProperty('throughOrdinal');
+		expect(subscribeRequests[1]).toMatchObject({ afterOrdinal: 4, throughOrdinal: 7 });
+		expect(subscribeRequests[2]).toMatchObject({ afterOrdinal: 6, throughOrdinal: 7 });
+		expect(
+			deps.chatState.applyMessages.mock.calls.map((call) => ({
+				messages: call[2].map((entry) => entry.ordinal),
+				firstOrdinal: call[3],
+				lastOrdinal: call[4],
+			})),
+		).toEqual([
+			{ messages: [3], firstOrdinal: 3, lastOrdinal: 4 },
+			{ messages: [], firstOrdinal: 5, lastOrdinal: 6 },
+			{ messages: [7], firstOrdinal: 7, lastOrdinal: 7 },
+		]);
+		expect(deps.panels.loadChatSnapshot).not.toHaveBeenCalled();
+		expect(deps.chatState.transcriptCache.markValidated).toHaveBeenCalledOnce();
+	});
+
+	it('rejects a continuation that changes the captured replay watermark', async () => {
+		const deps = createReconnectDeps();
+		let pageIndex = 0;
+		deps.ws.sendRequest.mockImplementation(async (rawRequest: object) => {
+			const request = rawRequest as Record<string, unknown>;
+			if (request.type === 'reconnect-state-query') {
+				return reconnectStateResponse([], ['chat-1']);
+			}
+			if (request.type !== 'chat-subscribe') {
+				throw new Error(`Unexpected request: ${String(request.type)}`);
+			}
+			pageIndex += 1;
+			if (pageIndex === 1) {
+				return boundedReplayResponse({
+					afterOrdinal: 2,
+					nextAfterOrdinal: 4,
+					throughOrdinal: 6,
+					hasMore: true,
+					messages: [messageJson(3, 'stable-page')],
+				});
+			}
+			if (pageIndex === 2) {
+				return boundedReplayResponse({
+					afterOrdinal: 4,
+					nextAfterOrdinal: 7,
+					throughOrdinal: 7,
+					hasMore: false,
+					messages: [messageJson(7, 'foreign-watermark-page')],
+				});
+			}
+			throw new Error('The coordinator requested beyond the malformed continuation.');
+		});
+
+		await reconnectAfterFirstConnection(deps);
+
+		expect(pageIndex).toBe(2);
+		expect(deps.chatState.applyMessages).toHaveBeenCalledOnce();
+		expect(deps.chatState.applyMessages.mock.calls[0]?.[2]).toEqual([
+			expect.objectContaining({ ordinal: 3 }),
+		]);
+		expect(deps.panels.loadChatSnapshot).toHaveBeenCalledWith('chat-1');
+	});
+
+	it('[TLV5-REPLAY.07-WEB-UNIT-01] discards a partial rendered replay when its transcript view is replaced', async () => {
+		const cache = new ChatTranscriptCache({ limit: 100, persistenceDelayMs: 60_000 });
+		cache.replace(
+			'chat-1',
+			'generation-selected',
+			[
+				{ ordinal: 1, message: new AssistantMessage(TS, 'old-one') },
+				{ ordinal: 2, message: new AssistantMessage(TS, 'old-two') },
+			],
+			2,
+			null,
+		);
+		const lifecycle = new ConversationLifecycleState();
+		lifecycle.setCurrentChatId('chat-1');
+		const panels = new ConversationPanelRegistry({
+			cache,
+			overlays: new ConversationTranscriptOverlayStore(),
+			lifecycle: {
+				forChat: () => lifecycle,
+				remove: vi.fn(),
+			},
+			getComposerAnchorSurfaceId: () => null,
+			getSelectedChatId: () => null,
+		});
+		panels.reconcile([
+			{
+				surfaceId: 'chat-view:window-left',
+				chatId: 'chat-1',
+				snapshotAdmission: 'admitted',
+				presentation: 'window-left',
+				windowId: 'window-left',
+			},
+		]);
+		const activeTranscript = panels.panel('chat-view:window-left')?.transcript;
+		if (!activeTranscript) throw new Error('Expected a rendered conversation panel.');
+		const heldContinuation = deferred<Record<string, unknown>>();
+		const baseDeps = createReconnectDeps();
+		let subscribeCount = 0;
+		baseDeps.ws.sendRequest.mockImplementation(async (rawRequest: object) => {
+			const request = rawRequest as Record<string, unknown>;
+			if (request.type === 'reconnect-state-query') {
+				return reconnectStateResponse([], ['chat-1']);
+			}
+			if (request.type !== 'chat-subscribe') {
+				throw new Error(`Unexpected request: ${String(request.type)}`);
+			}
+			subscribeCount += 1;
+			if (subscribeCount === 1) {
+				return boundedReplayResponse({
+					afterOrdinal: 2,
+					nextAfterOrdinal: 4,
+					throughOrdinal: 6,
+					hasMore: true,
+					messages: [messageJson(3, 'old-three'), messageJson(4, 'old-four')],
+				});
+			}
+			if (subscribeCount === 2) return heldContinuation.promise;
+			throw new Error('The coordinator requested beyond the replaced transcript view.');
+		});
+		const loadChatSnapshot = vi.spyOn(panels, 'loadChatSnapshot').mockResolvedValue(true);
+		const markValidated = vi.spyOn(cache, 'markValidated');
+		const deps = { ...baseDeps, panels } satisfies ChatReconnectCoordinatorOptions;
+		const coordinator = new ChatReconnectCoordinator(deps);
+
+		await coordinator.handleConnectionState(true);
+		await coordinator.handleConnectionState(false);
+		const reconnect = coordinator.handleConnectionState(true);
+		await flushUntil(() => subscribeCount === 2);
+
+		activeTranscript.replaceGeneration(
+			'chat-1',
+			'generation-reloaded',
+			[{ ordinal: 1, message: new AssistantMessage(TS, 'reloaded-one') }],
+			{
+				lastOrdinal: 1,
+				pageOldestOrdinal: 1,
+				pageNewestOrdinal: 1,
+				nextBeforeOrdinal: null,
+				hasMore: false,
+			},
+		);
+		expect(
+			panels.applyCommittedBatch({
+				chatId: 'chat-1',
+				transcriptViewId: 'generation-reloaded',
+				messages: [{ ordinal: 2, message: new AssistantMessage(TS, 'reloaded-live-two') }],
+				firstOrdinal: 2,
+				lastOrdinal: 2,
+				resendCandidates: [],
+				noticeRevision: 0,
+			}),
+		).toEqual({ kind: 'applied', localRecoverySurfaceIds: [] });
+		baseDeps.conversationUi.setTransientFeedFromSnapshot.mockClear();
+		heldContinuation.resolve(
+			boundedReplayResponse({
+				afterOrdinal: 4,
+				nextAfterOrdinal: 6,
+				throughOrdinal: 6,
+				hasMore: false,
+				messages: [messageJson(5, 'old-five'), messageJson(6, 'old-six')],
+			}),
+		);
+		await reconnect;
+
+		expect(loadChatSnapshot).toHaveBeenCalledOnce();
+		expect(loadChatSnapshot).toHaveBeenCalledWith('chat-1');
+		expect(markValidated).toHaveBeenCalledOnce();
+		expect(baseDeps.conversationUi.setTransientFeedFromSnapshot).not.toHaveBeenCalled();
+		expect(
+			activeTranscript.entries.map((entry) => ({
+				ordinal: entry.ordinal,
+				content: 'content' in entry.message ? entry.message.content : entry.message.type,
+			})),
+		).toEqual([
+			{ ordinal: 1, content: 'reloaded-one' },
+			{ ordinal: 2, content: 'reloaded-live-two' },
+		]);
+		expect(activeTranscript.getCursor()).toEqual({
+			transcriptViewId: 'generation-reloaded',
+			lastOrdinal: 2,
+		});
+		panels.destroy();
+		cache.flush();
+	});
+
+	it('applies every bounded replay page to a cached background transcript', async () => {
+		const deps = createReconnectDeps({
+			selectedChatId: '',
+			backgroundCursors: [
+				{
+					chatId: 'chat-background',
+					transcriptViewId: 'generation-background',
+					lastOrdinal: 2,
+				},
+			],
+		});
+		let backgroundPage = 0;
+		deps.ws.sendRequest.mockImplementation(async (rawRequest: object) => {
+			const request = rawRequest as Record<string, unknown>;
+			if (request.type === 'reconnect-state-query') return reconnectStateResponse();
+			if (request.type !== 'chat-subscribe') {
+				throw new Error(`Unexpected request: ${String(request.type)}`);
+			}
+			backgroundPage += 1;
+			if (backgroundPage === 1) {
+				return boundedReplayResponse({
+					chatId: 'chat-background',
+					transcriptViewId: 'generation-background',
+					afterOrdinal: 2,
+					nextAfterOrdinal: 4,
+					throughOrdinal: 5,
+					hasMore: true,
+				});
+			}
+			if (backgroundPage === 2) {
+				expect(deps.onBackgroundMessages).toHaveBeenCalledOnce();
+				return boundedReplayResponse({
+					chatId: 'chat-background',
+					transcriptViewId: 'generation-background',
+					afterOrdinal: 4,
+					nextAfterOrdinal: 5,
+					throughOrdinal: 5,
+					hasMore: false,
+					messages: [messageJson(5, 'background-five')],
+				});
+			}
+			throw new Error('The background replay requested beyond the fixed watermark.');
+		});
+
+		await reconnectAfterFirstConnection(deps);
+
+		const requests = deps.ws.sendRequest.mock.calls
+			.map(([request]) => request as Record<string, unknown>)
+			.filter(
+				(request) => request.type === 'chat-subscribe' && request.chatId === 'chat-background',
+			);
+		expect(requests).toHaveLength(2);
+		expect(requests[0]).toMatchObject({ afterOrdinal: 2 });
+		expect(requests[0]).not.toHaveProperty('throughOrdinal');
+		expect(requests[1]).toMatchObject({ afterOrdinal: 4, throughOrdinal: 5 });
+		expect(
+			deps.onBackgroundMessages.mock.calls.map((call) => ({
+				ordinals: call[2].map((entry: TranscriptMessage) => entry.ordinal),
+				firstOrdinal: call[3],
+				lastOrdinal: call[4],
+			})),
+		).toEqual([
+			{ ordinals: [], firstOrdinal: 3, lastOrdinal: 4 },
+			{ ordinals: [5], firstOrdinal: 5, lastOrdinal: 5 },
+		]);
+		expect(deps.markBackgroundStale).not.toHaveBeenCalled();
+	});
+
+	it('fans out a background replay page when its panel mounts during reconnect', async () => {
+		const cache = new ChatTranscriptCache({ limit: 100, persistenceDelayMs: 60_000 });
+		cache.replace(
+			'chat-background',
+			'generation-background',
+			[{ ordinal: 1, message: new AssistantMessage(TS, 'background-one') }],
+			1,
+			null,
+		);
+		const lifecycle = new ConversationLifecycleState();
+		lifecycle.setCurrentChatId('chat-background');
+		const panels = new ConversationPanelRegistry({
+			cache,
+			overlays: new ConversationTranscriptOverlayStore(),
+			lifecycle: {
+				forChat: () => lifecycle,
+				remove: vi.fn(),
+			},
+			getComposerAnchorSurfaceId: () => null,
+			getSelectedChatId: () => null,
+		});
+		const deps = createReconnectDeps({
+			selectedChatId: '',
+			backgroundCursors: [
+				{
+					chatId: 'chat-background',
+					transcriptViewId: 'generation-background',
+					lastOrdinal: 1,
+				},
+			],
+		});
+		deps.ws.sendRequest.mockImplementation(async (rawRequest: object) => {
+			const request = rawRequest as Record<string, unknown>;
+			if (request.type === 'reconnect-state-query') return reconnectStateResponse();
+			if (request.type !== 'chat-subscribe') {
+				throw new Error(`Unexpected request: ${String(request.type)}`);
+			}
+			panels.reconcile([
+				{
+					surfaceId: 'chat-view:window-background',
+					chatId: 'chat-background',
+					snapshotAdmission: 'admitted',
+					presentation: 'window-background',
+					windowId: 'window-background',
+				},
+			]);
+			return deltaResponse('chat-background', 'generation-background', [
+				messageJson(2, 'background-two'),
+			]);
+		});
+
+		const coordinator = new ChatReconnectCoordinator({ ...deps, panels });
+		await coordinator.handleConnectionState(true);
+		clearConnectionCalls(deps);
+		await coordinator.handleConnectionState(false);
+		await coordinator.handleConnectionState(true);
+
+		expect(deps.onBackgroundMessages).not.toHaveBeenCalled();
+		expect(
+			panels.panel('chat-view:window-background')?.transcript.entries.map((entry) => entry.ordinal),
+		).toEqual([1, 2]);
+		panels.destroy();
+		cache.flush();
+	});
+
+	it('[TLV5-REPLAY.06-WEB-UNIT-01] abandons a partial replay on disconnect and restarts with a fresh watermark', async () => {
+		const heldContinuation = deferred<Record<string, unknown>>();
+		const deps = createReconnectDeps();
+		let subscribeCount = 0;
+		(deps.ws.sendRequest as ReturnType<typeof vi.fn>).mockImplementation(
+			async (request: Record<string, unknown>) => {
+				if (request.type === 'reconnect-state-query') {
+					return reconnectStateResponse([], ['chat-1']);
+				}
+				if (request.type !== 'chat-subscribe') {
+					throw new Error(`Unexpected request: ${String(request.type)}`);
+				}
+				subscribeCount += 1;
+				if (subscribeCount === 1) {
+					return boundedReplayResponse({
+						afterOrdinal: 2,
+						nextAfterOrdinal: 4,
+						throughOrdinal: 6,
+						hasMore: true,
+						messages: [messageJson(3, 'old-page-one')],
+					});
+				}
+				if (subscribeCount === 2) return heldContinuation.promise;
+				if (subscribeCount === 3) {
+					return boundedReplayResponse({
+						afterOrdinal: 4,
+						nextAfterOrdinal: 8,
+						throughOrdinal: 8,
+						hasMore: false,
+						messages: [messageJson(5, 'fresh-page'), messageJson(8, 'fresh-live-tail')],
+					});
+				}
+				throw new Error('The coordinator requested an unexpected replay page.');
+			},
+		);
+
+		const coordinator = new ChatReconnectCoordinator(deps);
+		await coordinator.handleConnectionState(true);
+		clearConnectionCalls(deps);
+		await coordinator.handleConnectionState(false);
+		const interruptedReplay = coordinator.handleConnectionState(true);
+		await flushUntil(() => subscribeCount === 2);
+		expect(deps.chatState.transcriptCache.markValidated).not.toHaveBeenCalled();
+
+		await coordinator.handleConnectionState(false);
+		const restartedReplay = coordinator.handleConnectionState(true);
+		await flushUntil(() => subscribeCount === 3);
+		await restartedReplay;
+
+		heldContinuation.resolve(
+			boundedReplayResponse({
+				afterOrdinal: 4,
+				nextAfterOrdinal: 6,
+				throughOrdinal: 6,
+				hasMore: false,
+				messages: [messageJson(6, 'stale-page')],
+			}),
+		);
+		await interruptedReplay;
+
+		const subscribeRequests = deps.ws.sendRequest.mock.calls
+			.map(([request]) => request as Record<string, unknown>)
+			.filter((request) => request.type === 'chat-subscribe');
+		expect(subscribeRequests).toHaveLength(3);
+		expect(subscribeRequests[1]).toMatchObject({ afterOrdinal: 4, throughOrdinal: 6 });
+		expect(subscribeRequests[2]).toMatchObject({ afterOrdinal: 4 });
+		expect(subscribeRequests[2]).not.toHaveProperty('throughOrdinal');
+		expect(
+			deps.chatState.applyMessages.mock.calls.flatMap((call) =>
+				call[2].map((entry) =>
+					entry.message.type === 'assistant-message' ? entry.message.content : entry.message.type,
+				),
+			),
+		).toEqual(['old-page-one', 'fresh-page', 'fresh-live-tail']);
+		expect(deps.chatState.transcriptCache.markValidated).toHaveBeenCalledOnce();
 	});
 
 	it('falls back to selected snapshot when subscribe request fails', async () => {
@@ -865,29 +1687,9 @@ describe('ChatReconnectCoordinator', () => {
 
 		await reconnectAfterFirstConnection(deps);
 
-		expect(deps.chatState.loadMessages).toHaveBeenCalledWith('chat-1');
+		expect(deps.panels.loadChatSnapshot).toHaveBeenCalledWith('chat-1');
 		expect(deps.chatState.transcriptCache.markValidated).toHaveBeenCalledWith('chat-1');
 		expect(deps.chatState.applyMessages).not.toHaveBeenCalled();
-	});
-
-	it('refreshes selected unconfirmed pending-input state from a delta subscription', async () => {
-		const unconfirmedInput = {
-			chatId: 'chat-1',
-			clientRequestId: 'req-unconfirmed',
-			content: 'missed status while disconnected',
-			createdAt: TS,
-			deliveryStatus: 'unconfirmed',
-		};
-		const deps = createReconnectDeps({
-			subscribeResponses: {
-				'chat-1': deltaResponse('chat-1', 'generation-selected', [], [unconfirmedInput]),
-			},
-		});
-
-		await reconnectAfterFirstConnection(deps);
-
-		expect(deps.chatState.setPendingUserInputs).toHaveBeenCalledWith([unconfirmedInput]);
-		expect(deps.chatState.loadMessages).not.toHaveBeenCalled();
 	});
 
 	it('falls back to selected snapshot when subscribe response is malformed', async () => {
@@ -899,7 +1701,7 @@ describe('ChatReconnectCoordinator', () => {
 
 		await reconnectAfterFirstConnection(deps);
 
-		expect(deps.chatState.loadMessages).toHaveBeenCalledWith('chat-1');
+		expect(deps.panels.loadChatSnapshot).toHaveBeenCalledWith('chat-1');
 		expect(deps.chatState.transcriptCache.markValidated).toHaveBeenCalledWith('chat-1');
 		expect(deps.chatState.applyMessages).not.toHaveBeenCalled();
 	});
@@ -907,8 +1709,8 @@ describe('ChatReconnectCoordinator', () => {
 	it('resumes a bounded set of background cached cursors', async () => {
 		const backgroundCursors = Array.from({ length: 25 }, (_, index) => ({
 			chatId: `chat-${index + 2}`,
-			generationId: `generation-${index + 2}`,
-			lastSeq: 1,
+			transcriptViewId: `generation-${index + 2}`,
+			lastOrdinal: 1,
 		}));
 		const deps = createReconnectDeps({
 			selectedChatId: 'chat-1',
@@ -917,7 +1719,7 @@ describe('ChatReconnectCoordinator', () => {
 				['chat-1', deltaResponse('chat-1', 'generation-selected')],
 				...backgroundCursors.map((cursor) => [
 					cursor.chatId,
-					deltaResponse(cursor.chatId, cursor.generationId, [messageJson(2, cursor.chatId)]),
+					deltaResponse(cursor.chatId, cursor.transcriptViewId, [messageJson(2, cursor.chatId)]),
 				]),
 			]),
 		});
@@ -931,91 +1733,10 @@ describe('ChatReconnectCoordinator', () => {
 		expect(deps.onBackgroundMessages).toHaveBeenCalledTimes(20);
 	});
 
-	it('resumes visible split-pane chats before bounded background cursors', async () => {
+	it('defers background snapshots for non-resumable cached cursors', async () => {
 		const deps = createReconnectDeps({
 			selectedChatId: 'chat-1',
-			visibleChatIds: ['chat-2'],
-			visibleCursors: {
-				'chat-2': { chatId: 'chat-2', generationId: 'generation-2', lastSeq: 1 },
-			},
-			backgroundCursors: [
-				{ chatId: 'chat-2', generationId: 'generation-2', lastSeq: 1 },
-				{ chatId: 'chat-3', generationId: 'generation-3', lastSeq: 1 },
-			],
-			subscribeResponses: {
-				'chat-1': deltaResponse('chat-1', 'generation-selected'),
-				'chat-2': deltaResponse('chat-2', 'generation-2', [messageJson(2, 'visible')]),
-				'chat-3': deltaResponse('chat-3', 'generation-3', [messageJson(2, 'background')]),
-			},
-		});
-
-		await reconnectAfterFirstConnection(deps);
-
-		expect(deps.onVisibleChatMessages).toHaveBeenCalledWith(
-			'chat-2',
-			'generation-2',
-			expect.arrayContaining([expect.objectContaining({ seq: 2 })]),
-			2,
-		);
-		expect(deps.onBackgroundMessages).toHaveBeenCalledTimes(1);
-		expect(deps.onBackgroundMessages).toHaveBeenCalledWith(
-			'chat-3',
-			'generation-3',
-			expect.arrayContaining([expect.objectContaining({ seq: 2 })]),
-			2,
-		);
-
-		const subscribeOrder = (deps.ws.sendRequest as ReturnType<typeof vi.fn>).mock.calls
-			.map(([request]) => request as Record<string, unknown>)
-			.filter((request) => request.type === 'chat-subscribe')
-			.map((request) => request.chatId);
-		expect(subscribeOrder).toEqual(['chat-1', 'chat-2', 'chat-3']);
-	});
-
-	it('loads visible split-pane snapshots when no visible cursor exists', async () => {
-		const deps = createReconnectDeps({
-			selectedChatId: 'chat-1',
-			visibleChatIds: ['chat-2'],
-			visibleCursors: { 'chat-2': null },
-			subscribeResponses: {
-				'chat-1': deltaResponse('chat-1', 'generation-selected'),
-			},
-		});
-
-		await reconnectAfterFirstConnection(deps);
-
-		expect(deps.loadVisibleChatSnapshot).toHaveBeenCalledWith('chat-2');
-		expect(deps.ws.sendRequest).not.toHaveBeenCalledWith(
-			expect.objectContaining({
-				type: 'chat-subscribe',
-				chatId: 'chat-2',
-			}),
-		);
-	});
-
-	it('loads visible split-pane snapshots when visible apply reports a gap', async () => {
-		const deps = createReconnectDeps({
-			selectedChatId: 'chat-1',
-			visibleChatIds: ['chat-2'],
-			visibleCursors: {
-				'chat-2': { chatId: 'chat-2', generationId: 'generation-2', lastSeq: 1 },
-			},
-			subscribeResponses: {
-				'chat-1': deltaResponse('chat-1', 'generation-selected'),
-				'chat-2': deltaResponse('chat-2', 'generation-2', [messageJson(3, 'later')]),
-			},
-		});
-		deps.onVisibleChatMessages.mockResolvedValueOnce(false);
-
-		await reconnectAfterFirstConnection(deps);
-
-		expect(deps.loadVisibleChatSnapshot).toHaveBeenCalledWith('chat-2');
-	});
-
-	it('loads background snapshots for non-resumable cached cursors', async () => {
-		const deps = createReconnectDeps({
-			selectedChatId: 'chat-1',
-			backgroundCursors: [{ chatId: 'chat-2', generationId: 'generation-2', lastSeq: 1 }],
+			backgroundCursors: [{ chatId: 'chat-2', transcriptViewId: 'generation-2', lastOrdinal: 1 }],
 			subscribeResponses: {
 				'chat-1': deltaResponse('chat-1', 'generation-selected'),
 				'chat-2': snapshotRequiredResponse('chat-2', 'generation-3'),
@@ -1024,13 +1745,14 @@ describe('ChatReconnectCoordinator', () => {
 
 		await reconnectAfterFirstConnection(deps);
 
-		expect(deps.loadBackgroundSnapshot).toHaveBeenCalledWith('chat-2');
+		expect(deps.markBackgroundStale).toHaveBeenCalledWith('chat-2');
+		expect(deps.panels.loadChatSnapshot).not.toHaveBeenCalled();
 	});
 
-	it('loads background snapshots when background delta apply reports a gap', async () => {
+	it('defers background snapshots when background delta apply reports a gap', async () => {
 		const deps = createReconnectDeps({
 			selectedChatId: 'chat-1',
-			backgroundCursors: [{ chatId: 'chat-2', generationId: 'generation-2', lastSeq: 1 }],
+			backgroundCursors: [{ chatId: 'chat-2', transcriptViewId: 'generation-2', lastOrdinal: 1 }],
 			subscribeResponses: {
 				'chat-1': deltaResponse('chat-1', 'generation-selected'),
 				'chat-2': deltaResponse('chat-2', 'generation-2', [messageJson(3, 'later')]),
@@ -1040,7 +1762,38 @@ describe('ChatReconnectCoordinator', () => {
 
 		await reconnectAfterFirstConnection(deps);
 
-		expect(deps.loadBackgroundSnapshot).toHaveBeenCalledWith('chat-2');
+		expect(deps.markBackgroundStale).toHaveBeenCalledWith('chat-2');
+		expect(deps.panels.loadChatSnapshot).not.toHaveBeenCalled();
+	});
+
+	it('marks twenty non-resumable background cursors stale without loading snapshots', async () => {
+		const backgroundCursors = Array.from({ length: 20 }, (_, index) => ({
+			chatId: `chat-${index + 2}`,
+			transcriptViewId: `generation-${index + 2}`,
+			lastOrdinal: 1,
+		}));
+		const subscribeResponses = Object.fromEntries(
+			backgroundCursors.map((cursor) => [
+				cursor.chatId,
+				snapshotRequiredResponse(cursor.chatId, `next-${cursor.transcriptViewId}`),
+			]),
+		);
+		const deps = createReconnectDeps({
+			selectedChatId: 'chat-1',
+			backgroundCursors,
+			subscribeResponses: {
+				'chat-1': deltaResponse('chat-1', 'generation-selected'),
+				...subscribeResponses,
+			},
+		});
+
+		await reconnectAfterFirstConnection(deps);
+
+		expect(deps.markBackgroundStale).toHaveBeenCalledTimes(20);
+		expect(deps.markBackgroundStale.mock.calls.map(([chatId]) => chatId)).toEqual(
+			backgroundCursors.map((cursor) => cursor.chatId),
+		);
+		expect(deps.panels.loadChatSnapshot).not.toHaveBeenCalled();
 	});
 
 	it('discards stale reconnect responses when a newer reconnect begins', async () => {
@@ -1077,44 +1830,6 @@ describe('ChatReconnectCoordinator', () => {
 			'generation-old',
 			expect.any(Array),
 		);
-	});
-
-	it('does not start a visible snapshot fallback for a stale failed subscription', async () => {
-		const firstVisibleSubscribe = deferred<Record<string, unknown>>();
-		let visibleSubscribeCount = 0;
-		const deps = createReconnectDeps({
-			visibleChatIds: ['chat-2'],
-			visibleCursors: {
-				'chat-2': { chatId: 'chat-2', generationId: 'generation-2', lastSeq: 1 },
-			},
-		});
-		(deps.ws.sendRequest as ReturnType<typeof vi.fn>).mockImplementation(
-			async (request: Record<string, unknown>) => {
-				if (request.type === 'reconnect-state-query') return reconnectStateResponse();
-				if (request.type === 'chat-subscribe' && request.chatId === 'chat-2') {
-					visibleSubscribeCount += 1;
-					if (visibleSubscribeCount === 1) return firstVisibleSubscribe.promise;
-					return deltaResponse('chat-2', 'generation-2');
-				}
-				if (request.type === 'chat-subscribe') {
-					return deltaResponse('chat-1', 'generation-selected');
-				}
-				throw new Error(`Unexpected request: ${String(request.type)}`);
-			},
-		);
-
-		const coordinator = new ChatReconnectCoordinator(deps);
-		await coordinator.handleConnectionState(true);
-		await coordinator.handleConnectionState(false);
-		const first = coordinator.handleConnectionState(true);
-		await flushUntil(() => visibleSubscribeCount === 1);
-		await coordinator.handleConnectionState(false);
-		const second = coordinator.handleConnectionState(true);
-
-		firstVisibleSubscribe.reject(new Error('stale socket closed'));
-		await Promise.all([first, second]);
-
-		expect(deps.loadVisibleChatSnapshot).not.toHaveBeenCalled();
 	});
 
 	it('discards a stale queue refresh after a newer reconnect begins', async () => {

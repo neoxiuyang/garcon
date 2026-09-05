@@ -40,6 +40,7 @@ export interface AgentCatalogEntry {
   label: string;
   description?: string;
   kind: "agent";
+  supportsCompact: boolean;
   supportsFork: boolean;
   supportsForkAtMessage: boolean;
   supportsForkWhileRunning: boolean;
@@ -47,6 +48,7 @@ export interface AgentCatalogEntry {
   supportsSteering: boolean;
   supportsGoals: boolean;
   supportsImages: boolean;
+  fileAttachmentMimeTypes?: string[];
   acceptsApiProviderEndpoints: boolean;
   supportedProtocols: ApiProtocol[];
   authLoginSupported: boolean;

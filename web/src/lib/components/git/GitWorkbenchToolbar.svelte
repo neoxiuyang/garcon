@@ -8,6 +8,7 @@
 	import GitDiffSettingsMenuContent from './GitDiffSettingsMenuContent.svelte';
 	import GitSurfaceToolbar from './GitSurfaceToolbar.svelte';
 	import * as m from '$lib/paraglide/messages.js';
+	import type { WorkspaceWindowId } from '$lib/workspace/surface-types.js';
 
 	let {
 		controller,
@@ -17,7 +18,7 @@
 		onRefresh,
 	}: {
 		controller: GitWorkbenchSurfaceController;
-		presentation: 'main' | 'sidebar' | 'mobile';
+		presentation: WorkspaceWindowId | 'mobile';
 		onCommit: () => void;
 		onPush: () => void;
 		onRefresh: () => void;
@@ -36,7 +37,6 @@
 			label: m.git_changes_commit(),
 			icon: GitCommitHorizontal,
 			onclick: onCommit,
-			disabled: controller.workbench.commit.isCommitting,
 			priority: 0,
 			showLabel: presentation === 'mobile',
 			variant: 'primary',

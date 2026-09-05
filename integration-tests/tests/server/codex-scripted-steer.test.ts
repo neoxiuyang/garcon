@@ -1,12 +1,18 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import type { PendingUserInputUpdatedMessage } from '../../../common/ws-events.js';
-import { assistantContents, userContents } from '../../support/chat-assertions.js';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { ChatMessagesMessage } from '../../../common/ws-events.js';
+import { assistantContents, messagesOfType, userContents } from '../../support/chat-assertions.js';
 import {
   codexAssistantMessage,
   codexExecCommandCall,
 } from '../../support/fake-codex-model.js';
 import { withIntegrationFixture } from '../../support/integration-fixture.js';
-import { expectFinished, LIVE_TURN_TIMEOUT_MS } from '../../support/live-agent.js';
+import {
+  expectFinished,
+  LIVE_TURN_TIMEOUT_MS,
+  reloadUntilNativeContains,
+} from '../../support/live-agent.js';
 import { liveCodexStartRequest } from '../../support/live-codex.js';
 import {
   startScriptedCodexTestEnvironment,
@@ -96,17 +102,13 @@ describe('scripted Codex strict steering', () => {
       expect(stillPaused.queue.pause?.kind).toBe('manual');
       const futureCursor = fixture.client.markEvents();
       await fixture.client.resumeQueue(chatId, stillPaused.queue.pause!.id);
-      const futureInput = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === futurePrompt
-          && typeof event.input.turnId === 'string',
-        'scripted Codex future queued turn identity',
+      const futureInput = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        futurePrompt,
         { afterIndex: futureCursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
       );
-      expectFinished((await fixture.client.waitForTurnTerminal(chatId, futureInput.input.turnId, {
-        afterIndex: futureCursor,
+      expectFinished((await fixture.client.waitForTurnTerminal(chatId, undefined, {
+        afterIndex: fixture.client.events().lastIndexOf(futureInput) + 1,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
       })).type);
 
@@ -123,7 +125,125 @@ describe('scripted Codex strict steering', () => {
     });
   }, 120_000);
 
-  test('delivers two FIFO steers during an in-flight model request', async () => {
+  test('[TLV5-CHAT-ID-DISCOVERY.05-CODEX-SCRIPTED-01] immediately steers sequential chat ID requests in one run without creating user input', async () => {
+    if (!environment) throw new Error('Scripted Codex environment was not initialized.');
+    const testEnvironment = environment;
+    let firstReleasePath = '';
+    let secondReleasePath = '';
+    const receivedReply = marker('CHAT_ID_RECEIVED');
+    testEnvironment.model.scriptTurn(() => [
+      codexAssistantMessage(`<garcon-get-chat-id />${marker('CHAT_ID_REQUEST')}`),
+      codexExecCommandCall(
+        'call_first_chat_id_gate',
+        `while [ ! -f "${firstReleasePath}" ]; do sleep 0.05; done`,
+      ),
+    ]);
+    const firstSteeredHeld = testEnvironment.model.scriptHeldTurn(() => [
+      codexAssistantMessage(`<garcon-get-chat-id />${marker('CHAT_ID_SECOND_REQUEST')}`),
+      codexExecCommandCall(
+        'call_second_chat_id_gate',
+        `while [ ! -f "${secondReleasePath}" ]; do sleep 0.05; done`,
+      ),
+    ]);
+    const secondSteeredHeld = testEnvironment.model.scriptHeldTurn([
+      codexAssistantMessage(receivedReply),
+    ]);
+
+    try {
+      await withIntegrationFixture('codex-scripted-chat-id-discovery', async (fixture) => {
+        const chatId = fixture.newChatId();
+        firstReleasePath = path.join(fixture.dirs.project, 'release-first-chat-id-tool');
+        secondReleasePath = path.join(fixture.dirs.project, 'release-second-chat-id-tool');
+        const cursor = fixture.client.markEvents();
+        const active = await fixture.client.startChat(liveCodexStartRequest({
+          chatId,
+          projectPath: fixture.dirs.project,
+          command: marker('CHAT_ID_FIRST_PROMPT'),
+          permissionMode: 'bypassPermissions',
+        }));
+
+        await fixture.client.waitForEvent(
+          (event): event is ChatMessagesMessage => event.type === 'chat-messages'
+            && event.chatId === chatId
+            && event.messages.some((entry) => (
+              entry.message.type === 'transcript-notice'
+              && entry.message.detail?.type === 'chat-id-disclosure'
+            )),
+          `Codex chat ID disclosure for ${chatId}`,
+          { afterIndex: cursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
+        );
+        await writeFile(firstReleasePath, 'release', 'utf8');
+
+        const firstSteeredRequest = await firstSteeredHeld.requested;
+        expect(firstSteeredRequest.userTexts.join('\n')).toContain(
+          `<garcon-chat-id>${chatId}</garcon-chat-id>`,
+        );
+        const secondCursor = fixture.client.markEvents();
+        firstSteeredHeld.release();
+        await fixture.client.waitForEvent(
+          (event): event is ChatMessagesMessage => event.type === 'chat-messages'
+            && event.chatId === chatId
+            && event.messages.some((entry) => (
+              entry.message.type === 'transcript-notice'
+              && entry.message.detail?.type === 'chat-id-disclosure'
+            )),
+          `second Codex chat ID disclosure for ${chatId}`,
+          { afterIndex: secondCursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
+        );
+        await writeFile(secondReleasePath, 'release', 'utf8');
+
+        const secondSteeredRequest = await secondSteeredHeld.requested;
+        expect(secondSteeredRequest.userTexts.join('\n')).toContain(
+          `<garcon-chat-id>${chatId}</garcon-chat-id>`,
+        );
+        secondSteeredHeld.release();
+        expectFinished((await fixture.client.waitForTurnTerminal(chatId, active.turnId, {
+          afterIndex: cursor,
+          timeoutMs: LIVE_TURN_TIMEOUT_MS,
+        })).type);
+
+        const page = await fixture.client.getMessages(chatId);
+        expect(userContents(page.messages)).toHaveLength(1);
+        expect(JSON.stringify(page.messages)).not.toContain('<garcon-get-chat-id />');
+        expect(JSON.stringify(page.messages)).not.toContain('<garcon-chat-id>');
+        expect(messagesOfType(page.messages, 'transcript-notice')
+          .filter((message) => message.detail?.type.startsWith('chat-id-')))
+          .toEqual([
+            expect.objectContaining({
+              title: 'Chat ID auto-discovery',
+              content: `Sent chat ID ${chatId} to agent.`,
+              detail: { type: 'chat-id-disclosure' },
+            }),
+            expect.objectContaining({
+              title: 'Chat ID auto-discovery',
+              content: `Sent chat ID ${chatId} to agent.`,
+              detail: { type: 'chat-id-disclosure' },
+            }),
+          ]);
+
+        await reloadUntilNativeContains(fixture, chatId, receivedReply);
+        const reloaded = await fixture.client.getMessages(chatId);
+        expect(userContents(reloaded.messages)).toHaveLength(1);
+        expect(JSON.stringify(reloaded.messages)).not.toContain('<garcon-chat-id>');
+        testEnvironment.model.assertSettled();
+      }, {
+        serverEnvironment: testEnvironment.serverEnvironment,
+        prepareWorkspace: testEnvironment.prepareWorkspace,
+      });
+    } finally {
+      if (firstReleasePath) {
+        await writeFile(firstReleasePath, 'release', 'utf8').catch(() => undefined);
+      }
+      if (secondReleasePath) {
+        await writeFile(secondReleasePath, 'release', 'utf8').catch(() => undefined);
+      }
+      firstSteeredHeld.release();
+      secondSteeredHeld.release();
+      testEnvironment.model.reset();
+    }
+  }, 120_000);
+
+  test('delivers concurrent steers in committed ledger order', async () => {
     if (!environment) throw new Error('Scripted Codex environment was not initialized.');
     const testEnvironment = environment;
     const firstPrompt = marker('BATCH_FIRST_PROMPT');
@@ -174,13 +294,14 @@ describe('scripted Codex strict steering', () => {
       expect(requests).toHaveLength(2);
       const steeredRequest = requests.at(-1);
       if (!steeredRequest) throw new Error('Codex did not make the batched steering request.');
-      const firstIndex = steeredRequest.userTexts.indexOf(firstSteer);
-      const secondIndex = steeredRequest.userTexts.indexOf(secondSteer);
-      expect(firstIndex).toBeGreaterThanOrEqual(0);
-      expect(secondIndex).toBeGreaterThan(firstIndex);
 
       const transcript = await fixture.client.getMessages(chatId);
-      expect(userContents(transcript.messages)).toEqual([firstPrompt, firstSteer, secondSteer]);
+      const committedSteers = userContents(transcript.messages).slice(1);
+      expect(committedSteers).toHaveLength(2);
+      expect(new Set(committedSteers)).toEqual(new Set([firstSteer, secondSteer]));
+      expect(steeredRequest.userTexts.filter((text) => (
+        text === firstSteer || text === secondSteer
+      ))).toEqual(committedSteers);
       const assistants = assistantContents(transcript.messages);
       expect(assistants.some((content) => content.includes(firstReply))).toBe(true);
       expect(assistants.some((content) => content.includes(steeredReply))).toBe(true);

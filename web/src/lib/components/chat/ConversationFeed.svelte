@@ -4,12 +4,12 @@
 	import type { PendingPermissionRequest } from '$lib/types/chat';
 	import type { PermissionDecisionPayload } from '$shared/chat-command-contracts';
 	import {
-		getActiveTranscriptState,
-		getAgentState,
 		getLocalSettings,
-		getAppShell,
 		getModelCatalog,
 	} from '$lib/context';
+	import type { ActiveTranscriptState } from '$lib/chat/transcript/active-transcript-state.svelte.js';
+	import type { SessionAgentId } from '$lib/types/app';
+	import type { ConversationFeedPresentationPort } from '$lib/chat/transcript/conversation-feed-presentation-port.js';
 	import * as m from '$lib/paraglide/messages.js';
 	import {
 		CHAT_FEED_CONTENT_BASE_CLASS,
@@ -28,6 +28,7 @@
 		canUseForkAtMessageAction,
 	} from '$lib/chat/actions/fork-at-message-action.js';
 	import { visiblePendingPermissionRequests } from '$lib/chat/transcript/conversation-feed-items.js';
+	import { compileHiddenBashCommandPatterns } from '$lib/chat/transcript/hidden-bash-commands.js';
 	import {
 		conversationScrollbarScrollDirection,
 		conversationScrollbarTrackDirection,
@@ -38,6 +39,7 @@
 	import { ConversationFeedVirtualController } from './ConversationFeedVirtualController.svelte.js';
 	import type { ConversationViewportPort } from '$lib/chat/transcript/conversation-viewport-port.js';
 	import { ConversationFeedItemState } from './ConversationFeedItemState.svelte.js';
+	import { virtualItems as selectVirtualItems } from '$lib/virt/virtual-list-types.js';
 	import {
 		ConversationFeedAnnouncementBatcher,
 		ConversationFeedAnnouncerState,
@@ -46,34 +48,39 @@
 	const EMPTY_PENDING_PERMISSIONS: PendingPermissionRequest[] = [];
 
 	interface Props {
+		transcript: ActiveTranscriptState;
+		agentId: SessionAgentId;
 		scrollContainer?: HTMLDivElement | null;
 		onscroll?: () => void;
 		onUserScrollIntent?: (direction: 'earlier' | 'later' | null) => void;
 		onPermissionDecision?: (
-			permissionRequestId: string,
+			permissionOccurrenceId: string,
 			decision: PermissionDecisionPayload & { message?: string },
 		) => void;
-		onExitPlanMode?: (permissionRequestId: string, choice: string, plan: string) => void;
-		pendingPermissionRequests?: PendingPermissionRequest[];
+		onExitPlanMode?: (permissionOccurrenceId: string, choice: string, plan: string) => void;
+		pendingPermissionRequests?: readonly PendingPermissionRequest[];
 		onRetry?: () => void;
 		onLoadEarlier?: () => void;
 		onLoadLater?: () => void;
 		reserveComposerTraySpace?: boolean;
-		reserveTopFloatingToolbar?: boolean;
 		isPreparingInitialScroll?: boolean;
-		textScale?: number;
 		isProcessing?: boolean;
 		onForkChat?: (upToSeq?: number) => void;
+		onAppendToDraft?: (block: string) => void;
 		onGenerateTitleFromMessage?: (message: string, messageSeq?: number) => void | Promise<void>;
 		isVisible: boolean;
+		announcementsEnabled?: boolean;
 		pinnedToBottom: boolean;
 		surfaceIdentity: string;
 		onViewportPortChange?: (port: ConversationViewportPort | null) => void;
 		onRegisterPrepareHide?: (prepare: (() => void) | null) => void;
+		onPresentationPortChange?: (port: ConversationFeedPresentationPort | null) => void;
 		onInitialEndRestored?: () => void;
 	}
 
 	let {
+		transcript,
+		agentId,
 		scrollContainer = $bindable(null),
 		onscroll,
 		onUserScrollIntent,
@@ -84,27 +91,26 @@
 		onLoadEarlier = () => {},
 		onLoadLater = () => {},
 		reserveComposerTraySpace = false,
-		reserveTopFloatingToolbar = false,
 		isPreparingInitialScroll = false,
-		textScale = 1,
 		isProcessing = false,
 		onForkChat,
+		onAppendToDraft,
 		onGenerateTitleFromMessage,
 		isVisible,
+		announcementsEnabled = true,
 		pinnedToBottom,
 		surfaceIdentity,
 		onViewportPortChange,
 		onRegisterPrepareHide,
+		onPresentationPortChange,
 		onInitialEndRestored,
 	}: Props = $props();
 
-	const chatState = getActiveTranscriptState();
-	const agentState = getAgentState();
+	const chatState = $derived(transcript);
 	const localSettings = getLocalSettings();
-	const appShell = getAppShell();
 	const modelCatalog = getModelCatalog();
 
-	const supportsForkAtMessage = $derived(modelCatalog.supportsForkAtMessage(agentState.agentId));
+	const supportsForkAtMessage = $derived(modelCatalog.supportsForkAtMessage(agentId));
 	const canShowForkAtMessage = $derived(
 		canShowForkAtMessageAction({
 			supportsForkAtMessage,
@@ -113,14 +119,10 @@
 	const canUseForkAtMessage = $derived(
 		canUseForkAtMessageAction({
 			supportsForkAtMessage,
-			supportsForkWhileRunning: modelCatalog.supportsForkWhileRunning(agentState.agentId),
+			supportsForkWhileRunning: modelCatalog.supportsForkWhileRunning(agentId),
 			isProcessing,
 		}),
 	);
-
-	function handleMessagePaneFocusIntent() {
-		appShell.requestSidebarRecenterToSelected();
-	}
 
 	let scrollbarPointerY: number | null = null;
 
@@ -156,6 +158,7 @@
 
 	function finishScrollbarPointerIntent(): void {
 		scrollbarPointerY = null;
+		virtualController.finishScrollbarDrag();
 	}
 
 	const feedScrollAreaClass = 'h-full overflow-hidden relative';
@@ -185,7 +188,7 @@
 			(request) => !request.chatId || request.chatId === chatState.activeChatId,
 		),
 	);
-	const floatingPendingPermissionRequests = $derived(
+	const projectedPendingPermissionRequests = $derived(
 		visiblePendingPermissionRequests(chatState.visibleRows, activePendingPermissionRequests),
 	);
 	const projectionState = new ConversationFeedProjectionState();
@@ -196,25 +199,30 @@
 	const announcementBatcher = new ConversationFeedAnnouncementBatcher((text) => {
 		announcement = { sequence: announcement.sequence + 1, text };
 	});
+	// Compiles apart from the projection input so its reference changes only
+	// with the pattern list, not with every row mutation.
+	const hiddenBashCommands = $derived(
+		compileHiddenBashCommandPatterns(localSettings.hiddenBashCommandPatterns),
+	);
 	const projectionInput = $derived({
 		surfaceIdentity,
 		rows: chatState.visibleRows,
 		mutationClock: chatState.feedMutationClock,
 		hiddenToolTypes: localSettings.hiddenToolTypes,
+		hiddenBashCommands,
 		showThinking: localSettings.showThinking,
-		textScale,
 		isLiveWindow: !chatState.hasLaterMessages,
-		showTopToolbarSpacer: reserveTopFloatingToolbar,
 		showRefreshError: chatState.loadStatus === 'error' && chatState.displayMessageCount > 0,
 		showEarlierBoundary:
 			chatState.pageStates.earlier.status === 'error' ||
 			(chatState.pageStates.earlier.status === 'loading' &&
 				chatState.pageStates.earlier.error !== null),
-		showLaterBoundary: chatState.canLoadLater || chatState.pageStates.later.status !== 'idle',
+		showLaterBoundary: chatState.hasLaterMessages || chatState.pageStates.later.status !== 'idle',
 		reserveComposerTraySpace,
-		floatingPermissions:
-			floatingPendingPermissionRequests.length > 0 && onPermissionDecision
-				? floatingPendingPermissionRequests
+		transcriptViewId: chatState.getCursor().transcriptViewId,
+		pendingPermissions:
+			projectedPendingPermissionRequests.length > 0 && onPermissionDecision
+				? projectedPendingPermissionRequests
 				: EMPTY_PENDING_PERMISSIONS,
 	});
 	let projection = $state.raw(projectionState.reconcile(untrack(() => projectionInput)));
@@ -225,13 +233,14 @@
 			surfaceIdentity,
 			rows: chatState.visibleRows,
 			mutationClock: chatState.feedMutationClock,
-			visible: isVisible,
+			visible: isVisible && announcementsEnabled,
 			pinnedToBottom,
 			isLiveWindow: !chatState.hasLaterMessages,
 			detachedStatus: m.chat_feed_new_response_available(),
 			hiddenToolTypes: localSettings.hiddenToolTypes,
-			floatingPermissionIds: projectionInput.floatingPermissions.map(
-				(request) => request.permissionRequestId,
+			hiddenBashCommands,
+			floatingPermissionOccurrences: projectionInput.pendingPermissions.map(
+				(request) => request.permissionOccurrenceId,
 			),
 		};
 		untrack(() => {
@@ -267,24 +276,28 @@
 		},
 		onInitialEndRestored: () => onInitialEndRestored?.(),
 	});
-	const virtualizer = virtualController.virtualizer;
-	const virtualItems = $derived($virtualizer.getVirtualItems());
-	const virtualTotalSize = $derived($virtualizer.getTotalSize());
+	const virtualSnapshot = $derived(virtualController.snapshot);
+	const renderedIndexes = $derived(virtualController.renderedIndexes(virtualSnapshot));
+	const virtualItems = $derived(selectVirtualItems(virtualSnapshot, renderedIndexes));
 
 	$effect.pre(() => {
 		const input = projectionInput;
-		const pendingPermissionIds = new Set(
-			activePendingPermissionRequests.map((request) => request.permissionRequestId),
+		const pendingPermissionOccurrences = new Set(
+			activePendingPermissionRequests.map((request) => request.permissionOccurrenceId),
 		);
 		untrack(() => {
 			const nextProjection = projectionState.reconcile(input);
-			// Captures old coordinates before publishing the projection that changes row geometry.
-			virtualController.prepareForGeometryPublication(nextProjection.geometry.geometryRevision);
+			const applied = virtualController.applyProjection({
+				next: nextProjection,
+				pinned: pinnedToBottom,
+				scrollbarDragActive: scrollbarPointerY !== null,
+			});
+			if (!applied) return;
 			projection = nextProjection;
 			itemState.reconcile(
 				input.surfaceIdentity,
 				new Set(input.rows.map((row) => row.id)),
-				pendingPermissionIds,
+				pendingPermissionOccurrences,
 			);
 		});
 	});
@@ -298,6 +311,20 @@
 		retention.closeAllTransients();
 		virtualController.prepareForHide();
 	}
+
+	function closeTransients(): void {
+		retention.closeAllTransients();
+	}
+
+	$effect(() => {
+		const port: ConversationFeedPresentationPort = {
+			captureRestoreTarget: () =>
+				virtualController.captureRestoreTarget(chatState.transcriptViewId, pinnedToBottom),
+			closeTransients,
+		};
+		onPresentationPortChange?.(port);
+		return () => onPresentationPortChange?.(null);
+	});
 
 	$effect(() => {
 		onRegisterPrepareHide?.(prepareForHide);
@@ -331,9 +358,6 @@
 </script>
 
 {#snippet feedContent()}
-	{#if reserveTopFloatingToolbar && chatState.displayMessageCount === 0}
-		<div class="h-12" aria-hidden="true" data-chat-top-toolbar-spacer></div>
-	{/if}
 	{#if chatState.isLoadingMessages && chatState.displayMessageCount === 0}
 		<div class="text-center text-muted-foreground mt-8">
 			<div class="flex items-center justify-center space-x-2">
@@ -366,13 +390,14 @@
 		<div
 			bind:this={virtualRoot}
 			class="relative w-full"
-			style:height={`${virtualTotalSize}px`}
+			style:height={`${virtualSnapshot.sizerSize}px`}
 			style="overflow-anchor: none;"
 			data-chat-virtual-sizer
 			data-chat-virtual-count={virtualItems.length}
 			data-chat-virtual-model-count={projection.model.items.length}
 			data-chat-virtual-data-revision={projection.projectedDataRevision}
-			data-chat-transcript-scale={String(textScale)}
+			data-chat-transcript-entry-count={chatState.entries.length}
+			{@attach virtualController.sizer}
 		>
 			{#each virtualItems as virtualItem (virtualItem.key)}
 				{@const itemIndex = projection.model.indexByKey.get(String(virtualItem.key))}
@@ -385,9 +410,7 @@
 						{retention}
 						{itemState}
 						renderModel={projection.renderModel}
-						agentId={agentState.agentId}
 						showThinking={localSettings.showThinking}
-						{textScale}
 						{pendingPermissionRequests}
 						earlierPageState={chatState.pageStates.earlier}
 						laterPageState={chatState.pageStates.later}
@@ -398,6 +421,7 @@
 						{onPermissionDecision}
 						{onExitPlanMode}
 						onForkChat={canShowForkAtMessage ? onForkChat : undefined}
+						{onAppendToDraft}
 						{onGenerateTitleFromMessage}
 						canForkAtMessageNow={canUseForkAtMessage}
 					/>
@@ -418,25 +442,20 @@
 			</div>
 		</div>
 	{:else if showEarlierLoadingStatus}
-		<!-- Keeps automatic loading outside TanStack geometry so prepends cannot move the reading anchor. -->
+		<!-- Keeps automatic loading outside virtual geometry so prepends cannot move the reading anchor. -->
 		<div
-			class={cn(
-				'pointer-events-none absolute inset-x-0 z-10 flex h-8 items-center justify-center gap-1.5 border-b border-border bg-background text-xs text-muted-foreground',
-				reserveTopFloatingToolbar ? 'top-[var(--workspace-floating-taskbar-inset)]' : 'top-0',
-			)}
-			role="status"
-			aria-live="polite"
+			class="pointer-events-none absolute left-1/2 top-2 z-10 flex size-8 -translate-x-1/2 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-none"
+			role={announcementsEnabled ? 'status' : undefined}
+			aria-live={announcementsEnabled ? 'polite' : 'off'}
 			data-chat-earlier-loading-indicator
 		>
 			<Loader2 class="size-3.5 animate-spin" aria-hidden="true" />
-			<span>{m.chat_transcript_loading_earlier()}</span>
+			<span class="sr-only">{m.chat_transcript_loading_earlier()}</span>
 		</div>
 	{/if}
-	<!-- svelte-ignore a11y_no_noninteractive_tabindex -- scroll container needs programmatic focus for Ctrl+U/D; follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register -->
 	<ScrollAreaPrimitive.Viewport
 		bind:ref={scrollContainer}
 		{onscroll}
-		onfocusin={handleMessagePaneFocusIntent}
 		tabindex={-1}
 		role="region"
 		aria-busy={chatState.isLoadingMessages ||
@@ -449,6 +468,7 @@
 		data-chat-pinned-to-bottom={pinnedToBottom}
 		data-chat-user-scrolled-up={chatState.isUserScrolledUp}
 		class={feedViewportClass}
+		{@attach virtualController.viewport}
 	>
 		<div class={feedContentClass} data-chat-feed-content>
 			{@render feedContent()}
@@ -468,8 +488,8 @@
 	<ScrollAreaPrimitive.Corner />
 	<div
 		class="sr-only"
-		role="status"
-		aria-live="polite"
+		role={announcementsEnabled ? 'status' : undefined}
+		aria-live={announcementsEnabled ? 'polite' : 'off'}
 		aria-atomic="true"
 		data-chat-feed-announcement-sequence={announcement.sequence}
 	>

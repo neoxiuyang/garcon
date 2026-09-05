@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Page } from 'puppeteer-core';
 import { withE2eFixture } from '../../support/e2e-fixture.js';
+import { setLightpandaVirtualScrollTop } from '../../support/lightpanda-virtual-scroll.js';
 import { SpaDriver } from '../../support/spa-driver.js';
 
 async function runGit(projectPath: string, args: string[]): Promise<void> {
@@ -40,10 +41,6 @@ async function switchWorkspaceSurface(
 
 async function switchToGit(page: Page): Promise<void> {
   await switchWorkspaceSurface(page, 'Switch to Git', '[data-git-virtual-diff-root]');
-}
-
-async function switchToChat(page: Page): Promise<void> {
-  await switchWorkspaceSurface(page, 'Switch to Chat', 'textarea[placeholder="Reply..."]');
 }
 
 async function showWorkbenchDiff(page: Page): Promise<void> {
@@ -176,18 +173,19 @@ describe('Lightpanda Git virtual demand lifecycle', () => {
       await app.startOpenAiDirectChat('git-virtual-demand-seed');
       await app.waitForText('echo:git-virtual-demand-seed');
       await switchToGit(fixture.page);
+      const gitWindowId = await app.workspaceWindowIdForSurface('singleton:git');
       await showWorkbenchDiff(fixture.page);
       await fixture.page.waitForFunction(
         () => document.querySelectorAll('[data-git-virtual-row]').length > 0,
         { timeout: 20_000 },
       );
 
-      await fixture.page.evaluate(() => {
-        const viewport = document.querySelector<HTMLElement>('[data-git-virtual-diff-root]');
-        if (!viewport) throw new Error('Missing Git virtual viewport.');
-        viewport.scrollTop = Math.max(2_000, viewport.scrollHeight * 0.2);
-        viewport.dispatchEvent(new Event('scroll'));
-      });
+      await setLightpandaVirtualScrollTop(
+        fixture.page,
+        '[data-git-virtual-diff-root]',
+        '[data-git-virtual-diff-sizer]',
+        2_000,
+      );
       await fixture.page.waitForFunction(
         () =>
           Number(
@@ -207,12 +205,12 @@ describe('Lightpanda Git virtual demand lifecycle', () => {
         },
         { timeout: 20_000 },
       );
-      await fixture.page.evaluate(() => {
-        const viewport = document.querySelector<HTMLElement>('[data-git-virtual-diff-root]');
-        if (!viewport) throw new Error('Missing settled Git virtual viewport.');
-        viewport.scrollTop = Math.max(2_000, viewport.scrollHeight * 0.2);
-        viewport.dispatchEvent(new Event('scroll'));
-      });
+      await setLightpandaVirtualScrollTop(
+        fixture.page,
+        '[data-git-virtual-diff-root]',
+        '[data-git-virtual-diff-sizer]',
+        2_000,
+      );
       await fixture.page.waitForFunction(
         () =>
           Number(
@@ -241,7 +239,7 @@ describe('Lightpanda Git virtual demand lifecycle', () => {
       expect(retainedBefore.scrollTop).toBeGreaterThan(0);
       expect(retainedBefore.firstIndex).toBeGreaterThan(0);
 
-      await switchToChat(fixture.page);
+      await app.selectWorkspaceWindowSurface('Open Git Compare', gitWindowId);
       await fixture.page.waitForFunction(
         () =>
           document
@@ -250,7 +248,7 @@ describe('Lightpanda Git virtual demand lifecycle', () => {
             ?.getAttribute('aria-hidden') === 'true',
         { timeout: 20_000 },
       );
-      await switchToGit(fixture.page);
+      await app.selectWorkspaceWindowSurfaceById('singleton:git', gitWindowId);
       await fixture.page.waitForFunction(
         () =>
           document
@@ -276,7 +274,7 @@ describe('Lightpanda Git virtual demand lifecycle', () => {
       expect(retainedAfter.firstIndex).toBe(retainedBefore.firstIndex);
       expect(retainedAfter.spacerHeight).toBeTruthy();
 
-      await fixture.page.evaluate(() => {
+      const farScrollTop = await fixture.page.evaluate(() => {
         const scope = globalThis as typeof globalThis & {
           __garconHoldFarGitBodyRequest?: boolean;
         };
@@ -287,9 +285,14 @@ describe('Lightpanda Git virtual demand lifecycle', () => {
         const virtualHeight = Number.parseFloat(rowWindow?.parentElement?.style.height ?? '');
         if (!Number.isFinite(virtualHeight) || virtualHeight <= 0)
           throw new Error('Missing Git virtual spacer height.');
-        viewport.scrollTop = Math.max(60_000, virtualHeight * 0.75);
-        viewport.dispatchEvent(new Event('scroll'));
+        return Math.max(60_000, virtualHeight * 0.75);
       });
+      await setLightpandaVirtualScrollTop(
+        fixture.page,
+        '[data-git-virtual-diff-root]',
+        '[data-git-virtual-diff-sizer]',
+        farScrollTop,
+      );
       await fixture.page.waitForFunction(
         (previousIndex) =>
           Number(

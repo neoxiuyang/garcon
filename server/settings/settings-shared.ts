@@ -1,8 +1,10 @@
 import type { FolderFilter, UiSettings } from './types.js';
 import {
   APP_TITLE_MAX_LENGTH,
+  normalizeAgentSwitchCompactionUiSettings,
   normalizeChatTitleUiSettings,
   normalizeCommitMessageUiSettings,
+  normalizePromptRefinementUiSettings,
 } from '../../common/settings.js';
 
 function normalizeAppIdentitySettings(value: unknown): { title: string } | undefined {
@@ -31,10 +33,20 @@ export function normalizeUiSettings(ui: unknown): UiSettings {
     if (chatTitle) normalized.chatTitle = chatTitle;
     else delete normalized.chatTitle;
   }
+  if ('agentSwitchCompaction' in normalized) {
+    const compaction = normalizeAgentSwitchCompactionUiSettings(normalized.agentSwitchCompaction);
+    if (compaction) normalized.agentSwitchCompaction = compaction;
+    else delete normalized.agentSwitchCompaction;
+  }
   if ('commitMessage' in normalized) {
     const commitMessage = normalizeCommitMessageUiSettings(normalized.commitMessage);
     if (commitMessage) normalized.commitMessage = commitMessage;
     else delete normalized.commitMessage;
+  }
+  if ('promptRefinement' in normalized) {
+    const promptRefinement = normalizePromptRefinementUiSettings(normalized.promptRefinement);
+    if (promptRefinement) normalized.promptRefinement = promptRefinement;
+    else delete normalized.promptRefinement;
   }
   return normalized;
 }

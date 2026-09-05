@@ -53,6 +53,10 @@ describe('ConversationFeed', () => {
 		HTMLElement.prototype,
 		'offsetHeight',
 	);
+	const originalClientHeight = Object.getOwnPropertyDescriptor(
+		HTMLElement.prototype,
+		'clientHeight',
+	);
 
 	beforeEach(() => {
 		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
@@ -85,6 +89,23 @@ describe('ConversationFeed', () => {
 				return itemHeights[Number(this.dataset.index ?? 0) % itemHeights.length];
 			},
 		});
+		Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+			configurable: true,
+			get() {
+				if (this.hasAttribute('data-chat-scroll-viewport')) return 720;
+				return originalClientHeight?.get?.call(this) ?? 0;
+			},
+		});
+	});
+
+	it('does not recenter the sidebar when the message feed receives focus', async () => {
+		const { container } = render(ConversationFeedTestHost);
+		const viewport = container.querySelector<HTMLElement>('[data-chat-scroll-viewport]');
+		if (!viewport) throw new Error('Expected the chat feed viewport');
+
+		await fireEvent.focusIn(viewport);
+
+		expect(screen.getByTestId('sidebar-recenter-request-count').textContent).toBe('0');
 	});
 
 	afterEach(() => {
@@ -93,38 +114,9 @@ describe('ConversationFeed', () => {
 		if (originalOffsetHeight) {
 			Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
 		}
-	});
-
-	it('omits the top floating toolbar spacer by default', () => {
-		const { container } = render(ConversationFeedTestHost);
-
-		expect(container.querySelector('[data-chat-feed-top-floating-toolbar-spacer]')).toBeNull();
-	});
-
-	it('renders the floating toolbar reservation inside scrollable feed content', async () => {
-		const { container } = render(ConversationFeedTestHost, {
-			reserveTopFloatingToolbar: true,
-			transcriptScenario: 'row-ids',
-		});
-
-		const viewport = screen.getByRole('region', { name: 'Chat messages' });
-		await waitFor(() =>
-			expect(container.querySelector('[data-chat-feed-top-floating-toolbar-spacer]')).toBeTruthy(),
-		);
-		const spacer = container.querySelector<HTMLElement>(
-			'[data-chat-feed-top-floating-toolbar-spacer]',
-		);
-		const transcript = container.querySelector<HTMLElement>('[data-chat-row-id]');
-
-		expect(spacer).toBeTruthy();
-		expect(transcript).toBeTruthy();
-		expect(viewport.contains(spacer)).toBe(true);
-		expect(viewport.contains(transcript)).toBe(true);
-		expect(spacer?.classList.contains('h-[var(--workspace-floating-taskbar-inset)]')).toBe(true);
-		expect(spacer?.compareDocumentPosition(transcript as Node)).toBe(
-			Node.DOCUMENT_POSITION_FOLLOWING,
-		);
-		expect(container.querySelector('[data-chat-bottom-anchor]')).toBeNull();
+		if (originalClientHeight) {
+			Object.defineProperty(HTMLElement.prototype, 'clientHeight', originalClientHeight);
+		}
 	});
 
 	it('represents viewport insets as measured virtual items', async () => {
@@ -139,13 +131,12 @@ describe('ConversationFeed', () => {
 		expect(viewport.classList.contains('pb-3')).toBe(false);
 	});
 
-	it('reserves toolbar space above empty feed states', () => {
-		const { container } = render(ConversationFeedTestHost, { reserveTopFloatingToolbar: true });
-		const viewport = screen.getByRole('region', { name: 'Chat messages' });
-		const spacer = container.querySelector('[data-chat-top-toolbar-spacer]');
+	it('uses fixed transcript typography without CSS zoom', async () => {
+		const { container } = render(ConversationFeedTestHost, { transcriptScenario: 'row-ids' });
 
-		expect(spacer).toBeTruthy();
-		expect(viewport.contains(spacer)).toBe(true);
+		await waitFor(() => expect(container.querySelector('[data-chat-virtual-sizer]')).toBeTruthy());
+		expect(container.querySelector('[data-chat-transcript-scale]')).toBeNull();
+		expect(container.querySelector('[style*="zoom"]')).toBeNull();
 	});
 
 	it('keeps feed content and scrollbar invisible while preparing the initial position', async () => {
@@ -257,14 +248,22 @@ describe('ConversationFeed', () => {
 
 	it('shows automatic earlier loading outside virtual geometry', () => {
 		const { container } = render(ConversationFeedTestHost, {
-			reserveTopFloatingToolbar: true,
 			transcriptScenario: 'loading-earlier',
 		});
 		const viewport = screen.getByRole('region', { name: 'Chat messages' });
 		const indicator = container.querySelector<HTMLElement>('[data-chat-earlier-loading-indicator]');
 
 		expect(indicator?.textContent).toContain('Loading earlier messages...');
-		expect(indicator?.classList.contains('top-[var(--workspace-floating-taskbar-inset)]')).toBe(
+		expect(indicator?.classList.contains('top-2')).toBe(true);
+		expect(indicator?.classList.contains('left-1/2')).toBe(true);
+		expect(indicator?.classList.contains('-translate-x-1/2')).toBe(true);
+		expect(indicator?.classList.contains('size-8')).toBe(true);
+		expect(indicator?.classList.contains('rounded-full')).toBe(true);
+		expect(indicator?.classList.contains('border')).toBe(true);
+		expect(indicator?.classList.contains('bg-background')).toBe(true);
+		expect(indicator?.classList.contains('shadow-none')).toBe(true);
+		expect(indicator?.classList.contains('inset-x-0')).toBe(false);
+		expect(screen.getByText('Loading earlier messages...').classList.contains('sr-only')).toBe(
 			true,
 		);
 		expect(indicator?.closest('[data-chat-virtual-sizer]')).toBeNull();
@@ -309,7 +308,7 @@ describe('ConversationFeed', () => {
 		expect(container.querySelector('[data-chat-earlier-loading-indicator]')).toBeNull();
 	});
 
-	it('passes durable and pending row identities to mounted virtual rows', async () => {
+	it('passes durable and optimistic row identities to mounted virtual rows', async () => {
 		const { container } = render(ConversationFeedTestHost, { transcriptScenario: 'row-ids' });
 
 		await waitFor(() =>
@@ -318,7 +317,7 @@ describe('ConversationFeed', () => {
 					container.querySelectorAll<HTMLElement>('[data-chat-row-id]'),
 					(row) => row.dataset.chatRowId,
 				),
-			).toEqual(['generation-1:1', 'pending:request-1']),
+			).toEqual(['generation-1:1', 'optimistic:message-1']),
 		);
 	});
 
@@ -365,14 +364,15 @@ describe('ConversationFeed', () => {
 		expect(container.querySelector('[data-chat-virtual-sizer]')).toBeTruthy();
 	});
 
-	it('keeps a varied twenty-thousand-item transcript below the mounted DOM budget', async () => {
+	it('bounds a twenty-thousand-entry payload before virtual projection', async () => {
 		const { container } = render(ConversationFeedTestHost, {
 			transcriptScenario: 'twenty-thousand',
 		});
 		await waitFor(
 			() => {
 				const sizer = container.querySelector('[data-chat-virtual-sizer]');
-				expect(sizer?.getAttribute('data-chat-virtual-model-count')).toBe('20002');
+				expect(sizer?.getAttribute('data-chat-transcript-entry-count')).toBe('200');
+				expect(sizer?.getAttribute('data-chat-virtual-model-count')).toBe('202');
 				const mountedItems = container.querySelectorAll('[data-chat-virtual-item]').length;
 				const mountedTranscriptRows = container.querySelectorAll('[data-chat-row-id]').length;
 				expect(mountedItems).toBeGreaterThan(0);
@@ -464,9 +464,10 @@ describe('ConversationFeed', () => {
 			}
 			const survivorKey = measuredRow.dataset.chatVirtualItem;
 			expect(survivorKey).toBeTruthy();
-			ResizeObserverHarness.emit(measuredRow, 900, 600);
 			const viewport = container.querySelector<HTMLElement>('[data-chat-scroll-viewport]');
 			if (!viewport) throw new Error('Expected the Chat viewport');
+			ResizeObserverHarness.emit(viewport, 900, 720);
+			ResizeObserverHarness.emit(measuredRow, 900, 600);
 			viewport.scrollTop += 37;
 			await fireEvent.scroll(viewport);
 

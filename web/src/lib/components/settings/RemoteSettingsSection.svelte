@@ -9,6 +9,8 @@
 	import TelegramSettingsPanel from './TelegramSettingsPanel.svelte';
 	import GitHubCliSettingsCard from './GitHubCliSettingsCard.svelte';
 	import TranscriptSearchSettingsCard from './TranscriptSearchSettingsCard.svelte';
+	import AgentCommandsSettingsCard from './AgentCommandsSettingsCard.svelte';
+	import HiddenBashCommandsSettingsCard from './HiddenBashCommandsSettingsCard.svelte';
 
 	const remoteSettings = getRemoteSettings();
 
@@ -32,6 +34,10 @@
 
 <div class="space-y-3">
 	<GitHubCliSettingsCard />
+
+	<!-- Keeps this browser-local preference outside the remote snapshot gate
+	     so it remains usable while remote settings load or fail. -->
+	<HiddenBashCommandsSettingsCard />
 
 	{#if !remoteSettings.hasSnapshot}
 		<div class="py-12 flex items-center justify-center text-muted-foreground">
@@ -67,6 +73,7 @@
 		</div>
 
 		<TranscriptSearchSettingsCard />
+		<AgentCommandsSettingsCard />
 
 		<RemoteGenerationSettingsCard
 			settingsKey="chatTitle"
@@ -75,10 +82,24 @@
 		/>
 
 		<RemoteGenerationSettingsCard
+			settingsKey="agentSwitchCompaction"
+			enabledLabel={m.settings_agent_switch_compaction_enabled()}
+			modelLabel={m.settings_agent_switch_compaction_model()}
+			blurb={m.settings_agent_switch_compaction_hint()}
+		/>
+
+		<RemoteGenerationSettingsCard
 			settingsKey="commitMessage"
 			modelLabel={m.settings_commit_message_model()}
 			showDirectoryPrefix
-			showPrompt
+			promptKind="commit-message"
+		/>
+
+		<RemoteGenerationSettingsCard
+			settingsKey="promptRefinement"
+			modelLabel={m.settings_prompt_refinement_model()}
+			blurb={m.settings_prompt_refinement_hint()}
+			promptKind="prompt-refinement"
 		/>
 
 		<TelegramSettingsPanel />

@@ -1,12 +1,45 @@
 import { cleanup, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { FileTreeResponse } from '$shared/file-contracts';
 import { CommitController } from '$lib/git/commit/commit-controller.svelte.js';
 import { createGitSurfaceTestDeps } from '$lib/git/__tests__/git-surface-test-deps.js';
 import { PullRequestsStore } from '$lib/git/pull-requests/pull-requests-store.svelte.js';
 import { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
 import SingletonSurfaceRegistryTemplateHost from './SingletonSurfaceRegistryTemplateHost.svelte';
 
-afterEach(cleanup);
+const registries: SingletonSurfaceRegistry[] = [];
+
+afterEach(() => {
+	cleanup();
+	for (const registry of registries.splice(0)) registry.destroy();
+});
+
+function fileTreeResponse(directoryPath: string, fileName: string): FileTreeResponse {
+	return {
+		fileRootPath: '/workspace',
+		homeDirectory: null,
+		directory: {
+			path: directoryPath,
+			relativePath: directoryPath.slice('/workspace/'.length),
+			parentPath: '/workspace',
+			breadcrumbs: [
+				{ name: 'workspace', path: '/workspace' },
+				{ name: directoryPath.split('/').at(-1) ?? directoryPath, path: directoryPath },
+			],
+		},
+		entries: [
+			{
+				name: fileName,
+				path: `${directoryPath}/${fileName}`,
+				relativePath: `${directoryPath.slice('/workspace/'.length)}/${fileName}`,
+				type: 'file',
+				size: 1,
+				modified: null,
+				permissionsRwx: 'rw-r--r--',
+			},
+		],
+	};
+}
 
 function createRegistry() {
 	const commits: Array<{
@@ -45,7 +78,13 @@ function createRegistry() {
 			return controller;
 		},
 	});
-	return { registry, commits, pullRequestsStores };
+	registries.push(registry);
+	return {
+		registry,
+		commits,
+		pullRequestsStores,
+		comparisonPreferences: gitSurfaceDeps.comparisonPreferences,
+	};
 }
 
 describe('SingletonSurfaceRegistry', () => {
@@ -86,29 +125,47 @@ describe('SingletonSurfaceRegistry', () => {
 		const { registry } = createRegistry();
 		registry.setPresentationVisible('git', true);
 		registry.setPresentationVisible('files', true);
+		registry.setPresentationVisible('chat-map', true);
 		const git = registry.gitWorkbench();
 		const files = registry.files();
+		const chatMap = registry.chatMap();
+		chatMap.setQuery('retained query');
 		git.target.showTargetDialog = true;
 
 		registry.setPresentationVisible('git', false);
 		registry.setPresentationVisible('files', false);
+		registry.setPresentationVisible('chat-map', false);
 
 		expect(registry.gitWorkbench()).toBe(git);
 		expect(registry.files()).toBe(files);
+		expect(registry.chatMap()).toBe(chatMap);
+		expect(chatMap.query).toBe('retained query');
 		expect(git.presentationVisible).toBe(false);
 		expect(git.target.showTargetDialog).toBe(false);
 		expect(files.presentationVisible).toBe(false);
 	});
 
-	it('keeps template access pure when Files remounts with a retained controller', () => {
+	it('keeps lazy Files derivations live when their presentation owner is destroyed', async () => {
 		const { registry } = createRegistry();
 		registry.setPresentationVisible('files', true);
 		const first = render(SingletonSurfaceRegistryTemplateHost, { registry });
+		const files = registry.files();
+		files.tree.navigation = {
+			kind: 'ready',
+			response: fileTreeResponse('/workspace/first', 'first-only.txt'),
+		};
 		expect(screen.getByText('visible')).toBeTruthy();
+		expect(await screen.findByText('first-only.txt')).toBeTruthy();
 		first.unmount();
 
+		files.tree.navigation = {
+			kind: 'ready',
+			response: fileTreeResponse('/workspace/second', 'second-only.txt'),
+		};
 		expect(() => render(SingletonSurfaceRegistryTemplateHost, { registry })).not.toThrow();
 		expect(screen.getByText('visible')).toBeTruthy();
+		expect(await screen.findByText('second-only.txt')).toBeTruthy();
+		expect(screen.queryByText('first-only.txt')).toBeNull();
 	});
 
 	it('retains each controller across Git placement remounts', () => {
@@ -126,16 +183,19 @@ describe('SingletonSurfaceRegistry', () => {
 		const firstFiles = registry.files();
 		const firstPullRequests = registry.pullRequests();
 		const firstCommit = registry.commit();
+		const firstChatMap = registry.chatMap();
 
 		registry.disposeSurface('git');
 		registry.disposeSurface('files');
 		registry.disposeSurface('pull-requests');
 		registry.disposeSurface('commit');
+		registry.disposeSurface('chat-map');
 
 		expect(registry.gitWorkbench()).not.toBe(firstGit);
 		expect(registry.files()).not.toBe(firstFiles);
 		expect(registry.pullRequests()).not.toBe(firstPullRequests);
 		expect(registry.commit()).not.toBe(firstCommit);
+		expect(registry.chatMap()).not.toBe(firstChatMap);
 		expect(firstPullRequests.dispose).toHaveBeenCalledOnce();
 		expect(firstCommit.dispose).toHaveBeenCalledOnce();
 	});
@@ -155,6 +215,28 @@ describe('SingletonSurfaceRegistry', () => {
 		expect(registry.gitWorkbench()).toBe(workbench);
 		expect(registry.gitHistory()).toBe(history);
 		expect(registry.gitCompare()).not.toBe(compare);
+	});
+
+	it('retains Compare preferences across surface and root disposal', () => {
+		const { registry, comparisonPreferences } = createRegistry();
+		const specification = {
+			fromRevision: 'origin/main',
+			toKind: 'revision' as const,
+			toRevision: 'HEAD',
+			mode: 'direct' as const,
+		};
+		comparisonPreferences.rememberChat('chat-a', specification);
+		registry.gitCompare();
+
+		registry.disposeSurface('git-compare');
+		expect(comparisonPreferences.recall({ chatId: 'chat-a', projectPath: '/project-a' })).toEqual(
+			specification,
+		);
+
+		registry.destroy();
+		expect(comparisonPreferences.recall({ chatId: 'chat-a', projectPath: '/project-a' })).toEqual(
+			specification,
+		);
 	});
 
 	it('routes visibility for every singleton through one lifecycle owner', () => {

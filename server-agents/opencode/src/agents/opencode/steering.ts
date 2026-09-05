@@ -16,6 +16,7 @@ import {
 import {
   createOpenCodePromptPartId,
   observeOpenCodeSteeringPart,
+  openCodeTurnRequiresProviderQuiescence,
   type OpenCodeSession,
   type OpenCodeTurnContext,
 } from './turn-events.js';
@@ -39,11 +40,9 @@ interface OpenCodeSteeringOptions {
     scope: OpenCodeRequestScope,
     operation: (signal: AbortSignal, scope: OpenCodeRequestScope) => Promise<T>,
   ): Promise<T>;
-  settleIdle(
-    agentSessionId: string,
-    session: OpenCodeSession,
-    idleEventId: string | null,
-  ): void;
+  releaseDeferredTerminal(agentSessionId: string, session: OpenCodeSession): void;
+  bindOperationPart(turn: OpenCodeTurnContext, partId: string): boolean;
+  unbindOperationPart(turn: OpenCodeTurnContext, partId: string): void;
 }
 
 export class OpenCodeSteeringController {
@@ -56,6 +55,7 @@ export class OpenCodeSteeringController {
     const session = this.options.getSession(agentSessionId);
     if (
       !session
+      || session.turn.compaction
       || session.status !== 'running'
       || session.aborting
       || !session.turn.providerMessageId
@@ -93,7 +93,7 @@ export class OpenCodeSteeringController {
 
     const turn = captured.turn;
     const partId = createOpenCodePromptPartId();
-    const promptBody = buildPromptBody(request.input, session.model, partId);
+    const promptBody = buildPromptBody(request.input, session.model, partId, [], session.thinkingVariant);
     let acknowledge!: () => void;
     const acknowledgement = new Promise<void>((resolve) => {
       acknowledge = resolve;
@@ -104,6 +104,9 @@ export class OpenCodeSteeringController {
       promise: acknowledgement,
       resolve: acknowledge,
     } satisfies PendingOpenCodeSteeringAcknowledgement;
+    if (!this.options.bindOperationPart(turn, partId)) {
+      return rejectedSteer('turn-changed', 'The active OpenCode turn changed');
+    }
     turn.providerSteeringPartIds.add(partId);
     this.#acknowledgements.set(partId, pending);
     session.activeSteeringDeliveries += 1;
@@ -128,7 +131,8 @@ export class OpenCodeSteeringController {
         );
       } catch {
         preserveCorrelation = true;
-        session.providerWorkRequiresQuiescence = true;
+        turn.providerSteeringDeliveryUnconfirmed = true;
+        session.providerWorkRequiresQuiescence = openCodeTurnRequiresProviderQuiescence(turn);
         return failedSteer('unknown', 'OpenCode steering delivery could not be confirmed');
       }
 
@@ -141,20 +145,25 @@ export class OpenCodeSteeringController {
           'OpenCode steering acknowledgement',
         );
       } catch {
-        session.providerWorkRequiresQuiescence = true;
+        turn.providerSteeringDeliveryUnconfirmed = true;
+        session.providerWorkRequiresQuiescence = openCodeTurnRequiresProviderQuiescence(turn);
         return failedSteer('unknown', 'OpenCode steering delivery could not be confirmed');
       }
       return { kind: 'accepted' };
     } catch (error) {
       if (!attempted) throw error;
       preserveCorrelation = true;
-      session.providerWorkRequiresQuiescence = true;
+      turn.providerSteeringDeliveryUnconfirmed = true;
+      session.providerWorkRequiresQuiescence = openCodeTurnRequiresProviderQuiescence(turn);
       return failedSteer('unknown', 'OpenCode steering delivery could not be confirmed');
     } finally {
       if (this.#acknowledgements.get(partId) === pending) {
         this.#acknowledgements.delete(partId);
       }
-      if (!preserveCorrelation) turn.providerSteeringPartIds.delete(partId);
+      if (!preserveCorrelation) {
+        turn.providerSteeringPartIds.delete(partId);
+        this.options.unbindOperationPart(turn, partId);
+      }
       this.#releaseDelivery(request.agentSessionId, session, turn);
     }
   }
@@ -166,13 +175,6 @@ export class OpenCodeSteeringController {
     if (!pending || pending.session !== session || pending.turn !== session.turn) return;
     this.#acknowledgements.delete(partId);
     pending.resolve();
-  }
-
-  deferIdle(session: OpenCodeSession, idleEventId: string | null): void {
-    if (!idleEventId) return;
-    if (!session.deferredIdleEventId || idleEventId > session.deferredIdleEventId) {
-      session.deferredIdleEventId = idleEventId;
-    }
   }
 
   stagePendingCleanup(session: OpenCodeSession): void {
@@ -211,16 +213,9 @@ export class OpenCodeSteeringController {
   ): void {
     session.activeSteeringDeliveries = Math.max(0, session.activeSteeringDeliveries - 1);
     if (session.activeSteeringDeliveries > 0 || session.turn !== turn) return;
-    const deferredIdleEventId = session.deferredIdleEventId;
-    session.deferredIdleEventId = null;
-    if (session.aborting) {
-      if (
-        deferredIdleEventId
-        && (!session.skippedIdleEventId || deferredIdleEventId > session.skippedIdleEventId)
-      ) session.skippedIdleEventId = deferredIdleEventId;
-      return;
-    }
-    this.options.settleIdle(agentSessionId, session, deferredIdleEventId);
+    this.options.releaseDeferredTerminal(agentSessionId, session);
+    if (session.status !== 'running') return;
+    session.providerWorkRequiresQuiescence = openCodeTurnRequiresProviderQuiescence(turn);
   }
 }
 

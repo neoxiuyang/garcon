@@ -12,8 +12,21 @@
 	import Share2 from '@lucide/svelte/icons/share-2';
 	import Tag from '@lucide/svelte/icons/tag';
 	import CheckSquare from '@lucide/svelte/icons/check-square';
-	import { DropdownMenuItem, DropdownMenuSeparator } from '$lib/components/ui/dropdown-menu';
+	import PanelRight from '@lucide/svelte/icons/panel-right';
+	import PanelTop from '@lucide/svelte/icons/panel-top';
+	import ArrowUpDown from '@lucide/svelte/icons/arrow-up-down';
+	import CalendarClock from '@lucide/svelte/icons/calendar-clock';
+	import History from '@lucide/svelte/icons/history';
+	import {
+		DropdownMenuItem,
+		DropdownMenuSeparator,
+		DropdownMenuSub,
+		DropdownMenuSubContent,
+		DropdownMenuSubTrigger,
+	} from '$lib/components/ui/dropdown-menu';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 
 	interface SidebarChatMenuProps {
 		session: ChatSessionRecord;
@@ -24,6 +37,9 @@
 		onEnterMultiSelect?: (chatId: string) => void;
 		onMoveToTop?: () => void;
 		onMoveToBottom?: () => void;
+		onSortChatOrder?: (sortKey: ChatOrderSortKey) => void;
+		onOpenInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
+		newWindowBlocked?: boolean;
 		onTogglePinned: (chatId: string) => void;
 		onToggleArchive: (chatId: string) => void;
 		onRename: () => void;
@@ -43,6 +59,9 @@
 		onEnterMultiSelect,
 		onMoveToTop,
 		onMoveToBottom,
+		onSortChatOrder,
+		onOpenInNewWindow,
+		newWindowBlocked = false,
 		onTogglePinned,
 		onToggleArchive,
 		onRename,
@@ -53,7 +72,9 @@
 		onDelete,
 	}: SidebarChatMenuProps = $props();
 
-	const hasSidebarActions = $derived(Boolean(onEnterMultiSelect || onMoveToTop || onMoveToBottom));
+	const hasSidebarActions = $derived(
+		Boolean(onEnterMultiSelect || onMoveToTop || onMoveToBottom || onSortChatOrder),
+	);
 </script>
 
 {#if hasSidebarActions}
@@ -75,6 +96,55 @@
 			{m.sidebar_chats_move_to_bottom()}
 		</DropdownMenuItem>
 	{/if}
+	{#if onSortChatOrder}
+		<DropdownMenuSub>
+			<DropdownMenuSubTrigger>
+				<ArrowUpDown />
+				{m.sidebar_chats_reorder()}
+			</DropdownMenuSubTrigger>
+			<DropdownMenuSubContent class="w-56">
+				<DropdownMenuItem onclick={() => onSortChatOrder?.('created')}>
+					<CalendarClock />
+					{m.sidebar_chats_reorder_by_creation()}
+				</DropdownMenuItem>
+				<DropdownMenuItem onclick={() => onSortChatOrder?.('activity')}>
+					<History />
+					{m.sidebar_chats_reorder_by_activity()}
+				</DropdownMenuItem>
+			</DropdownMenuSubContent>
+		</DropdownMenuSub>
+	{/if}
+	<DropdownMenuSeparator />
+{/if}
+
+{#if onOpenInNewWindow}
+	<DropdownMenuSub>
+		<DropdownMenuSubTrigger
+			disabled={newWindowBlocked}
+			title={newWindowBlocked ? m.workspace_drop_zone_max_windows() : undefined}
+		>
+			<PanelRight />
+			{m.sidebar_chat_open_new_window()}
+		</DropdownMenuSubTrigger>
+		<DropdownMenuSubContent class="w-56">
+			<DropdownMenuItem onclick={() => onOpenInNewWindow?.(session.id, 'left')}>
+				<PanelRight class="rotate-180" />
+				{m.workspace_open_new_window_left()}
+			</DropdownMenuItem>
+			<DropdownMenuItem onclick={() => onOpenInNewWindow?.(session.id, 'right')}>
+				<PanelRight />
+				{m.workspace_open_new_window_right()}
+			</DropdownMenuItem>
+			<DropdownMenuItem onclick={() => onOpenInNewWindow?.(session.id, 'top')}>
+				<PanelTop />
+				{m.workspace_open_new_window_above()}
+			</DropdownMenuItem>
+			<DropdownMenuItem onclick={() => onOpenInNewWindow?.(session.id, 'bottom')}>
+				<PanelTop class="rotate-180" />
+				{m.workspace_open_new_window_below()}
+			</DropdownMenuItem>
+		</DropdownMenuSubContent>
+	</DropdownMenuSub>
 	<DropdownMenuSeparator />
 {/if}
 

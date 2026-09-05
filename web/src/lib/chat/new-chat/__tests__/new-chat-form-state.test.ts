@@ -6,6 +6,11 @@ import type { GitWorktreeItem } from '$lib/api/git';
 import type { ModelOption } from '$lib/agents/model-catalog-store.svelte';
 import type { SessionAgentId } from '$lib/types/app';
 import type { RemoteSettingsSnapshot } from '$shared/settings';
+import {
+	findModelForSelection,
+	modelValueForSelection,
+	resolveModelSelection,
+} from '../../../../test/model-catalog';
 
 vi.mock('$lib/api/files', () => ({
 	browseDirectory: vi.fn(),
@@ -31,7 +36,10 @@ type SnapshotOverrides = Partial<Omit<RemoteSettingsSnapshot, 'paths' | 'executi
 function makeSnapshot(overrides: SnapshotOverrides = {}): RemoteSettingsSnapshot {
 	const snapshot: RemoteSettingsSnapshot = {
 		version: 1,
-		features: { transcriptSearch: { enabled: false } },
+		features: {
+			transcriptSearch: { enabled: false },
+			agentCommands: { enabled: true, chatIdDiscovery: true, sendMessage: true },
+		},
 		ui: {},
 		uiEffective: {},
 		paths: { pinnedProjectPaths: [], browseStartPath: '', recentProjectPaths: [] },
@@ -119,6 +127,36 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 
+function modelsForAgent(agentId: string): ModelOption[] {
+	if (agentId === 'claude') return [{ value: 'opus', label: 'Opus' }];
+	if (agentId === 'codex') return [{ value: 'gpt-5.4', label: 'GPT-5.4' }];
+	if (agentId === 'direct-anthropic-compatible') {
+		return [
+			{
+				value: 'acme_anthropic:acme-sonnet',
+				label: 'Acme: Acme Sonnet',
+				rawModel: 'acme-sonnet',
+				apiProviderId: 'acme',
+				endpointId: 'acme_anthropic',
+				protocol: 'anthropic-messages',
+			},
+		];
+	}
+	if (agentId === 'direct-openai-compatible') {
+		return [
+			{
+				value: 'zai_openai:glm-5.1',
+				label: 'Z.AI: GLM-5.1',
+				rawModel: 'glm-5.1',
+				apiProviderId: 'zai',
+				endpointId: 'zai_openai',
+				protocol: 'openai-compatible',
+			},
+		];
+	}
+	return [];
+}
+
 const mockModelCatalog = {
 	agentMetadata: {
 		claude: { label: 'Claude' },
@@ -156,86 +194,13 @@ const mockModelCatalog = {
 			? ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 			: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
 	),
-	getModels: vi.fn((agentId: string): ModelOption[] => {
-		if (agentId === 'claude') return [{ value: 'opus', label: 'Opus' }];
-		if (agentId === 'codex') return [{ value: 'gpt-5.4', label: 'GPT-5.4' }];
-		if (agentId === 'direct-anthropic-compatible') {
-			return [
-				{
-					value: 'acme_anthropic:acme-sonnet',
-					label: 'Acme: Acme Sonnet',
-					rawModel: 'acme-sonnet',
-					apiProviderId: 'acme',
-					endpointId: 'acme_anthropic',
-					protocol: 'anthropic-messages',
-				},
-			];
-		}
-		if (agentId === 'direct-openai-compatible') {
-			return [
-				{
-					value: 'zai_openai:glm-5.1',
-					label: 'Z.AI: GLM-5.1',
-					rawModel: 'glm-5.1',
-					apiProviderId: 'zai',
-					endpointId: 'zai_openai',
-					protocol: 'openai-compatible',
-				},
-			];
-		}
-		return [];
-	}),
-	getModelForSelection: vi.fn((agentId: string, model: string, endpointId?: string | null) => {
-		const models = mockModelCatalog.getModels(agentId);
-		return (
-			models.find(
-				(entry) =>
-					(endpointId ? entry.endpointId === endpointId : true) &&
-					(entry.value === model || entry.rawModel === model),
-			) ?? null
-		);
-	}),
-	selectionFor: vi.fn((agentId: string, model: string) => {
-		if (agentId === 'direct-anthropic-compatible' && model === 'acme_anthropic:acme-sonnet') {
-			return {
-				model: 'acme-sonnet',
-				apiProviderId: 'acme',
-				modelEndpointId: 'acme_anthropic',
-				modelProtocol: 'anthropic-messages',
-			};
-		}
-		if (agentId === 'direct-openai-compatible' && model === 'zai_openai:glm-5.1') {
-			return {
-				model: 'glm-5.1',
-				apiProviderId: 'zai',
-				modelEndpointId: 'zai_openai',
-				modelProtocol: 'openai-compatible',
-			};
-		}
-		return {
-			model,
-			apiProviderId: null,
-			modelEndpointId: null,
-			modelProtocol: null,
-		};
-	}),
-	selectionValueFor: vi.fn((agentId: string, model: string, endpointId?: string | null) => {
-		if (
-			agentId === 'direct-anthropic-compatible' &&
-			model === 'acme-sonnet' &&
-			endpointId === 'acme_anthropic'
-		) {
-			return 'acme_anthropic:acme-sonnet';
-		}
-		if (
-			agentId === 'direct-openai-compatible' &&
-			model === 'glm-5.1' &&
-			endpointId === 'zai_openai'
-		) {
-			return 'zai_openai:glm-5.1';
-		}
-		return model;
-	}),
+	getModels: vi.fn(modelsForAgent),
+	getModelForSelection: vi.fn((agentId: string, model: string, endpointId?: string | null) =>
+		findModelForSelection(mockModelCatalog.getModels(agentId), model, endpointId)),
+	selectionFor: vi.fn((agentId: string, model: string, endpointId?: string | null) =>
+		resolveModelSelection(mockModelCatalog.getModels(agentId), model, endpointId)),
+	selectionValueFor: vi.fn((agentId: string, model: string, endpointId?: string | null) =>
+		modelValueForSelection(mockModelCatalog.getModels(agentId), model, endpointId)),
 	refreshIfStale: vi.fn().mockResolvedValue(undefined),
 };
 
@@ -254,6 +219,15 @@ describe('NewChatFormState', () => {
 			'direct-anthropic-compatible',
 			'direct-openai-compatible',
 		]);
+		mockModelCatalog.getModels.mockImplementation(modelsForAgent);
+		mockModelCatalog.getDefaultModel.mockImplementation((agentId: string) => {
+			if (agentId === 'claude') return 'opus';
+			if (agentId === 'codex') return 'gpt-5.4';
+			if (agentId === 'direct-anthropic-compatible') return 'acme_anthropic:acme-sonnet';
+			if (agentId === 'direct-openai-compatible') return 'zai_openai:glm-5.1';
+			return '';
+		});
+		mockModelCatalog.refreshIfStale.mockResolvedValue(undefined);
 		selectableAgentIds = [
 			'claude',
 			'codex',
@@ -457,6 +431,368 @@ describe('NewChatFormState', () => {
 		expect(formState.modelValue).toBe('gpt-5.4');
 	});
 
+	it('skips a startup recent whose endpoint no longer exposes the model', async () => {
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'claude',
+						model: 'opus',
+						apiProviderId: 'acme',
+						modelEndpointId: 'acme_anthropic',
+						modelProtocol: 'anthropic-messages',
+					},
+					{
+						agentId: 'codex',
+						model: 'gpt-5.4',
+						apiProviderId: null,
+						modelEndpointId: null,
+						modelProtocol: null,
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+
+		expect(formState.agentId).toBe('codex');
+		expect(formState.modelValue).toBe('gpt-5.4');
+	});
+
+	it('reselects the next valid recent after a cached endpoint model disappears', async () => {
+		const refresh = deferred<void>();
+		let catalogFresh = false;
+		mockModelCatalog.getModels.mockImplementation((agentId: string) => {
+			if (agentId !== 'codex' || catalogFresh) return modelsForAgent(agentId);
+			return [
+				{
+					value: 'stale_openai:gpt-stale',
+					label: 'Stale: GPT',
+					rawModel: 'gpt-stale',
+					apiProviderId: 'stale',
+					endpointId: 'stale_openai',
+					protocol: 'openai-compatible',
+				},
+			];
+		});
+		mockModelCatalog.refreshIfStale.mockImplementationOnce(async () => {
+			await refresh.promise;
+			catalogFresh = true;
+		});
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'codex',
+						model: 'gpt-stale',
+						apiProviderId: 'stale',
+						modelEndpointId: 'stale_openai',
+						modelProtocol: 'openai-compatible',
+					},
+					{
+						agentId: 'claude',
+						model: 'opus',
+						apiProviderId: null,
+						modelEndpointId: null,
+						modelProtocol: null,
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		expect(formState.agentId).toBe('codex');
+		expect(formState.modelValue).toBe('stale_openai:gpt-stale');
+
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.agentId).toBe('claude');
+		expect(formState.modelValue).toBe('opus');
+	});
+
+	it('preserves a user model selection while the catalog refreshes', async () => {
+		const refresh = deferred<void>();
+		mockModelCatalog.refreshIfStale.mockReturnValueOnce(refresh.promise);
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'codex',
+						model: 'gpt-5.4',
+						apiProviderId: null,
+						modelEndpointId: null,
+						modelProtocol: null,
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		formState.selectAgent('claude');
+		formState.selectModel('opus');
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+
+		expect(formState.agentId).toBe('claude');
+		expect(formState.modelValue).toBe('opus');
+	});
+
+	it('skips a stale native recent when refresh leaves only an endpoint with the same model', async () => {
+		const refresh = deferred<void>();
+		let catalogFresh = false;
+		mockModelCatalog.getModels.mockImplementation((agentId: string) => {
+			if (agentId !== 'codex') return modelsForAgent(agentId);
+			if (!catalogFresh) return [{ value: 'shared-model', label: 'Shared Model' }];
+			return [
+				{
+					value: 'live_openai:shared-model',
+					label: 'Live: Shared Model',
+					rawModel: 'shared-model',
+					apiProviderId: 'live-provider',
+					endpointId: 'live_openai',
+					protocol: 'openai-compatible',
+				},
+			];
+		});
+		mockModelCatalog.refreshIfStale.mockImplementationOnce(async () => {
+			await refresh.promise;
+			catalogFresh = true;
+		});
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'codex',
+						model: 'shared-model',
+						apiProviderId: null,
+						modelEndpointId: null,
+						modelProtocol: null,
+					},
+					{
+						agentId: 'claude',
+						model: 'opus',
+						apiProviderId: null,
+						modelEndpointId: null,
+						modelProtocol: null,
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		expect(formState.agentId).toBe('codex');
+		expect(formState.modelValue).toBe('shared-model');
+
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.agentId).toBe('claude');
+		expect(formState.modelValue).toBe('opus');
+	});
+
+	it('blocks a user-touched endpoint selection that disappears during catalog refresh', async () => {
+		const refresh = deferred<void>();
+		let catalogFresh = false;
+		mockModelCatalog.getModels.mockImplementation((agentId: string) => {
+			if (agentId !== 'codex' || catalogFresh) return modelsForAgent(agentId);
+			return [
+				{
+					value: 'stale_openai:gpt-stale',
+					label: 'Stale: GPT',
+					rawModel: 'gpt-stale',
+					apiProviderId: 'stale',
+					endpointId: 'stale_openai',
+					protocol: 'openai-compatible',
+				},
+			];
+		});
+		mockModelCatalog.refreshIfStale.mockImplementationOnce(async () => {
+			await refresh.promise;
+			catalogFresh = true;
+		});
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'codex',
+						model: 'gpt-stale',
+						apiProviderId: 'stale',
+						modelEndpointId: 'stale_openai',
+						modelProtocol: 'openai-compatible',
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		formState.selectModel('stale_openai:gpt-stale');
+		formState.projectPath = '/valid/path';
+		formState.validationStatus = 'valid';
+		formState.firstMessage = 'Start this task';
+
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.agentId).toBe('codex');
+		expect(formState.modelValue).toBe('stale_openai:gpt-stale');
+		expect(formState.modelSelectionError).toBe('Model unavailable');
+		expect(formState.canSubmit).toBe(false);
+		expect(formState.buildConfig()).toBeNull();
+
+		formState.selectModel('gpt-5.4');
+		expect(formState.modelSelectionError).toBeNull();
+		expect(formState.canSubmit).toBe(true);
+		expect(formState.buildConfig()?.model).toBe('gpt-5.4');
+	});
+
+	it('blocks a touched direct selection when its sole endpoint disappears', async () => {
+		const refresh = deferred<void>();
+		let catalogFresh = false;
+		selectableAgentIds = ['direct-openai-compatible'];
+		mockModelCatalog.getModels.mockImplementation((agentId: string) => {
+			if (agentId === 'direct-openai-compatible' && catalogFresh) return [];
+			return modelsForAgent(agentId);
+		});
+		mockModelCatalog.refreshIfStale.mockImplementationOnce(async () => {
+			await refresh.promise;
+			catalogFresh = true;
+		});
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'direct-openai-compatible',
+						model: 'glm-5.1',
+						apiProviderId: 'zai',
+						modelEndpointId: 'zai_openai',
+						modelProtocol: 'openai-compatible',
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		formState.setThinkingMode('low');
+		formState.projectPath = '/valid/path';
+		formState.validationStatus = 'valid';
+		formState.firstMessage = 'Start this task';
+
+		expect(formState.canSubmit).toBe(true);
+		expect(formState.modelSelectionTarget?.modelEndpointId).toBe('zai_openai');
+
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.agentId).toBe('direct-openai-compatible');
+		expect(formState.modelValue).toBe('zai_openai:glm-5.1');
+		expect(formState.modelSelectionTarget).toMatchObject({
+			model: 'glm-5.1',
+			apiProviderId: 'zai',
+			modelEndpointId: 'zai_openai',
+			modelProtocol: 'openai-compatible',
+		});
+		expect(formState.modelSelectionError).toBe('Model unavailable');
+		expect(formState.canSubmit).toBe(false);
+		expect(formState.buildConfig()).toBeNull();
+	});
+
+	it('blocks a displayed automatic selection when its recent disappears after refresh', async () => {
+		const refresh = deferred<void>();
+		let catalogFresh = false;
+		selectableAgentIds = ['codex'];
+		mockModelCatalog.getModels.mockImplementation((agentId: string) => {
+			if (agentId !== 'codex' || catalogFresh) return modelsForAgent(agentId);
+			return [
+				{
+					value: 'stale_openai:gpt-stale',
+					label: 'Stale: GPT',
+					rawModel: 'gpt-stale',
+					apiProviderId: 'stale',
+					endpointId: 'stale_openai',
+					protocol: 'openai-compatible',
+				},
+			];
+		});
+		mockModelCatalog.refreshIfStale.mockImplementationOnce(async () => {
+			await refresh.promise;
+			catalogFresh = true;
+		});
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'codex',
+						model: 'gpt-stale',
+						apiProviderId: 'stale',
+						modelEndpointId: 'stale_openai',
+						modelProtocol: 'openai-compatible',
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		expect(formState.modelValue).toBe('stale_openai:gpt-stale');
+		formState.projectPath = '/valid/path';
+		formState.validationStatus = 'valid';
+		formState.firstMessage = 'Start this task';
+
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.agentId).toBe('codex');
+		expect(formState.modelValue).toBe('stale_openai:gpt-stale');
+		expect(formState.modelSelectionError).not.toBeNull();
+		expect(formState.canSubmit).toBe(false);
+		expect(formState.buildConfig()).toBeNull();
+	});
+
+	it('adopts the default agent when discovery finds no usable recent', async () => {
+		const refresh = deferred<void>();
+		selectableAgentIds = [];
+		mockModelCatalog.refreshIfStale.mockImplementationOnce(async () => {
+			await refresh.promise;
+		});
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'codex',
+						model: 'gpt-stale',
+						apiProviderId: 'stale',
+						modelEndpointId: 'stale_openai',
+						modelProtocol: 'openai-compatible',
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		expect(formState.modelValue).toBe('opus');
+
+		selectableAgentIds = ['claude', 'codex'];
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.agentId).toBe('claude');
+		expect(formState.modelValue).toBe('opus');
+		expect(formState.modelSelectionError).toBeNull();
+	});
+
 	it('applies eligible startup recents after background catalog discovery', async () => {
 		const refresh = deferred<void>();
 		selectableAgentIds = [];
@@ -490,6 +826,118 @@ describe('NewChatFormState', () => {
 
 		expect(formState.agentId).toBe('codex');
 		expect(formState.modelValue).toBe('gpt-5.4');
+	});
+
+	it('applies a discovered recent even when the prompt was typed first', async () => {
+		const refresh = deferred<void>();
+		selectableAgentIds = [];
+		mockModelCatalog.refreshIfStale.mockReturnValueOnce(refresh.promise);
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'codex',
+						model: 'gpt-5.4',
+						apiProviderId: null,
+						modelEndpointId: null,
+						modelProtocol: null,
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		formState.projectPath = '/valid/path';
+		formState.validationStatus = 'valid';
+		formState.firstMessage = 'Start this task';
+
+		selectableAgentIds = ['claude', 'codex'];
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.agentId).toBe('codex');
+		expect(formState.modelValue).toBe('gpt-5.4');
+		expect(formState.modelSelectionError).toBeNull();
+	});
+
+	it('adopts a live model after discovery when the empty default was stored', async () => {
+		const refresh = deferred<void>();
+		let catalogFresh = false;
+		selectableAgentIds = ['opencode'];
+		mockModelCatalog.getModels.mockImplementation(() =>
+			catalogFresh ? [{ value: 'glm-5.1', label: 'GLM-5.1' }] : [],
+		);
+		mockModelCatalog.getDefaultModel.mockImplementation(() => '');
+		mockModelCatalog.refreshIfStale.mockImplementationOnce(async () => {
+			await refresh.promise;
+			catalogFresh = true;
+		});
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(makeSnapshot({ recentAgentSettings: [] }));
+
+		await formState.loadSettingsAndModels();
+		expect(formState.modelValue).toBe('');
+		expect(formState.modelSelectionPending).toBe(true);
+
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.modelValue).toBe('glm-5.1');
+		expect(formState.modelSelectionError).toBeNull();
+	});
+
+	it('blocks a preserved native selection when only an endpoint exposes the same model', async () => {
+		const refresh = deferred<void>();
+		let catalogFresh = false;
+		selectableAgentIds = ['codex'];
+		mockModelCatalog.getModels.mockImplementation((agentId: string) => {
+			if (agentId !== 'codex') return modelsForAgent(agentId);
+			return catalogFresh
+				? [
+						{
+							value: 'live_openai:gpt-shared',
+							label: 'Live: GPT Shared',
+							rawModel: 'gpt-shared',
+							apiProviderId: 'live-provider',
+							endpointId: 'live_openai',
+							protocol: 'openai-compatible',
+						},
+					]
+				: [{ value: 'gpt-shared', label: 'GPT Shared' }];
+		});
+		mockModelCatalog.refreshIfStale.mockImplementationOnce(async () => {
+			await refresh.promise;
+			catalogFresh = true;
+		});
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'codex',
+						model: 'gpt-shared',
+						apiProviderId: null,
+						modelEndpointId: null,
+						modelProtocol: null,
+					},
+				],
+			}),
+		);
+
+		await formState.loadSettingsAndModels();
+		expect(formState.modelValue).toBe('gpt-shared');
+
+		refresh.resolve();
+		await refresh.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(formState.modelValue).toBe('gpt-shared');
+		expect(formState.modelSelectionTarget?.modelEndpointId).toBeNull();
+		expect(formState.modelSelectionError).not.toBeNull();
+		expect(formState.buildConfig()).toBeNull();
 	});
 
 	it('loads Direct Anthropic startup defaults from server settings', async () => {
@@ -575,6 +1023,41 @@ describe('NewChatFormState', () => {
 
 		expect(formState.agentId).toBe('codex');
 		expect(formState.modelValue).toBe('gpt-5.4');
+	});
+
+	it('preserves a user-touched selection when its agent becomes unavailable', async () => {
+		const refresh = deferred<void>();
+		mockModelCatalog.refreshIfStale.mockReturnValueOnce(refresh.promise);
+		mockRemoteSettings.ensureLoaded.mockResolvedValue(
+			makeSnapshot({
+				recentAgentSettings: [
+					{
+						agentId: 'direct-openai-compatible',
+						model: 'glm-5.1',
+						apiProviderId: 'zai',
+						modelEndpointId: 'zai_openai',
+						modelProtocol: 'openai-compatible',
+					},
+				],
+			}),
+		);
+		await formState.loadSettingsAndModels();
+		formState.setThinkingMode('low');
+
+		selectableAgentIds = ['claude', 'codex'];
+		formState.reconcileAgentSelection();
+
+		expect(formState.agentId).toBe('direct-openai-compatible');
+		expect(formState.modelSelectionTarget).toMatchObject({
+			model: 'glm-5.1',
+			apiProviderId: 'zai',
+			modelEndpointId: 'zai_openai',
+		});
+		expect(formState.canSubmit).toBe(false);
+		expect(formState.buildConfig()).toBeNull();
+
+		refresh.resolve();
+		await refresh.promise;
 	});
 
 	it('falls back when startup defaults reference a non-agent API provider id', async () => {
@@ -699,6 +1182,19 @@ describe('NewChatFormState', () => {
 		expect(formState.canSubmit).toBe(false);
 	});
 
+	it('tracks prompt and attachment revisions for atomic prompt transforms', () => {
+		const initialRevision = formState.contentRevision;
+		formState.firstMessage = 'Draft';
+		expect(formState.contentRevision).toBe(initialRevision + 1);
+
+		const attachment = new File(['image'], 'draft.png', { type: 'image/png' });
+		formState.addImages([attachment]);
+		expect(formState.contentRevision).toBe(initialRevision + 2);
+
+		formState.removeImage(0);
+		expect(formState.contentRevision).toBe(initialRevision + 3);
+	});
+
 	it('rejects an agent that becomes unavailable before submission', () => {
 		formState.selectAgent('direct-openai-compatible');
 		formState.settingsLoaded = true;
@@ -728,7 +1224,7 @@ describe('NewChatFormState', () => {
 		formState.validationStatus = 'valid';
 		formState.firstMessage = 'Start this task';
 		formState.agentId = 'codex';
-		formState.handleModelChange('gpt-5.4');
+		formState.selectModel('gpt-5.4');
 		formState.permissionMode = 'acceptEdits';
 		formState.thinkingMode = 'medium';
 		formState.agentSettingsById = {

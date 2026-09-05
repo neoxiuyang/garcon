@@ -2,16 +2,14 @@
 	import { onMount } from 'svelte';
 	import * as m from '$lib/paraglide/messages.js';
 	import { cn } from '$lib/utils/cn';
-	import { combine } from '@atlaskit/pragmatic-drag-and-drop/combine';
 	import {
 		draggable,
 		dropTargetForElements,
-	} from '@atlaskit/pragmatic-drag-and-drop/element/adapter';
-	import {
-		attachClosestEdge,
-		type Edge,
-	} from '@atlaskit/pragmatic-drag-and-drop-hitbox/closest-edge';
+	} from '@atlaskit/pragmatic-drag-and-drop/adapter/element-adapter';
 	import type { DropTargetRecord, Input } from '@atlaskit/pragmatic-drag-and-drop/types';
+	import { combine } from '@atlaskit/pragmatic-drag-and-drop/utils/combine';
+	import { attachClosestEdge } from '@atlaskit/pragmatic-drag-and-drop-hitbox/closest-edge/attach-closest-edge';
+	import type { Edge } from '@atlaskit/pragmatic-drag-and-drop-hitbox/types';
 	import SidebarChatItem from './SidebarChatItem.svelte';
 	import {
 		getSidebarChatDragData,
@@ -25,6 +23,8 @@
 	} from './sidebar-virtual-chat-list';
 	import type { SidebarDisplayOptions } from './sidebar-display-options';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 
 	interface SidebarVirtualSortableChatRowProps {
 		row: SidebarVirtualChatRow;
@@ -36,7 +36,10 @@
 		isMultiSelectMode?: boolean;
 		isMultiSelected?: boolean;
 		displayOptions: SidebarDisplayOptions;
+		// The row can always be dragged to workspace windows when dragEnabled;
+		// reorderEnabled additionally allows it as a sidebar reorder target.
 		dragEnabled?: boolean;
+		reorderEnabled?: boolean;
 		isDragging?: boolean;
 		dropIndicatorEdge?: Edge | null;
 		onDragStart: (row: SidebarVirtualChatRow) => void;
@@ -56,6 +59,9 @@
 		hasPinnedChats?: boolean;
 		onMoveToTop?: () => void;
 		onMoveToBottom?: () => void;
+		onSortChatOrder?: (sortKey: ChatOrderSortKey) => void;
+		onOpenInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
+		newWindowBlocked?: boolean;
 		onDragUpdate: (sourceData: unknown, dropTargets: DropTargetRecord[], input: Input) => void;
 		onDropOnRow: (sourceData: unknown, dropTargets: DropTargetRecord[], input: Input) => void;
 	}
@@ -71,6 +77,7 @@
 		isMultiSelected = false,
 		displayOptions,
 		dragEnabled = true,
+		reorderEnabled = true,
 		isDragging = false,
 		dropIndicatorEdge = null,
 		onDragStart,
@@ -89,6 +96,9 @@
 		onMultiSelectToggle,
 		onMoveToTop,
 		onMoveToBottom,
+		onSortChatOrder,
+		onOpenInNewWindow,
+		newWindowBlocked = false,
 		onDragUpdate,
 		onDropOnRow,
 		hasPinnedChats = false,
@@ -118,7 +128,7 @@
 			dropTargetForElements({
 				element: rowEl,
 				canDrop: ({ source }) => {
-					if (!dragEnabled || !isSidebarChatDragData(source.data)) return false;
+					if (!reorderEnabled || !isSidebarChatDragData(source.data)) return false;
 					const target = getSidebarChatDropTargetData({
 						chatId: row.chat.id,
 						list: row.list,
@@ -189,7 +199,11 @@
 			'overflow-hidden',
 			isActiveChat ? 'bg-sidebar-chat-item-selected-bg' : 'bg-sidebar-chat-item-bg',
 		)}
-		style={`height:calc(100% - ${CHAT_ROW_SEPARATOR_SLOT_HEIGHT}px);`}
+		style={`height:${
+			displayOptions.chatItemLayout === 'single-line'
+				? '100%'
+				: `calc(100% - ${CHAT_ROW_SEPARATOR_SLOT_HEIGHT}px)`
+		};`}
 		data-sidebar-virtual-row-content
 	>
 		<svelte:boundary>
@@ -220,6 +234,9 @@
 				{onMultiSelectToggle}
 				{onMoveToTop}
 				{onMoveToBottom}
+				{onSortChatOrder}
+				{onOpenInNewWindow}
+				{newWindowBlocked}
 				{hasPinnedChats}
 			/>
 			{#snippet failed()}

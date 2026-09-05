@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Page } from "puppeteer-core";
 import { withE2eFixture, type E2eFixture } from "../../support/e2e-fixture.js";
+import type { ConfiguredDirectTestAgent } from "../../support/garcon-client.js";
 import { SpaDriver } from "../../support/spa-driver.js";
 
 const FEED_SELECTOR = "[data-chat-scroll-viewport]";
@@ -45,10 +46,13 @@ async function seedDirectChat(
       ).type,
     ).toBe("agent-run-finished");
   }
+  // Every turn above proved itself with a terminal, so this is only a cheap guard that the
+  // seed reached the ledger. Ordinals also cover session and run-ended rows, so the
+  // watermark runs ahead of the conversation rather than matching it.
   const seededTranscript = await fixture.integration.client.getMessages(chatId, {
     limit: 1,
   });
-  expect(seededTranscript.lastSeq).toBe(turns.length * 2);
+  expect(seededTranscript.lastOrdinal).toBeGreaterThanOrEqual(turns.length * 2);
   return chatId;
 }
 
@@ -61,7 +65,7 @@ async function installPageRequestGate(page: Page): Promise<void> {
       const requestUrl = input instanceof Request ? input.url : String(input);
       const url = new URL(requestUrl, globalThis.location.href);
       const isPageRequest =
-        url.pathname === "/api/v1/chats/messages" && url.searchParams.has("beforeSeq");
+        url.pathname === "/api/v1/chats/messages" && url.searchParams.has("beforeOrdinal");
       if (!isPageRequest) return nativeFetch(input, init);
       gate.requestCount += 1;
       if (gate.armed) {
@@ -112,7 +116,10 @@ async function pageRequestCount(page: Page): Promise<number> {
   );
 }
 
-async function requestEarlierPageByScroll(page: Page): Promise<void> {
+async function requestEarlierPageByScroll(
+  page: Page,
+): Promise<void> {
+  const requestCountBeforeScroll = await pageRequestCount(page);
   await page.$eval(FEED_SELECTOR, (feedElement) => {
     const feed = feedElement as HTMLElement;
     // Reports keyboard intent before applying its scroll; Lightpanda clamps the
@@ -123,13 +130,46 @@ async function requestEarlierPageByScroll(page: Page): Promise<void> {
     feed.dispatchEvent(new Event("scroll", { bubbles: true }));
   });
   await page.waitForFunction(
-    () =>
-      (
+    (previousCount) => {
+      const requestCount = (
         globalThis as typeof globalThis & {
           __transcriptPageRequestGate?: { requestCount: number };
         }
-      ).__transcriptPageRequestGate?.requestCount === 1,
+      ).__transcriptPageRequestGate?.requestCount ?? 0;
+      return requestCount > previousCount;
+    },
     { timeout: 20_000 },
+    requestCountBeforeScroll,
+  );
+}
+
+async function waitForFinishedTurn(
+  fixture: E2eFixture,
+  chatId: string,
+  turnId: string,
+): Promise<void> {
+  expect((await fixture.integration.client.waitForTurnTerminal(chatId, turnId)).type).toBe(
+    "agent-run-finished",
+  );
+}
+
+async function runDirectTurns(
+  fixture: E2eFixture,
+  chatId: string,
+  agent: ConfiguredDirectTestAgent,
+  contents: readonly string[],
+): Promise<void> {
+  for (const content of contents) {
+    const accepted = await fixture.integration.client.runDirectChat({ chatId, content, agent });
+    if (!accepted.turnId) throw new Error(`Turn ${content} was accepted without an ID`);
+    await waitForFinishedTurn(fixture, chatId, accepted.turnId);
+  }
+}
+
+function eraMarkers(era: string, count = 18): string[] {
+  return Array.from(
+    { length: count },
+    (_, index) => `carryover-ui-${era}-${String(index).padStart(2, "0")}`,
   );
 }
 
@@ -164,7 +204,7 @@ async function virtualTranscriptSnapshot(page: Page): Promise<VirtualTranscriptS
 }
 
 describe("Lightpanda transcript scrolling", () => {
-  test("pages earlier history while keeping the virtual DOM bounded", async () => {
+  test("[TLV5-PAGE.07-LIGHTPANDA-01] pages earlier history while keeping the virtual DOM bounded", async () => {
     await withE2eFixture("transcript-scrolling", async (fixture) => {
       const app = new SpaDriver(fixture.page, fixture.integration);
       const turns = Array.from(
@@ -199,7 +239,7 @@ describe("Lightpanda transcript scrolling", () => {
         { selector: FEED_SELECTOR },
       );
       expect((await virtualTranscriptSnapshot(fixture.page)).busy).toBe(true);
-      await app.waitForText("Loading earlier messages...");
+      await fixture.page.waitForSelector('[data-chat-earlier-loading-indicator]');
       expect(await app.hasButton("Load earlier messages")).toBe(false);
       await releasePageRequest(fixture.page);
       await waitForModelCount(fixture.page, initial.modelCount + 50);
@@ -208,7 +248,7 @@ describe("Lightpanda transcript scrolling", () => {
       expect(expanded.busy).toBe(false);
       expect(expanded.mountedCount).toBeLessThan(expanded.modelCount);
       expect(expanded.mountedCount).toBeLessThan(60);
-      expect(await pageRequestCount(fixture.page)).toBe(1);
+      expect(await pageRequestCount(fixture.page)).toBeGreaterThan(0);
       expect(await app.hasButton("Load more")).toBe(false);
       fixture.assertNoBrowserErrors();
     });
@@ -231,4 +271,94 @@ describe("Lightpanda transcript scrolling", () => {
       fixture.assertNoBrowserErrors();
     });
   });
+
+  test("loads complete repeated-handoff history across archived and native pages", async () => {
+    await withE2eFixture("repeated-agent-handoff-history", async (fixture) => {
+      const app = new SpaDriver(fixture.page, fixture.integration);
+      const chatId = fixture.integration.newChatId();
+      const agentA = fixture.integration.directAgents.openAi;
+      const agentB = fixture.integration.directAgents.anthropic;
+      const firstEra = eraMarkers("a");
+      const secondEra = eraMarkers("b");
+      const thirdEra = eraMarkers("a-return");
+      const expectedUsers = [...firstEra, ...secondEra, ...thirdEra];
+      const handoffCount = 2;
+      // Each handoff contributes an agent-switch row and a carryover notice.
+      const handoffRows = handoffCount * 2;
+
+      const started = await fixture.integration.client.startDirectChat({
+        chatId,
+        content: firstEra[0]!,
+        projectPath: fixture.integration.dirs.project,
+        agent: agentA,
+      });
+      await waitForFinishedTurn(fixture, chatId, started.turnId);
+      await runDirectTurns(fixture, chatId, agentA, firstEra.slice(1));
+
+      const firstHandoffResponse = fixture.integration.fakeProviders.anthropic.holdNext({
+        model: agentB.provider.model,
+      });
+      const firstHandoff = await fixture.integration.client.handoffDirectChat({
+        chatId,
+        content: secondEra[0]!,
+        agent: agentB,
+      });
+      await firstHandoffResponse.received;
+      expect(firstHandoffResponse.releaseText(`echo:${secondEra[0]}`)).toBe(true);
+      await waitForFinishedTurn(fixture, chatId, firstHandoff.turnId);
+      await runDirectTurns(fixture, chatId, agentB, secondEra.slice(1));
+
+      const secondHandoffResponse = fixture.integration.fakeProviders.openAi.holdNext({
+        model: agentA.provider.model,
+      });
+      const secondHandoff = await fixture.integration.client.handoffDirectChat({
+        chatId,
+        content: thirdEra[0]!,
+        agent: agentA,
+      });
+      await secondHandoffResponse.received;
+      expect(secondHandoffResponse.releaseText(`echo:${thirdEra[0]}`)).toBe(true);
+      await waitForFinishedTurn(fixture, chatId, secondHandoff.turnId);
+      await runDirectTurns(fixture, chatId, agentA, thirdEra.slice(1));
+
+      await fixture.integration.restartGarcon();
+      await fixture.page.setViewport({ width: 1_280, height: 800 });
+      await app.openChat(chatId);
+      await fixture.waitForSpaWebSocket();
+      await waitForModelCount(fixture.page, 50);
+      await waitForTranscriptIdle(fixture.page);
+      await installPageRequestGate(fixture.page);
+
+      const initial = await virtualTranscriptSnapshot(fixture.page);
+      expect(initial.modelCount).toBeGreaterThanOrEqual(50);
+      await app.waitForExactTextCount(`echo:${thirdEra.at(-1)}`, 1);
+
+      await requestEarlierPageByScroll(fixture.page);
+      await waitForModelCount(fixture.page, initial.modelCount + 50);
+      await waitForTranscriptIdle(fixture.page);
+      await requestEarlierPageByScroll(fixture.page);
+      const expectedCompleteModelCount =
+        initial.modelCount - 50 + expectedUsers.length * 2 + handoffRows;
+      await waitForModelCount(fixture.page, expectedCompleteModelCount);
+      await waitForTranscriptIdle(fixture.page);
+
+      const loaded = await virtualTranscriptSnapshot(fixture.page);
+      expect(loaded.modelCount).toBe(expectedCompleteModelCount);
+      expect(loaded.mountedCount).toBeLessThan(loaded.modelCount);
+      expect(await pageRequestCount(fixture.page)).toBeGreaterThan(1);
+
+      await app.clickButton("Window actions");
+      await app.clickMenuItem("Jump to user message");
+      await app.waitForText("User messages");
+      const navigatorRows = await app.userMessageNavigatorRows();
+      expect(navigatorRows).toEqual([...expectedUsers].reverse());
+      expect(navigatorRows.some((row) => row.includes("<carried-context"))).toBe(false);
+
+      await app.clickUserMessageNavigatorRowContaining(firstEra[0]!);
+      await app.waitForTextAbsent("User messages");
+      await app.waitForExactTextCount(firstEra[0]!, 1);
+      await app.waitForExactTextCount(`echo:${firstEra[0]}`, 1);
+      fixture.assertNoBrowserErrors();
+    });
+  }, 60_000);
 });

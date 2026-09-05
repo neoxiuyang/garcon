@@ -192,7 +192,7 @@
 		{/if}
 		{#if isSinglePane}
 			<div class="flex shrink-0 border-b border-border" data-git-history-segmented-navigation>
-				{#each ['files', 'diff'] as const as pane}
+				{#each ['files', 'diff'] as const as pane (pane)}
 					<button
 						type="button"
 						class="flex-1 px-3 py-1.5 text-xs font-medium transition-colors {singlePaneClass(pane)}"
@@ -274,9 +274,12 @@
 			</div>
 		</div>
 	{:else if isLoading}
-		<div class="flex h-32 items-center justify-center gap-2 text-sm text-muted-foreground">
-			<LoaderCircle class="h-5 w-5 animate-spin" />
-			{loadingLabel}
+		<div class="flex h-32 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+			<div class="flex items-center gap-2">
+				<LoaderCircle class="h-5 w-5 animate-spin" />
+				{loadingLabel}
+			</div>
+			{@render fallbackActions?.()}
 		</div>
 	{:else}
 		<div class="flex flex-1 flex-col items-center justify-center gap-3 px-4 text-center">

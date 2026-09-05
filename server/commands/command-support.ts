@@ -6,13 +6,14 @@ import {
   QUEUE_ENTRY_ID_MAX_BYTES,
   isCommandCorrelationIdWithinLimit,
   isQueueEntryIdWithinLimit,
+  type AgentHandoffRequest,
   type AgentInterruptAndSendCommandRequest,
   type AgentRunCommandRequest,
   type AgentStopCommandRequest,
   type AgentTurnCommandResponse,
+  type ChatStartOrigin,
   type CompactCommandRequest,
   type CommandAcceptedResponse,
-  type CommandErrorCode,
   type ForkRunCommandRequest,
   type PermissionDecisionCommandRequest,
   type ProjectPathPatchRequest,
@@ -20,7 +21,10 @@ import {
 } from '../../common/chat-command-contracts.js';
 import { InvalidChatIdError, parseChatId, type ChatId } from '../../common/chat-id.js';
 import type { PermissionMode, ThinkingMode } from '../../common/chat-modes.js';
+import type { UserMessagePresentation } from '../../common/chat-types.js';
+import type { JsonObject } from '../../common/json.js';
 import type { AgentRegistryServiceContract } from '../agents/registry.js';
+import type { ChatStartupPreferences } from '../settings/types.js';
 import type {
   AgentExecutionCommandType,
   ForkedAgentSessionOutcome,
@@ -28,17 +32,24 @@ import type {
   StartedAgentSession,
 } from '../agents/session-types.js';
 import type { ChatExecutionCommands } from '../chat-execution/chat-execution-coordinator.js';
-import type { StoredChatExecutionControlState } from '../chat-execution/control-state.ts';
+import { assertAttachmentsSupported } from '../attachments/support.js';
+import type { DirectInputPreparation } from '../chat-execution/types.js';
+import { agentHandoffReplayDisposition, withHandoffChatProjection } from '../agents/agent-handoff-command.js';
+import { agentRunCommandPayload } from '../agents/agent-run-command-input.js';
 import type { AgentOwnershipJournal } from '../chats/agent-ownership-journal.js';
-import type { ChatIdAllocator } from '../chats/chat-id-allocator.js';
+import type { AgentHandoffService } from '../agents/agent-handoff-service.js';
 import type { ChatListProjector } from '../chats/chat-list-projector.js';
 import type { ForkChatFileCopyResult } from '../chats/fork-chat.js';
-import type { CarryOverForkStage } from '../chats/chat-carryover-store.js';
 import type { PathCache } from '../chats/path-cache.js';
-import type { PendingUserInputServiceContract } from '../chats/pending-user-input-service.js';
 import type { RecentTitleIconSource } from '../chats/recent-title-icons.js';
 import type { ChatRegistryEntry, IChatRegistry } from '../chats/store.js';
-import { DomainError } from '../lib/domain-error.js';
+import type { ChatTransientFeedStore } from '../chats/chat-transient-feed.js';
+import type { LedgerRowDraft } from '../ledger/contracts.js';
+import type { TranscriptLedgerService } from '../ledger/service.js';
+import {
+  CommandExecutionControlError,
+  withCurrentExecutionControl,
+} from '../lib/command-execution-control-error.js';
 import { CommandValidationError } from '../lib/command-validation-error.js';
 import { KeyedPromiseLock } from '../lib/keyed-lock.js';
 import { ChatCommandSettlement } from './chat-command-settlement.ts';
@@ -54,7 +65,8 @@ export interface SettingsDep {
   getUiSettings(): { chatTitle?: unknown } | null | undefined;
   getChatName(chatId: string): string | null | undefined;
   setSessionName(chatId: string, title: string): Promise<unknown>;
-  recordChatStartup(defaults: Record<string, unknown>): Promise<void>;
+  setSessionNameIfAbsent(chatId: string, title: string): Promise<boolean>;
+  recordChatStartup(defaults: ChatStartupPreferences): Promise<void>;
   ensureInNormal(chatId: string): Promise<void>;
   removeFromAllOrderLists(chatId: string): Promise<void>;
   removeSessionName(chatId: string): Promise<void>;
@@ -65,40 +77,19 @@ export interface MetadataDep {
   getChatMetadata(chatId: string): { firstMessage?: string | null } | null;
 }
 
-export interface CarryOverDep {
-  stageFork(input: {
-    sourceChatId: string;
-    targetChatId: string;
-    targetEpoch: string;
-    ownerId: string;
-    ownerModel: string;
-    upToSequence?: number;
-  }): Promise<CarryOverForkStage>;
-  promoteStaged(chatId: string, targetEpoch: string): Promise<void>;
-  discardStaged(chatId: string, targetEpoch: string): Promise<void>;
-}
-
-export type PendingInputsDep = Pick<
-  PendingUserInputServiceContract,
-  | 'clearChat'
-  | 'hasInFlightForChat'
-  | 'markFailed'
-  | 'markUnconfirmed'
-  | 'reconcileNativeHistory'
-  | 'reconcileRetainedHistory'
->;
-
 export type AgentRegistryDep = Pick<
   AgentRegistryServiceContract,
   | 'hasAgent'
   | 'supportsImages'
+  | 'supportsFileAttachmentMimeType'
   | 'modelSupportsImages'
   | 'startSession'
   | 'resolvePermission'
   | 'getAgentAuthStatusMap'
   | 'getAgentReadinessMap'
   | 'getAgentCatalogEntries'
-  | 'getAgentCatalogEntry'
+  | 'assertExecutionModeSelectionSupported'
+  | 'normalizeThinkingModeForAgent'
   | 'runSingleQuery'
   | 'supportsFork'
   | 'supportsForkAtMessage'
@@ -106,6 +97,8 @@ export type AgentRegistryDep = Pick<
   | 'supportsUpdateProjectPath'
   | 'requiresNativePathForProjectPathUpdate'
   | 'isAgentSessionRunning'
+  | 'currentTranscriptViewId'
+  | 'publishSessionFact'
   | 'forkAgentSession'
   | 'discardForkedAgentSession'
   | 'compactSession'
@@ -117,26 +110,37 @@ export type ForkChatFileCopyDep = (args: {
   sourceSession: ChatRegistryEntry;
   sourceChatId: string;
   targetChatId: string;
-  upToSequence?: number;
+  signal: AbortSignal;
+  upToOrdinal?: number;
+  allowHandoffFork?: boolean;
   registry: IChatRegistry;
   settings: SettingsDep;
   metadata: MetadataDep;
-  carryOver?: CarryOverDep;
+  ledger: TranscriptLedgerService;
   ownership: Pick<AgentOwnershipJournal, 'delete'>;
-  getViewCursor(chatId: string): { lastSeq: number } | null;
   forkAgentSession: (args: {
     sourceSession: ChatRegistryEntry;
     sourceChatId: string;
     targetChatId: string;
-    messageSequence?: number;
+    messageOrdinal?: number;
+    providerMeta?: JsonObject | null;
+    signal: AbortSignal;
   }) => Promise<ForkedAgentSessionOutcome | null>;
   discardForkedAgentSession: (agentId: string, session: StartedAgentSession) => Promise<void>;
+  readForkedNativeHistory: (args: {
+    targetChatId: string;
+    sourceSession: ChatRegistryEntry;
+    fork: StartedAgentSession;
+    signal: AbortSignal;
+  }) => Promise<LedgerRowDraft[] | null>;
 }) => Promise<ForkChatFileCopyResult>;
 
-export interface ChatViewSeqDep {
-  getNativeHistoryLastSeq(chatId: string): number | null;
-  getCursor(chatId: string): { generationId: string; lastSeq: number } | null;
-}
+export type ForkedNativeHistoryReaderDep = (args: {
+  targetChatId: string;
+  sourceSession: ChatRegistryEntry;
+  fork: StartedAgentSession;
+  signal: AbortSignal;
+}) => Promise<LedgerRowDraft[] | null>;
 
 export interface FileMentionResolverDep {
   resolve(command: string, projectPath: string): Promise<string>;
@@ -145,21 +149,27 @@ export interface FileMentionResolverDep {
 export interface ChatCommandServiceDeps {
   chats: IChatRegistry;
   queue: ChatExecutionCommands;
-  chatViews: ChatViewSeqDep;
-  idleReconciler: { ensureReconciled(chatId: string): Promise<void> };
   ledger: CommandLedger;
   settings: SettingsDep;
   recentTitleIcons: RecentTitleIconSource;
   metadata: MetadataDep;
   agents: AgentRegistryDep;
-  pendingInputs: PendingInputsDep;
   fileMentions: FileMentionResolverDep;
   forkChatFileCopy: ForkChatFileCopyDep;
-  carryOver?: CarryOverDep;
-  chatIds: Pick<ChatIdAllocator, 'allocate'>;
+  readForkedNativeHistory: ForkedNativeHistoryReaderDep;
+  transcripts: TranscriptLedgerService;
   chatListProjector: Pick<ChatListProjector, 'buildOne'>;
   pathCache: Pick<PathCache, 'resolveProjectPath'>;
   ownership: Pick<AgentOwnershipJournal, 'delete'>;
+  handoffs: Pick<
+    AgentHandoffService,
+    | 'resolveTarget'
+    | 'createPreparation'
+    | 'cancelPreparation'
+    | 'seedContinuationLedger'
+    | 'deleteContinuationLedger'
+  >;
+  transientFeeds: Pick<ChatTransientFeedStore, 'validateAction'>;
   chatMutationLock?: KeyedPromiseLock;
 }
 
@@ -168,6 +178,7 @@ export type SubmitForkRunInput = ForkRunCommandRequest;
 
 export interface NormalizedSubmitRunInput {
   chatId: string;
+  transcriptViewId?: string;
   command: string;
   images?: RunAgentTurnOptions['images'];
   clientRequestId: string;
@@ -176,15 +187,19 @@ export interface NormalizedSubmitRunInput {
   expectedAgentId?: string;
   tagsToAdd?: string[];
   permissionFallbackPolicy?: 'require-explicit-bypass';
+  handoff?: AgentHandoffRequest;
+  userMessagePresentation?: UserMessagePresentation;
 }
 
 export interface NormalizedSubmitForkRunInput extends NormalizedSubmitRunInput {
   sourceChatId: string;
+  allowHandoffFork?: boolean;
 }
 
-export type ChatStartInput = StartChatCommandRequest;
+export type ChatStartInput = Omit<StartChatCommandRequest, 'origin'> & { origin: ChatStartOrigin };
 
 export interface ScheduledChatStartInput {
+  chatId: ChatId;
   clientRequestId: string;
   clientMessageId: string;
   agentId: string;
@@ -201,7 +216,9 @@ export interface ScheduledChatStartInput {
 }
 
 export interface NormalizedChatStart {
+  origin: ChatStartOrigin;
   chatId: ChatId;
+  parentChatId: ChatId | null;
   clientRequestId: string;
   clientMessageId: string;
   agentId: string;
@@ -217,10 +234,12 @@ export interface NormalizedChatStart {
   thinkingMode: ThinkingMode;
   agentSettings: AgentSettingsEnvelope;
   tags: string[];
+  userMessagePresentation?: UserMessagePresentation;
 }
 
 export interface ScheduledExistingChatInput {
   chatId: string;
+  transcriptViewId?: string;
   command: string;
   busyBehavior: 'queue' | 'skip';
   clientRequestId: string;
@@ -247,26 +266,8 @@ export interface DeleteChatInput {
   chatId: string;
 }
 
-export interface AcceptedRunPreparation {
-  operation: 'fork-run';
-  prepare(): Promise<void>;
-  compensate(): Promise<void>;
-}
-
 export { CommandValidationError };
-
-export class CommandExecutionControlError extends CommandValidationError {
-  constructor(
-    code: CommandErrorCode,
-    message: string,
-    status: number,
-    retryable: boolean,
-    readonly control: StoredChatExecutionControlState,
-  ) {
-    super(code, message, status, retryable);
-    this.name = 'CommandExecutionControlError';
-  }
-}
+export { CommandExecutionControlError };
 
 export function commandResultFromRecord(
   record: CommandLedgerRecord,
@@ -292,20 +293,6 @@ export function agentTurnResultFromRecord(
     ...commandResultFromRecord(record, status),
     chatId: record.chatId,
     turnId: record.turnId,
-  };
-}
-
-export function runOptionsForCommand(
-  input: AgentRunCommandRequest | ForkRunCommandRequest,
-): RunAgentTurnOptions {
-  return {
-    ...(input.model === undefined ? {} : { model: input.model }),
-    ...(input.permissionMode === undefined ? {} : { permissionMode: input.permissionMode }),
-    ...(input.thinkingMode === undefined ? {} : { thinkingMode: input.thinkingMode }),
-    ...(input.agentSettings === undefined ? {} : { agentSettings: input.agentSettings }),
-    ...(input.apiProviderId === undefined ? {} : { apiProviderId: input.apiProviderId }),
-    ...(input.modelEndpointId === undefined ? {} : { modelEndpointId: input.modelEndpointId }),
-    ...(input.modelProtocol === undefined ? {} : { modelProtocol: input.modelProtocol }),
   };
 }
 
@@ -385,6 +372,16 @@ export class CommandSupport {
     }
   }
 
+  async assertAttachmentsSupported(input: {
+    agentId: string;
+    model: string;
+    apiProviderId?: string | null;
+    modelEndpointId?: string | null;
+    attachments: NonNullable<RunAgentTurnOptions['images']>;
+  }): Promise<void> {
+    await assertAttachmentsSupported(this.deps.agents, input);
+  }
+
   optionsWithoutAttachments(options: RunAgentTurnOptions | undefined): RunAgentTurnOptions {
     const next = { ...(options ?? {}) };
     delete next.images;
@@ -402,6 +399,17 @@ export class CommandSupport {
     throw new CommandValidationError(
       'INTERNAL_ERROR',
       record.error ?? 'The previous execution did not complete',
+      409,
+      false,
+    );
+  }
+
+  async assertCurrentTranscriptView(chatId: string, transcriptViewId: string): Promise<void> {
+    const currentTranscriptViewId = await this.deps.agents.currentTranscriptViewId(chatId);
+    if (currentTranscriptViewId === transcriptViewId) return;
+    throw new CommandValidationError(
+      'STALE_TRANSCRIPT_VIEW',
+      `Transcript view ${transcriptViewId} was replaced by ${currentTranscriptViewId}`,
       409,
       false,
     );
@@ -433,6 +441,7 @@ export class CommandSupport {
 
   async submitHttpRun(
     input: NormalizedSubmitRunInput,
+    preparation?: DirectInputPreparation,
   ): Promise<AgentTurnCommandResponse> {
     const clientRequestId = this.requireClientRequestId(input.clientRequestId);
     const clientMessageId = this.requireClientRequestId(input.clientMessageId, 'clientMessageId');
@@ -441,7 +450,7 @@ export class CommandSupport {
       commandType: 'agent-run',
       chatId: input.chatId,
       clientRequestId,
-      payload: runPayload(input, clientMessageId),
+      payload: agentRunCommandPayload(input, clientMessageId),
       turnId,
     });
     return this.scheduleAcceptedHttpRun(
@@ -449,6 +458,7 @@ export class CommandSupport {
       input,
       { clientRequestId, clientMessageId, turnId },
       'agent-run',
+      preparation,
     );
   }
 
@@ -461,19 +471,26 @@ export class CommandSupport {
       commandLedgerKey('agent-run', input.chatId, clientRequestId),
     );
     if (!existing) return null;
-    if (existing.payloadHash !== commandPayloadHash(runPayload(input, clientMessageId))) {
+    if (existing.payloadHash !== commandPayloadHash(agentRunCommandPayload(input, clientMessageId))) {
       throw new CommandValidationError(
         'IDEMPOTENCY_CONFLICT',
         'clientRequestId was reused with different payload',
         409,
       );
     }
-    if (
-      existing.status === 'failed'
-      && existing.errorCode === PRE_SCHEDULE_FAILURE_ERROR_CODE
-      && existing.publicTerminalAt === undefined
-    ) {
-      return null;
+    const currentChat = this.deps.chats.getChat(input.chatId);
+    const replayDisposition = agentHandoffReplayDisposition({
+      handoff: input.handoff,
+      currentAgentId: currentChat?.agentId,
+      currentOwnershipEpoch: currentChat?.agentOwnershipEpoch,
+      recordStatus: existing.status,
+      isUnpublishedPreScheduleFailure: existing.status === 'failed'
+        && existing.errorCode === PRE_SCHEDULE_FAILURE_ERROR_CODE
+        && existing.publicTerminalAt === undefined,
+    });
+    if (replayDisposition === 'retry') return null;
+    if (replayDisposition === 'return-duplicate') {
+      return this.agentTurnResultWithOptionalChat(existing, 'duplicate', true);
     }
     if (existing.publicTerminalAt === undefined) {
       this.throwRecordedExecutionFailure(existing);
@@ -492,7 +509,7 @@ export class CommandSupport {
     input: NormalizedSubmitRunInput,
     ids: { clientRequestId: string; clientMessageId: string; turnId: string },
     commandType: Extract<AgentExecutionCommandType, 'agent-run' | 'fork-run'>,
-    preparation?: AcceptedRunPreparation,
+    preparation?: DirectInputPreparation,
   ): Promise<AgentTurnCommandResponse> {
     if (ledger.kind === 'conflict') {
       throw new CommandValidationError(
@@ -501,16 +518,20 @@ export class CommandSupport {
         409,
       );
     }
-    const recoveringAcceptedCommand = ledger.kind === 'duplicate'
-      && ledger.record.status === 'accepted';
+    const recoveringAcceptedCommand = ledger.kind === 'duplicate' && ledger.record.status === 'accepted';
     if (ledger.kind === 'duplicate' && !recoveringAcceptedCommand) {
-      return agentTurnResultFromRecord(ledger.record, 'duplicate');
+      return this.agentTurnResultWithOptionalChat(
+        ledger.record,
+        'duplicate',
+        Boolean(input.handoff),
+      );
     }
 
     const options: RunAgentTurnOptions = {
       ...this.optionsWithoutAttachments(input.options),
       clientRequestId: ids.clientRequestId,
       clientMessageId: ids.clientMessageId,
+      ...(input.transcriptViewId ? { transcriptViewId: input.transcriptViewId } : {}),
       turnId: ledger.record.turnId ?? ids.turnId,
     };
     options.commandType = commandType;
@@ -526,53 +547,34 @@ export class CommandSupport {
         },
         content: input.command,
         options,
+        userMessagePresentation: input.userMessagePresentation,
         settlement: this.settlement,
         preparation,
       });
     } catch (error) {
-      throw await this.withCurrentExecutionControl(input.chatId, error);
+      throw await withCurrentExecutionControl({
+        chatId: input.chatId,
+        error,
+        handoff: Boolean(input.handoff),
+        readControl: (chatId) => this.deps.queue.readChatExecutionControl(chatId),
+      });
     }
-    return agentTurnResultFromRecord(
+    return this.agentTurnResultWithOptionalChat(
       ledger.record,
       recoveringAcceptedCommand ? 'duplicate' : 'accepted',
+      Boolean(input.handoff),
     );
   }
 
-  async withCurrentExecutionControl(chatId: string, error: unknown): Promise<unknown> {
-    if (error instanceof CommandExecutionControlError) return error;
-    if (!(error instanceof DomainError) || error.code !== 'SESSION_BUSY') return error;
-
-    let control: StoredChatExecutionControlState;
-    try {
-      control = await this.deps.queue.readChatExecutionControl(chatId);
-    } catch {
-      return error;
-    }
-    return new CommandExecutionControlError(
-      'SESSION_BUSY',
-      error.message,
-      error.status,
-      error.retryable,
-      control,
+  async agentTurnResultWithOptionalChat(
+    record: CommandLedgerRecord,
+    status: CommandAcceptedResponse['status'],
+    includeChat: boolean,
+  ): Promise<AgentTurnCommandResponse> {
+    return withHandoffChatProjection(
+      agentTurnResultFromRecord(record, status),
+      includeChat,
+      (chatId) => this.projectCommandChat(chatId),
     );
   }
-}
-
-function runPayload(input: NormalizedSubmitRunInput, clientMessageId: string): Record<string, unknown> {
-  return {
-    chatId: input.chatId,
-    clientMessageId,
-    command: input.command,
-    images: input.images,
-    permissionMode: input.options?.permissionMode,
-    thinkingMode: input.options?.thinkingMode,
-    agentSettings: input.options?.agentSettings,
-    model: input.options?.model,
-    apiProviderId: input.options?.apiProviderId,
-    modelEndpointId: input.options?.modelEndpointId,
-    modelProtocol: input.options?.modelProtocol,
-    expectedAgentId: input.expectedAgentId,
-    tagsToAdd: input.tagsToAdd,
-    permissionFallbackPolicy: input.permissionFallbackPolicy,
-  };
 }

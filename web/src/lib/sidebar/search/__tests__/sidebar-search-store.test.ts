@@ -8,6 +8,7 @@ import {
 import type { SavedChatSearch } from '$lib/api/settings';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
 import { ApiError } from '$lib/api/client';
+import type { TranscriptSearchStatusV1 } from '$shared/chat-search';
 
 function makeChat(overrides: Partial<ChatSessionRecord>): ChatSessionRecord {
 	return {
@@ -30,9 +31,12 @@ function makeChat(overrides: Partial<ChatSessionRecord>): ChatSessionRecord {
 		isProcessing: false,
 		processingPhase: null,
 		isUnread: false,
+		canReloadFromNativeHistory: false,
 		status: 'running',
 		tags: [],
 		...overrides,
+		parentChat: overrides.parentChat ?? null,
+		agentOwnershipEpoch: overrides.agentOwnershipEpoch ?? null,
 	};
 }
 
@@ -66,6 +70,23 @@ function createStore(
 		...overrides,
 	});
 	return { store, notifyError, logError };
+}
+
+function makeStatus(
+	overrides: Partial<TranscriptSearchStatusV1> = {},
+): TranscriptSearchStatusV1 {
+	return {
+		version: 1,
+		phase: 'rebuilding',
+		chats: { total: 1, indexed: 0, pending: 1, failed: 0, unindexed: 0 },
+		queuedJobs: 1,
+		resync: { completedChats: 0, totalChats: 1 },
+		backlogRows: 1,
+		activeChat: null,
+		lastErrorCode: null,
+		updatedAt: '2026-08-19T00:00:00.000Z',
+		...overrides,
+	};
 }
 
 describe('SidebarSearchStore', () => {
@@ -198,6 +219,23 @@ describe('SidebarSearchStore', () => {
 			expect(store.filteredChats.map((chat) => chat.id)).toEqual(['c1']);
 		});
 
+		it('filters by chat order group', () => {
+			const chats = [
+				makeChat({ id: 'pinned', orderGroup: 'pinned', isPinned: true }),
+				makeChat({ id: 'normal' }),
+				makeChat({ id: 'archived', orderGroup: 'archived', isArchived: true }),
+			];
+			const { store } = createStore(chats);
+
+			store.applyQuery('is:pinned');
+
+			expect(store.filteredChats.map((chat) => chat.id)).toEqual(['pinned']);
+
+			store.openSearchDialog();
+			store.updateDraftQuery('is:!archived');
+			expect(store.dialogFilteredChats.map((chat) => chat.id)).toEqual(['pinned', 'normal']);
+		});
+
 		it('searches transcripts within structured filter candidates', async () => {
 			const chats = [
 				makeChat({ id: 'c1', title: 'Alpha', tags: ['ops'] }),
@@ -210,11 +248,12 @@ describe('SidebarSearchStore', () => {
 					results: [
 						{
 							chatId: 'c1',
+							transcriptViewId: 'view-1',
 							score: 1,
 							matchedMessageCount: 1,
 							snippets: [
 								{
-									messageOrdinal: 2,
+									ordinal: 2,
 									role: 'assistant',
 									timestamp: null,
 									text: 'needle appears in the transcript',
@@ -227,7 +266,9 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 1,
 						pendingChatCount: 0,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				});
 			const { store } = createStore(chats, null, { searchChatTranscripts });
@@ -249,6 +290,40 @@ describe('SidebarSearchStore', () => {
 			);
 		});
 
+		it('searches transcripts within is: filter candidates', async () => {
+			const chats = [
+				makeChat({ id: 'pinned', orderGroup: 'pinned', isPinned: true }),
+				makeChat({ id: 'normal' }),
+				makeChat({ id: 'archived', orderGroup: 'archived', isArchived: true }),
+			];
+			const searchChatTranscripts = vi
+				.fn<NonNullable<SidebarSearchStoreDeps['searchChatTranscripts']>>()
+				.mockResolvedValue({
+					query: 'needle is:!archived',
+					results: [],
+					total: 0,
+					index: {
+						indexedChatCount: 2,
+						pendingChatCount: 0,
+						failedChatCount: 0,
+						unindexedChatCount: 0,
+						unsupportedChatCount: 0,
+						resultsTruncated: false,
+					},
+				});
+			const { store } = createStore(chats, null, { searchChatTranscripts });
+
+			await store.refreshTranscriptSearch('needle is:!archived');
+
+			expect(searchChatTranscripts).toHaveBeenCalledWith(
+				expect.objectContaining({
+					textTokens: ['needle'],
+					chatIds: ['pinned', 'normal'],
+				}),
+				expect.any(Object),
+			);
+		});
+
 		it('short-circuits transcript search when structured filters have no candidates', async () => {
 			const searchChatTranscripts =
 				vi.fn<NonNullable<SidebarSearchStoreDeps['searchChatTranscripts']>>();
@@ -264,7 +339,9 @@ describe('SidebarSearchStore', () => {
 				indexedChatCount: 0,
 				pendingChatCount: 0,
 				failedChatCount: 0,
+				unindexedChatCount: 0,
 				unsupportedChatCount: 0,
+				resultsTruncated: false,
 			});
 		});
 
@@ -276,6 +353,7 @@ describe('SidebarSearchStore', () => {
 			});
 			store.transcriptSearchResults = [{
 				chatId: 'c1',
+				transcriptViewId: 'view-1',
 				score: 1,
 				matchedMessageCount: 1,
 				snippets: [],
@@ -307,13 +385,13 @@ describe('SidebarSearchStore', () => {
 			expect(logError).not.toHaveBeenCalled();
 		});
 
-		it('retries a busy search without surfacing an error', async () => {
+		it('[TLV5-SEARCH.09-UI-01] retries one timeout after exactly one second', async () => {
 			const searchChatTranscripts = vi
 				.fn<NonNullable<SidebarSearchStoreDeps['searchChatTranscripts']>>()
 				.mockRejectedValueOnce(new ApiError(
 					503,
-					'Transcript search is busy',
-					'SEARCH_INDEX_BUSY',
+					'Transcript search timed out',
+					'SEARCH_TIMEOUT',
 					undefined,
 					true,
 				))
@@ -325,7 +403,9 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 1,
 						pendingChatCount: 0,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				});
 			const waitForTranscriptIndexRetry = vi.fn(async () => undefined);
@@ -337,7 +417,7 @@ describe('SidebarSearchStore', () => {
 			await store.refreshTranscriptSearch('needle');
 
 			expect(searchChatTranscripts).toHaveBeenCalledTimes(2);
-			expect(waitForTranscriptIndexRetry).toHaveBeenCalledTimes(1);
+			expect(waitForTranscriptIndexRetry).toHaveBeenCalledWith(1_000, undefined);
 			expect(store.transcriptSearchError).toBeNull();
 			expect(logError).not.toHaveBeenCalled();
 		});
@@ -360,7 +440,9 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 1,
 						pendingChatCount: 0,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				});
 			const waitForTranscriptIndexRetry = vi.fn(async () => undefined);
@@ -377,7 +459,7 @@ describe('SidebarSearchStore', () => {
 			expect(logError).not.toHaveBeenCalled();
 		});
 
-		it('surfaces a busy index after bounded retries are exhausted', async () => {
+		it('[TLV5-SEARCH.09-UI-02] surfaces a busy index after one retry', async () => {
 			const searchChatTranscripts = vi
 				.fn<NonNullable<SidebarSearchStoreDeps['searchChatTranscripts']>>()
 				.mockRejectedValue(new ApiError(
@@ -394,12 +476,13 @@ describe('SidebarSearchStore', () => {
 
 			await store.refreshTranscriptSearch('needle');
 
-			expect(searchChatTranscripts).toHaveBeenCalledTimes(4);
+			expect(searchChatTranscripts).toHaveBeenCalledTimes(2);
 			expect(store.transcriptSearchError).not.toBeNull();
 			expect(logError).toHaveBeenCalledTimes(1);
 		});
 
-		it('polls bounded index progress until pending chats become searchable', async () => {
+		it('[TLV5-SEARCH.09-UI-03] parks pending results until a terminal status refresh', async () => {
+			vi.useFakeTimers();
 			const searchChatTranscripts = vi
 				.fn<NonNullable<SidebarSearchStoreDeps['searchChatTranscripts']>>()
 				.mockResolvedValueOnce({
@@ -410,7 +493,9 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 0,
 						pendingChatCount: 1,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				})
 				.mockResolvedValueOnce({
@@ -418,6 +503,7 @@ describe('SidebarSearchStore', () => {
 					results: [
 						{
 							chatId: 'c1',
+							transcriptViewId: 'view-1',
 							score: 1,
 							matchedMessageCount: 1,
 							snippets: [],
@@ -428,30 +514,44 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 1,
 						pendingChatCount: 0,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				});
-			const waitForTranscriptIndexRetry = vi.fn(async () => undefined);
-			const { store } = createStore([makeChat({ id: 'c1' })], null, {
-				searchChatTranscripts,
-				waitForTranscriptIndexRetry,
-			});
+			try {
+				const waitForTranscriptIndexRetry = vi.fn(async () => undefined);
+				const { store } = createStore([makeChat({ id: 'c1' })], null, {
+					searchChatTranscripts,
+					waitForTranscriptIndexRetry,
+				});
 
-			await store.refreshTranscriptSearch('needle');
+				await store.refreshTranscriptSearch('needle');
 
-			expect(searchChatTranscripts).toHaveBeenCalledTimes(2);
-			expect(waitForTranscriptIndexRetry).toHaveBeenCalledTimes(1);
-			expect(store.transcriptSearchIndex).toEqual({
-				indexedChatCount: 1,
-				pendingChatCount: 0,
-				failedChatCount: 0,
-				unsupportedChatCount: 0,
-			});
-			expect(store.transcriptSearchResults.map((result) => result.chatId)).toEqual(['c1']);
-			expect(store.transcriptSearchIndexing).toBe(false);
+				expect(searchChatTranscripts).toHaveBeenCalledTimes(1);
+				expect(waitForTranscriptIndexRetry).not.toHaveBeenCalled();
+				expect(store.transcriptSearchIndexing).toBe(true);
+
+				store.applyTranscriptSearchStatus(makeStatus({
+					phase: 'ready',
+					chats: { total: 1, indexed: 1, pending: 0, failed: 0, unindexed: 0 },
+					queuedJobs: 0,
+					resync: null,
+					backlogRows: 0,
+				}));
+				await vi.runAllTimersAsync();
+
+				expect(searchChatTranscripts).toHaveBeenCalledTimes(2);
+				expect(store.transcriptSearchIndex?.pendingChatCount).toBe(0);
+				expect(store.transcriptSearchResults.map((result) => result.chatId)).toEqual(['c1']);
+				expect(store.transcriptSearchIndexing).toBe(false);
+				store.destroy();
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
-		it('stops polling incomplete startup indexing after a bounded number of attempts', async () => {
+		it('[TLV5-SEARCH.09-UI-04] does not poll without status progress', async () => {
 			const searchChatTranscripts = vi
 				.fn<NonNullable<SidebarSearchStoreDeps['searchChatTranscripts']>>()
 				.mockResolvedValue({
@@ -462,7 +562,9 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 0,
 						pendingChatCount: 1,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				});
 			const waitForTranscriptIndexRetry = vi.fn(async () => undefined);
@@ -472,11 +574,63 @@ describe('SidebarSearchStore', () => {
 			});
 
 			await store.refreshTranscriptSearch('needle');
+			store.applyTranscriptSearchStatus(makeStatus());
 
-			expect(searchChatTranscripts).toHaveBeenCalledTimes(4);
-			expect(waitForTranscriptIndexRetry).toHaveBeenCalledTimes(3);
+			expect(searchChatTranscripts).toHaveBeenCalledTimes(1);
+			expect(waitForTranscriptIndexRetry).not.toHaveBeenCalled();
 			expect(store.transcriptSearchLoading).toBe(false);
-			expect(store.transcriptSearchIndexing).toBe(false);
+			expect(store.transcriptSearchIndexing).toBe(true);
+			expect(store.transcriptSearchStatus).toEqual(makeStatus());
+			store.destroy();
+		});
+
+		it('[TLV5-SEARCH.09-UI-05] coalesces progress refreshes and flushes terminal status', async () => {
+			vi.useFakeTimers();
+			try {
+				const pending = {
+					query: 'needle',
+					results: [],
+					total: 0,
+					index: {
+						indexedChatCount: 0,
+						pendingChatCount: 1,
+						failedChatCount: 0,
+						unindexedChatCount: 0,
+						unsupportedChatCount: 0,
+						resultsTruncated: false,
+					},
+				};
+				const searchChatTranscripts = vi
+					.fn<NonNullable<SidebarSearchStoreDeps['searchChatTranscripts']>>()
+					.mockResolvedValue(pending);
+				const { store } = createStore([makeChat({ id: 'c1' })], null, {
+					searchChatTranscripts,
+				});
+				await store.refreshTranscriptSearch('needle');
+
+				for (const indexed of [1, 2, 3]) {
+					store.applyTranscriptSearchStatus(makeStatus({
+						chats: { total: indexed + 1, indexed, pending: 1, failed: 0, unindexed: 0 },
+					}));
+				}
+				await vi.advanceTimersByTimeAsync(999);
+				expect(searchChatTranscripts).toHaveBeenCalledTimes(1);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(searchChatTranscripts).toHaveBeenCalledTimes(2);
+
+				store.applyTranscriptSearchStatus(makeStatus({
+					phase: 'degraded',
+					chats: { total: 4, indexed: 3, pending: 0, failed: 1, unindexed: 0 },
+					queuedJobs: 0,
+					resync: null,
+					backlogRows: 0,
+				}));
+				await vi.runAllTimersAsync();
+				expect(searchChatTranscripts).toHaveBeenCalledTimes(3);
+				store.destroy();
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it('surfaces localized failures but treats aborts as silent cancellation', async () => {
@@ -510,11 +664,12 @@ describe('SidebarSearchStore', () => {
 					results: [
 						{
 							chatId: 'c2',
+							transcriptViewId: 'view-2',
 							score: 1,
 							matchedMessageCount: 1,
 							snippets: [
 								{
-									messageOrdinal: 4,
+									ordinal: 4,
 									role: 'user',
 									timestamp: null,
 									text: 'needle was only in the chat body',
@@ -527,7 +682,9 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 2,
 						pendingChatCount: 0,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				});
 			const { store } = createStore(chats, null, { searchChatTranscripts });
@@ -548,6 +705,7 @@ describe('SidebarSearchStore', () => {
 					results: [
 						{
 							chatId: 'c1',
+							transcriptViewId: 'view-1',
 							score: 1,
 							matchedMessageCount: 1,
 							snippets: [],
@@ -558,7 +716,9 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 1,
 						pendingChatCount: 0,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				});
 			const { store } = createStore(chats, null, { searchChatTranscripts });
@@ -580,7 +740,9 @@ describe('SidebarSearchStore', () => {
 					indexedChatCount: number;
 					pendingChatCount: number;
 					failedChatCount: number;
+					unindexedChatCount: number;
 					unsupportedChatCount: number;
+					resultsTruncated: boolean;
 				};
 			}>();
 			const searchChatTranscripts = vi
@@ -590,11 +752,12 @@ describe('SidebarSearchStore', () => {
 					results: [
 						{
 							chatId: 'c2',
+							transcriptViewId: 'view-2',
 							score: 1,
 							matchedMessageCount: 1,
 							snippets: [
 								{
-									messageOrdinal: 4,
+									ordinal: 4,
 									role: 'user',
 									timestamp: null,
 									text: 'needle was only in the chat body',
@@ -607,7 +770,9 @@ describe('SidebarSearchStore', () => {
 						indexedChatCount: 2,
 						pendingChatCount: 0,
 						failedChatCount: 0,
+						unindexedChatCount: 0,
 						unsupportedChatCount: 0,
+						resultsTruncated: false,
 					},
 				})
 				.mockReturnValueOnce(deferred.promise);
@@ -633,7 +798,9 @@ describe('SidebarSearchStore', () => {
 					indexedChatCount: 2,
 					pendingChatCount: 0,
 					failedChatCount: 0,
+					unindexedChatCount: 0,
 					unsupportedChatCount: 0,
+					resultsTruncated: false,
 				},
 			});
 			await pending;
@@ -654,6 +821,8 @@ describe('SidebarSearchStore', () => {
 				{ lastActivityAt: '2026-03-27T09:00:00.000Z' },
 				{ isProcessing: true },
 				{ isUnread: true },
+				{ isPinned: true },
+				{ isArchived: true },
 				{ tags: ['ops'] },
 			];
 
@@ -801,5 +970,93 @@ describe('SidebarSearchStore', () => {
 			expect(store.savedSearches.map((search) => search.id)).toEqual(['s1', 's2', 's3']);
 			expect(notifyError).toHaveBeenCalledWith('Failed to reorder saved searches.');
 		});
+	});
+});
+
+describe('openTranscriptResult', () => {
+	function resultFor(chatId: string) {
+		return {
+			chatId,
+			transcriptViewId: 'view-1',
+			score: 1,
+			matchedMessageCount: 1,
+			snippets: [{
+				ordinal: 4,
+				role: 'assistant' as const,
+				text: 'needle',
+				highlights: [],
+				timestamp: '2026-01-01T00:00:00.000Z',
+			}],
+		};
+	}
+
+	function navigationStore(overrides: Partial<SidebarSearchStoreDeps> = {}) {
+		const store = createSidebarSearchStore({
+			getChats: () => [makeChat({ id: 'chat-1' })],
+			getSelectedChatId: () => null,
+			getTranscriptSearchEnabled: () => true,
+			notifyError: vi.fn(),
+			...overrides,
+		});
+		store.transcriptSearchResults = [resultFor('chat-1')];
+		return store;
+	}
+
+	it('resolves the view-qualified snippet and opens at its seq', async () => {
+		const navigate = vi.fn(async () => ({ chatId: 'chat-1', ordinal: 4 }));
+		const store = navigationStore({ navigateToSearchResult: navigate });
+		const opened = vi.fn();
+
+		await store.openTranscriptResult('chat-1', opened);
+
+		expect(navigate).toHaveBeenCalledWith({
+			chatId: 'chat-1',
+			transcriptViewId: 'view-1',
+			ordinal: 4,
+		});
+		expect(opened).toHaveBeenCalledWith('chat-1', 4);
+	});
+
+	it('removes a stale result, requeries, and opens without a seq', async () => {
+		const navigate = vi.fn(async () => {
+			throw new ApiError(409, 'stale', 'SEARCH_RESULT_STALE');
+		});
+		const search = vi.fn(async () => ({
+			query: 'needle',
+			results: [],
+			total: 0,
+			index: {
+				indexedChatCount: 1,
+				pendingChatCount: 0,
+				failedChatCount: 0,
+				unindexedChatCount: 0,
+				unsupportedChatCount: 0,
+				resultsTruncated: false,
+			},
+		}));
+		const store = navigationStore({
+			navigateToSearchResult: navigate,
+			searchChatTranscripts: search,
+		});
+		store.transcriptSearchQuery = 'needle';
+		const opened = vi.fn();
+
+		await store.openTranscriptResult('chat-1', opened);
+
+		expect(store.transcriptSearchResults).toEqual([]);
+		expect(opened).toHaveBeenCalledWith('chat-1', null);
+		expect(search).toHaveBeenCalled();
+	});
+
+	it('opens a chat without a transcript snippet directly', async () => {
+		const navigate = vi.fn();
+		const store = navigationStore({ navigateToSearchResult: navigate });
+		store.transcriptSearchResults = [];
+		const opened = vi.fn();
+
+		await store.openTranscriptResult('chat-1', opened);
+
+		expect(navigate).not.toHaveBeenCalled();
+		expect(opened).toHaveBeenCalledWith('chat-1', null);
 	});
 });

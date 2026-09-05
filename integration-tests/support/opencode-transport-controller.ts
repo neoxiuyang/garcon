@@ -1,7 +1,7 @@
 // Test-side control of the supervisor's optional reverse proxy. The controller appends
-// directives (hold the next connected frame, release it, reset an exact active global
-// connection) and waits on proxy observations; both files are atomic JSON snapshots below the
-// fixture proxy directory. Tests synchronize on observed state, never on guessed sleeps.
+// directives (hold selected stream frames or HTTP responses, release them, or reset an exact
+// active global connection) and waits on proxy observations; both files are atomic JSON snapshots
+// below the fixture proxy directory. Tests synchronize on observed state, never on guessed sleeps.
 
 import { join } from 'node:path';
 import type { IntegrationDirectories } from './integration-fixture.js';
@@ -10,8 +10,13 @@ import { readJsonFile, writeJsonAtomic } from './opencode-process-supervisor.js'
 
 interface TransportDirective {
   seq: number;
-  action: 'hold' | 'release' | 'reset';
+  action: 'hold' | 'hold-through-markers' | 'release' | 'reset'
+    | 'hold-response' | 'release-response';
   connectionId?: number;
+  responseId?: number;
+  path?: string;
+  startMarker?: string;
+  endMarker?: string;
 }
 
 interface TransportDirectives {
@@ -23,7 +28,17 @@ export interface GlobalConnectionObservation {
   path: string;
   held: boolean;
   released: boolean;
+  markerHeld: boolean;
+  endMarkerObserved: boolean;
   reset: boolean;
+  closed: boolean;
+}
+
+export interface HeldResponseObservation {
+  id: number;
+  path: string;
+  held: boolean;
+  released: boolean;
   closed: boolean;
 }
 
@@ -31,6 +46,7 @@ interface TransportObservations {
   appliedSeq: number;
   requests: Array<{ method: string; path: string }>;
   connections: GlobalConnectionObservation[];
+  responses: HeldResponseObservation[];
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -72,6 +88,48 @@ export class OpenCodeTransportController {
   }
 
   async releaseConnectedFrame(connectionId: number): Promise<void> {
+    await this.releaseGlobalConnection(connectionId);
+  }
+
+  async holdGlobalStreamThroughMarkers(
+    connectionId: number,
+    startMarker: string,
+    endMarker: string,
+  ): Promise<void> {
+    const seq = await this.#append({
+      action: 'hold-through-markers',
+      connectionId,
+      startMarker,
+      endMarker,
+    });
+    await this.#waitForObservation(
+      (observations) => observations.appliedSeq >= seq ? observations.appliedSeq : null,
+      `marker hold directive ${seq} was never applied`,
+      DEFAULT_TIMEOUT_MS,
+    );
+  }
+
+  async waitForStartMarkerHeld(connectionId: number): Promise<void> {
+    await this.#waitForObservation(
+      (observations) => observations.connections.find(
+        (entry) => entry.id === connectionId && entry.markerHeld,
+      ),
+      `connection ${connectionId} never held the start marker`,
+      DEFAULT_TIMEOUT_MS,
+    );
+  }
+
+  async waitForEndMarkerBuffered(connectionId: number): Promise<void> {
+    await this.#waitForObservation(
+      (observations) => observations.connections.find(
+        (entry) => entry.id === connectionId && entry.endMarkerObserved,
+      ),
+      `connection ${connectionId} never buffered the end marker`,
+      DEFAULT_TIMEOUT_MS,
+    );
+  }
+
+  async releaseGlobalConnection(connectionId: number): Promise<void> {
     await this.#append({ action: 'release', connectionId });
     await this.#waitForObservation(
       (observations) => observations.connections.find(
@@ -102,6 +160,37 @@ export class OpenCodeTransportController {
     );
   }
 
+  async holdNextResponse(path: string): Promise<void> {
+    const seq = await this.#append({ action: 'hold-response', path });
+    await this.#waitForObservation(
+      (observations) => observations.appliedSeq >= seq ? observations.appliedSeq : null,
+      `response hold directive ${seq} was never applied`,
+      DEFAULT_TIMEOUT_MS,
+    );
+  }
+
+  async waitForResponseHeld(path: string): Promise<number> {
+    const response = await this.#waitForObservation(
+      (observations) => observations.responses.find(
+        (entry) => entry.path === path && entry.held && !entry.released,
+      ),
+      `response for ${path} was never held`,
+      DEFAULT_TIMEOUT_MS,
+    );
+    return response.id;
+  }
+
+  async releaseResponse(responseId: number): Promise<void> {
+    await this.#append({ action: 'release-response', responseId });
+    await this.#waitForObservation(
+      (observations) => observations.responses.find(
+        (entry) => entry.id === responseId && entry.released,
+      ),
+      `response ${responseId} was never released`,
+      DEFAULT_TIMEOUT_MS,
+    );
+  }
+
   async waitForGlobalConnectionCount(
     count: number,
     timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -117,6 +206,16 @@ export class OpenCodeTransportController {
 
   async requests(): Promise<Array<{ method: string; path: string }>> {
     return (await this.#observations())?.requests ?? [];
+  }
+
+  async waitForRequest(method: string, pathPrefix: string): Promise<{ method: string; path: string }> {
+    return this.#waitForObservation(
+      (observations) => observations.requests.find(
+        (request) => request.method === method && request.path.startsWith(pathPrefix),
+      ),
+      `${method} request below ${pathPrefix} was never observed`,
+      DEFAULT_TIMEOUT_MS,
+    );
   }
 
   async connections(): Promise<GlobalConnectionObservation[]> {

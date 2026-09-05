@@ -9,7 +9,7 @@
 
 import { Database } from 'bun:sqlite';
 import { readdirSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentSettingsEnvelope } from '../../common/agent-integration.js';
@@ -17,8 +17,12 @@ import type {
   AgentRunCommandRequest,
   StartChatCommandRequest,
 } from '../../common/chat-command-contracts.js';
-import { FakeChatCompletionsModel } from './fake-chat-completions-model.js';
+import {
+  FakeChatCompletionsModel,
+  type ChatCompletionsFault,
+} from './fake-chat-completions-model.js';
 import type { IntegrationDirectories } from './integration-fixture.js';
+import { waitForPersistedNativeSession } from './persisted-chat.js';
 import {
   buildOpenCodeProviderEnvironment,
   PINNED_OPENCODE_VERSION,
@@ -43,6 +47,25 @@ export const OPENCODE_TEST_PROVIDER = 'garcon-fake';
 export const OPENCODE_TEST_MODEL_ID = 'fake-model';
 export const OPENCODE_TEST_MODEL = `${OPENCODE_TEST_PROVIDER}/${OPENCODE_TEST_MODEL_ID}`;
 export const OPENCODE_TEST_THINKING_MODE = 'none';
+// Declared with reasoning: true so the server derives low/medium/high thinking
+// variants, letting scripted tests pin variant selection end to end.
+export const OPENCODE_TEST_REASONING_MODEL_ID = 'fake-reasoning';
+export const OPENCODE_TEST_REASONING_MODEL = `${OPENCODE_TEST_PROVIDER}/${OPENCODE_TEST_REASONING_MODEL_ID}`;
+
+// OpenCode 1.18.22 makes one initial request plus five retries for retryable failures.
+// https://github.com/anomalyco/opencode/blob/2b72179c663cadcb54f54d9f19221b3fb3d11fb6/packages/opencode/src/session/retry.ts#L31-L31
+export const OPENCODE_RETRY_EXHAUSTION_REQUEST_COUNT = 6;
+
+type HttpChatCompletionsFault = Extract<ChatCompletionsFault, { kind: 'http-error' }>;
+
+export function scriptOpenCodeRetryExhaustion(
+  model: FakeChatCompletionsModel,
+  fault: Omit<HttpChatCompletionsFault, 'retryAfterMs'>,
+): void {
+  for (let attempt = 0; attempt < OPENCODE_RETRY_EXHAUSTION_REQUEST_COUNT; attempt += 1) {
+    model.scriptFault({ ...fault, retryAfterMs: 0 });
+  }
+}
 
 const SYSTEM_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
@@ -52,7 +75,7 @@ const OPENCODE_AGENT_SETTINGS: AgentSettingsEnvelope = {
   values: {},
 };
 
-// OpenCode 1.18.4 schedules an @opencode-ai/plugin install for every config directory and
+// OpenCode 1.18.22 schedules an @opencode-ai/plugin install for every config directory and
 // skips reification only when node_modules exists and package.json plus package-lock.json
 // already declare the pinned plugin. Seeding these bytes keeps provider runtime offline; the
 // loopback npm registry trap turns any future attempt into an otherRequests() violation.
@@ -109,16 +132,31 @@ export function openCodePaths(directories: IntegrationDirectories): OpenCodePath
   };
 }
 
-function openCodeConfig(modelBaseUrl: string): Record<string, unknown> {
+function openCodeConfig(
+  modelBaseUrl: string,
+  modelId: string,
+  options: { nestedTaskAgent?: boolean; reasoningModel?: boolean; subagentDepth?: number } = {},
+): Record<string, unknown> {
+  const agentModel = `${OPENCODE_TEST_PROVIDER}/${modelId}`;
   return {
     formatter: false,
     lsp: false,
+    ...(options.subagentDepth === undefined ? {} : { subagent_depth: options.subagentDepth }),
     enabled_providers: [OPENCODE_TEST_PROVIDER],
-    model: OPENCODE_TEST_MODEL,
-    small_model: OPENCODE_TEST_MODEL,
+    model: agentModel,
+    small_model: agentModel,
     agent: {
       title: { disable: true },
       summary: { disable: true },
+      ...(options.nestedTaskAgent
+        ? {
+            'scripted-nested': {
+              mode: 'subagent',
+              description: 'Exercises deterministic nested task behavior.',
+              permission: { task: 'allow' },
+            },
+          }
+        : {}),
     },
     provider: {
       [OPENCODE_TEST_PROVIDER]: {
@@ -127,10 +165,14 @@ function openCodeConfig(modelBaseUrl: string): Record<string, unknown> {
         env: [],
         npm: '@ai-sdk/openai-compatible',
         models: {
-          [OPENCODE_TEST_MODEL_ID]: {
-            id: OPENCODE_TEST_MODEL_ID,
+          [modelId]: {
+            id: modelId,
             name: 'Garcon Fake Model',
-            attachment: false,
+            attachment: true,
+            // The image input modality is what unsupportedParts() gates on;
+            // without it OpenCode replaces file parts with an error text part.
+            // https://github.com/anomalyco/opencode/blob/49c69c5ed3ccf706b61b3febb43c8aaff7f8325e/packages/opencode/src/provider/transform.ts#L386-L422
+            modalities: { input: ['text', 'image'], output: ['text'] },
             reasoning: false,
             temperature: false,
             tool_call: true,
@@ -139,6 +181,21 @@ function openCodeConfig(modelBaseUrl: string): Record<string, unknown> {
             cost: { input: 0, output: 0 },
             options: {},
           },
+          ...(options.reasoningModel ? {
+            [OPENCODE_TEST_REASONING_MODEL_ID]: {
+              id: OPENCODE_TEST_REASONING_MODEL_ID,
+              name: 'Garcon Fake Reasoning',
+              attachment: false,
+              modalities: { input: ['text'], output: ['text'] },
+              reasoning: true,
+              temperature: false,
+              tool_call: true,
+              release_date: '2025-01-01',
+              limit: { context: 100_000, output: 10_000 },
+              cost: { input: 0, output: 0 },
+              options: {},
+            },
+          } : {}),
         },
         options: {
           apiKey: 'garcon-test-key',
@@ -161,7 +218,7 @@ function assertFixtureOwnedPaths(paths: OpenCodePaths, fixtureRoot: string): voi
   }
 }
 
-// OpenCode 1.18.4 has no hermetic override for macOS managed-preference plist reads, so the
+// OpenCode 1.18.22 has no hermetic override for macOS managed-preference plist reads, so the
 // real-binary tier runs on Linux only; unit coverage remains cross-platform.
 export function assertScriptedOpenCodePlatform(platform: NodeJS.Platform = process.platform): void {
   if (platform !== 'linux') {
@@ -173,6 +230,7 @@ export function assertScriptedOpenCodePlatform(platform: NodeJS.Platform = proce
 
 export interface ScriptedOpenCodeTestEnvironment {
   readonly model: FakeChatCompletionsModel;
+  readonly agentModel: string;
   resolveServerEnvironment(directories: IntegrationDirectories): Record<string, string>;
   prepareWorkspace(directories: IntegrationDirectories): Promise<void>;
   afterGarconStop(directories: IntegrationDirectories): Promise<void>;
@@ -182,11 +240,18 @@ export interface ScriptedOpenCodeTestEnvironment {
 
 export function startScriptedOpenCodeTestEnvironment(options: {
   autoCompact?: boolean;
+  experimentalPlanMode?: boolean;
+  modelId?: string;
+  nestedTaskAgent?: boolean;
   proxy?: boolean;
   platform?: NodeJS.Platform;
+  reasoningModel?: boolean;
+  subagentDepth?: number;
 } = {}): ScriptedOpenCodeTestEnvironment {
   assertScriptedOpenCodePlatform(options.platform);
   const model = FakeChatCompletionsModel.start();
+  const modelId = options.modelId ?? OPENCODE_TEST_MODEL_ID;
+  const agentModel = `${OPENCODE_TEST_PROVIDER}/${modelId}`;
   const preparedRoots = new Set<string>();
   const cleanedRoots = new Set<string>();
 
@@ -228,6 +293,9 @@ export function startScriptedOpenCodeTestEnvironment(options: {
     if (!options.autoCompact) {
       environment.OPENCODE_DISABLE_AUTOCOMPACT = '1';
     }
+    if (options.experimentalPlanMode) {
+      environment.OPENCODE_EXPERIMENTAL_PLAN_MODE = '1';
+    }
     if (options.proxy) {
       environment.GARCON_TEST_OPENCODE_PROXY_DIR = paths.proxy;
     }
@@ -236,6 +304,7 @@ export function startScriptedOpenCodeTestEnvironment(options: {
 
   return {
     model,
+    agentModel,
     resolveServerEnvironment,
     async prepareWorkspace(directories) {
       preparedRoots.add(directories.root);
@@ -256,17 +325,15 @@ export function startScriptedOpenCodeTestEnvironment(options: {
       ]) {
         await mkdir(directory, { recursive: true });
       }
-      await writeFile(paths.config, JSON.stringify(openCodeConfig(model.baseUrl), null, 2), {
+      await writeFile(paths.config, JSON.stringify(openCodeConfig(model.baseUrl, modelId, {
+        nestedTaskAgent: options.nestedTaskAgent,
+        reasoningModel: options.reasoningModel,
+        subagentDepth: options.subagentDepth,
+      }), null, 2), {
         mode: 0o600,
       });
       await writeOpenCodePluginSeed(paths.globalConfig);
-      const shim = join(paths.bin, 'opencode');
-      await writeFile(shim, [
-        '#!/bin/sh',
-        `exec ${shellQuote(process.execPath)} ${shellQuote(SUPERVISOR_MODULE)} "$@"`,
-        '',
-      ].join('\n'), { mode: 0o755 });
-      await chmod(shim, 0o755);
+      await writeOpenCodeSupervisorShim(paths.bin);
       const version = await verifyPinnedBinaryVersion({
         binary: OPENCODE_BINARY,
         env: buildOpenCodeProviderEnvironment(resolveServerEnvironment(directories)),
@@ -277,55 +344,7 @@ export function startScriptedOpenCodeTestEnvironment(options: {
       } satisfies OpenCodeBinaryVerification);
     },
     async afterGarconStop(directories) {
-      const failures: string[] = [];
-      const deadline = Date.now() + 5_000;
-      let records = await readSupervisorStateRecords(directories);
-      while (Date.now() < deadline) {
-        records = await readSupervisorStateRecords(directories);
-        if (!records.flatMap(({ state }) => processIdentities(state)).some(identityAlive)) break;
-        await Bun.sleep(20);
-      }
-      records = await readSupervisorStateRecords(directories);
-      for (const record of records) {
-        const survivors = processIdentities(record.state).filter(identityAlive);
-        if (survivors.length === 0) continue;
-
-        // Re-reading immediately before signaling prevents an old state snapshot from acting
-        // on a later wrapper generation that reused the same state-file PID.
-        const latest = await readJsonFile<OpenCodeProcessState>(record.path);
-        if (
-          !latest
-          || latest.generationId !== record.state.generationId
-        ) {
-          failures.push(
-            `OpenCode generation ${record.state.generationId} survived without a matching signal-safe record`,
-          );
-          continue;
-        }
-        const signalable = processIdentities(latest).filter(identityAlive);
-        for (const identity of signalable) {
-          try {
-            // The final identity check narrows the unavoidable /proc-to-kill interval and
-            // refuses any PID whose Linux start time no longer matches the test record.
-            if (identityAlive(identity)) process.kill(identity.pid, 'SIGKILL');
-          } catch {
-            // Already gone between the check and the signal.
-          }
-        }
-        const signalDeadline = Date.now() + 1_000;
-        while (Date.now() < signalDeadline && signalable.some(identityAlive)) {
-          await Bun.sleep(10);
-        }
-        const remaining = signalable.filter(identityAlive).map(({ pid }) => pid);
-        failures.push(
-          `OpenCode wrapper ${latest.wrapperPid} (provider ${latest.providerPid}, mode ${latest.mode})`
-          + ` survived Garcon stop; signaled owned identities ${signalable.map(({ pid }) => pid).join(', ')}`,
-          ...remaining.map((pid) => `OpenCode identity ${pid} survived its cleanup SIGKILL`),
-        );
-      }
-      if (failures.length > 0) {
-        throw new Error(`OpenCode process cleanup failed:\n${failures.join('\n')}`);
-      }
+      await terminateOrphanedOpenCodeSupervisors(directories);
       cleanedRoots.add(directories.root);
     },
     extraDiagnostics(directories) {
@@ -333,6 +352,7 @@ export function startScriptedOpenCodeTestEnvironment(options: {
       return {
         opencode: {
           version: OPENCODE_VERSION,
+          model: agentModel,
           configPath: paths.config,
           databasePath: paths.database,
           mode: options.proxy ? 'proxy' : 'direct',
@@ -379,6 +399,72 @@ export function startScriptedOpenCodeTestEnvironment(options: {
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+// Routes every `opencode` invocation through the test-only supervisor so provider
+// processes stay identifiable and sweepable after a hard Garcon stop.
+export async function writeOpenCodeSupervisorShim(binDir: string): Promise<void> {
+  const shim = join(binDir, 'opencode');
+  await writeFile(shim, [
+    '#!/bin/sh',
+    `exec ${shellQuote(process.execPath)} ${shellQuote(SUPERVISOR_MODULE)} "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  await chmod(shim, 0o755);
+}
+
+export async function terminateOrphanedOpenCodeSupervisors(
+  directories: IntegrationDirectories,
+): Promise<void> {
+  const failures: string[] = [];
+  const deadline = Date.now() + 5_000;
+  let records = await readSupervisorStateRecords(directories);
+  while (Date.now() < deadline) {
+    records = await readSupervisorStateRecords(directories);
+    if (!records.flatMap(({ state }) => processIdentities(state)).some(identityAlive)) break;
+    await Bun.sleep(20);
+  }
+  records = await readSupervisorStateRecords(directories);
+  for (const record of records) {
+    const survivors = processIdentities(record.state).filter(identityAlive);
+    if (survivors.length === 0) continue;
+
+    // Re-reading immediately before signaling prevents an old state snapshot from acting
+    // on a later wrapper generation that reused the same state-file PID.
+    const latest = await readJsonFile<OpenCodeProcessState>(record.path);
+    if (
+      !latest
+      || latest.generationId !== record.state.generationId
+    ) {
+      failures.push(
+        `OpenCode generation ${record.state.generationId} survived without a matching signal-safe record`,
+      );
+      continue;
+    }
+    const signalable = processIdentities(latest).filter(identityAlive);
+    for (const identity of signalable) {
+      try {
+        // The final identity check narrows the unavoidable /proc-to-kill interval and
+        // refuses any PID whose Linux start time no longer matches the test record.
+        if (identityAlive(identity)) process.kill(identity.pid, 'SIGKILL');
+      } catch {
+        // Already gone between the check and the signal.
+      }
+    }
+    const signalDeadline = Date.now() + 1_000;
+    while (Date.now() < signalDeadline && signalable.some(identityAlive)) {
+      await Bun.sleep(10);
+    }
+    const remaining = signalable.filter(identityAlive).map(({ pid }) => pid);
+    failures.push(
+      `OpenCode wrapper ${latest.wrapperPid} (provider ${latest.providerPid}, mode ${latest.mode})`
+      + ` survived Garcon stop; signaled owned identities ${signalable.map(({ pid }) => pid).join(', ')}`,
+      ...remaining.map((pid) => `OpenCode identity ${pid} survived its cleanup SIGKILL`),
+    );
+  }
+  if (failures.length > 0) {
+    throw new Error(`OpenCode process cleanup failed:\n${failures.join('\n')}`);
+  }
 }
 
 export async function writeOpenCodePluginSeed(globalConfigDir: string): Promise<void> {
@@ -483,23 +569,55 @@ export async function waitForSupervisorExit(
   );
 }
 
+// Kills the exact recorded provider process after identity verification so a test exercises
+// Garcon's reaction to a genuine post-readiness server death rather than a simulated one.
+// The supervisor observes the provider exit and winds the wrapper down itself.
+export async function killScriptedOpenCodeProvider(
+  state: OpenCodeProcessState,
+  signal: NodeJS.Signals = 'SIGKILL',
+  timeoutMs = 10_000,
+): Promise<void> {
+  if (!state.providerPid || !state.providerStartTimeTicks) {
+    throw new Error('OpenCode supervisor state has no verified provider process identity.');
+  }
+  const identity: OpenCodeProcessIdentity = {
+    pid: state.providerPid,
+    startTimeTicks: state.providerStartTimeTicks,
+  };
+  if (!identityAlive(identity)) {
+    throw new Error('OpenCode provider process exited before the test could kill it.');
+  }
+  process.kill(identity.pid, signal);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!identityAlive(identity)) return;
+    await Bun.sleep(20);
+  }
+  throw new Error(`OpenCode provider process ${identity.pid} survived ${signal}.`);
+}
+
 export function scriptedOpenCodeStartRequest(input: {
   chatId: string;
   projectPath: string;
   command: string;
   permissionMode?: StartChatCommandRequest['permissionMode'];
+  images?: StartChatCommandRequest['images'];
+  model?: StartChatCommandRequest['model'];
+  thinkingMode?: StartChatCommandRequest['thinkingMode'];
 }): StartChatCommandRequest {
   return {
+    origin: 'interactive',
     clientRequestId: crypto.randomUUID(),
     clientMessageId: crypto.randomUUID(),
     chatId: input.chatId,
     agentId: 'opencode',
     projectPath: input.projectPath,
-    model: OPENCODE_TEST_MODEL,
+    model: input.model ?? OPENCODE_TEST_MODEL,
     permissionMode: input.permissionMode ?? 'bypassPermissions',
-    thinkingMode: OPENCODE_TEST_THINKING_MODE,
+    thinkingMode: input.thinkingMode ?? OPENCODE_TEST_THINKING_MODE,
     agentSettings: OPENCODE_AGENT_SETTINGS,
     command: input.command,
+    ...(input.images ? { images: input.images } : {}),
   };
 }
 
@@ -507,16 +625,18 @@ export function scriptedOpenCodeRunRequest(input: {
   chatId: string;
   command: string;
   permissionMode?: AgentRunCommandRequest['permissionMode'];
-}): AgentRunCommandRequest {
+  model?: AgentRunCommandRequest['model'];
+  thinkingMode?: AgentRunCommandRequest['thinkingMode'];
+}): Omit<AgentRunCommandRequest, 'transcriptViewId'> {
   return {
     clientRequestId: crypto.randomUUID(),
     clientMessageId: crypto.randomUUID(),
     chatId: input.chatId,
     command: input.command,
     permissionMode: input.permissionMode ?? 'bypassPermissions',
-    thinkingMode: OPENCODE_TEST_THINKING_MODE,
+    thinkingMode: input.thinkingMode ?? OPENCODE_TEST_THINKING_MODE,
     agentSettings: OPENCODE_AGENT_SETTINGS,
-    model: OPENCODE_TEST_MODEL,
+    model: input.model ?? OPENCODE_TEST_MODEL,
   };
 }
 
@@ -530,11 +650,11 @@ export async function openCodeNativeSession(
   fixture: { readonly dirs: IntegrationDirectories },
   chatId: string,
 ): Promise<OpenCodeNativeSession> {
-  const registry = JSON.parse(
-    await readFile(join(fixture.dirs.workspace, 'chats.json'), 'utf8'),
-  ) as { sessions?: Record<string, Record<string, unknown>> };
-  const chat = registry.sessions?.[chatId];
-  if (chat?.agentId !== 'opencode') throw new Error(`Chat ${chatId} is not an OpenCode chat.`);
+  const chat = await waitForPersistedNativeSession({
+    directories: fixture.dirs,
+    chatId,
+    agentId: 'opencode',
+  });
   const agentSessionId = typeof chat.agentSessionId === 'string' ? chat.agentSessionId : '';
   const nativeSession = chat.nativeSession && typeof chat.nativeSession === 'object'
     ? chat.nativeSession as Record<string, unknown>
@@ -614,6 +734,36 @@ export function readOpenCodeSessionCount(databasePath: string): number {
       count: number;
     } | null;
     return row?.count ?? 0;
+  } finally {
+    database.close();
+  }
+}
+
+export function readOpenCodeSessionDirectory(native: OpenCodeNativeSession): string | null {
+  const database = new Database(native.databasePath, { readonly: true, strict: true });
+  try {
+    const row = database.query('SELECT directory FROM session WHERE id = ?')
+      .get(native.agentSessionId) as { directory: string } | null;
+    return row?.directory ?? null;
+  } finally {
+    database.close();
+  }
+}
+
+// Returns the session row's stored ruleset; undefined when the column is absent or empty.
+export function readOpenCodeSessionPermission(
+  native: OpenCodeNativeSession,
+): Array<{ permission: string; pattern: string; action: string }> | undefined {
+  const database = new Database(native.databasePath, { readonly: true, strict: true });
+  try {
+    const row = database.query('SELECT permission FROM session WHERE id = ?')
+      .get(native.agentSessionId) as { permission: string | null } | null;
+    if (!row?.permission) return undefined;
+    return JSON.parse(row.permission) as Array<{
+      permission: string;
+      pattern: string;
+      action: string;
+    }>;
   } finally {
     database.close();
   }

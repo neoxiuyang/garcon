@@ -65,6 +65,49 @@ function client(overrides: Partial<ChatControlClient> = {}): ChatControlClient &
   const steers: SteerCommandRequest[] = [];
   const stops: AgentStopCommandRequest[] = [];
   const base: ChatControlClient = {
+    async getChatSnapshot() {
+      return {
+        observedAt: new Date().toISOString(),
+        messageLimit: 1,
+        chat: {
+          id: CHAT_ID,
+          title: 'Chat',
+          agentId: 'claude',
+          agentOwnershipEpoch: 'epoch-1',
+          carryOverRevision: 'carry-v1:0',
+          model: 'model',
+          apiProviderId: null,
+          modelEndpointId: null,
+          modelProtocol: null,
+          permissionMode: 'default',
+          thinkingMode: 'default',
+          projectPath: '/tmp',
+          tags: [],
+          activity: { createdAt: null, lastActivityAt: null },
+        },
+        processingPhase: null,
+        control: {
+          serverInstanceId: 'id',
+          queue: {
+            entries: [],
+            steeringEntryId: null,
+            recentlyDispatched: [],
+            pause: null,
+            reorderRevision: 0,
+          },
+          version: 0,
+          updatedAt: null,
+        },
+        transientFeed: {
+          serverInstanceId: 'id',
+          chatId: CHAT_ID,
+          transcriptViewId: 'view-1',
+          transientRevision: 0,
+          rows: [],
+        },
+        transcript: { availability: 'available', transcriptViewId: 'view-1', messages: [], lastOrdinal: 0, pageOldestOrdinal: 0, pageNewestOrdinal: 0, hasMore: false },
+      };
+    },
     async runChat() { return acceptedTurn(); },
     async steerChat() {
       return { ...acceptedTurn(), commandType: 'steer', turnId: 'turn-active' };
@@ -72,12 +115,16 @@ function client(overrides: Partial<ChatControlClient> = {}): ChatControlClient &
     async stopChat() {
       return {
         ...acceptedTurn(), commandType: 'agent-stop', outcome: 'interrupt-requested',
-        control: { serverInstanceId: 'id', queue: { entries: [], dispatchingEntryId: null, steeringEntryId: null, recentlyDispatched: [], pause: null, reorderRevision: 0 }, version: 0, updatedAt: null },
       };
     },
   };
   return {
     runs, steers, stops,
+    async getChatSnapshot(chatId, messageLimit, signal) {
+      return overrides.getChatSnapshot
+        ? overrides.getChatSnapshot.call(this, chatId, messageLimit, signal)
+        : base.getChatSnapshot(chatId, messageLimit, signal);
+    },
     async runChat(request, signal) {
       runs.push(request);
       return overrides.runChat ? overrides.runChat.call(this, request, signal) : base.runChat(request, signal);
@@ -163,6 +210,30 @@ describe('sendChatAsync', () => {
     expect(testOutput.sentRecords).toEqual([[CHAT_ID, 'new-turn', 'turn-1']]);
   });
 
+  test('preserves presentation across run and steer route switches', async () => {
+    let runCalls = 0;
+    const testClient = client({
+      async runChat() {
+        runCalls += 1;
+        if (runCalls === 1) throw busyError();
+        return acceptedTurn();
+      },
+      async steerChat() { throw steerError('STEER_TURN_UNAVAILABLE'); },
+    });
+    const presentation = { origin: 'cli', style: 'info', title: 'Context' } as const;
+    await sendChatAsync({
+      chatId: CHAT_ID,
+      content: 'Message',
+      allowSteer: true,
+      userMessagePresentation: presentation,
+    }, testClient, output(), undefined, noDelayDependencies());
+
+    expect(testClient.runs).toHaveLength(2);
+    expect(testClient.runs[0]).toEqual(testClient.runs[1]);
+    expect(testClient.runs[0]?.userMessagePresentation).toEqual(presentation);
+    expect(testClient.steers[0]?.userMessagePresentation).toEqual(presentation);
+  });
+
   test('reports bounded exhaustion after run-steer-run with a second busy rejection', async () => {
     const testClient = client({
       async runChat() { throw busyError(); },
@@ -198,6 +269,7 @@ describe('sendChatAsync', () => {
       clientRequestId: 'fixed-id',
       clientMessageId: 'fixed-id',
       chatId: CHAT_ID,
+      transcriptViewId: 'view-1',
       command: 'Message',
     });
   });
@@ -308,6 +380,7 @@ describe('sendChatAsync', () => {
       clientRequestId: 'id',
       clientMessageId: 'id',
       chatId: CHAT_ID,
+      transcriptViewId: 'view-1',
       command: 'Message',
     });
   });
@@ -325,7 +398,6 @@ describe('stopChat', () => {
           captured = request;
           return {
             ...acceptedTurn(), commandType: 'agent-stop', outcome: outcome as 'interrupt-requested' | 'already-idle',
-            control: { serverInstanceId: 'id', queue: { entries: [], dispatchingEntryId: null, steeringEntryId: null, recentlyDispatched: [], pause: null, reorderRevision: 0 }, version: 0, updatedAt: null },
           };
         },
       };
@@ -343,7 +415,6 @@ describe('stopChat', () => {
       async stopChat() {
         return {
           ...acceptedTurn(), commandType: 'agent-stop', outcome: 'failed',
-          control: { serverInstanceId: 'id', queue: { entries: [], dispatchingEntryId: null, steeringEntryId: null, recentlyDispatched: [], pause: null, reorderRevision: 0 }, version: 0, updatedAt: null },
         };
       },
     };

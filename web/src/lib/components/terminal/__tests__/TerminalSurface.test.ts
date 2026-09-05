@@ -14,9 +14,16 @@ describe('TerminalSurface', () => {
 	});
 
 	it('labels the terminal path as its initial directory rather than its current directory', () => {
-		render(TerminalSurfaceTestHost, { host: 'main' });
+		render(TerminalSurfaceTestHost, { host: 'mobile' });
 
 		expect(screen.getByText('Started in /workspace/project')).toBeTruthy();
+	});
+
+	it('labels placed sessions with their workspace window number', () => {
+		render(TerminalSurfaceTestHost, { host: 'mobile' });
+
+		expect(screen.getByRole('option', { name: 'Terminal 1 - running - Window 1' })).toBeTruthy();
+		expect(screen.getByRole('option', { name: 'Build logs - running' })).toBeTruthy();
 	});
 
 	it('shows input helpers on a coarse-pointer desktop', () => {
@@ -35,7 +42,7 @@ describe('TerminalSurface', () => {
 			})),
 		});
 		try {
-			render(TerminalSurfaceTestHost, { host: 'main' });
+			render(TerminalSurfaceTestHost, { host: 'window-main' });
 			expect(screen.getByRole('button', { name: 'Ctrl' })).toBeTruthy();
 		} finally {
 			Object.defineProperty(window, 'matchMedia', {
@@ -45,12 +52,21 @@ describe('TerminalSurface', () => {
 		}
 	});
 
+	it('omits the session toolbar from desktop window presentation', () => {
+		render(TerminalSurfaceTestHost, { host: 'window-main' });
+
+		expect(screen.queryByRole('combobox', { name: 'Terminal session' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New terminal' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Terminate' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Terminal settings' })).toBeNull();
+	});
+
 	it('shows input helpers and guarded tab Close only in mobile presentation', async () => {
 		const onClose = vi.fn();
 		const onModifier = vi.fn();
 		const onToolbarKey = vi.fn();
 		const { rerender } = render(TerminalSurfaceTestHost, {
-			host: 'main',
+			host: 'window-main',
 			onClose,
 			onModifier,
 			onToolbarKey,
@@ -69,8 +85,19 @@ describe('TerminalSurface', () => {
 		expect(onClose).toHaveBeenCalledWith('terminal:terminal-1');
 	});
 
+	it('shows an exited-terminal cleanup failure from mobile Close', async () => {
+		render(TerminalSurfaceTestHost, {
+			host: 'mobile',
+			closeError: new Error('Terminal cleanup failed'),
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Close terminal tab' }));
+
+		expect(await screen.findByText('Terminal cleanup failed')).toBeTruthy();
+	});
+
 	it('adds the mobile renderer inset only in mobile presentation', async () => {
-		const { container, rerender } = render(TerminalSurfaceTestHost, { host: 'main' });
+		const { container, rerender } = render(TerminalSurfaceTestHost, { host: 'window-main' });
 		const terminalHost = container.querySelector<HTMLElement>('[data-terminal-host]');
 
 		expect(terminalHost?.classList.contains('mobile-terminal-host')).toBe(false);
@@ -84,18 +111,30 @@ describe('TerminalSurface', () => {
 		expect(terminalHost?.classList.contains('bg-terminal-bg')).toBe(true);
 	});
 
-	it('terminates the session only from the explicit toolbar action', async () => {
+	it('terminates the session only from the explicit mobile toolbar action', async () => {
 		const onTerminate = vi.fn();
-		render(TerminalSurfaceTestHost, { host: 'main', onTerminate });
+		render(TerminalSurfaceTestHost, { host: 'mobile', onTerminate });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Terminate' }));
 
 		expect(onTerminate).toHaveBeenCalledWith('terminal-1');
 	});
 
+	it('renames the session from the mobile toolbar action', async () => {
+		const onRename = vi.fn();
+		render(TerminalSurfaceTestHost, { host: 'mobile', onRename });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+		const input = screen.getByRole('textbox', { name: 'Terminal name' });
+		await fireEvent.input(input, { target: { value: 'Dev server' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		expect(onRename).toHaveBeenCalledWith('terminal-1', 'Dev server');
+	});
+
 	it('focuses the session picker when the server reports the terminal cap', async () => {
 		render(TerminalSurfaceTestHost, {
-			host: 'main',
+			host: 'mobile',
 			createError: new ApiError(409, 'Limit reached', 'terminal-limit'),
 		});
 
@@ -106,7 +145,7 @@ describe('TerminalSurface', () => {
 
 	it('switches the current terminal tab instead of opening another tab', async () => {
 		const onSwitch = vi.fn();
-		render(TerminalSurfaceTestHost, { host: 'main', onSwitch });
+		render(TerminalSurfaceTestHost, { host: 'mobile', onSwitch });
 
 		await fireEvent.change(screen.getByRole('combobox', { name: 'Terminal session' }), {
 			target: { value: 'terminal-2' },
@@ -117,7 +156,7 @@ describe('TerminalSurface', () => {
 
 	it('creates a terminal by replacing the current terminal tab', async () => {
 		const onCreateReplacing = vi.fn();
-		render(TerminalSurfaceTestHost, { host: 'main', onCreateReplacing });
+		render(TerminalSurfaceTestHost, { host: 'mobile', onCreateReplacing });
 
 		await fireEvent.click(screen.getByRole('button', { name: 'New terminal' }));
 
@@ -127,19 +166,19 @@ describe('TerminalSurface', () => {
 	it('delegates primary focus to the terminal runtime', async () => {
 		const onFocus = vi.fn();
 		const { rerender } = render(TerminalSurfaceTestHost, {
-			host: 'main',
+			host: 'window-main',
 			onFocus,
 			focusRequestToken: 0,
 		});
 
-		await rerender({ host: 'main', onFocus, focusRequestToken: 1 });
+		await rerender({ host: 'window-main', onFocus, focusRequestToken: 1 });
 
 		expect(onFocus).toHaveBeenCalledOnce();
 	});
 
 	it('changes and persists the terminal font size from the toolbar settings', async () => {
 		const onFontSize = vi.fn();
-		render(TerminalSurfaceTestHost, { host: 'main', onFontSize });
+		render(TerminalSurfaceTestHost, { host: 'mobile', onFontSize });
 
 		await waitFor(() => expect(onFontSize).toHaveBeenLastCalledWith(13));
 		await fireEvent.click(screen.getByRole('button', { name: 'Terminal settings' }));

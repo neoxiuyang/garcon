@@ -10,6 +10,8 @@
 	import { createChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 	import { createLocalSettingsStore } from '$lib/stores/local-settings.svelte.js';
 	import { onDestroy, untrack } from 'svelte';
+	import type { ConversationDisclosureStatePort } from '../ConversationFeedItemState.svelte.js';
+	import { setCanonicalWorkspaceLayout } from './workspace-layout-test-context.js';
 
 	type OpenAutoInput = FileOpenRequest;
 
@@ -25,6 +27,10 @@
 		onForkChat?: (upToSeq?: number) => void;
 		onGenerateTitleFromMessage?: (message: string, messageSeq?: number) => void | Promise<void>;
 		canForkAtMessageNow?: boolean;
+		alwaysExpandCliMessages?: boolean;
+		disclosureState?: ConversationDisclosureStatePort;
+		chatTitles?: Record<string, string>;
+		chatTitleUpdate?: { chatId: string; title: string };
 	}
 
 	let {
@@ -39,27 +45,46 @@
 		onForkChat,
 		onGenerateTitleFromMessage,
 		canForkAtMessageNow = true,
+		alwaysExpandCliMessages = false,
+		disclosureState,
+		chatTitles = {},
+		chatTitleUpdate,
 	}: Props = $props();
-	const initialHost = untrack(() => ({ projectBasePath, chatProjectPath, isMobile }));
+	setCanonicalWorkspaceLayout();
+	const initialHost = untrack(() => ({
+		projectBasePath,
+		chatProjectPath,
+		isMobile,
+		alwaysExpandCliMessages,
+		chatTitles,
+	}));
 
 	const chatSessions = createChatSessionsStore();
-	chatSessions.createDraft({
-		id: 'chat-1',
-		projectPath: initialHost.chatProjectPath,
-		startup: {
-			agentId: 'claude',
-			model: 'opus',
-			permissionMode: 'default',
-			thinkingMode: 'none',
-			agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
-			firstMessage: '',
-		},
-	});
+	function createDraft(chatId: string, title: string): void {
+		chatSessions.createDraft({
+			id: chatId,
+			projectPath: initialHost.chatProjectPath,
+			startup: {
+				agentId: 'claude',
+				model: 'opus',
+				permissionMode: 'default',
+				thinkingMode: 'none',
+				agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
+				firstMessage: title,
+			},
+		});
+	}
+	createDraft('chat-1', '');
+	for (const [chatId, title] of Object.entries(initialHost.chatTitles)) {
+		if (chatId === 'chat-1') chatSessions.patchChat(chatId, { title });
+		else createDraft(chatId, title);
+	}
+	chatSessions.setSelectedChatId('chat-1');
 	setChatSessions(chatSessions);
 
 	const fileSessions = new FileSessionRegistry({
 		getIsMobile: () => isMobile,
-		getDefaultPlacement: () => 'main',
+		getDefaultPlacement: () => ({ type: 'window', windowId: 'window-main' }),
 		getEditorSettings: () => ({ wordWrap: false, showLineNumbers: true, fontSize: 12 }),
 		getPlacement: () => ({
 			async placeFileSession() {
@@ -82,19 +107,33 @@
 
 	const localSettings = createLocalSettingsStore();
 	localSettings.autoExpandTools = false;
+	localSettings.alwaysExpandCliMessages = initialHost.alwaysExpandCliMessages;
 	localSettings.showQuickCommitTray = true;
 	setLocalSettings(localSettings);
 	onDestroy(() => localSettings.destroy());
+
+	let draftPreview = $state('');
 </script>
 
 <ConversationMessage
 	{message}
 	{rowId}
-	index={0}
 	{forkUpToSeq}
-	prevMessage={null}
-	agentId="claude"
 	{onForkChat}
+	onAppendToDraft={(block) => (draftPreview += block)}
 	{onGenerateTitleFromMessage}
 	{canForkAtMessageNow}
+	{disclosureState}
 />
+
+<output data-testid="draft-preview">{draftPreview}</output>
+
+{#if chatTitleUpdate}
+	<button
+		type="button"
+		aria-label="Update chat title"
+		onclick={() => chatSessions.patchChat(chatTitleUpdate.chatId, { title: chatTitleUpdate.title })}
+	>
+		Update chat title
+	</button>
+{/if}

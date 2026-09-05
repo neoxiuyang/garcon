@@ -1,5 +1,6 @@
 import {
 	AssistantMessage,
+	CliRowMessage,
 	ExternalToolUseMessage,
 	McpToolUseMessage,
 	PermissionRequestMessage,
@@ -8,6 +9,11 @@ import {
 	isToolUseMessage,
 } from '$shared/chat-types';
 import type { ChatDisplayRow } from '$lib/chat/transcript/active-transcript-state.svelte.js';
+import {
+	isHiddenBashToolUse,
+	type BashCommandMatcher,
+} from '$lib/chat/transcript/hidden-bash-commands.js';
+import { cliPresentationLabel } from '$lib/chat/transcript/cli-presentation-style';
 import {
 	conversationFeedMutationKindsSince,
 	type ConversationFeedMutationClock,
@@ -63,7 +69,8 @@ interface ConversationFeedAnnouncerInput {
 	isLiveWindow: boolean;
 	detachedStatus: string;
 	hiddenToolTypes: readonly string[];
-	floatingPermissionIds: readonly string[];
+	hiddenBashCommands: BashCommandMatcher | null;
+	floatingPermissionOccurrences: readonly string[];
 }
 
 function announcementText(update: ConversationFeedAnnouncementUpdate): string {
@@ -125,14 +132,30 @@ export class ConversationFeedAnnouncementBatcher {
 export function announcementForAppendedRow(
 	row: ChatDisplayRow,
 	hiddenToolTypes: readonly string[],
+	hiddenBashCommands?: BashCommandMatcher | null,
 ): string | null {
 	if (row.kind === 'local-notice') return plainAnnouncementText(row.content) || null;
 	const message = row.message;
+	if (message instanceof UserMessage && message.presentation?.style) {
+		const label = cliPresentationLabel(message.presentation.style);
+		const title = message.presentation.title ? `: ${message.presentation.title}` : '';
+		const body = plainAnnouncementText(String(message.content ?? ''));
+		return `${label}${title}.${body ? ` ${body}` : ''}`;
+	}
+	if (message instanceof CliRowMessage) {
+		const label = cliPresentationLabel(message.presentation.style);
+		const title = message.title ? `: ${message.title}` : '';
+		const body = plainAnnouncementText(message.content);
+		return `${label}${title}.${body ? ` ${body}` : ''}`;
+	}
 	if (message instanceof AssistantMessage || message instanceof UserMessage) {
 		return plainAnnouncementText(String(message.content ?? '')) || null;
 	}
 	if (message instanceof PermissionRequestMessage) return m.chat_permission_permission_required();
 	if (!isToolUseMessage(message)) return null;
+	if (hiddenBashCommands && isHiddenBashToolUse(message, hiddenBashCommands)) {
+		return null;
+	}
 	if (
 		message instanceof UnknownToolUseMessage ||
 		message instanceof ExternalToolUseMessage ||
@@ -150,9 +173,9 @@ export class ConversationFeedAnnouncerState {
 	#contentByRowId = new Map<string, string>();
 	#rowIds = new Set<string>();
 	#tailRowId: string | null = null;
-	#floatingPermissionIds = new Set<string>();
+	#floatingPermissionOccurrences = new Set<string>();
 	#observedUserRequestIds = new Set<string>();
-	#observedPermissionIds = new Set<string>();
+	#observedPermissionOccurrences = new Set<string>();
 	#dataRevision = 0;
 	#detachedStatusAnnounced = false;
 	#isLiveWindow: boolean | null = null;
@@ -172,9 +195,12 @@ export class ConversationFeedAnnouncerState {
 			this.#contentByRowId = this.#visibleContentByRowId(tailRows);
 			this.#rowIds = new Set(tailRows.map((row) => row.id));
 			this.#tailRowId = tailRows.at(-1)?.id ?? null;
-			this.#floatingPermissionIds = new Set(input.floatingPermissionIds);
+			this.#floatingPermissionOccurrences = new Set(input.floatingPermissionOccurrences);
 			this.#observedUserRequestIds = this.#userRequestIds(tailRows);
-			this.#observedPermissionIds = this.#permissionIds(tailRows, input.floatingPermissionIds);
+			this.#observedPermissionOccurrences = this.#permissionOccurrences(
+				tailRows,
+				input.floatingPermissionOccurrences,
+			);
 			this.#dataRevision = input.mutationClock.dataRevision;
 			this.#detachedStatusAnnounced = false;
 			this.#isLiveWindow = input.isLiveWindow;
@@ -216,18 +242,19 @@ export class ConversationFeedAnnouncerState {
 			const next = nextContent.get(row.id);
 			return prior !== undefined && next !== undefined && next !== prior;
 		});
-		const nextFloatingPermissionIds = new Set(input.floatingPermissionIds);
-		const addedFloatingPermissionIds = input.floatingPermissionIds.filter(
-			(id) => !this.#floatingPermissionIds.has(id),
+		const nextFloatingPermissionOccurrences = new Set(input.floatingPermissionOccurrences);
+		const addedFloatingPermissionOccurrences = input.floatingPermissionOccurrences.filter(
+			(occurrence) => !this.#floatingPermissionOccurrences.has(occurrence),
 		);
 		this.#contentByRowId = nextContent;
 		this.#rowIds = new Set(tailRows.map((row) => row.id));
 		this.#tailRowId = tailRows.at(-1)?.id ?? null;
-		this.#floatingPermissionIds = nextFloatingPermissionIds;
+		this.#floatingPermissionOccurrences = nextFloatingPermissionOccurrences;
 		this.#dataRevision = input.mutationClock.dataRevision;
 		const resumedLiveEnd =
 			this.#detachedStatusAnnounced && input.visible && input.isLiveWindow && input.pinnedToBottom;
 		if (resumedLiveEnd) this.#detachedStatusAnnounced = false;
+		// Detached mutation metadata carries message types but no command content.
 		const responseUpdatedOutsideWindow =
 			!input.isLiveWindow &&
 			Object.entries(input.mutationClock.lastResponseRevisionByMessageType).some(
@@ -235,17 +262,17 @@ export class ConversationFeedAnnouncerState {
 					revision > previousDataRevision &&
 					isAnnounceableResponseMessageType(messageType, input.hiddenToolTypes),
 			);
-		const addedPermissionAnnouncements = addedFloatingPermissionIds.filter((permissionId) => {
-			if (this.#observedPermissionIds.has(permissionId)) return false;
-			rememberAnnouncementLineage(this.#observedPermissionIds, permissionId);
+		const addedPermissionAnnouncements = addedFloatingPermissionOccurrences.filter((occurrence) => {
+			if (this.#observedPermissionOccurrences.has(occurrence)) return false;
+			rememberAnnouncementLineage(this.#observedPermissionOccurrences, occurrence);
 			return true;
 		});
 		if (!input.visible) {
-			this.#rememberLineages(tailRows, input.floatingPermissionIds);
+			this.#rememberLineages(tailRows, input.floatingPermissionOccurrences);
 			return { kind: 'clear' };
 		}
 		if (!input.isLiveWindow) {
-			this.#rememberLineages(tailRows, input.floatingPermissionIds);
+			this.#rememberLineages(tailRows, input.floatingPermissionOccurrences);
 			if (
 				this.#detachedStatusAnnounced ||
 				(!responseUpdatedOutsideWindow && addedPermissionAnnouncements.length === 0)
@@ -259,7 +286,7 @@ export class ConversationFeedAnnouncerState {
 			};
 		}
 		const hasRowAppend = kinds.has('live-append') || kinds.has('presentation-structure');
-		if (!hasRowAppend && addedFloatingPermissionIds.length === 0) {
+		if (!hasRowAppend && addedFloatingPermissionOccurrences.length === 0) {
 			return resumedLiveEnd || clearedDetachedStatus ? { kind: 'clear' } : null;
 		}
 
@@ -275,16 +302,16 @@ export class ConversationFeedAnnouncerState {
 				rememberAnnouncementLineage(this.#observedUserRequestIds, requestId);
 			}
 			if (row.message instanceof PermissionRequestMessage) {
-				const permissionId = row.message.permissionRequestId;
-				if (this.#observedPermissionIds.has(permissionId)) return false;
-				rememberAnnouncementLineage(this.#observedPermissionIds, permissionId);
+				const occurrence = row.message.permissionOccurrenceId;
+				if (this.#observedPermissionOccurrences.has(occurrence)) return false;
+				rememberAnnouncementLineage(this.#observedPermissionOccurrences, occurrence);
 			}
 			return true;
 		});
 		const responseUpdated =
 			addedPermissionAnnouncements.length > 0 ||
 			announcementCandidates.some((row) =>
-				this.#isResponseAnnouncement(row, input.hiddenToolTypes),
+				this.#isResponseAnnouncement(row, input.hiddenToolTypes, input.hiddenBashCommands),
 			);
 		if (!input.pinnedToBottom) {
 			if (!responseUpdated || this.#detachedStatusAnnounced) {
@@ -305,11 +332,15 @@ export class ConversationFeedAnnouncerState {
 					const suffix = prior && next.startsWith(prior) ? next.slice(prior.length) : next;
 					return suffix ? [{ kind: 'stream', rowId: row.id, source: suffix }] : [];
 				}
-				const content = announcementForAppendedRow(row, input.hiddenToolTypes);
+				const content = announcementForAppendedRow(
+					row,
+					input.hiddenToolTypes,
+					input.hiddenBashCommands,
+				);
 				return content ? [{ kind: 'discrete', text: content }] : [];
 			},
 		);
-		for (const _permissionId of addedPermissionAnnouncements) {
+		for (const _occurrence of addedPermissionAnnouncements) {
 			announcements.push({
 				kind: 'discrete',
 				text: m.chat_permission_permission_required(),
@@ -319,7 +350,11 @@ export class ConversationFeedAnnouncerState {
 		return clearedDetachedStatus ? { kind: 'clear' } : null;
 	}
 
-	#isResponseAnnouncement(row: ChatDisplayRow, hiddenToolTypes: readonly string[]): boolean {
+	#isResponseAnnouncement(
+		row: ChatDisplayRow,
+		hiddenToolTypes: readonly string[],
+		hiddenBashCommands: BashCommandMatcher | null,
+	): boolean {
 		if (row.kind !== 'message') return false;
 		if (
 			row.message instanceof AssistantMessage ||
@@ -328,16 +363,17 @@ export class ConversationFeedAnnouncerState {
 			return true;
 		}
 		return (
-			isToolUseMessage(row.message) && announcementForAppendedRow(row, hiddenToolTypes) !== null
+			isToolUseMessage(row.message) &&
+			announcementForAppendedRow(row, hiddenToolTypes, hiddenBashCommands) !== null
 		);
 	}
 
-	#rememberLineages(rows: ChatDisplayRow[], floatingPermissionIds: readonly string[]): void {
+	#rememberLineages(rows: ChatDisplayRow[], floatingPermissionOccurrences: readonly string[]): void {
 		for (const requestId of this.#userRequestIds(rows)) {
 			rememberAnnouncementLineage(this.#observedUserRequestIds, requestId);
 		}
-		for (const permissionId of this.#permissionIds(rows, floatingPermissionIds)) {
-			rememberAnnouncementLineage(this.#observedPermissionIds, permissionId);
+		for (const occurrence of this.#permissionOccurrences(rows, floatingPermissionOccurrences)) {
+			rememberAnnouncementLineage(this.#observedPermissionOccurrences, occurrence);
 		}
 	}
 
@@ -353,15 +389,18 @@ export class ConversationFeedAnnouncerState {
 		);
 	}
 
-	#permissionIds(rows: ChatDisplayRow[], floatingPermissionIds: readonly string[]): Set<string> {
+	#permissionOccurrences(
+		rows: ChatDisplayRow[],
+		floatingPermissionOccurrences: readonly string[],
+	): Set<string> {
 		return new Set(
 			[
 				...rows.flatMap((row) =>
 					row.kind === 'message' && row.message instanceof PermissionRequestMessage
-						? [row.message.permissionRequestId]
+						? [row.message.permissionOccurrenceId]
 						: [],
 				),
-				...floatingPermissionIds,
+				...floatingPermissionOccurrences,
 			].slice(-ANNOUNCEMENT_LINEAGE_LIMIT),
 		);
 	}
@@ -383,9 +422,9 @@ export class ConversationFeedAnnouncerState {
 		this.#contentByRowId.clear();
 		this.#rowIds.clear();
 		this.#tailRowId = null;
-		this.#floatingPermissionIds.clear();
+		this.#floatingPermissionOccurrences.clear();
 		this.#observedUserRequestIds.clear();
-		this.#observedPermissionIds.clear();
+		this.#observedPermissionOccurrences.clear();
 		this.#dataRevision = 0;
 		this.#detachedStatusAnnounced = false;
 		this.#isLiveWindow = null;

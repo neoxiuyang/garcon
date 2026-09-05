@@ -1,5 +1,6 @@
 <script lang="ts">
 	import NewChatForm from '../NewChatForm.svelte';
+	import { setCanonicalWorkspaceLayout } from './workspace-layout-test-context.js';
 	import {
 		setAppShell,
 		setModelCatalog,
@@ -12,10 +13,10 @@
 	} from '$lib/context';
 	import { createRemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 	import type { NewChatConfig } from '$lib/types/app.js';
+	import type { ChatId } from '$shared/chat-id';
 	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
 	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
-	import KeyboardShortcuts from '$lib/components/shared/KeyboardShortcuts.svelte';
-	import { ChatInteractionGate } from '$lib/workspace/chat-interaction-gate.svelte';
+	import { WorkspaceInteractionGate } from '$lib/workspace/workspace-interaction-gate.svelte';
 	import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte';
 	import { agentLabelFor } from '$lib/agents/agent-labels.js';
 	import {
@@ -23,18 +24,34 @@
 		DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID,
 		DIRECT_OPENAI_RESPONSES_COMPATIBLE_AGENT_ID,
 	} from '$shared/agents';
+	import type { ModelOption } from '$lib/agents/model-catalog-store.svelte.js';
+	import {
+		findModelForSelection,
+		modelValueForSelection,
+		resolveModelSelection,
+	} from '../../../../test/model-catalog';
 
 	interface Props {
 		allowDirectChats?: boolean;
+		catalogVersion?: number;
+		endpointBackedDirectModel?: boolean;
+		modelsAvailable?: boolean;
+		supportsImages?: boolean;
 		snippetTrigger?: string;
 		snippetTemplate?: string;
-		onStartChat?: (config: NewChatConfig) => void;
+		snippetDefaultArguments?: string;
+		onStartChat?: (config: NewChatConfig, chatId: ChatId) => void;
 	}
 
 	let {
 		allowDirectChats = false,
+		catalogVersion = 0,
+		endpointBackedDirectModel = false,
+		modelsAvailable = true,
+		supportsImages = true,
 		snippetTrigger = ';;',
 		snippetTemplate = 'Review {{arguments}} in {{project_path}}',
+		snippetDefaultArguments = '',
 		onStartChat = () => {},
 	}: Props = $props();
 	const notifications = createNotificationsStore();
@@ -58,17 +75,20 @@
 	} as never);
 
 	setNotifications(notifications);
+	setCanonicalWorkspaceLayout();
 
+	let seedListener = () => {};
 	const appShell = {
 		projectBasePath: '/workspace',
 		isMobile: false,
 		openSnippets() {},
-		onNewChatDialogSeed() {
+		onNewChatDialogSeed(callback: () => void) {
+			seedListener = callback;
 			return () => {};
 		},
 	} as never;
 	setAppShell(appShell);
-	const transientLayers = new TransientLayerRegistry(new ChatInteractionGate());
+	const transientLayers = new TransientLayerRegistry(new WorkspaceInteractionGate());
 	setTransientLayers(transientLayers);
 
 	const selectableAgentIds = [
@@ -79,16 +99,43 @@
 		'codex',
 	];
 
-	function modelForAgent(agentId: string): { value: string; label: string } {
+	function modelForAgent(agentId: string): ModelOption {
 		if (agentId === 'claude') return { value: 'opus', label: 'Opus' };
 		if (agentId === 'codex') return { value: 'gpt-5.4', label: 'GPT-5.4' };
 		if (agentId === DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID) {
+			if (endpointBackedDirectModel) {
+				return {
+					value: 'test_openai:chat-model',
+					label: 'Test: Chat Model',
+					rawModel: 'chat-model',
+					apiProviderId: 'test-provider',
+					endpointId: 'test_openai',
+					protocol: 'openai-compatible',
+				};
+			}
 			return { value: 'chat-model', label: 'Chat Model' };
 		}
 		if (agentId === DIRECT_OPENAI_RESPONSES_COMPATIBLE_AGENT_ID) {
 			return { value: 'responses-model', label: 'Responses Model' };
 		}
 		return { value: 'anthropic-model', label: 'Anthropic Model' };
+	}
+
+	function modelsForAgent(agentId: string): ModelOption[] {
+		if (
+			agentId === DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID &&
+				endpointBackedDirectModel &&
+				!modelsAvailable
+			) return [];
+		return [modelForAgent(agentId)];
+	}
+
+	function modelForSelection(
+		agentId: string,
+		model: string,
+		endpointId?: string | null,
+	): ModelOption | null {
+		return findModelForSelection(modelsForAgent(agentId), model, endpointId);
 	}
 
 	setSnippets(
@@ -102,6 +149,7 @@
 							id: 'snippet-review',
 							shortName: 'review',
 							template: snippetTemplate,
+							defaultArguments: snippetDefaultArguments,
 							createdAt: '2026-01-01T00:00:00.000Z',
 							updatedAt: '2026-01-01T00:00:00.000Z',
 						},
@@ -112,7 +160,9 @@
 	);
 
 	setModelCatalog({
-		version: 0,
+		get version() {
+			return catalogVersion;
+		},
 		agentMetadata: {
 			claude: { label: 'Claude' },
 			codex: { label: 'Codex' },
@@ -130,7 +180,7 @@
 				description: '',
 				supportsFork: true,
 				supportsUpdateProjectPath: true,
-				supportsImages: true,
+				supportsImages,
 				acceptsApiProviderEndpoints: true,
 				supportedProtocols: agentId === 'codex' ? ['openai-compatible'] : ['anthropic-messages'],
 				defaultModel: modelForAgent(agentId).value,
@@ -187,25 +237,19 @@
 			return { ownerId: agentId, schemaVersion: 1, values: { thinking: 'auto' } };
 		},
 		getModels(agentId: string) {
-			return [modelForAgent(agentId)];
+			return modelsForAgent(agentId);
 		},
 		supportsImages() {
-			return true;
+			return supportsImages;
 		},
-		getModelForSelection(agentId: string, model: string) {
-			const models = [modelForAgent(agentId)];
-			return models.find((entry) => entry.value === model) ?? null;
+		getModelForSelection(agentId: string, model: string, endpointId?: string | null) {
+			return modelForSelection(agentId, model, endpointId);
 		},
-		selectionFor(_provider: string, model: string) {
-			return {
-				model,
-				apiProviderId: null,
-				modelEndpointId: null,
-				modelProtocol: null,
-			};
+		selectionFor(agentId: string, model: string, endpointId?: string | null) {
+			return resolveModelSelection(modelsForAgent(agentId), model, endpointId);
 		},
-		selectionValueFor(_provider: string, model: string) {
-			return model;
+		selectionValueFor(agentId: string, model: string, endpointId?: string | null) {
+			return modelValueForSelection(modelsForAgent(agentId), model, endpointId);
 		},
 		refreshIfStale() {
 			return Promise.resolve();
@@ -218,6 +262,8 @@
 
 <svelte:window onkeydowncapture={(event) => transientLayers.handleEscape(event)} />
 <NewChatForm {onStartChat} />
+
+<button type="button" data-testid="reseed-new-chat" onclick={() => seedListener()}>Reseed</button>
 
 <div data-testid="snippet-load-count">{snippetLoadCount}</div>
 {#each notifications.items as notification (notification.id)}

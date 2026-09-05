@@ -64,6 +64,7 @@ describe('BUILTIN_SLASH_COMMANDS', () => {
 		const goal = BUILTIN_SLASH_COMMANDS.find((command) => command.name === 'goal');
 		const scheduleIn = BUILTIN_SLASH_COMMANDS.find((command) => command.name === 'in');
 		const steer = BUILTIN_SLASH_COMMANDS.find((command) => command.name === 'steer');
+		const steerShort = BUILTIN_SLASH_COMMANDS.find((command) => command.name === 'st');
 		const rename = BUILTIN_SLASH_COMMANDS.find((command) => command.name === 'rename');
 		const move = BUILTIN_SLASH_COMMANDS.filter((command) => command.name === 'move');
 		const tag = BUILTIN_SLASH_COMMANDS.filter((command) => command.name === 'tag');
@@ -80,6 +81,8 @@ describe('BUILTIN_SLASH_COMMANDS', () => {
 		expect(scheduleIn?.description).toBeTruthy();
 		expect(steer?.source).toBe('command');
 		expect(steer?.description).toBeTruthy();
+		expect(steerShort?.source).toBe('command');
+		expect(steerShort?.description).toBeTruthy();
 		expect(rename?.source).toBe('command');
 		expect(rename?.description).toBeTruthy();
 		expect(move).toHaveLength(1);
@@ -171,26 +174,46 @@ describe('parseSnippetCommand', () => {
 			expect(parseSnippetCommand(`${command} review`)).toEqual({
 				kind: 'valid',
 				shortName: 'review',
-				arguments: '',
+				arguments: { type: 'default' },
 			});
 		}
 	});
 
-	it('preserves raw arguments', () => {
+	it('distinguishes omitted arguments from an explicit empty value', () => {
+		expect(parseSnippetCommand('/s review')).toEqual({
+			kind: 'valid',
+			shortName: 'review',
+			arguments: { type: 'default' },
+		});
+		for (const input of ['/s review ', '/s review\t', '/s review\n', '/s review\r\n']) {
+			expect(parseSnippetCommand(input)).toEqual({
+				kind: 'valid',
+				shortName: 'review',
+				arguments: { type: 'value', value: '' },
+			});
+		}
+	});
+
+	it('preserves raw explicit arguments after exactly one separator', () => {
 		expect(parseSnippetCommand('/snippet review API  boundaries\nthen concurrency')).toEqual({
 			kind: 'valid',
 			shortName: 'review',
-			arguments: 'API  boundaries\nthen concurrency',
+			arguments: { type: 'value', value: 'API  boundaries\nthen concurrency' },
 		});
 		expect(parseSnippetCommand('/s review first\r\nsecond')).toEqual({
 			kind: 'valid',
 			shortName: 'review',
-			arguments: 'first\r\nsecond',
+			arguments: { type: 'value', value: 'first\r\nsecond' },
 		});
 		expect(parseSnippetCommand('/snippet review   indented\n')).toEqual({
 			kind: 'valid',
 			shortName: 'review',
-			arguments: '  indented\n',
+			arguments: { type: 'value', value: '  indented\n' },
+		});
+		expect(parseSnippetCommand('/snippet review\r\nsecond')).toEqual({
+			kind: 'valid',
+			shortName: 'review',
+			arguments: { type: 'value', value: 'second' },
 		});
 	});
 
@@ -224,11 +247,17 @@ describe('parseSteerCommand', () => {
 			kind: 'valid',
 			prompt: 'Check the test\nthen continue',
 		});
+		expect(parseSteerCommand('/ST Check the test\nthen continue')).toEqual({
+			kind: 'valid',
+			prompt: 'Check the test\nthen continue',
+		});
 	});
 
 	it('requires guidance and ignores similar commands', () => {
 		expect(parseSteerCommand('/steer')).toEqual({ kind: 'invalid' });
+		expect(parseSteerCommand('/st')).toEqual({ kind: 'invalid' });
 		expect(parseSteerCommand('/steering continue')).toEqual({ kind: 'not-command' });
+		expect(parseSteerCommand('/status continue')).toEqual({ kind: 'not-command' });
 	});
 });
 

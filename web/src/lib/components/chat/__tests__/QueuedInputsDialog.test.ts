@@ -23,7 +23,6 @@ function entry(index: number, revision = 1, content = `Queued message ${index}`)
 function queue(entries: QueueEntry[], overrides: Partial<ChatQueueState> = {}): ChatQueueState {
 	return {
 		entries,
-		dispatchingEntryId: null,
 		steeringEntryId: null,
 		recentlyDispatched: [],
 		pause: null,
@@ -113,7 +112,11 @@ describe('QueuedInputsDialog', () => {
 		);
 
 		await waitFor(() => expect(screen.getByText(m.chat_queue_already_sent())).toBeTruthy());
-		expect((textarea as HTMLTextAreaElement).value).toBe('Recovered local draft');
+		const recoveryTextarea = screen.getByRole('textbox', {
+			name: m.chat_queue_edit_message(),
+		}) as HTMLTextAreaElement;
+		expect(recoveryTextarea.value).toBe('Recovered local draft');
+		expect(recoveryTextarea).not.toBe(textarea);
 		await fireEvent.click(screen.getByRole('button', { name: m.chat_queue_queue_draft_as_new() }));
 		expect(onCreate).toHaveBeenCalledWith('Recovered local draft');
 	});
@@ -140,7 +143,10 @@ describe('QueuedInputsDialog', () => {
 		await fireEvent.click(queueAsNew);
 
 		await waitFor(() => expect(onCreate).toHaveBeenCalledOnce());
-		expect((textarea as HTMLTextAreaElement).disabled).toBe(true);
+		const pendingTextarea = screen.getByRole('textbox', {
+			name: m.chat_queue_edit_message(),
+		}) as HTMLTextAreaElement;
+		expect(pendingTextarea.disabled).toBe(true);
 
 		pendingCreate.resolve();
 		await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
@@ -161,7 +167,10 @@ describe('QueuedInputsDialog', () => {
 		await waitFor(() => expect(screen.getByText(m.chat_notice_queue_outcome_unconfirmed())).toBeTruthy());
 		expect(onCreate).toHaveBeenCalledOnce();
 		expect(screen.queryByRole('button', { name: m.chat_queue_queue_draft_as_new() })).toBeNull();
-		expect((textarea as HTMLTextAreaElement).value).toBe('Possibly queued draft');
+		const ambiguousTextarea = screen.getByRole('textbox', {
+			name: m.chat_queue_edit_message(),
+		}) as HTMLTextAreaElement;
+		expect(ambiguousTextarea.value).toBe('Possibly queued draft');
 	});
 
 	it('shows a revision conflict without overwriting the draft and can reload latest', async () => {
@@ -278,6 +287,29 @@ describe('QueuedInputsDialog', () => {
 		expect(screen.getByText(m.chat_queue_move_success())).toBeTruthy();
 	});
 
+	it('restores move focus by entry ID after the authoritative order replaces the row', async () => {
+		const first = entry(0);
+		const second = entry(1);
+		const third = entry(2);
+		const pendingMove = deferred<void>();
+		const { component, onMove } = renderDialog(queue([first, second, third]));
+		onMove.mockReturnValueOnce(pendingMove.promise);
+		const moveUp = screen.getByRole('button', {
+			name: m.chat_queue_move_up({ position: 3 }),
+		});
+
+		await fireEvent.click(moveUp);
+		await waitFor(() => expect(onMove).toHaveBeenCalledOnce());
+		component.setQueue(queue([first, third, second], { reorderRevision: 1 }));
+		pendingMove.resolve();
+
+		await waitFor(() => {
+			const focused = document.activeElement as HTMLButtonElement | null;
+			expect(focused?.dataset.queueMoveId).toBe(third.id);
+			expect(focused?.dataset.queueMoveDirection).toBe('up');
+		});
+	});
+
 	it('reports reorder conflicts and refreshes the controls for another attempt', async () => {
 		const { onMove } = renderDialog(queue([entry(0), entry(1)]));
 		onMove.mockRejectedValueOnce(
@@ -291,7 +323,7 @@ describe('QueuedInputsDialog', () => {
 
 		await waitFor(() => expect(screen.getByText(m.chat_queue_move_conflict())).toBeTruthy());
 		expect(moveDown.getAttribute('aria-disabled')).toBe('false');
-		expect(document.activeElement).toBe(moveDown);
+		await waitFor(() => expect(document.activeElement).toBe(moveDown));
 	});
 
 	it('deletes the selected stable ID after an earlier row disappears', async () => {
@@ -372,11 +404,9 @@ describe('QueuedInputsDialog', () => {
 
 		component.setQueue(queue([entry(0), entry(1)], { steeringEntryId: 'entry-0' }));
 
-		await waitFor(() => expect(screen.getAllByText(m.chat_queue_steering())).toHaveLength(2));
+		await waitFor(() => expect(screen.getAllByText(m.chat_queue_steering())).toHaveLength(1));
 		expect((textarea as HTMLTextAreaElement).value).toBe('Keep this steering draft');
-		expect(document.querySelector('li[aria-busy="true"]')?.textContent).toContain(
-			'Queued message 0',
-		);
+		expect(document.querySelector('li[aria-busy="true"]')).toBeNull();
 		expect(screen.queryByRole('button', { name: m.chat_queue_save_edit() })).toBeNull();
 		expect(
 			(screen.getByRole('button', { name: m.chat_queue_pause() }) as HTMLButtonElement).disabled,
@@ -389,7 +419,7 @@ describe('QueuedInputsDialog', () => {
 		expect(
 			screen
 				.getByRole('button', {
-					name: m.chat_queue_move_down({ position: 1 }),
+					name: m.chat_queue_move_up({ position: 2 }),
 				})
 				.getAttribute('aria-disabled'),
 		).toBe('true');
@@ -418,6 +448,7 @@ describe('QueuedInputsDialog', () => {
 		await waitFor(() => expect((textarea as HTMLTextAreaElement).readOnly).toBe(true));
 		expect((textarea as HTMLTextAreaElement).disabled).toBe(false);
 		expect(document.activeElement).toBe(textarea);
+		expect(textarea.getAttribute('aria-describedby')).toContain('queued-input-status');
 		expect(screen.getByText(m.chat_queue_other_message_steering())).toBeTruthy();
 		expect(document.querySelector('li[aria-busy="true"]')?.textContent).toContain(
 			'Queued message 0',
@@ -481,14 +512,9 @@ describe('QueuedInputsDialog', () => {
 		});
 	});
 
-	it('waits for dispatch completion before offering queue draft as new', async () => {
+	it('offers a dequeued queue draft as a new message', async () => {
 		const { component } = renderDialog(queue([entry(0)]));
 		await fireEvent.click(screen.getByRole('button', { name: m.chat_queue_edit_message() }));
-		component.setQueue(queue([], { dispatchingEntryId: 'entry-0' }));
-
-		await waitFor(() => expect(screen.getByText(m.chat_queue_agent_processing())).toBeTruthy());
-		expect(screen.queryByRole('button', { name: m.chat_queue_queue_draft_as_new() })).toBeNull();
-
 		component.setQueue(
 			queue([], {
 				recentlyDispatched: [{

@@ -1,7 +1,5 @@
-// /api/chats/* route handlers. Provides CRUD for the session registry
-// and dispatches message reads to the appropriate agent parser.
+// /api/chats/* route handlers for registry operations and ledger-backed transcripts.
 
-import { AgentIntegrationError } from '@garcon/server-agent-interface';
 import { promises as fs } from 'fs';
 import { withJsonBody } from '../lib/json-route.js';
 import type { IChatRegistry } from '../chats/store.js';
@@ -10,11 +8,15 @@ import {
   normalizeThinkingMode,
 } from '../../common/chat-modes.js';
 import type { JsonObject } from '../../common/json.js';
+import { AGENT_HANDOFF_REQUEST_TIMEOUT_SECONDS } from '../../common/handoff-timeouts.js';
 import {
   parseReorderChatRequest,
+  parseSortChatOrderRequest,
   type ReorderChatRequest,
   type ReorderChatResponse,
+  type SortChatOrderResponse,
 } from '../../common/chat-order-contracts.js';
+import type { ChatOrderIdComparator } from '../../common/chat-order-sort.js';
 import { ModelSelectionError } from '../api-providers/endpoint-resolver.js';
 import type { AgentSessionSettingsPatch } from '../agents/session-types.js';
 import {
@@ -36,19 +38,18 @@ import type {
   SetLastSelectedChatRequest,
   SetLastSelectedChatResponse,
 } from '../../common/chat-list.js';
-import { CHAT_MESSAGES_MAX_LIMIT, parsePagination } from '../lib/pagination.js';
+import { CHAT_MESSAGES_MAX_LIMIT } from '../lib/pagination.js';
 import { assertRealWithinProjectBase, isProjectBoundaryError } from '../lib/path-boundary.js';
 import { jsonError, jsonErrorFromUnknown } from '../lib/http-error.js';
 import {
   GoalControlDeliveryError,
   DomainError,
   QueueEntrySteerError,
-  transcriptUnavailableMessage,
   ValidationDomainError,
 } from '../lib/domain-error.js';
 import { AttachmentValidationError, validateCommandAttachments } from '../attachments/validation.js';
-import { TranscriptSearchUnavailableError } from '../chats/search/errors.js';
-import type { ChatReorderResult } from '../settings/types.js';
+import { TranscriptHistoryUnavailableError } from '../chats/errors.js';
+import type { ChatReorderResult, ChatStartupPreferences } from '../settings/types.js';
 import type { RouteMap } from '../lib/http-route-types.js';
 import { InMemoryLastSelectedChatState, type LastSelectedChatState } from '../chats/last-selected-chat-state.js';
 import {
@@ -56,24 +57,25 @@ import {
   QueuePauseChangedError,
   type ChatExecutionService,
 } from '../chat-execution/chat-execution-coordinator.js';
-import type { ChatViewPageReader } from '../chats/chat-message-reader.js';
+import type { TranscriptPageReader } from '../chats/chat-message-reader.js';
+import { safeFenceDiagnostic, StaleTranscriptViewError } from '../ledger/errors.js';
 import type { ChatMetadata } from '../chats/metadata-store.js';
-import type { PendingUserInputServiceContract } from '../chats/pending-user-input-service.js';
+import { buildChatOrderComparator } from '../chats/chat-order-ranking.js';
 import type { AgentRegistryServiceContract } from '../agents/registry.js';
-import { AgentSwitchError, type AgentSwitchService } from '../agents/agent-switch-service.js';
 import { createLogger } from '../lib/log.js';
 import { readOnlyGitOptions, runGit } from '../git/run.js';
-
-const logger = createLogger('routes:chats');
-const MAX_SEARCH_QUERY_CHARS = 4_096;
-const MAX_SEARCH_TEXT_TOKEN_CHARS = 1_024;
-const MAX_SEARCH_TEXT_CHARS = 8_192;
-const MAX_SEARCH_CHAT_IDS = 10_000;
-const MAX_SEARCH_CHAT_ID_CHARS = 512;
+import type {
+  CompleteChatHistoryResponse,
+  TranscriptReadPurpose,
+  UnavailableChatHistoryResponse,
+} from '../../common/chat-view.js';
+import {
+  archivedLogicalCount,
+  carryOverRevision,
+} from '../chats/carryover-segments.js';
 import type {
   ExecutionSettingsPatchRequest,
   ModelPatchRequest,
-  AgentModelPatchRequest,
   CommandAcceptedResponse,
   QueueCommandErrorResponse,
   QueueEntrySteerErrorResponse,
@@ -91,6 +93,9 @@ import {
   parseDeleteChatCommandRequest,
   parseForkChatCommandRequest,
   parseForkRunCommandRequest,
+} from '../../common/chat-command-contracts.js';
+import { parseSelfHandoffRunCommandRequest } from '../../common/self-handoff-contracts.js';
+import {
   parsePermissionDecisionCommandRequest,
   parseProjectPathPatchRequest,
   parseQueueEntryCreateCommandRequest,
@@ -105,16 +110,27 @@ import type {
   GenerateChatTitleRequest,
   GenerateChatTitleResponse,
 } from '../../common/chat-title-contracts.js';
-import type {
-  ChatSearchRequest,
-  ChatSearchResponse,
-} from '../../common/chat-search.js';
 import type { ChatDetailsResponse } from '../../common/chat-details.js';
-import { CHAT_SEARCH_MAX_TERMS, CHAT_SEARCH_MAX_WORDS } from '../../common/chat-search.js';
+import type { ChatProcessingActivity } from '../chats/chat-processing-activity.js';
+import { createChatSearchRoutes, type ChatSearchDep } from './chat-search-routes.js';
 import {
   generateChatTitleFromMessage,
   TitleGenerationError,
 } from '../chats/title-generator.js';
+
+const logger = createLogger('routes:chats');
+// Bun interprets zero as an unlimited idle window for provider-native forks.
+const FORK_REQUEST_TIMEOUT_SECONDS = 0;
+
+interface RequestTimeoutServer {
+  timeout(request: Request, seconds: number): void;
+}
+
+function isRequestTimeoutServer(value: unknown): value is RequestTimeoutServer {
+  return value !== null
+    && typeof value === 'object'
+    && typeof (value as { timeout?: unknown }).timeout === 'function';
+}
 
 function acceptedTurnResponse(result: CommandAcceptedResponse): Response {
   if (!result.chatId || !result.turnId) {
@@ -131,7 +147,8 @@ interface SettingsDep {
   getUiSettings(): { chatTitle?: unknown } | null | undefined;
   getChatName(chatId: string): string | null;
   setSessionName(chatId: string, title: string): Promise<unknown>;
-  recordChatStartup(defaults: Record<string, unknown>): Promise<void>;
+  setSessionNameIfAbsent(chatId: string, title: string): Promise<boolean>;
+  recordChatStartup(defaults: ChatStartupPreferences): Promise<void>;
   ensureInNormal(chatId: string): Promise<void>;
   removeFromAllOrderLists(chatId: string): Promise<void>;
   removeSessionName(chatId: string): Promise<void>;
@@ -141,6 +158,7 @@ interface SettingsDep {
     request: ReorderChatRequest,
     isKnownChat: (chatId: string) => boolean,
   ): Promise<ChatReorderResult>;
+  sortChatOrder(compareChatIds: ChatOrderIdComparator): Promise<{ changed: boolean }>;
 }
 
 interface PathCacheDep {
@@ -156,22 +174,8 @@ interface MetadataDep {
 }
 
 type QueueDep = ChatExecutionService;
-type ChatViewsDep = ChatViewPageReader;
+type ChatViewsDep = TranscriptPageReader;
 type AgentRegistryDep = AgentRegistryServiceContract;
-type PendingInputsDep = PendingUserInputServiceContract;
-
-interface ChatSearchDep {
-  catalogMayHaveChanged(chatId?: string): void;
-  search(options: {
-    query: string;
-    textTokens?: string[];
-    allowedChatIds: string[];
-    limit?: number;
-  }): Promise<{
-    results: ChatSearchResponse['results'];
-    index: ChatSearchResponse['index'];
-  }>;
-}
 
 async function isGitRepository(projectPath: string): Promise<boolean> {
   try {
@@ -230,13 +234,30 @@ function optionalNonNegativeIntegerField(body: Record<string, unknown>, field: s
   throw new ValidationDomainError(`${field} must be a non-negative integer`);
 }
 
-function parseBeforeSeq(value: string | null): number | Response | undefined {
+function parseBeforeOrdinal(value: string | null): number | Response | undefined {
   if (value === null || value.trim() === '') return undefined;
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    return jsonError('beforeSeq must be a positive integer', 400, 'VALIDATION_FAILED');
+    return jsonError('beforeOrdinal must be a positive integer', 400, 'VALIDATION_FAILED');
   }
   return parsed;
+}
+
+function parseMessagesLimit(value: string | null): number | Response {
+  if (value === null || value.trim() === '') return 20;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return jsonError('limit must be a positive integer', 400, 'VALIDATION_FAILED', false);
+  }
+  return Math.min(parsed, CHAT_MESSAGES_MAX_LIMIT);
+}
+
+function parseTranscriptReadPurpose(
+  value: string | null,
+): TranscriptReadPurpose | Response | undefined {
+  if (value === null) return undefined;
+  if (value === 'activation') return value;
+  return jsonError('purpose must be activation', 400, 'VALIDATION_FAILED', false);
 }
 
 function optionalStringOrNull(value: unknown): string | null | undefined {
@@ -246,17 +267,6 @@ function optionalStringOrNull(value: unknown): string | null | undefined {
 }
 
 function chatSettingsPatchErrorResponse(error: unknown): Response {
-  if (error instanceof AgentSwitchError) {
-    return jsonError(error.message, error.status, error.code, error.retryable);
-  }
-  if (error instanceof AgentIntegrationError && error.code === 'TRANSCRIPT_UNAVAILABLE') {
-    return jsonError(
-      transcriptUnavailableMessage(error.retryable),
-      503,
-      error.code,
-      error.retryable,
-    );
-  }
   if (error instanceof ModelSelectionError) {
     return jsonError(error.message, 422, 'MODEL_SELECTION_ERROR');
   }
@@ -276,118 +286,18 @@ function pathValidationError(error: string, errorCode: string, status = 200): Re
   );
 }
 
-function stringArrayOrNull(value: unknown): string[] | null {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string') ? value : null;
-}
-
-function optionalStringArrayField(body: Record<string, unknown>, field: string): string[] | undefined {
-  if (body[field] === undefined) return undefined;
-  const values = stringArrayOrNull(body[field]);
-  if (!values) throw new ValidationDomainError(`${field} must be an array of strings`);
-  return values.map((value) => value.trim()).filter(Boolean);
-}
-
-function optionalBoundedStringArrayField(
-  body: Record<string, unknown>,
-  field: string,
-  limits: { maxItems: number; maxItemChars: number; maxTotalChars: number },
-): string[] | undefined {
-  if (body[field] === undefined) return undefined;
-  const values = stringArrayOrNull(body[field]);
-  if (!values) throw new ValidationDomainError(`${field} must be an array of strings`);
-  if (values.length > limits.maxItems) {
-    throw new ValidationDomainError(`${field} must contain at most ${limits.maxItems} items`);
-  }
-  let totalChars = 0;
-  for (const value of values) {
-    if (value.length > limits.maxItemChars) {
-      throw new ValidationDomainError(`${field} entries must be at most ${limits.maxItemChars} characters`);
-    }
-    totalChars += value.length;
-    if (totalChars > limits.maxTotalChars) {
-      throw new ValidationDomainError(`${field} is too large`);
-    }
-  }
-  return values.map((value) => value.trim()).filter(Boolean);
-}
-
-function parseSearchRequest(body: unknown): ChatSearchRequest {
-  const input = bodyRecord(body);
-  const textTokens = optionalBoundedStringArrayField(input, 'textTokens', {
-    maxItems: CHAT_SEARCH_MAX_TERMS,
-    maxItemChars: MAX_SEARCH_TEXT_TOKEN_CHARS,
-    maxTotalChars: MAX_SEARCH_TEXT_CHARS,
-  });
-  const rawQuery = typeof input.query === 'string' ? input.query : '';
-  if (rawQuery.length > MAX_SEARCH_QUERY_CHARS) {
-    throw new ValidationDomainError(`query must be at most ${MAX_SEARCH_QUERY_CHARS} characters`);
-  }
-  const query = rawQuery.trim();
-  const effectiveTerms = textTokens?.length
-    ? textTokens
-    : [...query.matchAll(/"([^"]+)"|(\S+)/g)].map((match) => match[1] ?? match[2] ?? '');
-  if (effectiveTerms.length > CHAT_SEARCH_MAX_TERMS) {
-    throw new ValidationDomainError(`search must contain at most ${CHAT_SEARCH_MAX_TERMS} terms`);
-  }
-  const wordCount = effectiveTerms.reduce(
-    (count, term) => count + (term.match(/[\p{L}\p{N}_]+/gu)?.length ?? 0),
-    0,
-  );
-  if (wordCount > CHAT_SEARCH_MAX_WORDS) {
-    throw new ValidationDomainError(`search must contain at most ${CHAT_SEARCH_MAX_WORDS} words`);
-  }
-  const effectiveQuery = query || textTokens?.join(' ') || '';
-  if (!effectiveQuery) throw new ValidationDomainError('query is required');
-
-  return {
-    query: effectiveQuery,
-    textTokens,
-    chatIds: optionalBoundedStringArrayField(input, 'chatIds', {
-      maxItems: MAX_SEARCH_CHAT_IDS,
-      maxItemChars: MAX_SEARCH_CHAT_ID_CHARS,
-      maxTotalChars: MAX_SEARCH_CHAT_IDS * MAX_SEARCH_CHAT_ID_CHARS,
-    }),
-    limit: optionalNonNegativeIntegerField(input, 'limit'),
-  };
-}
-
-async function searchableChatIds(
-  registry: IChatRegistry,
-  pathCache: PathCacheDep,
-  chatListProjector: import('../chats/chat-list-projector.js').ChatListProjector,
-  requestedChatIds: string[] | undefined,
-): Promise<string[]> {
-  const sessions = registry.listAllChats();
-  const sessionEntries = Object.entries(sessions);
-  const statuses = await pathCache.resolveProjectPaths(
-    sessionEntries.map(([, session]) => session.projectPath),
-  );
-  const visibleEntries = await chatListProjector.buildMany(sessionEntries, statuses);
-  if (requestedChatIds !== undefined) {
-    return requestedChatIds.filter((chatId) => visibleEntries.has(chatId));
-  }
-  return [...visibleEntries.values()]
-    .sort((left, right) => {
-      const leftActivity = left.activity.lastActivityAt ?? left.activity.createdAt ?? '';
-      const rightActivity = right.activity.lastActivityAt ?? right.activity.createdAt ?? '';
-      return rightActivity.localeCompare(leftActivity) || left.id.localeCompare(right.id);
-    })
-    .map((entry) => entry.id);
-}
-
 interface ChatRouteDeps {
   registry: IChatRegistry;
   settings: SettingsDep;
   recentTitleIcons: RecentTitleIconSource;
   queue: QueueDep;
+  processing: Pick<ChatProcessingActivity, 'phase'>;
   pathCache: PathCacheDep;
   metadata: MetadataDep;
   chatViews: ChatViewsDep;
   agents: AgentRegistryDep;
-  pendingInputs: PendingInputsDep;
   commandService: ChatCommandService;
   chatListProjector: import('../chats/chat-list-projector.js').ChatListProjector;
-  agentSwitch: AgentSwitchService;
   searchIndex?: ChatSearchDep;
   lastSelectedChat?: LastSelectedChatState;
 }
@@ -397,18 +307,23 @@ export default function createChatRoutes({
   settings,
   recentTitleIcons,
   queue,
+  processing,
   pathCache,
   metadata,
   chatViews,
   agents,
-  pendingInputs,
   commandService,
   chatListProjector,
-  agentSwitch,
   searchIndex,
   lastSelectedChat = new InMemoryLastSelectedChatState(),
 }: ChatRouteDeps): RouteMap {
   const commands = commandService;
+  const searchRoutes = createChatSearchRoutes({
+    registry,
+    pathCache,
+    chatListProjector,
+    searchIndex,
+  });
 
   function validatedLastSelectedChatId(
     rememberedChatId: string | null,
@@ -543,7 +458,7 @@ export default function createChatRoutes({
     if (!chatId) {
       return jsonError('chatId is required', 400, 'VALIDATION_FAILED');
     }
-    if (!registry.getChat(chatId)) {
+    if (!registry.hasChat(chatId)) {
       return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
     }
 
@@ -564,67 +479,110 @@ export default function createChatRoutes({
         return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
       }
 
-      const { limit } = parsePagination(url.searchParams.get('limit'), null, {
-        maxLimit: CHAT_MESSAGES_MAX_LIMIT,
-      });
-      const beforeSeqRaw = url.searchParams.get('beforeSeq');
-      const beforeSeq = parseBeforeSeq(beforeSeqRaw);
-      if (beforeSeq instanceof Response) return beforeSeq;
-
-      const page = await chatViews.getOrCreatePage(chatId, limit, beforeSeq);
-      await pendingInputs.reconcileRetainedHistory(chatId);
-      return Response.json({
-        chatId,
-        generationId: page.generationId,
-        messages: page.messages,
-        lastSeq: page.lastSeq,
-        pageOldestSeq: page.pageOldestSeq,
-        hasMore: page.hasMore,
-        limit,
-        pendingUserInputs: pendingInputs.listForTransport(chatId),
-      });
-    } catch (error: unknown) {
-      logger.error(`sessions: error reading messages for ${chatId}:`, (error as Error).message);
-      if (error instanceof AgentIntegrationError && error.code === 'TRANSCRIPT_UNAVAILABLE') {
+      const limit = parseMessagesLimit(url.searchParams.get('limit'));
+      if (limit instanceof Response) return limit;
+      const beforeOrdinalRaw = url.searchParams.get('beforeOrdinal');
+      const beforeOrdinal = parseBeforeOrdinal(beforeOrdinalRaw);
+      if (beforeOrdinal instanceof Response) return beforeOrdinal;
+      const purpose = parseTranscriptReadPurpose(url.searchParams.get('purpose'));
+      if (purpose instanceof Response) return purpose;
+      const expectedTranscriptViewId = url.searchParams.get('transcriptViewId')?.trim() ?? '';
+      if (beforeOrdinal !== undefined && !expectedTranscriptViewId) {
         return jsonError(
-          transcriptUnavailableMessage(error.retryable),
-          503,
-          error.code,
-          error.retryable,
+          'transcriptViewId query parameter is required for earlier pages',
+          400,
+          'VALIDATION_FAILED',
+          false,
         );
       }
-      return jsonErrorFromUnknown(error);
-    }
-  }
+      if (beforeOrdinal !== undefined && purpose === 'activation') {
+        return jsonError(
+          'activation purpose is valid only for newest history',
+          400,
+          'VALIDATION_FAILED',
+          false,
+        );
+      }
 
-  async function postSearchChats(body: unknown): Promise<Response> {
-    try {
-      if (!searchIndex) {
-        throw new TranscriptSearchUnavailableError(
-          'SEARCH_INDEX_UNAVAILABLE',
-          'Chat search index is not available',
-          true,
+      const page = await chatViews.page(
+        chatId,
+        limit,
+        beforeOrdinal,
+        expectedTranscriptViewId || undefined,
+        undefined,
+        purpose,
+      );
+      if (
+        expectedTranscriptViewId
+        && page.transcriptViewId !== expectedTranscriptViewId
+      ) {
+        return jsonError(
+          'Transcript view changed while paging',
+          409,
+          'STALE_TRANSCRIPT_VIEW',
+          false,
         );
       }
-      const search = parseSearchRequest(body);
-      const result = await searchIndex.search({
-        query: search.query,
-        textTokens: search.textTokens,
-        allowedChatIds: await searchableChatIds(
-          registry,
-          pathCache,
-          chatListProjector,
-          search.chatIds,
-        ),
-        limit: search.limit,
-      });
       return Response.json({
-        query: search.query,
-        results: result.results,
-        total: result.results.length,
-        index: result.index,
-      } satisfies ChatSearchResponse);
+        historyState: { kind: 'complete' },
+        chatId,
+        transcriptViewId: page.transcriptViewId,
+        messages: page.messages,
+        lastOrdinal: page.lastOrdinal,
+        pageOldestOrdinal: page.pageOldestOrdinal,
+        pageNewestOrdinal: page.pageNewestOrdinal,
+        nextBeforeOrdinal: page.nextBeforeOrdinal,
+        hasMore: page.hasMore,
+        resendCandidates: processing.phase(chatId) === null
+          ? [...agents.resendCandidates(chatId)]
+          : [],
+        limit,
+      } satisfies CompleteChatHistoryResponse);
     } catch (error: unknown) {
+      // A fenced ledger is permanent for the process, and its cause can carry a database path or
+      // chat identity. It reports one fixed line with sanitized identifiers and returns before the
+      // generic diagnostic below, which logs the raw message.
+      if (
+        error instanceof TranscriptHistoryUnavailableError
+        && error.historyState.errorCode === 'LEDGER_FENCED'
+      ) {
+        logger.warn('Transcript ledger read is fenced.', safeFenceDiagnostic(error.cause));
+        return Response.json({
+          historyState: error.historyState,
+          chatId,
+          messages: [],
+        } satisfies UnavailableChatHistoryResponse);
+      }
+      logger.error(`sessions: error reading messages for ${chatId}:`, (error as Error).message);
+      if (error instanceof StaleTranscriptViewError) {
+        return jsonError(
+          'Transcript view changed while paging',
+          409,
+          'STALE_TRANSCRIPT_VIEW',
+          false,
+        );
+      }
+      if (error instanceof DomainError && error.code === 'CARRYOVER_HISTORY_UNAVAILABLE') {
+        return Response.json({
+          historyState: {
+            kind: 'degraded',
+            errorCode: 'CARRYOVER_HISTORY_UNAVAILABLE',
+            retryable: false,
+          },
+          chatId,
+          messages: [],
+        } satisfies UnavailableChatHistoryResponse);
+      }
+      // A non-ready transcript read is a typed history state, not exhaustion:
+      // deferred retries once on the execution-to-idle transition and degraded
+      // carries the store's own failure code.
+      if (error instanceof TranscriptHistoryUnavailableError) {
+        return Response.json({
+          historyState: error.historyState,
+          chatId,
+          messages: [],
+        } satisfies UnavailableChatHistoryResponse);
+      }
       return jsonErrorFromUnknown(error);
     }
   }
@@ -647,6 +605,23 @@ export default function createChatRoutes({
         lastActivityAt: meta?.lastActivity || null,
         agentSessionId: session.agentSessionId || null,
         transcriptSource: await agents.describeTranscriptSource(session, chatId),
+        carryOver: {
+          revision: carryOverRevision(
+            session.carryOverSegments,
+            session.carryOverMigrationQuarantine,
+          ),
+          archivedMessageCount: archivedLogicalCount(session.carryOverSegments),
+          segments: session.carryOverSegments.map((ref) => ({
+            id: ref.id,
+            agentId: ref.agentId,
+            model: ref.model,
+            capturedAt: ref.capturedAt,
+            storedMessageCount: ref.storedMessageCount,
+            visibleMessageCount: ref.visibleMessageCount,
+            truncated: ref.visibleMessageCount < ref.storedMessageCount,
+            trailingHandoff: ref.trailingHandoff ? { ...ref.trailingHandoff } : null,
+          })),
+        },
       };
       return Response.json(response);
     } catch (error: unknown) {
@@ -727,24 +702,51 @@ export default function createChatRoutes({
       if (!request) {
         return jsonError('Invalid chat reorder request', 400, 'VALIDATION_FAILED', false);
       }
-      if (!registry.getChat(request.chatId)) {
+      if (!registry.hasChat(request.chatId)) {
         return jsonError('Chat not found', 404, 'SESSION_NOT_FOUND', false);
       }
       if (
         request.placement.kind === 'relative'
-        && !registry.getChat(request.placement.referenceChatId)
+        && !registry.hasChat(request.placement.referenceChatId)
       ) {
         return jsonError('Reference chat not found', 404, 'SESSION_NOT_FOUND', false);
       }
 
       const result = await settings.reorderChat(
         request,
-        (chatId) => registry.getChat(chatId) != null,
+        (chatId) => registry.hasChat(chatId),
       );
       if (!result.success) {
         return jsonError(result.error, result.status, result.errorCode, false);
       }
       return Response.json(result.response satisfies ReorderChatResponse);
+    } catch (error: unknown) {
+      return jsonErrorFromUnknown(error);
+    }
+  }
+
+  async function postSortChatOrder(body: unknown): Promise<Response> {
+    try {
+      const request = parseSortChatOrderRequest(body);
+      if (!request) {
+        return jsonError(
+          'Invalid chat order sort request',
+          400,
+          'VALIDATION_FAILED',
+          false,
+        );
+      }
+
+      const compareChatIds = buildChatOrderComparator(
+        request.sortKey,
+        metadata.listAllChatMetadata(),
+      );
+      const result = await settings.sortChatOrder(compareChatIds);
+      return Response.json({
+        success: true,
+        sortKey: request.sortKey,
+        changed: result.changed,
+      } satisfies SortChatOrderResponse);
     } catch (error: unknown) {
       return jsonErrorFromUnknown(error);
     }
@@ -772,9 +774,16 @@ export default function createChatRoutes({
     }
   }
 
-  async function postForkChat(body: unknown): Promise<Response> {
+  async function postForkChat(
+    body: unknown,
+    request: Request,
+    _url: URL,
+    server?: unknown,
+  ): Promise<Response> {
     try {
-      const result = await commands.forkChat(parseCommandRequest(parseForkChatCommandRequest, body));
+      const input = parseCommandRequest(parseForkChatCommandRequest, body);
+      if (isRequestTimeoutServer(server)) server.timeout(request, FORK_REQUEST_TIMEOUT_SECONDS);
+      const result = await commands.forkChat(input, request.signal);
 
       return Response.json(result);
     } catch (error: unknown) {
@@ -785,10 +794,18 @@ export default function createChatRoutes({
     }
   }
 
-  async function postRunChat(body: unknown): Promise<Response> {
+  async function postRunChat(
+    body: unknown,
+    request: Request,
+    _url: URL,
+    server?: unknown,
+  ): Promise<Response> {
     try {
       const input = parseCommandRequest(parseAgentRunCommandRequest, body);
       const images = validatedCommandAttachments(input.images);
+      if (input.handoff && isRequestTimeoutServer(server)) {
+        server.timeout(request, AGENT_HANDOFF_REQUEST_TIMEOUT_SECONDS);
+      }
       const result = await commands.submitRun({ ...input, images });
 
       return acceptedTurnResponse(result);
@@ -846,11 +863,32 @@ export default function createChatRoutes({
     }
   }
 
-  async function postForkRunChat(body: unknown): Promise<Response> {
+  async function postForkRunChat(
+    body: unknown,
+    request: Request,
+    _url: URL,
+    server?: unknown,
+  ): Promise<Response> {
     try {
       const input = parseCommandRequest(parseForkRunCommandRequest, body);
+      if (isRequestTimeoutServer(server)) server.timeout(request, FORK_REQUEST_TIMEOUT_SECONDS);
       const images = validatedCommandAttachments(input.images);
       const result = await commands.submitForkRun({ ...input, images });
+
+      return Response.json(result, { status: 202 });
+    } catch (error: unknown) {
+      if (error instanceof CommandValidationError) {
+        return jsonError(error.message, error.status, error.code, error.retryable);
+      }
+      return jsonErrorFromUnknown(error);
+    }
+  }
+
+  async function postSelfHandoffRunChat(body: unknown): Promise<Response> {
+    try {
+      const input = parseCommandRequest(parseSelfHandoffRunCommandRequest, body);
+      const images = validatedCommandAttachments(input.images);
+      const result = await commands.submitSelfHandoffRun({ ...input, images });
 
       return Response.json(result, { status: 202 });
     } catch (error: unknown) {
@@ -871,7 +909,7 @@ export default function createChatRoutes({
   async function getQueue(_request: Request, url: URL): Promise<Response> {
     const chatId = url.searchParams.get('chatId');
     if (!chatId) return jsonError('chatId query parameter is required', 400);
-    if (!registry.getChat(chatId)) return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
+    if (!registry.hasChat(chatId)) return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
     const control = toClientChatExecutionControlState(await queue.readChatExecutionControl(chatId));
     return Response.json({ success: true, chatId, control });
   }
@@ -1095,10 +1133,11 @@ export default function createChatRoutes({
         }
         patch.agentSettingsPatch = body.agentSettingsPatch as JsonObject;
       }
-      const updated = Object.keys(patch).length > 0
+      const hasPatch = Object.keys(patch).length > 0;
+      const updated = hasPatch
         ? await agents.updateSessionSettings(chatId, patch)
         : chat;
-      if (Object.keys(patch).length > 0) searchIndex?.catalogMayHaveChanged(chatId);
+      if (hasPatch) searchIndex?.catalogMayHaveChanged(chatId);
       return Response.json({
         success: true,
         chatId,
@@ -1115,7 +1154,7 @@ export default function createChatRoutes({
     try {
       const chatId = requireStringField(body, 'chatId');
       const model = requireStringField(body, 'model');
-      if (!registry.getChat(chatId)) return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
+      if (!registry.hasChat(chatId)) return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
       const apiProviderId = optionalStringOrNull(body.apiProviderId);
       const modelEndpointId = optionalStringOrNull(body.modelEndpointId);
       const modelProtocol = optionalStringOrNull(body.modelProtocol);
@@ -1127,47 +1166,6 @@ export default function createChatRoutes({
       await agents.updateSessionSettings(chatId, patch);
       searchIndex?.catalogMayHaveChanged(chatId);
       return Response.json({ success: true, chatId, ...patch });
-    } catch (error: unknown) {
-      return chatSettingsPatchErrorResponse(error);
-    }
-  }
-
-  // Switches a chat's agent (or model within the same agent). Cross-agent
-  // switches start a fresh native session seeded from the prior transcript.
-  async function patchAgentModel(body: AgentModelPatchRequest & Record<string, unknown>): Promise<Response> {
-    try {
-      const chatId = requireStringField(body, 'chatId');
-      const agentId = requireStringField(body, 'agentId');
-      const model = requireStringField(body, 'model');
-      if (!agents.hasAgent(agentId)) return jsonError(`Unsupported agent: ${agentId}`, 422, 'UNSUPPORTED_AGENT');
-      const existingChat = registry.getChat(chatId);
-      if (!existingChat) return jsonError('Session not found', 404, 'SESSION_NOT_FOUND');
-      // Same-agent model changes are owned by /api/v1/chats/model; this endpoint
-      // only performs cross-agent switches that stage a fresh native session.
-      if (agentId === existingChat.agentId) {
-        return jsonError('Use /api/v1/chats/model to change model for the same agent.', 422, 'SAME_AGENT');
-      }
-      const updated = await agentSwitch.switchAgentModel({
-        chatId,
-        agentId,
-        model,
-        apiProviderId: optionalStringOrNull(body.apiProviderId),
-        modelEndpointId: optionalStringOrNull(body.modelEndpointId),
-        modelProtocol: optionalStringOrNull(body.modelProtocol) as AgentModelPatchRequest['modelProtocol'],
-      });
-      searchIndex?.catalogMayHaveChanged(chatId);
-      return Response.json({
-        success: true,
-        chatId,
-        agentId: updated.agentId,
-        model: updated.model,
-        apiProviderId: updated.apiProviderId ?? null,
-        modelEndpointId: updated.modelEndpointId ?? null,
-        modelProtocol: updated.modelProtocol ?? null,
-        permissionMode: updated.permissionMode,
-        thinkingMode: updated.thinkingMode,
-        agentSettings: updated.agentSettingsById[updated.agentId],
-      });
     } catch (error: unknown) {
       return chatSettingsPatchErrorResponse(error);
     }
@@ -1200,9 +1198,12 @@ export default function createChatRoutes({
     '/api/v1/chats/validate-start': { GET: validateStartPath },
     '/api/v1/chats/fork': { POST: withJsonBody(postForkChat) },
     '/api/v1/chats/fork-run': { POST: withJsonBody(postForkRunChat) },
+    '/api/v1/chats/handoff-run': { POST: withJsonBody(postSelfHandoffRunChat) },
     '/api/v1/chats/compact': { POST: withJsonBody(postCompactChat) },
     '/api/v1/chats/messages': { GET: getMessages },
-    '/api/v1/chats/search': { POST: withJsonBody(postSearchChats) },
+    '/api/v1/chats/search': { POST: withJsonBody(searchRoutes.postSearchChats) },
+    '/api/v1/chats/search/navigate': { POST: withJsonBody(searchRoutes.postSearchNavigate) },
+    '/api/v1/chats/search/status': { GET: searchRoutes.getSearchStatus },
     '/api/v1/chats/running': { GET: getRunningChats },
     '/api/v1/chats/queue': { GET: getQueue },
     '/api/v1/chats/queue/entries': {
@@ -1234,13 +1235,13 @@ export default function createChatRoutes({
       PATCH: withJsonBody(patchExecutionSettings),
     },
     '/api/v1/chats/model': { PATCH: withJsonBody(patchModel) },
-    '/api/v1/chats/agent-model': { PATCH: withJsonBody(patchAgentModel) },
     '/api/v1/chats/project-path': { PATCH: withJsonBody(patchProjectPath) },
     '/api/v1/chats/details': { GET: getChatDetails },
     '/api/v1/chats/pin': { POST: withJsonBody(postTogglePin) },
     '/api/v1/chats/archive': { POST: withJsonBody(postToggleArchive) },
     '/api/v1/chats/read': { POST: withJsonBody(postMarkRead) },
     '/api/v1/chats/reorder': { POST: withJsonBody(postReorderChat) },
+    '/api/v1/chats/sort': { POST: withJsonBody(postSortChatOrder) },
     '/api/v1/chats/tags': { PATCH: withJsonBody(patchChatTags) },
   };
 }

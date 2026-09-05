@@ -3,6 +3,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ConversationWorkspaceEscapeHost from './ConversationWorkspaceEscapeHost.svelte';
 import { getChatExecutionControl, getChatMessages, stopChat } from '$lib/api/chats.js';
+import { ToolResultMessage } from '$shared/chat-types';
+import type { TranscriptMessage } from '$shared/chat-view';
+
+type BackgroundMessagesHandler = (
+	chatId: string,
+	transcriptViewId: string,
+	messages: TranscriptMessage[],
+	firstOrdinal: number,
+	lastOrdinal: number,
+) => boolean;
+
+const reconnectHarness = vi.hoisted(() => ({
+	onBackgroundMessages: null as BackgroundMessagesHandler | null,
+}));
 
 vi.mock('$lib/api/chats.js', () => ({
 	compactChat: vi.fn(),
@@ -10,6 +24,7 @@ vi.mock('$lib/api/chats.js', () => ({
 	deleteQueuedInput: vi.fn(),
 	forkChat: vi.fn(),
 	forkRunChat: vi.fn(),
+	selfHandoffRunChat: vi.fn(),
 	getChatMessages: vi.fn(),
 	getChatExecutionControl: vi.fn(),
 	interruptAndSendChat: vi.fn(),
@@ -33,6 +48,10 @@ vi.mock('$lib/chat/conversation/conversation-router-adapter.svelte.js', () => ({
 
 vi.mock('$lib/ws/reconnect-coordinator.svelte', () => ({
 	ChatReconnectCoordinator: class {
+		constructor(options: { onBackgroundMessages: BackgroundMessagesHandler }) {
+			reconnectHarness.onBackgroundMessages = options.onBackgroundMessages;
+		}
+
 		mount(): void {}
 	},
 }));
@@ -63,15 +82,19 @@ const mockStopChat = vi.mocked(stopChat);
 
 describe('ConversationWorkspace Escape abort handling', () => {
 	beforeEach(() => {
+		reconnectHarness.onBackgroundMessages = null;
 		mockGetChatMessages.mockResolvedValue({
+			historyState: { kind: 'complete' },
 			chatId: 'chat-1',
-			generationId: 'gen-1',
+			transcriptViewId: 'gen-1',
 			messages: [],
-			lastSeq: 0,
-			pageOldestSeq: 0,
+			lastOrdinal: 0,
+			pageOldestOrdinal: 0,
+			pageNewestOrdinal: 0,
+			nextBeforeOrdinal: null,
 			hasMore: false,
 			limit: 50,
-			pendingUserInputs: [],
+			resendCandidates: [],
 		});
 		mockGetChatExecutionControl.mockResolvedValue({
 			success: true,
@@ -80,7 +103,6 @@ describe('ConversationWorkspace Escape abort handling', () => {
 				serverInstanceId: 'server-instance-test',
 				queue: {
 					entries: [],
-					dispatchingEntryId: null,
 					steeringEntryId: null,
 					recentlyDispatched: [],
 					pause: null,
@@ -101,7 +123,6 @@ describe('ConversationWorkspace Escape abort handling', () => {
 				serverInstanceId: 'server-instance-test',
 				queue: {
 					entries: [],
-					dispatchingEntryId: null,
 					steeringEntryId: null,
 					recentlyDispatched: [],
 					pause: null,
@@ -111,6 +132,30 @@ describe('ConversationWorkspace Escape abort handling', () => {
 				updatedAt: null,
 			},
 		});
+	});
+
+	it('patches activity for a tool-only background reconnect batch', () => {
+		const patchActivity = vi.fn();
+		render(ConversationWorkspaceEscapeHost, { onPatchActivity: patchActivity });
+		const onBackgroundMessages = reconnectHarness.onBackgroundMessages;
+		if (!onBackgroundMessages) throw new Error('Expected reconnect background message handler');
+		const timestamp = '2026-01-01T00:00:01.000Z';
+
+		expect(
+			onBackgroundMessages(
+				'chat-background',
+				'view-background',
+				[
+					{
+						ordinal: 1,
+						message: new ToolResultMessage(timestamp, 'tool-1', { content: 'result' }, false),
+					},
+				],
+				1,
+				1,
+			),
+		).toBe(true);
+		expect(patchActivity).toHaveBeenCalledWith('chat-background', timestamp);
 	});
 
 	afterEach(() => {
@@ -154,6 +199,17 @@ describe('ConversationWorkspace Escape abort handling', () => {
 		await waitFor(() => expect(screen.getByTestId('queue-can-steer').textContent).toBe('false'));
 	});
 
+	it('uses the submit classifier processing predicate for composer queue mode', async () => {
+		render(ConversationWorkspaceEscapeHost);
+
+		expect(screen.getByTestId('composer-requires-queued-submission').textContent).toBe('true');
+		await fireEvent.click(screen.getByRole('button', { name: 'Set draft status' }));
+
+		await waitFor(() =>
+			expect(screen.getByTestId('composer-requires-queued-submission').textContent).toBe('false'),
+		);
+	});
+
 	it('does not abort when an Escape handler already prevented default', async () => {
 		render(ConversationWorkspaceEscapeHost);
 
@@ -166,5 +222,73 @@ describe('ConversationWorkspace Escape abort handling', () => {
 		window.dispatchEvent(event);
 
 		expect(mockStopChat).not.toHaveBeenCalled();
+	});
+
+	it('routes the configurable expanded composer command as a monotonic request', async () => {
+		render(ConversationWorkspaceEscapeHost);
+		const request = screen.getByTestId('composer-editor-open-request');
+		const open = new KeyboardEvent('keydown', {
+			key: 'e',
+			ctrlKey: true,
+			shiftKey: true,
+			bubbles: true,
+			cancelable: true,
+		});
+
+		window.dispatchEvent(open);
+
+		expect(open.defaultPrevented).toBe(true);
+		await waitFor(() => expect(request.textContent).toBe('1'));
+
+		window.dispatchEvent(
+			new KeyboardEvent('keydown', {
+				key: 'e',
+				ctrlKey: true,
+				shiftKey: true,
+				repeat: true,
+			}),
+		);
+		expect(request.textContent).toBe('1');
+	});
+
+	it('does not open the composer editor underneath a top modal', async () => {
+		render(ConversationWorkspaceEscapeHost);
+		await fireEvent.click(screen.getByRole('button', { name: 'Open test layer' }));
+
+		window.dispatchEvent(
+			new KeyboardEvent('keydown', {
+				key: 'e',
+				ctrlKey: true,
+				shiftKey: true,
+				bubbles: true,
+				cancelable: true,
+			}),
+		);
+
+		expect(screen.getByTestId('composer-editor-open-request').textContent).toBe('0');
+	});
+
+	it('routes repeat-open from the presented composer editor chrome while Chat is inert', async () => {
+		render(ConversationWorkspaceEscapeHost);
+		await fireEvent.click(screen.getByRole('button', { name: 'Open composer editor layer' }));
+		const chrome = screen.getByRole('button', { name: 'Composer editor chrome' });
+
+		for (const expectedRequest of ['1', '2']) {
+			const open = new KeyboardEvent('keydown', {
+				key: 'e',
+				ctrlKey: true,
+				shiftKey: true,
+				bubbles: true,
+				cancelable: true,
+			});
+			chrome.dispatchEvent(open);
+
+			expect(open.defaultPrevented).toBe(true);
+			await waitFor(() =>
+				expect(screen.getByTestId('composer-editor-open-request').textContent).toBe(
+					expectedRequest,
+				),
+			);
+		}
 	});
 });

@@ -22,17 +22,21 @@
 		() => import('$lib/components/pr/PullRequestsPanel.svelte'),
 	);
 	const commitRenderer = lazyRenderer(() => import('$lib/components/git/CommitSurface.svelte'));
+	const chatMapRenderer = lazyRenderer(
+		() => import('$lib/components/chat-map/ChatMapPanel.svelte'),
+	);
 </script>
 
 <script lang="ts">
 	import {
+		getChatSessions,
 		getFileSessions,
 		getGhCapability,
 		getSingletonSurfaces,
 		getWorkspaceContext,
 		getWorkspaceCoordinator,
 	} from '$lib/context';
-	import type { HostId, SurfaceDescriptor } from '$lib/workspace/surface-types.js';
+	import type { WorkspaceWindowId, SurfaceDescriptor } from '$lib/workspace/surface-types.js';
 	import * as m from '$lib/paraglide/messages.js';
 	import {
 		setSurfaceFrameBridge,
@@ -52,7 +56,7 @@
 		frameBridge,
 	}: {
 		surface: SurfaceDescriptor;
-		presentation: HostId | 'mobile';
+		presentation: WorkspaceWindowId | 'mobile';
 		visible: boolean;
 		onSendToChat: (message: string) => Promise<boolean>;
 		onAppendToChatDraft: ChatDraftAppend;
@@ -64,6 +68,7 @@
 	const ghCapability = getGhCapability();
 	const singletonSurfaces = getSingletonSurfaces();
 	const files = getFileSessions();
+	const sessions = getChatSessions();
 	const projectState = $derived(workspaceContext.projectState);
 </script>
 
@@ -74,11 +79,13 @@
 					{m.workspace_loading_terminal()}
 				</div>{/if}
 		{:then TerminalSurface}
-			<TerminalSurface terminalId={surface.terminalId} host={presentation} {visible} />
+			<TerminalSurface terminalId={surface.terminalId} host={presentation} />
 		{/await}
 	{:else if surface.type === 'terminal-launcher'}
 		{#await terminalLauncherRenderer() then TerminalLauncherSurface}
-			<TerminalLauncherSurface host={presentation === 'mobile' ? 'main' : presentation} />
+			<TerminalLauncherSurface
+				host={presentation === 'mobile' ? workspace.defaultWindowId : presentation}
+			/>
 		{/await}
 	{:else if surface.type === 'file'}
 		{@const session = files.get(surface.fileSessionId)}
@@ -114,7 +121,7 @@
 			retainedEffectiveProjectKey={controller.tree.effectiveProjectKey}
 		>
 			{#await filesRenderer() then FilesPanel}
-				<FilesPanel presentation={presentation} />
+				<FilesPanel {presentation} />
 			{/await}
 		</ProjectSurfaceGate>
 	{:else if surface.type === 'singleton' && surface.kind === 'git'}
@@ -125,12 +132,7 @@
 			retainedEffectiveProjectKey={controller.target.effectiveProjectKey}
 		>
 			{#await gitWorkbenchRenderer() then GitWorkbenchPanel}
-				<GitWorkbenchPanel
-					{controller}
-					{presentation}
-					{visible}
-					{onAppendToChatDraft}
-				/>
+				<GitWorkbenchPanel {controller} {presentation} {visible} {onAppendToChatDraft} />
 			{/await}
 		</ProjectSurfaceGate>
 	{:else if surface.type === 'singleton' && surface.kind === 'git-history'}
@@ -141,12 +143,7 @@
 			retainedEffectiveProjectKey={controller.target.effectiveProjectKey}
 		>
 			{#await gitHistoryRenderer() then GitHistoryPanel}
-				<GitHistoryPanel
-					{controller}
-					{presentation}
-					{visible}
-					{onAppendToChatDraft}
-				/>
+				<GitHistoryPanel {controller} {presentation} {visible} {onAppendToChatDraft} />
 			{/await}
 		</ProjectSurfaceGate>
 	{:else if surface.type === 'singleton' && surface.kind === 'git-compare'}
@@ -157,12 +154,7 @@
 			retainedEffectiveProjectKey={controller.target.effectiveProjectKey}
 		>
 			{#await gitCompareRenderer() then GitComparePanel}
-				<GitComparePanel
-					{controller}
-					{presentation}
-					{visible}
-					{onAppendToChatDraft}
-				/>
+				<GitComparePanel {controller} {presentation} {visible} {onAppendToChatDraft} />
 			{/await}
 		</ProjectSurfaceGate>
 	{:else if surface.type === 'singleton' && surface.kind === 'pull-requests'}
@@ -193,6 +185,17 @@
 				<CommitSurface {controller} {presentation} />
 			{/await}
 		</ProjectSurfaceGate>
+	{:else if surface.type === 'singleton' && surface.kind === 'chat-map'}
+		{@const controller = singletonSurfaces.chatMap()}
+		{#await chatMapRenderer() then ChatMapPanel}
+			<ChatMapPanel
+				{controller}
+				chats={sessions.orderedChats}
+				selectedChatId={sessions.selectedChatId}
+				{visible}
+				{presentation}
+			/>
+		{/await}
 	{/if}
 
 	{#snippet failed(error, reset)}

@@ -1,12 +1,25 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { messagesOfType } from '../../support/chat-assertions.js';
+import type { ApiProviderCatalogEntry } from '../../../common/api-providers.js';
+import { INTEGRATION_ANTHROPIC_API_KEY } from '../../support/anthropic-test-contract.js';
+import {
+  assistantContents,
+  messagesOfType,
+  userContents,
+} from '../../support/chat-assertions.js';
 import {
   claudeText,
   claudeToolUse,
 } from '../../support/fake-claude-model.js';
 import { withIntegrationFixture } from '../../support/integration-fixture.js';
-import { waitForVisibleResponse } from '../../support/live-agent.js';
-import { liveClaudeStartRequest } from '../../support/live-claude.js';
+import {
+  reloadUntilNativeContains,
+  waitForVisibleResponse,
+} from '../../support/live-agent.js';
+import {
+  liveClaudeRunRequest,
+  liveClaudeStartRequest,
+} from '../../support/live-claude.js';
+import { waitForPersistedNativeSession } from '../../support/persisted-chat.js';
 import {
   startScriptedClaudeTestEnvironment,
   type ScriptedClaudeTestEnvironment,
@@ -76,6 +89,76 @@ describe('Claude against a scripted model', () => {
     });
   });
 
+  test('pins subagents to the selected custom endpoint model', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    const testEnvironment = environment;
+    const childPrompt = `Inspect the scripted project ${crypto.randomUUID()}.`;
+    const childReply = `SCRIPTED_CHILD_${crypto.randomUUID().replaceAll('-', '')}`;
+    const reply = `SCRIPTED_PARENT_${crypto.randomUUID().replaceAll('-', '')}`;
+    // An unknown custom ID reproduces Claude Code's Opus fallback; a Haiku alias cannot.
+    const selectedModel = 'integration-custom-claude-model';
+    const requestStart = testEnvironment.model.markRequests();
+    testEnvironment.model.scriptTurn([
+      claudeToolUse('toolu_scripted_agent', 'Agent', {
+        description: 'Inspect the scripted project',
+        prompt: childPrompt,
+        subagent_type: 'Explore',
+        run_in_background: false,
+      }),
+    ]);
+    testEnvironment.model.scriptTurn([claudeText(childReply)]);
+    testEnvironment.model.scriptTurn([claudeText(reply)]);
+
+    await withIntegrationFixture('claude-scripted-custom-subagent-model', async (fixture) => {
+      const created = await fixture.client.post<ApiProviderCatalogEntry>('/api/v1/api-providers', {
+        templateId: 'custom',
+        label: 'Integration Custom Claude',
+        endpoint: {
+          protocol: 'anthropic-messages',
+          baseUrl: testEnvironment.model.baseUrl,
+          apiKey: INTEGRATION_ANTHROPIC_API_KEY,
+          defaultModel: selectedModel,
+          models: [{ value: selectedModel, label: 'Integration Custom Claude Model' }],
+          supportsImages: true,
+          modelDiscovery: 'anthropic-models',
+        },
+      });
+      const endpoint = created.endpoints[0];
+      if (!endpoint) throw new Error('Created provider did not contain an endpoint.');
+      const chatId = fixture.newChatId();
+      const cursor = fixture.client.markEvents();
+      const request = liveClaudeStartRequest({
+        chatId,
+        projectPath: fixture.dirs.project,
+        command: 'Delegate the scripted inspection.',
+        permissionMode: 'bypassPermissions',
+      });
+      const turn = await fixture.client.startChat({
+        ...request,
+        model: selectedModel,
+        apiProviderId: created.id,
+        modelEndpointId: endpoint.id,
+        modelProtocol: endpoint.protocol,
+      });
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: turn.turnId,
+        marker: reply,
+        afterIndex: cursor,
+      });
+
+      const requests = testEnvironment.model.requestsSince(requestStart);
+      const childRequest = requests.find((candidate) => candidate.lastUserText.includes(childPrompt));
+      if (!childRequest) throw new Error('The scripted subagent never reached the fake model.');
+      expect(childRequest.body.model).toBe(selectedModel);
+      expect(requests[0]?.body.model).toBe(selectedModel);
+      testEnvironment.model.assertSettled();
+    }, {
+      serverEnvironment: testEnvironment.serverEnvironment,
+    });
+  });
+
   test('holds a model request while the chat remains processing', async () => {
     if (!environment) throw new Error('Scripted Claude environment was not initialized.');
     const testEnvironment = environment;
@@ -110,6 +193,75 @@ describe('Claude against a scripted model', () => {
       serverEnvironment: testEnvironment.serverEnvironment,
     });
   });
+
+  test('resumes the same native session through the publisher issued after transcript reload', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    const testEnvironment = environment;
+    const firstPrompt = `SCRIPTED_RELOAD_FIRST_PROMPT_${crypto.randomUUID()}`;
+    const firstReply = `SCRIPTED_RELOAD_FIRST_REPLY_${crypto.randomUUID()}`;
+    const secondPrompt = `SCRIPTED_RELOAD_SECOND_PROMPT_${crypto.randomUUID()}`;
+    const secondReply = `SCRIPTED_RELOAD_SECOND_REPLY_${crypto.randomUUID()}`;
+    testEnvironment.model.scriptTurn([claudeText(firstReply)]);
+    testEnvironment.model.scriptTurn([claudeText(secondReply)]);
+
+    await withIntegrationFixture('claude-scripted-reload-routing', async (fixture) => {
+      const chatId = fixture.newChatId();
+      const firstCursor = fixture.client.markEvents();
+      const first = await fixture.client.startChat(liveClaudeStartRequest({
+        chatId,
+        projectPath: fixture.dirs.project,
+        command: firstPrompt,
+        permissionMode: 'bypassPermissions',
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: first.turnId,
+        marker: firstReply,
+        afterIndex: firstCursor,
+      });
+      const sessionBeforeReload = await waitForPersistedNativeSession({
+        directories: fixture.dirs,
+        chatId,
+        agentId: 'claude',
+      });
+      const viewBeforeReload = (await fixture.client.getMessages(chatId)).transcriptViewId;
+
+      await reloadUntilNativeContains(fixture, chatId, firstReply);
+      const reloaded = await fixture.client.getMessages(chatId);
+      expect(reloaded.transcriptViewId).not.toBe(viewBeforeReload);
+      expect(userContents(reloaded.messages)).toEqual([firstPrompt]);
+      expect(assistantContents(reloaded.messages)).toEqual([firstReply]);
+
+      const secondCursor = fixture.client.markEvents();
+      const second = await fixture.client.runChat(liveClaudeRunRequest({
+        chatId,
+        command: secondPrompt,
+        permissionMode: 'bypassPermissions',
+      }));
+      await waitForVisibleResponse({
+        fixture,
+        chatId,
+        turnId: second.turnId,
+        marker: secondReply,
+        afterIndex: secondCursor,
+      });
+
+      const finalPage = await fixture.client.getMessages(chatId);
+      expect(finalPage.transcriptViewId).toBe(reloaded.transcriptViewId);
+      expect(userContents(finalPage.messages)).toEqual([firstPrompt, secondPrompt]);
+      expect(assistantContents(finalPage.messages)).toEqual([firstReply, secondReply]);
+      const sessionAfterReload = await waitForPersistedNativeSession({
+        directories: fixture.dirs,
+        chatId,
+        agentId: 'claude',
+      });
+      expect(sessionAfterReload.agentSessionId).toBe(sessionBeforeReload.agentSessionId);
+      testEnvironment.model.assertSettled();
+    }, {
+      serverEnvironment: testEnvironment.serverEnvironment,
+    });
+  }, 60_000);
 
   test('retries a transient HTTP error', async () => {
     if (!environment) throw new Error('Scripted Claude environment was not initialized.');

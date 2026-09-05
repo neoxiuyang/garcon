@@ -7,6 +7,7 @@ import type {
 import { createClientChatId } from '@garcon/common/client-chat-id';
 import type { ChatListEntry } from '@garcon/common/chat-list';
 import type { ChatListResponse } from '@garcon/common/chat-list';
+import type { ChatSnapshotResponse } from '@garcon/common/chat-snapshot';
 import type { UpdateChatTitleRequest } from '@garcon/common/chat-title-contracts';
 import type { ModelCatalogResponse } from '@garcon/common/model-catalog';
 import type { RemoteSettingsSnapshot } from '@garcon/common/settings';
@@ -14,6 +15,7 @@ import { normalizeTags } from '@garcon/common/tags';
 import type { CliInvocation } from './args.js';
 import {
   resolveModelSelection,
+  resolveHandoffSelection,
   resolveStartSelection,
   validateExplicitModes,
 } from './catalog-selection.js';
@@ -28,6 +30,11 @@ import {
 import { writeTerminalResult } from './terminal-receipt.js';
 
 export interface ConsultationClient extends ReceiptClient {
+  getChatSnapshot(
+    chatId: string,
+    messageLimit: number,
+    signal?: AbortSignal,
+  ): Promise<ChatSnapshotResponse>;
   getModelCatalog(agentId: string, signal?: AbortSignal): Promise<ModelCatalogResponse>;
   getSettings(signal?: AbortSignal): Promise<RemoteSettingsSnapshot>;
   listChats(signal?: AbortSignal): Promise<ChatListResponse>;
@@ -60,6 +67,9 @@ function requireResumeChat(sessions: readonly ChatListEntry[], chatId: string): 
   if (!chat || typeof chat.agentId !== 'string' || chat.agentId.length === 0) {
     throw new CliError('resume admission', `chat not found: ${chatId}`, 2);
   }
+  if (typeof chat.agentOwnershipEpoch !== 'string' || chat.agentOwnershipEpoch.length === 0) {
+    throw new CliError('resume admission', `chat ${chatId} has no ownership epoch`, 3);
+  }
   return chat;
 }
 
@@ -86,14 +96,21 @@ async function submitStart(
   let lastCollision: GarconHttpError | undefined;
   for (let attempt = 0; attempt < START_CHAT_ID_ATTEMPTS; attempt += 1) {
     const request: StartChatCommandRequest = {
+      origin: 'cli',
       clientRequestId: createId(),
       clientMessageId: createId(),
       chatId: createChatId(),
+      ...(invocation.parentChatId === undefined
+        ? {}
+        : { parentChatId: invocation.parentChatId }),
       agentId: invocation.agentId,
       projectPath: invocation.cwd,
       ...selection,
       command: prompt,
       tags: startTags(invocation.additionalTags),
+      ...(invocation.userMessagePresentation === undefined
+        ? {}
+        : { userMessagePresentation: invocation.userMessagePresentation }),
     };
     try {
       return await client.startChat(request, signal);
@@ -120,32 +137,58 @@ async function submitResume(
   createId: () => string,
 ): Promise<AgentTurnCommandResponse> {
   const tagsToAdd = resumeTags(invocation.additionalTags);
+  const snapshot = await client.getChatSnapshot(invocation.chatId, 1, signal);
+  if (snapshot.transcript.availability !== 'available') {
+    throw new CliError(
+      'resume admission',
+      `chat ${invocation.chatId} transcript is unavailable`,
+      3,
+    );
+  }
   const request: AgentRunCommandRequest = {
     clientRequestId: createId(),
     clientMessageId: createId(),
     chatId: invocation.chatId,
+    transcriptViewId: snapshot.transcript.transcriptViewId,
     command: prompt,
-    ...(invocation.agentId === undefined ? {} : { expectedAgentId: invocation.agentId }),
     ...(tagsToAdd === undefined ? {} : { tagsToAdd }),
     permissionFallbackPolicy: 'require-explicit-bypass',
+    ...(invocation.userMessagePresentation === undefined
+      ? {}
+      : { userMessagePresentation: invocation.userMessagePresentation }),
   };
   const needsCatalog = invocation.model !== undefined
     || invocation.permissionMode !== undefined
     || invocation.thinkingMode !== undefined;
-  if (needsCatalog) {
-    const chats = await client.listChats(signal);
-    const chat = requireResumeChat(chats.sessions, invocation.chatId);
-    if (invocation.agentId !== undefined && invocation.agentId !== chat.agentId) {
-      throw new CliError(
-        'resume admission',
-        `chat ${invocation.chatId} belongs to ${chat.agentId}, not ${invocation.agentId}`,
-        2,
-      );
-    }
-    const catalog = await client.getModelCatalog(chat.agentId, signal);
-    validateExplicitModes(catalog, chat.agentId, invocation);
+  let chat: ChatListEntry | undefined;
+  if (invocation.agentId !== undefined || needsCatalog) {
+    chat = requireResumeChat((await client.listChats(signal)).sessions, invocation.chatId);
+  }
+  if (invocation.agentId !== undefined && invocation.agentId !== chat?.agentId) {
+    const [catalog, settings] = await Promise.all([
+      client.getModelCatalog(invocation.agentId, signal),
+      client.getSettings(signal),
+    ]);
+    request.handoff = {
+      target: resolveHandoffSelection(catalog, settings, {
+        agentId: invocation.agentId,
+        model: invocation.model,
+        providerId: invocation.providerId,
+        endpointId: invocation.endpointId,
+        permissionMode: invocation.permissionMode,
+        thinkingMode: invocation.thinkingMode,
+      }),
+      expectedAgentOwnershipEpoch: chat!.agentOwnershipEpoch,
+    };
+  } else {
+    if (invocation.agentId !== undefined) request.expectedAgentId = invocation.agentId;
+  }
+  if (needsCatalog && !request.handoff) {
+    const owner = chat!;
+    const catalog = await client.getModelCatalog(owner.agentId, signal);
+    validateExplicitModes(catalog, owner.agentId, invocation);
     if (invocation.model !== undefined) {
-      Object.assign(request, resolveModelSelection(catalog, chat.agentId, {
+      Object.assign(request, resolveModelSelection(catalog, owner.agentId, {
         model: invocation.model,
         providerId: invocation.providerId,
         endpointId: invocation.endpointId,

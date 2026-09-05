@@ -6,29 +6,11 @@ import type { SubagentManagementModel } from '$lib/chat/transcript/subagent-mana
 import * as m from '$lib/paraglide/messages.js';
 import ChatSurface from '../ChatSurface.svelte';
 
-const { sessions, splitLayout } = vi.hoisted(() => ({
+const { sessions } = vi.hoisted(() => ({
 	sessions: {
 		selectedChat: null as ChatSessionRecord | null,
 		isLoadingChats: false,
 		setSelectedChatId: vi.fn(),
-	},
-	splitLayout: {
-		isEnabled: false,
-		root: null,
-		panes: [],
-		paneCount: 0,
-		focusedPaneId: null,
-		focusedChatId: null,
-		draggedChatId: null,
-		draggedPaneId: null,
-		focusPane: vi.fn(),
-		closePane: vi.fn(),
-		disable: vi.fn(),
-		setRatioByPath: vi.fn(),
-		swapPanes: vi.fn(),
-		endDrag: vi.fn(),
-		addChatToZone: vi.fn(),
-		replacePaneChat: vi.fn(),
 	},
 }));
 
@@ -38,11 +20,6 @@ vi.mock('$lib/context', () => ({
 	getModelCatalog: () => ({
 		supportsFork: () => true,
 		supportsUpdateProjectPath: () => true,
-	}),
-	getSplitLayout: () => splitLayout,
-	getChatInteractionGate: () => ({
-		isChatDropEligible: false,
-		register: () => () => {},
 	}),
 	getOptionalTransientLayers: () => null,
 	getGitViewLauncher: () => ({
@@ -58,6 +35,7 @@ vi.mock('$lib/components/chat/ConversationWorkspace.svelte', async () => ({
 function chat(): ChatSessionRecord {
 	return {
 		id: 'chat-1',
+		parentChat: null,
 		projectPath: '/workspace/project',
 		effectiveProjectKey: '/workspace/project',
 		projectIdentityState: 'available',
@@ -76,7 +54,9 @@ function chat(): ChatSessionRecord {
 		isProcessing: false,
 		processingPhase: null,
 		isUnread: false,
+		canReloadFromNativeHistory: false,
 		status: 'draft',
+		agentOwnershipEpoch: null,
 		tags: [],
 	};
 }
@@ -113,12 +93,16 @@ function subagentModel(): SubagentManagementModel {
 	};
 }
 
-function props(subagentToolbar: SubagentToolbarState, isMobile = true, isVisible = true) {
+function props(
+	subagentToolbar: SubagentToolbarState,
+	isMobile = true,
+	isVisible = true,
+	isInteractive = true,
+) {
 	return {
 		isMobile,
-		reserveTopFloatingToolbar: false,
 		isVisible,
-		isInteractive: true,
+		isInteractive,
 		subagentToolbar,
 	};
 }
@@ -149,9 +133,7 @@ describe('ChatSurface mobile toolbar', () => {
 		expect(toolbar?.firstElementChild?.contains(agents)).toBe(true);
 		expect(menuRegion?.contains(menu)).toBe(true);
 		expect(
-			screen
-				.getByTestId('conversation-workspace-stub')
-				.getAttribute('data-reserve-top-floating-toolbar'),
+			screen.getByTestId('conversation-workspace-stub').getAttribute('data-reserve-mobile-toolbar'),
 		).toBe('true');
 
 		await rendered.rerender(props(subagentToolbar, false));
@@ -189,5 +171,17 @@ describe('ChatSurface mobile toolbar', () => {
 		expect(workspace.getAttribute('data-prepare-hide-count')).toBe('0');
 		await rendered.rerender(props(subagentToolbar, true, false));
 		expect(workspace.getAttribute('data-prepare-hide-count')).toBe('1');
+	});
+
+	it('keeps row-owned transient UI visible while a modal makes the chat inert', async () => {
+		sessions.selectedChat = chat();
+		const subagentToolbar = new SubagentToolbarState();
+		const rendered = render(ChatSurface, props(subagentToolbar));
+		const workspace = screen.getByTestId('conversation-workspace-stub');
+
+		await rendered.rerender(props(subagentToolbar, true, true, false));
+
+		expect(workspace.getAttribute('data-visible')).toBe('true');
+		expect(workspace.getAttribute('data-prepare-hide-count')).toBe('0');
 	});
 });

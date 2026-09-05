@@ -4,10 +4,12 @@
 	import SidebarSearchDock from './SidebarSearchDock.svelte';
 	import SidebarSelectionBar from './SidebarSelectionBar.svelte';
 	import SidebarSearchDialog from './SidebarSearchDialog.svelte';
+	import { searchResultNavigation } from '$lib/chat/actions/search-result-navigation.svelte.js';
 	import SavedSearchManagerDialog from './SavedSearchManagerDialog.svelte';
 	import SavedSearchEditorDialog from './SavedSearchEditorDialog.svelte';
 	import {
 		getAppShell,
+		getMinuteClock,
 		getNotifications,
 		getLocalSettings,
 		getReadReceiptOutbox,
@@ -20,6 +22,7 @@
 		PersistedChatOrderGroup,
 		RelativeChatOrderPlacement,
 	} from '$shared/chat-order-contracts';
+	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 	import { createPerListWriteQueue } from './reorder-write-queue';
 	import { SidebarController, type SidebarBulkAction } from './sidebar-controller.svelte';
 	import { SidebarBulkDeleteState } from './sidebar-bulk-delete-state.svelte';
@@ -27,11 +30,21 @@
 	import { addTagToQuery } from '$lib/sidebar/search/sidebar-search.js';
 	import { transcriptSearchFacetSignature } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 	import { buildSidebarDisplayChatIds, buildSidebarProjectKeys } from './sidebar-row-model';
-	import type { SidebarDisplayOptions } from './sidebar-display-options';
+	import { SIDEBAR_SECTION_COLLAPSE_KEYS } from './sidebar-virtual-chat-list';
+	import {
+		sidebarGroupingUsesProjects,
+		type SidebarDisplayOptions,
+	} from './sidebar-display-options';
+	import type {
+		SidebarChatGrouping,
+		SidebarChatItemLayout,
+		SidebarSortMode,
+	} from '$lib/stores/local-settings.svelte';
 	import type { SavedChatSearch } from '$lib/api/settings';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import { Button } from '$lib/components/ui/button';
 	import * as m from '$lib/paraglide/messages.js';
+	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
 
 	interface QuickMoveWrite {
 		list: PersistedChatOrderGroup;
@@ -61,8 +74,12 @@
 		onForkChat: (sourceChatId: string) => Promise<void> | void;
 		onShareChat: (chat: ChatSessionRecord) => void;
 		onManageTags: (chat: ChatSessionRecord) => void;
+		onOpenChatInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
+		chatListAutohideAvailable?: boolean;
+		onChatListAutohideChange?: (enabled: boolean) => void;
 		onShowScheduledPrompts: () => void;
 		onShowSettings: () => void;
+		newWindowBlocked: boolean;
 	}
 
 	let {
@@ -82,8 +99,12 @@
 		onForkChat,
 		onShareChat,
 		onManageTags,
+		onOpenChatInNewWindow,
+		chatListAutohideAvailable = false,
+		onChatListAutohideChange,
 		onShowScheduledPrompts,
 		onShowSettings,
+		newWindowBlocked,
 	}: SidebarProps = $props();
 	const appShell = getAppShell();
 	const notifications = getNotifications();
@@ -100,17 +121,18 @@
 
 	const selection = new SidebarChatSelectionState();
 	const bulkDelete = new SidebarBulkDeleteState();
-	const MINUTE_MS = 60_000;
+	const minuteClock = getMinuteClock();
 
 	// Sidebar UI state.
 	let isBulkOperating = $state(false);
-	let currentTime = $state(new Date());
+	let currentTime = $derived(minuteClock.currentTime);
 	let isMarkingAllRead = $state(false);
 	let transcriptSearchRetryVersion = $state(0);
 	let displayOptions = $derived<SidebarDisplayOptions>({
-		groupByProject: localSettings.sidebarGroupByProject,
+		grouping: localSettings.sidebarGrouping,
+		inactivityDuration: localSettings.sidebarInactivityDuration,
 		groupNestedProjectPaths: localSettings.sidebarGroupNestedProjectPaths,
-		compactChatItems: localSettings.sidebarCompactChatItems,
+		chatItemLayout: localSettings.sidebarChatItemLayout,
 		sortMode: localSettings.sidebarSortMode,
 	});
 	let transcriptSearchTarget = $derived(
@@ -129,48 +151,25 @@
 	let displayedChatIds = $derived.by(() =>
 		buildSidebarDisplayChatIds({
 			displayedChats: sidebarSearch.filteredChats,
-			groupByProject: displayOptions.groupByProject,
+			grouping: displayOptions.grouping,
+			currentTime,
+			inactivityDuration: displayOptions.inactivityDuration,
+			sortMode: displayOptions.sortMode,
 			groupNestedProjectPaths: displayOptions.groupNestedProjectPaths,
 			collapsedProjectKeys: projectCollapse.collapsedProjectKeys,
 		}),
 	);
 	let displayedChatIdSet = $derived(new Set(displayedChatIds));
-	let allProjectKeys = $derived.by(() =>
-		buildSidebarProjectKeys({
+	let allProjectKeys = $derived.by(() => {
+		const projectKeys = buildSidebarProjectKeys({
 			displayedChats: chats,
 			groupNestedProjectPaths: displayOptions.groupNestedProjectPaths,
-		}),
-	);
-
-	function millisecondsUntilNextMinute(nowMs = Date.now()): number {
-		const elapsedInMinute = nowMs % MINUTE_MS;
-		return elapsedInMinute === 0 ? MINUTE_MS : MINUTE_MS - elapsedInMinute;
-	}
-
-	// Refreshes relative timestamp labels on minute boundaries.
-	$effect(() => {
-		let intervalId: ReturnType<typeof setInterval> | null = null;
-
-		const refreshCurrentTime = () => {
-			currentTime = new Date();
-		};
-
-		const timeoutId = setTimeout(() => {
-			refreshCurrentTime();
-			intervalId = setInterval(refreshCurrentTime, MINUTE_MS);
-		}, millisecondsUntilNextMinute());
-
-		const handleVisibilityChange = () => {
-			if (document.visibilityState === 'visible') refreshCurrentTime();
-		};
-
-		document.addEventListener('visibilitychange', handleVisibilityChange);
-
-		return () => {
-			clearTimeout(timeoutId);
-			if (intervalId) clearInterval(intervalId);
-			document.removeEventListener('visibilitychange', handleVisibilityChange);
-		};
+		});
+		// Activity sections collapse through the same store; their keys stay in
+		// the pruning allowlist regardless of mode so section collapse
+		// preferences survive grouping-mode switches, like project keys do.
+		projectKeys.push(...SIDEBAR_SECTION_COLLAPSE_KEYS);
+		return projectKeys;
 	});
 
 	$effect(() => {
@@ -233,6 +232,22 @@
 		onFailure?: () => void,
 	) {
 		quickMoveQueue.enqueue({ list, chatId, placement, onSuccess, onFailure });
+	}
+
+	async function handleSortChatOrder(sortKey: ChatOrderSortKey): Promise<void> {
+		try {
+			const response = await controller.sortChatOrder(sortKey);
+			if (response.changed) {
+				notifications.info(m.notifications_reorder_chats_applied());
+				appShell.requestSidebarRecenterToSelected();
+			}
+		} catch (error) {
+			reportActionFailure(
+				'Failed to sort manual chat order:',
+				m.notifications_reorder_chats_failed(),
+				error,
+			);
+		}
 	}
 
 	// Multi-select mode handlers.
@@ -368,31 +383,42 @@
 		}
 	}
 
-	function handleToggleGroupByProject(): void {
-		localSettings.toggle('sidebarGroupByProject');
+	function handleSetChatGrouping(grouping: SidebarChatGrouping): void {
+		localSettings.set('sidebarGrouping', grouping);
 	}
 
 	function handleToggleGroupNestedProjectPaths(): void {
-		if (!localSettings.sidebarGroupByProject) return;
+		if (!sidebarGroupingUsesProjects(localSettings.sidebarGrouping)) return;
 		localSettings.toggle('sidebarGroupNestedProjectPaths');
 	}
 
-	function handleToggleCompactChatItems(): void {
-		localSettings.toggle('sidebarCompactChatItems');
+	function handleSetChatItemLayout(layout: SidebarChatItemLayout): void {
+		localSettings.set('sidebarChatItemLayout', layout);
 	}
 
-	function handleToggleSortByRecent(): void {
-		localSettings.set(
-			'sidebarSortMode',
-			localSettings.sidebarSortMode === 'recent' ? 'manual' : 'recent',
-		);
+	function handleSetSortMode(sortMode: SidebarSortMode): void {
+		localSettings.set('sidebarSortMode', sortMode);
+	}
+
+	function handleToggleChatListAutohide(): void {
+		if (!chatListAutohideAvailable) return;
+		const enabled = !localSettings.chatListAutohide;
+		localSettings.set('chatListAutohide', enabled);
+		onChatListAutohideChange?.(enabled);
+	}
+
+	function handleSetDockOnRight(enabled: boolean): void {
+		localSettings.set('chatListDock', enabled ? 'right' : 'left');
 	}
 
 	// Search dialog actions.
 
 	function handleSearchSelectChat(chatId: string) {
 		sidebarSearch.confirmSearchDialog();
-		onChatSelect(chatId);
+		void sidebarSearch.openTranscriptResult(chatId, (id, seq) => {
+			if (seq !== null) searchResultNavigation.set(id, seq);
+			onChatSelect(id);
+		});
 	}
 
 	function handleApplySavedSearch(search: SavedChatSearch) {
@@ -420,7 +446,8 @@
 	);
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -- container delegates bubbled Escape handling for the sidebar subtree; follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register -->
+<!-- The container delegates bubbled Escape handling for the sidebar subtree. Follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
 	data-slot="sidebar"
 	class={[
@@ -433,11 +460,13 @@
 		<SidebarSearchDock
 			{isLoading}
 			visibleUnreadCount={visibleUnreadChatIds.length}
-			{isMarkingAllRead}
-			groupByProject={displayOptions.groupByProject}
+			chatGrouping={displayOptions.grouping}
 			groupNestedProjectPaths={displayOptions.groupNestedProjectPaths}
-			compactChatItems={displayOptions.compactChatItems}
-			sortByRecent={displayOptions.sortMode === 'recent'}
+			chatItemLayout={displayOptions.chatItemLayout}
+			sortMode={displayOptions.sortMode}
+			chatListAutohide={localSettings.chatListAutohide}
+			{chatListAutohideAvailable}
+			dockOnRight={localSettings.chatListDock === 'right'}
 			sidebarMenuSearches={sidebarSearch.sidebarMenuSearches}
 			sidebarPillSearches={sidebarSearch.sidebarPillSearches}
 			activeQuery={sidebarSearch.activeQuery}
@@ -446,10 +475,12 @@
 			onMarkAllRead={() => {
 				void handleMarkAllRead();
 			}}
-			onToggleGroupByProject={handleToggleGroupByProject}
+			onSetChatGrouping={handleSetChatGrouping}
 			onToggleGroupNestedProjectPaths={handleToggleGroupNestedProjectPaths}
-			onToggleCompactChatItems={handleToggleCompactChatItems}
-			onToggleSortByRecent={handleToggleSortByRecent}
+			onSetChatItemLayout={handleSetChatItemLayout}
+			onSetSortMode={handleSetSortMode}
+			onToggleChatListAutohide={handleToggleChatListAutohide}
+			onSetDockOnRight={handleSetDockOnRight}
 			onApplySidebarMenuSearch={handleApplySidebarMenuSearch}
 			onApplyPillSearch={handleApplySidebarPillSearch}
 			onClearActiveQuery={handleClearActiveQuery}
@@ -467,6 +498,7 @@
 			{isMobile}
 			{currentTime}
 			searchFilter={sidebarSearch.activeQuery}
+			{onNewChat}
 			isMultiSelectMode={selection.isActive}
 			isMultiSelected={(id) => selection.isSelected(id)}
 			{displayOptions}
@@ -490,7 +522,10 @@
 			{onShareChat}
 			onTagClick={handleTagClick}
 			{onManageTags}
+			onOpenInNewWindow={onOpenChatInNewWindow}
+			{newWindowBlocked}
 			onQuickMove={handleQuickMove}
+			onSortChatOrder={handleSortChatOrder}
 		/>
 	</div>
 
@@ -555,7 +590,7 @@
 				>
 				{#if bulkDelete.confirmation}
 					<ul class="list-disc pl-4 space-y-0.5 text-sm text-foreground max-h-32 overflow-y-auto">
-						{#each bulkDelete.confirmation.chatTitles.slice(0, 5) as title}
+						{#each bulkDelete.confirmation.chatTitles.slice(0, 5) as title, index (index)}
 							<li class="truncate">{title}</li>
 						{/each}
 						{#if bulkDelete.confirmation.chatTitles.length > 5}
@@ -593,6 +628,7 @@
 	transcriptSearchLoading={sidebarSearch.transcriptSearchLoading}
 	transcriptSearchIndexing={sidebarSearch.transcriptSearchIndexing}
 	transcriptSearchIndex={sidebarSearch.transcriptSearchIndex}
+	transcriptSearchStatus={sidebarSearch.transcriptSearchStatus}
 	transcriptSearchError={sidebarSearch.transcriptSearchError}
 	{currentTime}
 	highlightedIndex={sidebarSearch.highlightedResultIndex}

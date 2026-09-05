@@ -2,7 +2,6 @@
 	import ConversationTranscriptItem from './ConversationTranscriptItem.svelte';
 	import type { PendingPermissionRequest } from '$lib/types/chat';
 	import type { PermissionDecisionPayload } from '$shared/chat-command-contracts';
-	import type { SessionAgentId } from '$lib/types/app';
 	import type { ChatDisplayRow } from '$lib/chat/transcript/active-transcript-state.svelte.js';
 	import type { ConversationMessageChatContext } from '$lib/chat/transcript/conversation-message-context.js';
 	import {
@@ -10,6 +9,7 @@
 		filterHiddenToolRenderItems,
 	} from '$lib/chat/transcript/conversation-feed-items.js';
 	import type { HideableToolType } from '$lib/stores/local-settings.svelte';
+	import { CHAT_FEED_CONTENT_BASE_CLASS } from '$lib/chat/conversation/chat-max-width.js';
 
 	interface PermissionDecision {
 		allow: PermissionDecisionPayload['allow'];
@@ -20,14 +20,12 @@
 
 	interface Props {
 		rows: ChatDisplayRow[];
-		agentId: SessionAgentId | string;
 		showThinking?: boolean;
 		hiddenToolTypes?: HideableToolType[];
-		pendingPermissionRequests?: PendingPermissionRequest[];
+		pendingPermissionRequests?: readonly PendingPermissionRequest[];
 		chatContext?: ConversationMessageChatContext | null;
-		textScale?: number;
-		onPermissionDecision?: (permissionRequestId: string, decision: PermissionDecision) => void;
-		onExitPlanMode?: (permissionRequestId: string, choice: string, plan: string) => void;
+		onPermissionDecision?: (permissionOccurrenceId: string, decision: PermissionDecision) => void;
+		onExitPlanMode?: (permissionOccurrenceId: string, choice: string, plan: string) => void;
 		onForkChat?: (upToSeq?: number) => void;
 		onGenerateTitleFromMessage?: (message: string, messageSeq?: number) => void | Promise<void>;
 		canForkAtMessageNow?: boolean;
@@ -35,12 +33,10 @@
 
 	let {
 		rows,
-		agentId,
 		showThinking = true,
 		hiddenToolTypes = [],
 		pendingPermissionRequests = [],
 		chatContext = null,
-		textScale = 1,
 		onPermissionDecision,
 		onExitPlanMode,
 		onForkChat,
@@ -52,16 +48,11 @@
 	const renderItems = $derived(filterHiddenToolRenderItems(renderModel.items, hiddenToolTypes));
 </script>
 
-<div
-	class="flex w-full flex-col gap-2 sm:gap-3"
-	style:zoom={textScale}
-	data-chat-transcript-scale={String(textScale)}
->
+<div class={CHAT_FEED_CONTENT_BASE_CLASS}>
 	{#each renderItems as item (item.id)}
 		<ConversationTranscriptItem
 			{item}
 			{renderModel}
-			{agentId}
 			{showThinking}
 			{pendingPermissionRequests}
 			{chatContext}

@@ -5,24 +5,32 @@
 		SidebarChatReorderState,
 		type SidebarChatOrderMap,
 	} from '../sidebar-chat-reorder-state.svelte';
-	import { setAppShell, setModelCatalog, setSplitLayout } from '$lib/context';
+	import { setAppShell, setModelCatalog, setWorkspaceWindowDnd } from '$lib/context';
 	import type { SidebarVirtualChatRow, SidebarVirtualRow } from '../sidebar-virtual-chat-list';
-	import type { SidebarDisplayOptions } from '../sidebar-display-options';
+	import {
+		DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
+		type SidebarDisplayOptions,
+	} from '../sidebar-display-options';
 	import type { SidebarChatReorderRequest } from '../sidebar-chat-reorder-state.svelte';
-	import { SplitLayoutStore } from '$lib/chat/split/split-layout.svelte';
+	import { WorkspaceWindowDndController } from '$lib/workspace/window-dnd.svelte.js';
+	import { createWorkspaceLayoutStore } from '$lib/workspace/workspace-layout.svelte.js';
+	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 
 	interface SidebarVirtualSortableChatListHostProps {
 		rows: SidebarVirtualRow[];
 		selectedChatId?: string | null;
 		isMobile?: boolean;
 		isFiltered?: boolean;
-		displayOptions?: SidebarDisplayOptions;
+		displayOptions?: Partial<SidebarDisplayOptions>;
 		rowHeight?: number;
+		viewportAttached?: boolean;
 		onRegisterRecenter?: (callback: () => void) => void;
 		onRegisterReorder?: (reorder: SidebarChatReorderState) => void;
 		onPersistReorder?: (request: SidebarChatReorderRequest) => void;
-		onSplitDragEnd?: (chatId: string) => void;
+		onWorkspaceDragEnd?: (chatId: string) => void;
+		onRegisterWindowDnd?: (windowDnd: WorkspaceWindowDndController) => void;
 		onToggleProjectCollapsed?: (projectKey: string) => void;
+		onSortChatOrder?: (sortKey: ChatOrderSortKey) => void;
 	}
 
 	let {
@@ -30,21 +38,24 @@
 		selectedChatId = null,
 		isMobile = false,
 		isFiltered = false,
-		displayOptions = {
-			groupByProject: false,
-			groupNestedProjectPaths: false,
-			compactChatItems: false,
-			sortMode: 'manual',
-		},
+		displayOptions: displayOptionsInput = {},
 		rowHeight,
+		viewportAttached = true,
 		onRegisterRecenter,
 		onRegisterReorder,
 		onPersistReorder = () => {},
-		onSplitDragEnd,
+		onWorkspaceDragEnd,
+		onRegisterWindowDnd,
 		onToggleProjectCollapsed,
+		onSortChatOrder = () => {},
 	}: SidebarVirtualSortableChatListHostProps = $props();
 
 	let viewportRef = $state<HTMLElement | null>(null);
+	let displayOptions = $derived({
+		...DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
+		grouping: 'none' as const,
+		...displayOptionsInput,
+	});
 	function isChatRow(row: SidebarVirtualRow): row is SidebarVirtualChatRow {
 		return row.type === 'chat';
 	}
@@ -90,14 +101,16 @@
 		},
 	} as never);
 
-	class TestSplitLayoutStore extends SplitLayoutStore {
+	class TestWorkspaceWindowDndController extends WorkspaceWindowDndController {
 		override endDrag(): void {
-			const chatId = this.draggedChatId;
+			const chatId = this.payload?.kind === 'chat' ? this.payload.chatId : null;
 			super.endDrag();
-			if (chatId) onSplitDragEnd?.(chatId);
+			if (chatId) onWorkspaceDragEnd?.(chatId);
 		}
 	}
-	setSplitLayout(new TestSplitLayoutStore());
+	const windowDnd = new TestWorkspaceWindowDndController(createWorkspaceLayoutStore());
+	setWorkspaceWindowDnd(windowDnd);
+	onMount(() => onRegisterWindowDnd?.(windowDnd));
 </script>
 
 <div
@@ -107,7 +120,7 @@
 >
 	<SidebarVirtualSortableChatList
 		{rows}
-		{viewportRef}
+		viewportRef={viewportAttached ? viewportRef : null}
 		{selectedChatId}
 		currentTime={new Date('2025-01-01T03:00:00.000Z')}
 		{isMobile}
@@ -116,6 +129,7 @@
 		{rowHeight}
 		{reorder}
 		{onPersistReorder}
+		{onSortChatOrder}
 		{onToggleProjectCollapsed}
 		onChatSelect={() => {}}
 		onDeleteChat={() => {}}

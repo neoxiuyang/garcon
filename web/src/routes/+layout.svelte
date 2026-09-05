@@ -12,6 +12,7 @@
 	import { createScheduledPromptsStore } from '$lib/scheduling/scheduled-prompts-store.svelte.js';
 	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
 	import { createAppTitleStore } from '$lib/stores/app-title.svelte.js';
+	import { createMinuteClockStore } from '$lib/stores/minute-clock.svelte.js';
 	import { createNavigationStore } from '$lib/stores/navigation.svelte.js';
 	import { createChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 	import { createAppShellStore } from '$lib/stores/app-shell.svelte.js';
@@ -19,12 +20,13 @@
 	import { ChatProcessingReconciler } from '$lib/ws/chat-processing-reconciler.svelte.js';
 	import { createReadReceiptOutbox } from '$lib/chat/sessions/read-receipt-outbox.svelte.js';
 	import { createModelCatalogStore } from '$lib/agents/model-catalog-store.svelte.js';
-	import { createSplitLayoutStore } from '$lib/chat/split/split-layout.svelte.js';
 	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
+	import { installCompletionSoundUnlockListeners } from '$lib/notifications/completion-sound.js';
 	import { projectOverlayBackdropEffects } from '$lib/overlays/backdrop-effects.js';
 	import { createSidebarSearchStore } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 	import { createGhCapabilityStore } from '$lib/stores/gh-capability.svelte.js';
 	import { createSidebarProjectCollapseStore } from '$lib/sidebar/projects/sidebar-project-collapse.svelte.js';
+	import { resolveFirstRegistrationOnboarding } from '$lib/onboarding/first-registration-onboarding.js';
 	import {
 		setAuth,
 		setNavigation,
@@ -37,11 +39,11 @@
 		setModelCatalog,
 		setLocalSettings,
 		setRemoteSettings,
-		setSplitLayout,
 		setNotifications,
 		setSidebarSearch,
 		setSidebarProjectCollapse,
 		setAppTitle,
+		setMinuteClock,
 		setGhCapability,
 		setScheduledPrompts,
 		setSnippets,
@@ -49,7 +51,7 @@
 		setWorkspaceContext,
 		setTerminalRegistry,
 		setWorkspaceCoordinator,
-		setChatInteractionGate,
+		setWorkspaceWindowDnd,
 		setTransientLayers,
 		setSurfaceFrames,
 		setWorkspaceShortcuts,
@@ -61,12 +63,13 @@
 		setSingletonSurfaces,
 	} from '$lib/context';
 	import { RemoteSettingsRouter } from '$lib/events/remote-settings-router.svelte.js';
+	import { TranscriptSearchStatusRouter } from '$lib/events/transcript-search-status-router.svelte.js';
 	import { ScheduledPromptsRouter } from '$lib/events/scheduled-prompts-router.svelte.js';
 	import { SnippetsRouter } from '$lib/events/snippets-router.svelte.js';
 	import AppShell from '$lib/components/layout/AppShell.svelte';
 	import CommandMenu from '$lib/components/shared/CommandMenu.svelte';
 	import KeyboardShortcuts from '$lib/components/shared/KeyboardShortcuts.svelte';
-	import { searchChatTranscripts } from '$lib/api/chats';
+	import { getTranscriptSearchStatus, searchChatTranscripts } from '$lib/api/chats';
 	import * as m from '$lib/paraglide/messages.js';
 	import {
 		getLocalStorageItem,
@@ -127,11 +130,9 @@
 				terminalIdentity.clientId,
 			),
 	});
-	const workspaceLayoutRestore = workspaceServices.restore;
 	const workspaceLayout = workspaceServices.layout;
 	const workspaceContext = workspaceServices.context;
 	const terminals = workspaceServices.terminals;
-	const chatInteractionGate = workspaceServices.chatInteractionGate;
 	const transientLayers = workspaceServices.transientLayers;
 	const surfaceFrames = workspaceServices.surfaceFrames;
 	const gitQuickSummary = workspaceServices.gitQuickSummary;
@@ -143,8 +144,8 @@
 	const fileSessions = workspaceServices.files;
 	const workspace = workspaceServices.coordinator;
 	const workspaceShortcuts = workspaceServices.shortcuts;
-	const splitLayout = createSplitLayoutStore();
 	const sidebarProjectCollapse = createSidebarProjectCollapseStore();
+	const minuteClock = createMinuteClockStore();
 	const sidebarSearch = createSidebarSearchStore({
 		getChats: () => chatSessions.orderedChats,
 		getSelectedChatId: () => chatSessions.selectedChatId,
@@ -169,7 +170,7 @@
 	setWorkspaceContext(workspaceContext);
 	setTerminalRegistry(terminals);
 	setWorkspaceCoordinator(workspace);
-	setChatInteractionGate(chatInteractionGate);
+	setWorkspaceWindowDnd(workspaceServices.windowDnd);
 	setTransientLayers(transientLayers);
 	setSurfaceFrames(surfaceFrames);
 	setWorkspaceShortcuts(workspaceShortcuts);
@@ -184,11 +185,11 @@
 	setFileSessions(fileSessions);
 	setReadReceiptOutbox(readReceiptOutbox);
 	setModelCatalog(modelCatalog);
-	setSplitLayout(splitLayout);
 	setGhCapability(ghCapability);
 	setNotifications(notifications);
 	setSidebarSearch(sidebarSearch);
 	setSidebarProjectCollapse(sidebarProjectCollapse);
+	setMinuteClock(minuteClock);
 
 	const publicRoutes = ['/login', '/setup'];
 	let isPublicRoute = $derived(
@@ -230,13 +231,6 @@
 		}
 		mql.addEventListener('change', onChange);
 		return () => mql.removeEventListener('change', onChange);
-	});
-
-	$effect(() => {
-		if (!ghCapability.hasChecked || ghCapability.available) return;
-		if (workspaceLayoutRestore.source !== 'absent' && workspaceLayoutRestore.source !== 'fallback')
-			return;
-		untrack(() => void workspace.omitCanonicalPullRequests());
 	});
 
 	// Toggles colorblind-friendly color overrides on the root element.
@@ -284,14 +278,19 @@
 
 	// Pushes settings-changed WebSocket messages into the remote store.
 	const settingsRouter = new RemoteSettingsRouter(ws, remoteSettings);
+	const transcriptSearchStatusRouter = new TranscriptSearchStatusRouter(ws, (status) =>
+		sidebarSearch.applyTranscriptSearchStatus(status),
+	);
 	const scheduledPromptsRouter = new ScheduledPromptsRouter(ws, scheduledPrompts);
 	const snippetsRouter = new SnippetsRouter(ws, snippets);
 	settingsRouter.start();
+	transcriptSearchStatusRouter.start();
 	scheduledPromptsRouter.start();
 	snippetsRouter.start();
 	$effect(() => {
 		ws.messageVersion;
 		settingsRouter.tick();
+		transcriptSearchStatusRouter.tick();
 		scheduledPromptsRouter.tick();
 		snippetsRouter.tick();
 	});
@@ -299,12 +298,20 @@
 	$effect(() => {
 		const connectedAt = ws.connectionStatus.lastConnectedAt;
 		if (!connectedAt) return;
+		untrack(() => {
+			void getTranscriptSearchStatus()
+				.then((status) => sidebarSearch.applyTranscriptSearchStatus(status))
+				.catch(() => undefined);
+		});
 		untrack(() => void scheduledPrompts.refreshIfLoaded());
 		untrack(() => void snippets.refreshIfLoaded());
 	});
 
 	onMount(() => {
 		void auth.checkAuthStatus();
+		const removeCompletionSoundUnlockListeners = installCompletionSoundUnlockListeners(
+			() => localSettings.completionSoundMode !== 'off',
+		);
 		const handleOnline = () => {
 			if (auth.isUnavailable) void auth.checkAuthStatus();
 		};
@@ -321,6 +328,7 @@
 		window.addEventListener('online', handleOnline);
 		document.addEventListener('visibilitychange', handleVisibilityChange);
 		return () => {
+			removeCompletionSoundUnlockListeners();
 			window.clearInterval(retryInterval);
 			window.removeEventListener('online', handleOnline);
 			document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -383,10 +391,13 @@
 	onDestroy(() => {
 		window.removeEventListener('pagehide', handlePageHide);
 		settingsRouter.destroy();
+		transcriptSearchStatusRouter.destroy();
 		scheduledPromptsRouter.destroy();
 		snippetsRouter.destroy();
 		localSettings.destroy();
 		sidebarProjectCollapse.destroy();
+		minuteClock.destroy();
+		sidebarSearch.destroy();
 		readReceiptOutbox.destroy();
 		chatProcessingReconciler.destroy();
 		ws.disconnect();
@@ -427,21 +438,25 @@
 		}
 	});
 
-	// Opens the settings dialog to the Providers tab on the first authenticated
-	// load right after a successful registration. Gated on a persisted
-	// flag set during the registration flow so cold loads for existing users
-	// or auth-disabled sessions do not receive a blocking onboarding modal.
-	let settingsAutoOpened = $state(false);
+	// Opens the onboarding wizard on the first authenticated load right after
+	// a successful registration. Gated on a persisted flag set during the
+	// registration flow so cold loads for existing users or auth-disabled
+	// sessions do not receive a blocking onboarding modal.
+	let onboardingAutoOpened = $state(false);
 	$effect(() => {
-		if (auth.isLoading || !auth.isAuthenticated || settingsAutoOpened) return;
-		if (auth.authDisabled) {
-			settingsAutoOpened = true;
-			return;
-		}
-		settingsAutoOpened = true;
-		if (getLocalStorageItem(LOCAL_STORAGE_KEYS.justRegistered) === '1') {
+		if (onboardingAutoOpened) return;
+		const decision = resolveFirstRegistrationOnboarding({
+			isLoading: auth.isLoading,
+			isAuthenticated: auth.isAuthenticated,
+			authDisabled: auth.authDisabled,
+			isRegistrationRoute: page.url.pathname === '/setup',
+			justRegistered: getLocalStorageItem(LOCAL_STORAGE_KEYS.justRegistered) === '1',
+		});
+		if (decision === 'wait') return;
+		onboardingAutoOpened = true;
+		if (decision === 'open') {
 			removeLocalStorageItem(LOCAL_STORAGE_KEYS.justRegistered);
-			appShell.openSettings('providers');
+			appShell.openOnboardingWizard();
 		}
 	});
 </script>

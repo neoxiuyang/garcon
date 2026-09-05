@@ -1,24 +1,34 @@
 import { afterEach, describe, expect, it, mock } from 'bun:test';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 import {
   OpenAiCompatibleResponsesRuntime,
   buildOpenAiResponsesUserContent,
-  consumeResponsesStreamEvent,
   extractOpenAiResponsesTextContent,
-  extractResponsesOutputText,
   runOpenAiResponsesSingleQuery,
 } from '../openai-compatible-responses-runtime.ts';
+import {
+  consumeResponsesStreamEvent,
+  extractResponsesOutputText,
+} from '../openai-compatible-responses-protocol.ts';
+import {
+  createTestDirectSessionStore,
+  removeTestDirectSessionStores,
+} from './session-store-fixture.ts';
 
-const createdDirs = [];
 const originalFetch = globalThis.fetch;
+const ENDPOINT_ID = 'endpoint-responses';
+const ENDPOINT_FINGERPRINT = 'a'.repeat(64);
 
 function streamResponse(chunks, options = {}) {
   const encoder = new TextEncoder();
   const events = options.complete === false
     ? chunks
-    : [...chunks, { type: 'response.completed', response: { status: 'completed' } }];
+    : [...chunks, {
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          ...(options.responseId ? { id: options.responseId } : {}),
+        },
+      }];
   return new Response(new ReadableStream({
     start(controller) {
       for (const chunk of events) {
@@ -32,38 +42,85 @@ function streamResponse(chunks, options = {}) {
   });
 }
 
-async function tempDir() {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'garcon-openai-responses-runtime-'));
-  createdDirs.push(dir);
-  return dir;
-}
-
-function runtimeConfig(dir, overrides = {}) {
+function runtimeConfig(overrides = {}) {
   return {
-    runtimeId: 'direct-openai-responses-compatible',
     runtimeLabel: 'Direct (Responses)',
     defaultModel: 'fallback-model',
-    fallbackModels: [{ value: 'fallback-model', label: 'Fallback' }],
+    endpointId: ENDPOINT_ID,
+    endpointFingerprint: ENDPOINT_FINGERPRINT,
+    sessions: createTestDirectSessionStore(),
     getApiKey: () => 'sk-test',
     getBaseUrl: () => 'https://api.example.test/v1',
-    getSessionDir: () => dir,
-    getSessionFilePath: (id) => path.join(dir, `${id}.jsonl`),
     ...overrides,
   };
 }
 
-function waitForMessages(runtime) {
-  return new Promise((resolve) => {
-    runtime.onMessages((_chatId, messages) => resolve(messages));
+function captureOperation(runId) {
+  const events = [];
+  let resolveTerminal;
+  const terminal = new Promise((resolve) => { resolveTerminal = resolve; });
+  return {
+    events,
+    terminal,
+    operation: {
+      runId,
+      publish(event) {
+        events.push(event);
+        if (event.type === 'run-ended') resolveTerminal(event);
+      },
+    },
+  };
+}
+
+function capturedMessages(capture) {
+  return capture.events
+    .filter((event) => event.type === 'rows')
+    .flatMap((event) => event.rows.map((row) => row.message));
+}
+
+function checkpoint(overrides = {}) {
+  return {
+    kind: 'openai-response',
+    responseId: 'resp-seeded',
+    endpointId: ENDPOINT_ID,
+    endpointFingerprint: ENDPOINT_FINGERPRINT,
+    model: 'selected-model',
+    ...overrides,
+  };
+}
+
+async function seedCompletedSession(sessions, overrides = {}) {
+  const sessionId = overrides.sessionId ?? '10000000-0000-4000-8000-000000000001';
+  await sessions.create({
+    sessionId,
+    runId: 'run-first',
+    content: 'first message',
+    attachments: [],
   });
+  await sessions.appendAssistant({
+    sessionId,
+    runId: 'run-first',
+    content: 'first response',
+    checkpoint: overrides.checkpoint === undefined ? checkpoint() : overrides.checkpoint,
+  });
+  return sessionId;
+}
+
+function missingCheckpointResponse() {
+  return Response.json({
+    error: {
+      code: 'previous_response_not_found',
+      message: 'The previous response cannot be resolved.',
+      param: 'previous_response_id',
+      type: 'invalid_request_error',
+    },
+  }, { status: 404 });
 }
 
 describe('OpenAiCompatibleResponsesRuntime', () => {
   afterEach(async () => {
     globalThis.fetch = originalFetch;
-    for (const dir of createdDirs.splice(0)) {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    await removeTestDirectSessionStores();
   });
 
   it('builds text and image input content for the Responses API', () => {
@@ -94,12 +151,26 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
   });
 
   it('tracks streaming deltas, errors, and terminal state', () => {
-    const state = { text: 'hel', errorMessage: null, terminal: null };
+    const state = {
+      text: 'hel',
+      errorMessage: null,
+      errorCode: null,
+      outputAccepted: false,
+      responseId: null,
+      terminal: null,
+    };
     consumeResponsesStreamEvent(state, {
       type: 'response.output_text.delta',
       delta: 'lo',
     });
-    expect(state).toEqual({ text: 'hello', errorMessage: null, terminal: null });
+    expect(state).toEqual({
+      text: 'hello',
+      errorMessage: null,
+      errorCode: null,
+      outputAccepted: true,
+      responseId: null,
+      terminal: null,
+    });
 
     consumeResponsesStreamEvent(state, {
       type: 'response.failed',
@@ -108,6 +179,9 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
     expect(state).toEqual({
       text: 'hello',
       errorMessage: 'bad request',
+      errorCode: null,
+      outputAccepted: true,
+      responseId: null,
       terminal: 'failed',
     });
   });
@@ -127,8 +201,7 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
       ]);
     });
 
-    const dir = await tempDir();
-    const result = await runOpenAiResponsesSingleQuery(runtimeConfig(dir), 'hi', {
+    const result = await runOpenAiResponsesSingleQuery(runtimeConfig(), 'hi', {
       model: 'selected-model',
       thinkingMode: 'ultra',
       timeoutMs: 110_000,
@@ -335,8 +408,7 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
     await expect(result).rejects.toThrow('Stopped');
   });
 
-  it('streams Direct Responses turns and persists assistant text', async () => {
-    const dir = await tempDir();
+  it('stores first-turn SSE response IDs before emitting assistant text', async () => {
     let requestBody;
     globalThis.fetch = mock(async (_url, init) => {
       requestBody = JSON.parse(init.body);
@@ -344,13 +416,12 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
         { type: 'response.output_text.delta', delta: '<think>private</think>\n' },
         { type: 'response.output_text.delta', delta: 'hello' },
         { type: 'response.output_text.delta', delta: ' world ' },
-      ]);
+      ], { responseId: 'resp-first' });
     });
 
-    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig(dir));
-    const messagesPromise = new Promise((resolve) => {
-      runtime.onMessages((chatId, messages) => resolve({ chatId, messages }));
-    });
+    const config = runtimeConfig();
+    const runtime = new OpenAiCompatibleResponsesRuntime(config);
+    const capture = captureOperation('run-stream');
 
     const started = await runtime.startSession({
       chatId: 'chat-1',
@@ -360,33 +431,339 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
       permissionMode: 'default',
       thinkingMode: 'none',
       claudeThinkingMode: 'auto',
+      operation: capture.operation,
     });
-    const emitted = await messagesPromise;
+    await capture.terminal;
+    const emitted = capturedMessages(capture);
 
-    expect(started.nativePath).toBe(path.join(dir, `${started.agentSessionId}.jsonl`));
-    await fs.access(started.nativePath);
     expect(requestBody).toEqual({
       model: 'selected-model',
       input: [{ role: 'user', content: 'hi' }],
+      previous_response_id: null,
       stream: true,
-      store: false,
+      store: true,
     });
-    expect(emitted.chatId).toBe('chat-1');
-    expect(emitted.messages[0].content).toBe('hello world');
+    expect(emitted[0].content).toBe('hello world');
+    expect((await config.sessions.load(started.agentSessionId)).records.at(-1)).toMatchObject({
+      type: 'assistant',
+      content: 'hello world',
+      checkpoint: {
+        kind: 'openai-response',
+        responseId: 'resp-first',
+        endpointId: ENDPOINT_ID,
+        endpointFingerprint: ENDPOINT_FINGERPRINT,
+        model: 'selected-model',
+      },
+    });
+  });
 
-    const persisted = await fs.readFile(path.join(dir, `${started.agentSessionId}.jsonl`), 'utf8');
-    expect(persisted).toContain('"content":"hi"');
-    expect(persisted).toContain('"content":"hello world"');
-    expect(persisted).not.toContain('private');
+  it('continues from the durable checkpoint with only the current input', async () => {
+    const requestBodies = [];
+    globalThis.fetch = mock(async (_url, init) => {
+      requestBodies.push(JSON.parse(init.body));
+      const responseNumber = requestBodies.length;
+      return streamResponse([
+        { type: 'response.output_text.delta', delta: `response ${responseNumber}` },
+      ], { responseId: `resp-${responseNumber}` });
+    });
+    const config = runtimeConfig();
+    const runtime = new OpenAiCompatibleResponsesRuntime(config);
+    const first = captureOperation('run-first');
+    const started = await runtime.startSession({
+      chatId: 'chat-1',
+      command: 'first message',
+      projectPath: '/tmp/project',
+      model: 'selected-model',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      operation: first.operation,
+    });
+    await first.terminal;
+
+    await runtime.runTurn({
+      chatId: 'chat-1',
+      agentSessionId: started.agentSessionId,
+      nativeSession: started.nativeSession,
+      command: 'second message',
+      projectPath: '/tmp/project',
+      model: 'selected-model',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      operation: captureOperation('run-second').operation,
+    });
+
+    expect(requestBodies).toEqual([
+      {
+        model: 'selected-model',
+        input: [{ role: 'user', content: 'first message' }],
+        previous_response_id: null,
+        stream: true,
+        store: true,
+      },
+      {
+        model: 'selected-model',
+        input: [{ role: 'user', content: 'second message' }],
+        previous_response_id: 'resp-1',
+        stream: true,
+        store: true,
+      },
+    ]);
+    expect((await config.sessions.load(started.agentSessionId)).records.at(-1)?.checkpoint)
+      .toEqual(checkpoint({ responseId: 'resp-2' }));
+  });
+
+  it('continues from a persisted checkpoint after runtime restart', async () => {
+    const sessions = createTestDirectSessionStore();
+    const sessionId = await seedCompletedSession(sessions);
+    let requestBody;
+    globalThis.fetch = mock(async (_url, init) => {
+      requestBody = JSON.parse(init.body);
+      return streamResponse([
+        { type: 'response.output_text.delta', delta: 'resumed response' },
+      ], { responseId: 'resp-resumed' });
+    });
+    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig({ sessions }));
+
+    await runtime.runTurn({
+      chatId: 'chat-1',
+      agentSessionId: sessionId,
+      nativeSession: sessions.nativeReference(sessionId),
+      command: 'resumed message',
+      projectPath: '/tmp/project',
+      model: 'selected-model',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      operation: captureOperation('run-resumed').operation,
+    });
+
+    expect(requestBody).toEqual({
+      model: 'selected-model',
+      input: [{ role: 'user', content: 'resumed message' }],
+      previous_response_id: 'resp-seeded',
+      stream: true,
+      store: true,
+    });
+  });
+
+  it('starts a full-context chain when checkpoint endpoint, fingerprint, or model changes', async () => {
+    const cases = [
+      {
+        label: 'endpoint',
+        config: { endpointId: 'endpoint-other' },
+        model: 'selected-model',
+      },
+      {
+        label: 'fingerprint',
+        config: { endpointFingerprint: 'b'.repeat(64) },
+        model: 'selected-model',
+      },
+      {
+        label: 'model',
+        config: {},
+        model: 'changed-model',
+      },
+    ];
+
+    for (const scenario of cases) {
+      const sessions = createTestDirectSessionStore();
+      const sessionId = await seedCompletedSession(sessions);
+      let requestBody;
+      globalThis.fetch = mock(async (_url, init) => {
+        requestBody = JSON.parse(init.body);
+        return streamResponse([
+          { type: 'response.output_text.delta', delta: `${scenario.label} response` },
+        ], { responseId: `resp-${scenario.label}` });
+      });
+      const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig({
+        sessions,
+        ...scenario.config,
+      }));
+
+      await runtime.runTurn({
+        chatId: 'chat-1',
+        agentSessionId: sessionId,
+        nativeSession: sessions.nativeReference(sessionId),
+        command: `${scenario.label} message`,
+        projectPath: '/tmp/project',
+        model: scenario.model,
+        permissionMode: 'default',
+        thinkingMode: 'none',
+        operation: captureOperation(`run-${scenario.label}`).operation,
+      });
+
+      expect(requestBody.previous_response_id, scenario.label).toBeNull();
+      expect(requestBody.input, scenario.label).toEqual([
+        { role: 'user', content: 'first message' },
+        { role: 'assistant', content: 'first response' },
+        { role: 'user', content: `${scenario.label} message` },
+      ]);
+      runtime.shutdown();
+    }
+  });
+
+  it('retries an unresolved checkpoint once with full local history', async () => {
+    const sessions = createTestDirectSessionStore();
+    const sessionId = await seedCompletedSession(sessions);
+    const requestBodies = [];
+    globalThis.fetch = mock(async (_url, init) => {
+      requestBodies.push(JSON.parse(init.body));
+      if (requestBodies.length === 1) return missingCheckpointResponse();
+      return streamResponse([
+        { type: 'response.output_text.delta', delta: 'recovered response' },
+      ], { responseId: 'resp-recovered' });
+    });
+    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig({ sessions }));
+
+    await runtime.runTurn({
+      chatId: 'chat-1',
+      agentSessionId: sessionId,
+      nativeSession: sessions.nativeReference(sessionId),
+      command: 'recover message',
+      projectPath: '/tmp/project',
+      model: 'selected-model',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      operation: captureOperation('run-recover').operation,
+    });
+
+    expect(requestBodies[0]).toMatchObject({
+      input: [{ role: 'user', content: 'recover message' }],
+      previous_response_id: 'resp-seeded',
+      store: true,
+    });
+    expect(requestBodies[1]).toMatchObject({
+      input: [
+        { role: 'user', content: 'first message' },
+        { role: 'assistant', content: 'first response' },
+        { role: 'user', content: 'recover message' },
+      ],
+      previous_response_id: null,
+      store: true,
+    });
+    expect((await sessions.load(sessionId)).records.at(-1)?.checkpoint)
+      .toEqual(checkpoint({ responseId: 'resp-recovered' }));
+  });
+
+  it('does not loop when full-context checkpoint recovery also fails', async () => {
+    const sessions = createTestDirectSessionStore();
+    const sessionId = await seedCompletedSession(sessions);
+    globalThis.fetch = mock(async () => missingCheckpointResponse());
+    const capture = captureOperation('run-recovery-failed');
+    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig({ sessions }));
+
+    await expect(runtime.runTurn({
+      chatId: 'chat-1',
+      agentSessionId: sessionId,
+      nativeSession: sessions.nativeReference(sessionId),
+      command: 'retry once',
+      projectPath: '/tmp/project',
+      model: 'selected-model',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      operation: capture.operation,
+    })).rejects.toThrow('previous response cannot be resolved');
+
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect((await sessions.load(sessionId)).records.filter((record) => record.type === 'assistant'))
+      .toHaveLength(1);
+  });
+
+  it('does not retry unrelated failures or checkpoint errors after output', async () => {
+    for (const scenario of ['unrelated', 'after-output']) {
+      const sessions = createTestDirectSessionStore();
+      const sessionId = await seedCompletedSession(sessions);
+      globalThis.fetch = scenario === 'unrelated'
+        ? mock(async () => Response.json({
+            error: { code: 'rate_limit_exceeded', message: 'rate limited' },
+          }, { status: 429 }))
+        : mock(async () => streamResponse([
+            { type: 'response.output_text.delta', delta: 'partial' },
+            {
+              type: 'error',
+              error: {
+                code: 'previous_response_not_found',
+                message: 'checkpoint disappeared after output',
+              },
+            },
+          ], { complete: false }));
+      const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig({ sessions }));
+
+      await expect(runtime.runTurn({
+        chatId: 'chat-1',
+        agentSessionId: sessionId,
+        nativeSession: sessions.nativeReference(sessionId),
+        command: `${scenario} message`,
+        projectPath: '/tmp/project',
+        model: 'selected-model',
+        permissionMode: 'default',
+        thinkingMode: 'none',
+        operation: captureOperation(`run-${scenario}`).operation,
+      })).rejects.toThrow();
+
+      expect(globalThis.fetch, scenario).toHaveBeenCalledTimes(1);
+      const assistants = (await sessions.load(sessionId)).records.filter(
+        (record) => record.type === 'assistant',
+      );
+      expect(assistants, scenario).toHaveLength(1);
+      expect(assistants[0].checkpoint, scenario).toEqual(checkpoint());
+      runtime.shutdown();
+    }
+  });
+
+  it('falls back to full local history after a completion without an ID', async () => {
+    const requestBodies = [];
+    globalThis.fetch = mock(async (_url, init) => {
+      requestBodies.push(JSON.parse(init.body));
+      return streamResponse([
+        { type: 'response.output_text.delta', delta: `response ${requestBodies.length}` },
+      ], requestBodies.length === 1 ? {} : { responseId: 'resp-second' });
+    });
+    const config = runtimeConfig();
+    const runtime = new OpenAiCompatibleResponsesRuntime(config);
+    const first = captureOperation('run-first');
+    const started = await runtime.startSession({
+      chatId: 'chat-1',
+      command: 'first message',
+      projectPath: '/tmp/project',
+      model: 'selected-model',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      operation: first.operation,
+    });
+    await first.terminal;
+
+    await runtime.runTurn({
+      chatId: 'chat-1',
+      agentSessionId: started.agentSessionId,
+      nativeSession: started.nativeSession,
+      command: 'second message',
+      projectPath: '/tmp/project',
+      model: 'selected-model',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      operation: captureOperation('run-second').operation,
+    });
+
+    expect(requestBodies[1]).toMatchObject({
+      input: [
+        { role: 'user', content: 'first message' },
+        { role: 'assistant', content: 'response 1' },
+        { role: 'user', content: 'second message' },
+      ],
+      previous_response_id: null,
+    });
   });
 
   it('accepts a buffered JSON response for an interactive Responses session', async () => {
-    const dir = await tempDir();
-    globalThis.fetch = mock(async () => Response.json({ output_text: 'session response' }));
-    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig(dir));
-    const messages = waitForMessages(runtime);
+    globalThis.fetch = mock(async () => Response.json({
+      id: 'resp-json',
+      output_text: 'session response',
+    }));
+    const config = runtimeConfig();
+    const runtime = new OpenAiCompatibleResponsesRuntime(config);
+    const capture = captureOperation('run-json');
 
-    await runtime.startSession({
+    const started = await runtime.startSession({
       chatId: 'chat-json',
       command: 'hi',
       projectPath: '/tmp/project',
@@ -394,23 +771,24 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
       permissionMode: 'default',
       thinkingMode: 'none',
       claudeThinkingMode: 'auto',
+      operation: capture.operation,
     });
 
-    await expect(messages).resolves.toMatchObject([{ content: 'session response' }]);
+    await capture.terminal;
+    expect(capturedMessages(capture)).toMatchObject([{ content: 'session response' }]);
+    expect((await config.sessions.load(started.agentSessionId)).records.at(-1)?.checkpoint)
+      .toEqual(checkpoint({ responseId: 'resp-json' }));
   });
 
-  it('does not emit or persist partial session output after a stream failure', async () => {
-    const dir = await tempDir();
+  it('does not emit partial session output after a stream failure', async () => {
     globalThis.fetch = mock(async () => streamResponse([
       { type: 'response.output_text.delta', delta: 'partial' },
       { type: 'response.failed', response: { error: { message: 'failed' } } },
     ], { complete: false }));
-    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig(dir));
-    const emitted = mock(() => {});
-    runtime.onMessages(emitted);
-    const failure = new Promise((resolve) => runtime.onFailed((_chatId, message) => resolve(message)));
+    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig());
+    const capture = captureOperation('run-failed');
 
-    const started = await runtime.startSession({
+    await runtime.startSession({
       chatId: 'chat-failed',
       command: 'hi',
       projectPath: '/tmp/project',
@@ -418,17 +796,16 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
       permissionMode: 'default',
       thinkingMode: 'none',
       claudeThinkingMode: 'auto',
+      operation: capture.operation,
     });
 
-    await expect(failure).resolves.toBe('Direct (Responses) stream error: failed');
-    expect(emitted).not.toHaveBeenCalled();
-    const persisted = await fs.readFile(started.nativePath, 'utf8');
-    expect(persisted).toContain('"content":"hi"');
-    expect(persisted).not.toContain('partial');
+    await expect(capture.terminal.then((event) => event.error?.message)).resolves.toBe(
+      'Direct (Responses) stream error: failed',
+    );
+    expect(capturedMessages(capture)).toEqual([]);
   });
 
   it('forwards the current interactive effort and removes it for Default', async () => {
-    const dir = await tempDir();
     const requestBodies = [];
     globalThis.fetch = mock(async (_url, init) => {
       requestBodies.push(JSON.parse(init.body));
@@ -436,8 +813,8 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
         { type: 'response.output_text.delta', delta: 'done' },
       ]);
     });
-    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig(dir));
-    const firstMessages = waitForMessages(runtime);
+    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig());
+    const first = captureOperation('run-first');
 
     const started = await runtime.startSession({
       chatId: 'chat-1',
@@ -447,118 +824,59 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
       permissionMode: 'default',
       thinkingMode: 'high',
       claudeThinkingMode: 'auto',
+      operation: first.operation,
     });
-    await firstMessages;
+    await first.terminal;
 
     await runtime.runTurn({
       chatId: 'chat-1',
       agentSessionId: started.agentSessionId,
+      nativeSession: started.nativeSession,
       command: 'second',
       projectPath: '/tmp/project',
       model: 'selected-model',
       permissionMode: 'default',
       thinkingMode: 'low',
       claudeThinkingMode: 'auto',
+      operation: captureOperation('run-second').operation,
     });
     await runtime.runTurn({
       chatId: 'chat-1',
       agentSessionId: started.agentSessionId,
+      nativeSession: started.nativeSession,
       command: 'third',
       projectPath: '/tmp/project',
       model: 'selected-model',
       permissionMode: 'default',
       thinkingMode: 'none',
       claudeThinkingMode: 'auto',
+      operation: captureOperation('run-third').operation,
     });
 
     expect(requestBodies[0].reasoning).toEqual({ effort: 'high' });
     expect(requestBodies[1].reasoning).toEqual({ effort: 'low' });
     expect(requestBodies[2]).not.toHaveProperty('reasoning');
-    expect(requestBodies.every((body) => body.stream === true && body.store === false)).toBe(true);
+    expect(requestBodies.every((body) => (
+      body.stream === true
+      && body.store === true
+      && body.previous_response_id === null
+    ))).toBe(true);
   });
 
-  it('does not start provider work when the initial transcript cannot be persisted', async () => {
-    const root = await tempDir();
-    const blockedParent = path.join(root, 'blocked');
-    const sessionDir = path.join(blockedParent, 'sessions');
-    await fs.writeFile(blockedParent, 'not a directory');
-    const fetchMock = mock(async () => streamResponse([]));
-    globalThis.fetch = fetchMock;
-
-    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig(sessionDir));
-    const sessionCreated = mock(() => {});
-    runtime.onSessionCreated(sessionCreated);
-
-    await expect(runtime.startSession({
-      chatId: 'chat-1',
-      command: 'hi',
-      projectPath: '/tmp/project',
-      model: 'selected-model',
-      permissionMode: 'default',
-      thinkingMode: 'none',
-      claudeThinkingMode: 'auto',
-    })).rejects.toThrow();
-
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(sessionCreated).not.toHaveBeenCalled();
-    expect(runtime.getRunningSessions()).toEqual([]);
-  });
-
-  it('marks resumed turns running before persistence and clears the state on failure', async () => {
-    const root = await tempDir();
-    let activeDir = root;
-    const fetchMock = mock(async () => streamResponse([
-      { type: 'response.output_text.delta', delta: 'first response' },
-    ]));
-    globalThis.fetch = fetchMock;
-    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig(root, {
-      getSessionDir: () => activeDir,
-      getSessionFilePath: (id) => path.join(activeDir, `${id}.jsonl`),
-    }));
-    const firstResponse = new Promise((resolve) => runtime.onMessages(resolve));
-    const processing = mock(() => {});
-    runtime.onProcessing(processing);
-
-    const started = await runtime.startSession({
-      chatId: 'chat-1',
-      command: 'first',
-      projectPath: '/tmp/project',
-      model: 'selected-model',
-      permissionMode: 'default',
-      thinkingMode: 'none',
-      claudeThinkingMode: 'auto',
+  it('hydrates an unknown session from persisted native history', async () => {
+    const sessionId = '10000000-0000-4000-8000-000000000001';
+    const sessions = createTestDirectSessionStore();
+    await sessions.create({
+      sessionId,
+      runId: 'run-first',
+      content: 'first message',
+      attachments: [],
     });
-    await firstResponse;
-    processing.mockClear();
-
-    const blockedParent = path.join(root, 'blocked');
-    await fs.writeFile(blockedParent, 'not a directory');
-    activeDir = path.join(blockedParent, 'sessions');
-
-    await expect(runtime.runTurn({
-      chatId: 'chat-1',
-      agentSessionId: started.agentSessionId,
-      command: 'second',
-      projectPath: '/tmp/project',
-      model: 'selected-model',
-      permissionMode: 'default',
-      thinkingMode: 'none',
-      claudeThinkingMode: 'auto',
-    })).rejects.toThrow();
-
-    expect(processing.mock.calls.map((call) => call[1])).toEqual([true, false]);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(runtime.isRunning(started.agentSessionId)).toBe(false);
-  });
-
-  it('hydrates an unknown session from persisted JSONL before resuming', async () => {
-    const dir = await tempDir();
-    const sessionId = 'persisted-session';
-    await fs.writeFile(path.join(dir, `${sessionId}.jsonl`), [
-      JSON.stringify({ role: 'user', content: 'first message' }),
-      JSON.stringify({ role: 'assistant', content: 'first response' }),
-      '',
-    ].join('\n'));
+    await sessions.appendAssistant({
+      sessionId,
+      runId: 'run-first',
+      content: 'first response',
+    });
 
     let requestBody;
     globalThis.fetch = mock(async (_url, init) => {
@@ -568,19 +886,23 @@ describe('OpenAiCompatibleResponsesRuntime', () => {
       ]);
     });
 
-    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig(dir));
+    const runtime = new OpenAiCompatibleResponsesRuntime(runtimeConfig({ sessions }));
     await runtime.runTurn({
       chatId: 'chat-1',
       agentSessionId: sessionId,
+      nativeSession: sessions.nativeReference(sessionId),
       command: 'second message',
       projectPath: '/tmp/project',
       model: 'selected-model',
       permissionMode: 'default',
       thinkingMode: 'max',
       claudeThinkingMode: 'auto',
+      operation: captureOperation('run-hydrated').operation,
     });
 
     expect(requestBody.reasoning).toEqual({ effort: 'max' });
+    expect(requestBody.previous_response_id).toBeNull();
+    expect(requestBody.store).toBe(true);
     expect(requestBody.input).toEqual([
       { role: 'user', content: 'first message' },
       { role: 'assistant', content: 'first response' },

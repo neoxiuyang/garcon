@@ -9,8 +9,22 @@ import {
 	type ThinkingMode,
 } from '$shared/chat-modes';
 import type { AgentSettingsEnvelope } from '$shared/agent-integration';
+import {
+	parseChatSnapshotResponse,
+	type ChatSnapshotResponse,
+} from '$shared/chat-snapshot';
 import type { ApiProtocol } from '$shared/api-providers';
-import { parseChatViewMessages, type ChatViewMessage } from '$shared/chat-view';
+import {
+	CHAT_MESSAGES_MAX_LIMIT,
+	isRelationallyValidBoundedTranscriptPage,
+	isRelationallyValidTranscriptPage,
+	parseChatHistoryState,
+	parseResendCandidates,
+	parseTranscriptMessages,
+	type ChatHistoryResponse,
+	type TranscriptMessage,
+	type TranscriptReadPurpose,
+} from '$shared/chat-view';
 import type {
 	ChatListEntry,
 	ChatListResponse,
@@ -20,11 +34,11 @@ import type {
 	SetLastSelectedChatRequest,
 	SetLastSelectedChatResponse,
 } from '$shared/chat-list';
-import { normalizePendingUserInput, type PendingUserInput } from '$shared/pending-user-input';
 import type {
 	AgentInterruptAndSendCommandRequest,
 	AgentInterruptAndSendResponse,
 	AgentRunCommandRequest,
+	AgentTurnCommandResponse,
 	AgentStopCommandRequest,
 	AgentStopResponse,
 	CompactCommandRequest,
@@ -61,10 +75,12 @@ import type {
 	GenerateChatTitleResponse,
 } from '$shared/chat-title-contracts';
 import type {
-	AgentModelPatchRequest,
-	AgentModelPatchResponse,
-} from '$shared/chat-command-contracts';
-import type { ChatSearchRequest, ChatSearchResponse } from '$shared/chat-search';
+	ChatSearchNavigateRequest,
+	ChatSearchNavigateResponse,
+	ChatSearchRequest,
+	ChatSearchResponse,
+	TranscriptSearchStatusResponse,
+} from '$shared/chat-search';
 import type { ChatDetailsResponse } from '$shared/chat-details';
 import {
 	parseChatExecutionControlState,
@@ -73,10 +89,14 @@ import {
 } from '$shared/chat-execution-control';
 import { CHAT_STOP_OUTCOMES, type ChatStopOutcome } from '$shared/chat-types';
 import type { AgentCommandImage } from '$shared/ws-requests';
+import { AGENT_HANDOFF_HTTP_TIMEOUT_MS } from '$shared/handoff-timeouts';
 import {
 	parseReorderChatResponse,
+	parseSortChatOrderResponse,
 	type ReorderChatRequest,
 	type ReorderChatResponse,
+	type SortChatOrderRequest,
+	type SortChatOrderResponse,
 } from '$shared/chat-order-contracts';
 
 const CHAT_TITLE_GENERATION_TIMEOUT_MS = 120_000;
@@ -160,6 +180,7 @@ export async function startChat(
 ): Promise<StartChatCommandResponse & { chat: ChatListEntry }> {
 	const { permissionMode, thinkingMode, ...rest } = params;
 	const response = await apiPost<StartChatCommandResponse>('/api/v1/chats/start', {
+		origin: 'interactive',
 		...rest,
 		permissionMode: normalizePermissionMode(permissionMode),
 		thinkingMode: normalizeThinkingMode(thinkingMode),
@@ -174,8 +195,16 @@ export async function startChat(
 	return { ...response, chat: response.chat };
 }
 
-export async function runChat(params: AgentRunCommandRequest): Promise<CommandAcceptedResponse> {
-	return apiPost<CommandAcceptedResponse>('/api/v1/chats/run', params);
+export async function runChat(params: AgentRunCommandRequest): Promise<AgentTurnCommandResponse> {
+	const response = await apiPost<AgentTurnCommandResponse>(
+		'/api/v1/chats/run',
+		params,
+		params.handoff ? { timeoutMs: AGENT_HANDOFF_HTTP_TIMEOUT_MS } : undefined,
+	);
+	if (params.handoff && !response.chat) {
+		throw new Error('Invalid handoff response: durable chat projection is missing');
+	}
+	return response;
 }
 
 export async function generateChatTitle(
@@ -187,7 +216,15 @@ export async function generateChatTitle(
 }
 
 export async function forkRunChat(params: ForkRunCommandRequest): Promise<ForkRunCommandResponse> {
-	return apiPost<ForkRunCommandResponse>('/api/v1/chats/fork-run', params);
+	return apiPost<ForkRunCommandResponse>('/api/v1/chats/fork-run', params, { timeoutMs: null });
+}
+
+import type { SelfHandoffRunCommandRequest } from '$shared/self-handoff-contracts';
+
+export async function selfHandoffRunChat(
+	params: SelfHandoffRunCommandRequest,
+): Promise<ForkRunCommandResponse> {
+	return apiPost<ForkRunCommandResponse>('/api/v1/chats/handoff-run', params);
 }
 
 export async function stopChat(params: AgentStopCommandRequest): Promise<AgentStopResponse> {
@@ -210,6 +247,16 @@ export async function sendPermissionDecision(
 	params: PermissionDecisionCommandRequest,
 ): Promise<CommandAcceptedResponse> {
 	return apiPost<CommandAcceptedResponse>('/api/v1/chats/permissions/decision', params);
+}
+
+export async function getChatSnapshot(
+	chatId: string,
+	messageLimit = 1,
+): Promise<ChatSnapshotResponse> {
+	const value = await apiGet<unknown>(
+		`/api/v1/chats/snapshot?chatId=${encodeURIComponent(chatId)}&limit=${messageLimit}`,
+	);
+	return parseChatSnapshotResponse(value);
 }
 
 export async function createQueuedInput(
@@ -319,16 +366,6 @@ export async function updateChatModel(params: ModelPatchRequest): Promise<ModelP
 	return apiPatch<ModelPatchResponse>('/api/v1/chats/model', params);
 }
 
-// Continues a chat under a different agent. The server seeds the new runtime
-// from the canonical transcript and returns the normalized execution modes for
-// the target agent, which the client mirrors optimistically. The request and
-// response types are the shared contract imported above.
-export async function updateChatAgentModel(
-	params: AgentModelPatchRequest,
-): Promise<AgentModelPatchResponse> {
-	return apiPatch<AgentModelPatchResponse>('/api/v1/chats/agent-model', params);
-}
-
 export async function updateChatProjectPath(
 	params: ProjectPathPatchRequest,
 ): Promise<ProjectPathPatchResponse> {
@@ -343,77 +380,178 @@ function requireNonEmptyString(value: unknown, fieldName: string): string {
 }
 
 function requireNonNegativeInteger(value: unknown, fieldName: string): number {
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
 		throw new Error(`Invalid chat messages page: ${fieldName}`);
 	}
 	return value;
 }
 
 function requirePositiveInteger(value: unknown, fieldName: string): number {
-	if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
 		throw new Error(`Invalid chat messages page: ${fieldName}`);
 	}
 	return value;
 }
 
-function parsePendingUserInputs(value: unknown): PendingUserInput[] {
-	if (!Array.isArray(value)) {
-		throw new Error('Invalid chat messages page: pendingUserInputs');
-	}
-	const pendingInputs: PendingUserInput[] = [];
-	for (const item of value) {
-		const pendingInput = normalizePendingUserInput(item);
-		if (pendingInput === null) {
-			throw new Error('Invalid chat messages page: pendingUserInputs');
-		}
-		pendingInputs.push(pendingInput);
-	}
-	return pendingInputs;
+function requireNullablePositiveInteger(value: unknown, fieldName: string): number | null {
+	return value === null ? null : requirePositiveInteger(value, fieldName);
 }
 
-export async function getChatMessages(params: {
+export type ChatMessagesRequest = {
 	chatId: string;
 	limit?: number;
-	beforeSeq?: number;
-}): Promise<{
+} & (
+	| {
+			beforeOrdinal?: undefined;
+			transcriptViewId?: string;
+			purpose?: TranscriptReadPurpose;
+		}
+	| {
+			beforeOrdinal: number;
+			transcriptViewId: string;
+			purpose?: never;
+		}
+);
+
+interface ValidatedChatMessagesPage {
 	chatId: string;
-	messages: ChatViewMessage[];
-	generationId: string;
-	lastSeq: number;
-	pageOldestSeq: number;
-	pendingUserInputs: PendingUserInput[];
+	transcriptViewId: string;
+	messages: TranscriptMessage[];
+	lastOrdinal: number;
+	pageOldestOrdinal: number;
+	pageNewestOrdinal: number;
+	nextBeforeOrdinal: number | null;
 	hasMore: boolean;
 	limit: number;
-}> {
+}
+
+function invalidChatMessagesPage(reason: string): never {
+	throw new Error(`Invalid chat messages page: ${reason}`);
+}
+
+function validateChatMessagesPage(
+	request: ChatMessagesRequest,
+	page: ValidatedChatMessagesPage,
+): void {
+	if (page.chatId !== request.chatId) invalidChatMessagesPage('chatId does not match request');
+	const expectedLimit = Math.min(request.limit ?? 50, CHAT_MESSAGES_MAX_LIMIT);
+	if (page.limit !== expectedLimit) invalidChatMessagesPage('limit does not match request');
+	if (
+		request.transcriptViewId !== undefined
+		&& page.transcriptViewId !== request.transcriptViewId
+	) {
+		invalidChatMessagesPage('transcriptViewId does not match request');
+	}
+	const effectiveBefore = Math.min(
+		request.beforeOrdinal ?? page.lastOrdinal + 1,
+		page.lastOrdinal + 1,
+	);
+	if (page.pageNewestOrdinal !== effectiveBefore - 1) {
+		invalidChatMessagesPage('pageNewestOrdinal does not match the effective request boundary');
+	}
+	if (page.messages.length > page.limit) invalidChatMessagesPage('messages exceed limit');
+	if (!isRelationallyValidTranscriptPage(page)) {
+		invalidChatMessagesPage('ordinal relations are inconsistent');
+	}
+	if (!isRelationallyValidBoundedTranscriptPage(page, page.limit)) {
+		invalidChatMessagesPage('raw continuation does not match the bounded interval');
+	}
+}
+
+export async function getChatMessages(params: ChatMessagesRequest): Promise<ChatHistoryResponse> {
 	const query = new URLSearchParams({
 		chatId: params.chatId,
 		limit: String(params.limit ?? 50),
 	});
-	if (params.beforeSeq !== undefined) query.set('beforeSeq', String(params.beforeSeq));
+	if (params.beforeOrdinal !== undefined) {
+		query.set('beforeOrdinal', String(params.beforeOrdinal));
+	}
+	if (params.transcriptViewId !== undefined) {
+		query.set('transcriptViewId', params.transcriptViewId);
+	}
+	if (params.purpose !== undefined) {
+		query.set('purpose', params.purpose);
+	}
 	const response = await apiGet<{
+		historyState?: unknown;
 		chatId?: unknown;
 		messages?: unknown;
-		generationId?: unknown;
-		lastSeq?: unknown;
-		pageOldestSeq?: unknown;
-		pendingUserInputs?: unknown;
+		transcriptViewId?: unknown;
+		lastOrdinal?: unknown;
+		pageOldestOrdinal?: unknown;
+		pageNewestOrdinal?: unknown;
+		nextBeforeOrdinal?: unknown;
+		resendCandidates?: unknown;
 		hasMore?: unknown;
 		limit?: unknown;
 	}>(`/api/v1/chats/messages?${query.toString()}`);
-	const messages = parseChatViewMessages(response.messages);
+	const historyState = parseChatHistoryState(response.historyState);
+	if (historyState === null) throw new Error('Invalid chat messages page: historyState');
+	const chatId = requireNonEmptyString(response.chatId, 'chatId');
+	if (chatId !== params.chatId) invalidChatMessagesPage('chatId does not match request');
+	if (historyState.kind !== 'complete') {
+		if (!Array.isArray(response.messages) || response.messages.length !== 0) {
+			throw new Error('Invalid unavailable chat history: messages');
+		}
+		for (const field of [
+			'transcriptViewId',
+			'lastOrdinal',
+			'pageOldestOrdinal',
+			'pageNewestOrdinal',
+			'nextBeforeOrdinal',
+			'hasMore',
+			'limit',
+		] as const) {
+			if (response[field] !== undefined) {
+				throw new Error(`Invalid unavailable chat history: ${field}`);
+			}
+		}
+		return { historyState, chatId, messages: [] };
+	}
+	const messages = parseTranscriptMessages(response.messages);
 	if (messages === null) throw new Error('Invalid chat messages page: messages');
+	const resendCandidates = parseResendCandidates(response.resendCandidates);
+	if (resendCandidates === null) {
+		throw new Error('Invalid chat messages page: resendCandidates');
+	}
 	if (typeof response.hasMore !== 'boolean') {
 		throw new Error('Invalid chat messages page: hasMore');
 	}
-	return {
-		chatId: requireNonEmptyString(response.chatId, 'chatId'),
+	const page = {
+		historyState,
+		chatId,
 		messages,
-		generationId: requireNonEmptyString(response.generationId, 'generationId'),
-		lastSeq: requireNonNegativeInteger(response.lastSeq, 'lastSeq'),
-		pageOldestSeq: requireNonNegativeInteger(response.pageOldestSeq, 'pageOldestSeq'),
-		pendingUserInputs: parsePendingUserInputs(response.pendingUserInputs),
+		resendCandidates,
+		transcriptViewId: requireNonEmptyString(response.transcriptViewId, 'transcriptViewId'),
+		lastOrdinal: requireNonNegativeInteger(response.lastOrdinal, 'lastOrdinal'),
+		pageOldestOrdinal: requireNonNegativeInteger(response.pageOldestOrdinal, 'pageOldestOrdinal'),
+		pageNewestOrdinal: requireNonNegativeInteger(response.pageNewestOrdinal, 'pageNewestOrdinal'),
+		nextBeforeOrdinal: requireNullablePositiveInteger(
+			response.nextBeforeOrdinal,
+			'nextBeforeOrdinal',
+		),
 		hasMore: response.hasMore,
 		limit: requirePositiveInteger(response.limit, 'limit'),
+	};
+	validateChatMessagesPage(params, page);
+	return page;
+}
+
+// Resolves one search result to a browser ordinal under its composite content
+// epoch. A stale result rejects with SEARCH_RESULT_STALE instead of scrolling
+// to a possibly reused ordinal.
+export async function navigateToSearchResult(
+	request: ChatSearchNavigateRequest,
+	options?: ApiFetchOptions,
+): Promise<ChatSearchNavigateResponse> {
+	const response = await apiPost<{ chatId?: unknown; ordinal?: unknown }>(
+		'/api/v1/chats/search/navigate',
+		request,
+		options,
+	);
+	return {
+		chatId: requireNonEmptyString(response.chatId, 'chatId'),
+		ordinal: requirePositiveInteger(response.ordinal, 'ordinal'),
 	};
 }
 
@@ -422,6 +560,12 @@ export async function searchChatTranscripts(
 	options?: ApiFetchOptions,
 ): Promise<ChatSearchResponse> {
 	return apiPost<ChatSearchResponse>('/api/v1/chats/search', request, options);
+}
+
+export async function getTranscriptSearchStatus(
+	options?: ApiFetchOptions,
+): Promise<TranscriptSearchStatusResponse> {
+	return apiGet<TranscriptSearchStatusResponse>('/api/v1/chats/search/status', options);
 }
 
 export interface DeleteChatResponse {
@@ -492,13 +636,16 @@ export async function validateStart(
 export interface ForkChatParams {
 	sourceChatId: string;
 	chatId: string;
-	upToSeq?: number;
-	generationId?: string;
+	upToOrdinal?: number;
+	transcriptViewId?: string;
+	// Set only after the user confirms a handoff fork, so an unconfirmed request still
+	// surfaces the refusal the confirmation is asked about.
+	allowHandoffFork?: boolean;
 }
 
 /** Forks (clones) an existing chat session into a new chat. */
 export async function forkChat(params: ForkChatParams): Promise<ForkChatResponse> {
-	return apiPost<ForkChatResponse>('/api/v1/chats/fork', params);
+	return apiPost<ForkChatResponse>('/api/v1/chats/fork', params, { timeoutMs: null });
 }
 
 /** Persists a chat placement within its server-resolved section. */
@@ -506,6 +653,15 @@ export async function reorderChat(request: ReorderChatRequest): Promise<ReorderC
 	const response = await apiPost<unknown>('/api/v1/chats/reorder', request);
 	const parsed = parseReorderChatResponse(response);
 	if (!parsed) throw new Error('Invalid chat reorder response');
+	return parsed;
+}
+
+export async function sortChatOrder(
+	request: SortChatOrderRequest,
+): Promise<SortChatOrderResponse> {
+	const response = await apiPost<unknown>('/api/v1/chats/sort', request);
+	const parsed = parseSortChatOrderResponse(response);
+	if (!parsed) throw new Error('Invalid chat order sort response');
 	return parsed;
 }
 

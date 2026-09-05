@@ -6,6 +6,8 @@ export type CliErrorPhase =
   | 'catalog resolution'
   | 'resume admission'
   | 'chat status'
+  | 'export'
+  | 'handoff artifact'
   | 'submission'
   | 'title update'
   | 'receipt polling'

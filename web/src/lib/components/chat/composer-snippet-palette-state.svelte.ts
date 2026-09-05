@@ -1,4 +1,4 @@
-import { tick } from 'svelte';
+import { flushSync, tick } from 'svelte';
 import type {
 	SnippetInsertionHandler,
 	SnippetInsertionResult,
@@ -12,6 +12,7 @@ interface ComposerSnippetPaletteStateOptions {
 	onOpenChange(open: boolean): void;
 	onInsert: SnippetInsertionHandler;
 	onCancelled?: () => void;
+	onReturnFocus(): void;
 	onEditSnippets(): void;
 }
 
@@ -26,6 +27,7 @@ export class ComposerSnippetPaletteState {
 	highlightedSnippetId = $state<string | null>(null);
 	argumentsSnippet = $state<Snippet | null>(null);
 	argumentsDraft = $state('');
+	argumentsDraftIsFreshDefault = $state(false);
 	argumentsDialogOpen = $state(false);
 
 	#filteredSnippets = $derived.by(() => {
@@ -96,6 +98,7 @@ export class ComposerSnippetPaletteState {
 		this.argumentsDialogOpen = false;
 		this.argumentsSnippet = null;
 		this.argumentsDraft = '';
+		this.argumentsDraftIsFreshDefault = false;
 		if (open) this.#options.onOpenChange(false);
 	}
 
@@ -134,11 +137,12 @@ export class ComposerSnippetPaletteState {
 	selectSnippet(snippet: Snippet): void {
 		if (!this.contextAvailable) return;
 		this.#suppressCancelOnClose = true;
-		this.#options.onOpenChange(false);
+		flushSync(() => this.#options.onOpenChange(false));
 		if (snippetTemplateUsesArguments(snippet.template)) {
 			queueMicrotask(() => {
 				this.argumentsSnippet = snippet;
-				this.argumentsDraft = '';
+				this.argumentsDraft = snippet.defaultArguments;
+				this.argumentsDraftIsFreshDefault = true;
 				this.argumentsDialogOpen = true;
 			});
 			return;
@@ -158,11 +162,13 @@ export class ComposerSnippetPaletteState {
 		this.argumentsDialogOpen = false;
 		this.argumentsSnippet = null;
 		this.argumentsDraft = '';
+		this.argumentsDraftIsFreshDefault = false;
 		this.#options.onCancelled?.();
 	}
 
 	handlePaletteCloseAutoFocus(event: Event): void {
 		event.preventDefault();
+		this.#options.onReturnFocus();
 		if (this.#suppressCancelOnClose) {
 			this.#suppressCancelOnClose = false;
 			return;
@@ -195,10 +201,12 @@ export class ComposerSnippetPaletteState {
 		if (result === 'failed' && snippetTemplateUsesArguments(snippet.template)) {
 			this.argumentsSnippet = snippet;
 			this.argumentsDraft = argumentsText;
+			this.argumentsDraftIsFreshDefault = false;
 			this.argumentsDialogOpen = true;
 			return;
 		}
 		this.argumentsSnippet = null;
 		this.argumentsDraft = '';
+		this.argumentsDraftIsFreshDefault = false;
 	}
 }

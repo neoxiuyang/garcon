@@ -3,6 +3,7 @@ import {
   access,
   appendFile,
   readFile,
+  stat,
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -39,10 +40,13 @@ import {
   startScriptedClaudeTestEnvironment,
   type ScriptedClaudeTestEnvironment,
 } from '../../support/scripted-claude.js';
+import { waitForPersistedNativeSession } from '../../support/persisted-chat.js';
 
 interface PersistedClaudeChatRecord {
   agentSessionId: string | null;
   nativeSession: {
+    ownerId: string;
+    schemaVersion: number;
     value: {
       path: string;
       agentSessionId: string;
@@ -53,11 +57,18 @@ interface PersistedClaudeChatRecord {
 interface PersistedClaudeChat extends PersistedClaudeChatRecord {
   agentSessionId: string;
   nativeSession: {
+    ownerId: string;
+    schemaVersion: number;
     value: {
       path: string;
       agentSessionId: string;
     };
   };
+}
+
+interface ClaudeGraph {
+  sessionId: string;
+  uuids: Set<string>;
 }
 
 describe('scripted Claude fork lifecycle matrix', () => {
@@ -96,10 +107,10 @@ describe('scripted Claude fork lifecycle matrix', () => {
       await held.requested;
       const forkChatId = fixture.newChatId();
       try {
-        await expectTranscriptNotYetPersisted(fixture.client.forkChat({
-          sourceChatId,
-          chatId: forkChatId,
-        }));
+        await forkWhenTranscriptPersists(fixture, sourceChatId, forkChatId);
+        const forkedWhileRunning = await fixture.client.getMessages(forkChatId);
+        expect(userContents(forkedWhileRunning.messages)).toEqual([prompt]);
+        expect(assistantContents(forkedWhileRunning.messages)).toEqual([]);
       } finally {
         held.release();
       }
@@ -110,15 +121,13 @@ describe('scripted Claude fork lifecycle matrix', () => {
         marker: reply,
         afterIndex: cursor,
       });
-      await forkAfterSourceSettles(fixture, sourceChatId, forkChatId);
-      expect(userContents((await fixture.client.getMessages(forkChatId)).messages)).toEqual([
-        prompt,
-      ]);
+      expect(assistantContents((await fixture.client.getMessages(forkChatId)).messages))
+        .not.toContain(reply);
 
       testEnvironment.model.scriptTurn((request) => {
         expect(request.lastUserText).toContain(childPrompt);
         expect(JSON.stringify(request.body.messages)).toContain(prompt);
-        expect(JSON.stringify(request.body.messages)).toContain(reply);
+        expect(JSON.stringify(request.body.messages)).not.toContain(reply);
         return [claudeText(childReply)];
       });
       const childCursor = fixture.client.markEvents();
@@ -137,10 +146,14 @@ describe('scripted Claude fork lifecycle matrix', () => {
 
       const fork = await fixture.client.getMessages(forkChatId);
       expect(userContents(fork.messages)).toEqual([prompt, childPrompt]);
-      expect(assistantContents(fork.messages)).toContain(reply);
+      expect(assistantContents(fork.messages)).not.toContain(reply);
       expect(assistantContents(fork.messages)).toContain(childReply);
       await waitForNativeFileContains(fixture.dirs.workspace, forkChatId, childReply);
-      const materialized = await readClaudeChat(fixture.dirs.workspace, forkChatId);
+      const materialized = await waitForPersistedNativeSession({
+        directories: fixture.dirs,
+        chatId: forkChatId,
+        agentId: 'claude',
+      }) as unknown as PersistedClaudeChat;
       expect(materialized.agentSessionId).toEqual(expect.any(String));
       expect(materialized.nativeSession.value.agentSessionId).toBe(
         materialized.agentSessionId,
@@ -218,7 +231,9 @@ describe('scripted Claude fork lifecycle matrix', () => {
       await reloadUntilNativeContains(fixture, sourceChatId, reply);
 
       const forkChatId = fixture.newChatId();
-      await fixture.client.forkChat({ sourceChatId, chatId: forkChatId });
+      // The ledger commit can precede the provider JSONL flush, so the fork
+      // retries its typed not-yet-persisted refusal until the file exists.
+      await forkAfterSourceSettles(fixture, sourceChatId, forkChatId);
       const fork = await fixture.client.getMessages(forkChatId);
       expect(userContents(fork.messages)).toEqual([prompt]);
       expect(assistantContents(fork.messages)).toContain(reply);
@@ -313,6 +328,9 @@ describe('scripted Claude fork lifecycle matrix', () => {
         afterIndex: cursor,
       });
       await reloadUntilNativeContains(fixture, sourceChatId, reply);
+      // The ledger commit can precede the provider JSONL flush; the appended
+      // microcompaction needs the actual native file.
+      await waitForNativeFileContains(fixture.dirs.workspace, sourceChatId, reply);
       const persisted = await readClaudeChat(fixture.dirs.workspace, sourceChatId);
       await appendMicrocompaction(persisted);
 
@@ -353,6 +371,9 @@ describe('scripted Claude fork lifecycle matrix', () => {
         afterIndex: sourceCursor,
       });
       await reloadUntilNativeContains(fixture, sourceChatId, sourceReply);
+      // The injected out-of-order hook rows need the actual native file, which
+      // can flush after the ledger commit.
+      await waitForNativeFileContains(fixture.dirs.workspace, sourceChatId, sourceReply);
       const source = await readClaudeChat(fixture.dirs.workspace, sourceChatId);
       const hookUuids = await injectOutOfOrderHookAttachments(source);
 
@@ -404,6 +425,11 @@ describe('scripted Claude fork lifecycle matrix', () => {
         sourceReply,
         childReply,
       ]));
+      await expectIndependentClaudeGraphs(fixture.dirs.workspace, [
+        sourceChatId,
+        forkChatId,
+        reforkChatId,
+      ]);
       testEnvironment.model.assertSettled();
     }, {
       serverEnvironment: testEnvironment.serverEnvironment,
@@ -448,7 +474,11 @@ describe('scripted Claude fork lifecycle matrix', () => {
       const fork = await fixture.client.getMessages(forkChatId);
       expect(userContents(fork.messages)).toEqual([childPrompt]);
       expect(assistantContents(fork.messages)).toContain(childReply);
-      const materialized = await readClaudeChat(fixture.dirs.workspace, forkChatId);
+      const materialized = await waitForPersistedNativeSession({
+        directories: fixture.dirs,
+        chatId: forkChatId,
+        agentId: 'claude',
+      }) as unknown as PersistedClaudeChat;
       expect(materialized.agentSessionId).toEqual(expect.any(String));
       testEnvironment.model.assertSettled();
     }, {
@@ -459,6 +489,36 @@ describe('scripted Claude fork lifecycle matrix', () => {
         'claude',
         'haiku',
       ),
+    });
+  });
+
+  test('requires consent before substituting an unmaterialized whole-chat fork', async () => {
+    if (!environment) throw new Error('Scripted Claude environment was not initialized.');
+    const testEnvironment = environment;
+    const sourceChatId = String(Date.now() * 1_000 + 902);
+
+    await withIntegrationFixture('claude-scripted-fork-unmaterialized', async (fixture) => {
+      const forkChatId = fixture.newChatId();
+      await expectTranscriptNotYetPersisted(fixture.client.forkChat({
+        sourceChatId,
+        chatId: forkChatId,
+      }));
+
+      await fixture.client.forkChat({
+        sourceChatId,
+        chatId: forkChatId,
+        allowHandoffFork: true,
+      });
+
+      expect((await fixture.client.getMessages(forkChatId)).messages).toEqual([]);
+      expect(await readClaudeChatRecord(fixture.dirs.workspace, forkChatId)).toMatchObject({
+        agentSessionId: null,
+        nativeSession: null,
+      });
+      testEnvironment.model.assertSettled();
+    }, {
+      serverEnvironment: testEnvironment.serverEnvironment,
+      prepareWorkspace: (directories) => prepareUnmaterializedChat(directories, sourceChatId),
     });
   });
 
@@ -560,21 +620,59 @@ async function prepareEmptyChat(
   agentId: string,
   model: string,
 ): Promise<void> {
+  await prepareChatRecord(directories, chatId, agentId, model, null);
+}
+
+async function prepareUnmaterializedChat(
+  directories: IntegrationDirectories,
+  chatId: string,
+): Promise<void> {
+  const agentSessionId = crypto.randomUUID();
+  const nativePath = join(directories.workspace, `${agentSessionId}.jsonl`);
+  await writeFile(nativePath, [
+    JSON.stringify({ type: 'mode', sessionId: agentSessionId }),
+    JSON.stringify({ type: 'queue-operation', sessionId: agentSessionId }),
+    JSON.stringify({ type: 'last-prompt', sessionId: agentSessionId }),
+    '',
+  ].join('\n'));
+  await prepareChatRecord(directories, chatId, 'claude', 'haiku', {
+    agentSessionId,
+    path: nativePath,
+  });
+}
+
+async function prepareChatRecord(
+  directories: IntegrationDirectories,
+  chatId: string,
+  agentId: string,
+  model: string,
+  native: { agentSessionId: string; path: string } | null,
+): Promise<void> {
   await writeFile(
     join(directories.workspace, 'workspace-version.json'),
     JSON.stringify({ version: CURRENT_WORKSPACE_VERSION }),
   );
   await writeFile(join(directories.workspace, 'chats.json'), JSON.stringify({
-    version: 3,
+    version: 5,
     sessions: {
       [chatId]: {
         agentId,
-        nativeSession: null,
+        nativeSession: native
+          ? {
+              ownerId: agentId,
+              schemaVersion: 1,
+              value: {
+                path: native.path,
+                agentSessionId: native.agentSessionId,
+                modelEndpointId: null,
+              },
+            }
+          : null,
         agentOwnershipEpoch: crypto.randomUUID(),
         agentSettingsById: {},
         projectPath: directories.project,
         tags: [],
-        agentSessionId: null,
+        agentSessionId: native?.agentSessionId ?? null,
         nextForkOrdinal: 1,
         model,
         apiProviderId: null,
@@ -583,6 +681,9 @@ async function prepareEmptyChat(
         lastReadAt: null,
         permissionMode: 'bypassPermissions',
         thinkingMode: 'low',
+        carryOverSegments: [],
+        nativeSeedReceipt: null,
+        carryOverMigrationQuarantine: null,
       },
     },
   }));
@@ -742,4 +843,42 @@ async function readClaudeEntries(path: string): Promise<Record<string, unknown>[
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function expectIndependentClaudeGraphs(
+  workspace: string,
+  chatIds: readonly string[],
+): Promise<void> {
+  const graphs = await Promise.all(chatIds.map((chatId) => readClaudeGraph(workspace, chatId)));
+  for (let left = 0; left < graphs.length; left += 1) {
+    for (let right = left + 1; right < graphs.length; right += 1) {
+      const leftGraph = graphs[left]!;
+      const rightGraph = graphs[right]!;
+      expect(leftGraph.sessionId).not.toBe(rightGraph.sessionId);
+      expect([...leftGraph.uuids].some((uuid) => rightGraph.uuids.has(uuid))).toBe(false);
+    }
+  }
+}
+
+async function readClaudeGraph(workspace: string, chatId: string): Promise<ClaudeGraph> {
+  const chat = await readClaudeChat(workspace, chatId);
+  expect(chat.nativeSession.ownerId).toBe('claude');
+  expect(chat.nativeSession.schemaVersion).toBe(1);
+  expect(chat.nativeSession.value.agentSessionId).toBe(chat.agentSessionId);
+  expect((await stat(chat.nativeSession.value.path)).mode & 0o777).toBe(0o600);
+
+  const entries = await readClaudeEntries(chat.nativeSession.value.path);
+  const uuidEntries = entries.filter(
+    (entry): entry is Record<string, unknown> & { uuid: string } =>
+      typeof entry.uuid === 'string',
+  );
+  const uuids = new Set(uuidEntries.map((entry) => entry.uuid));
+  expect(uuids.size).toBe(uuidEntries.length);
+  expect(uuidEntries.every((entry) =>
+    typeof entry.sessionId !== 'string' || entry.sessionId === chat.agentSessionId)).toBe(true);
+  expect(uuidEntries.every((entry) =>
+    entry.parentUuid === null
+    || entry.parentUuid === undefined
+    || (typeof entry.parentUuid === 'string' && uuids.has(entry.parentUuid)))).toBe(true);
+  return { sessionId: chat.agentSessionId, uuids };
 }

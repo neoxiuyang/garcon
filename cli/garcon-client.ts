@@ -5,14 +5,21 @@ import type {
   AgentStopCommandRequest,
   AgentStopResponse,
   AgentTurnCommandResponse,
-  CommandAcceptedResponse,
   StartChatCommandRequest,
   SteerCommandRequest,
   SteerCommandResponse,
 } from '@garcon/common/chat-command-contracts';
+import {
+  parseAddChatRowResponse,
+  parseChatRowTargetResponse,
+  type AddChatRowRequest,
+  type AddChatRowResponse,
+  type ChatRowTargetResponse,
+} from '@garcon/common/chat-row-contracts';
 import { parseChatExecutionControlState } from '@garcon/common/chat-execution-control';
 import { CHAT_STOP_OUTCOMES, type ChatStopOutcome } from '@garcon/common/chat-types';
 import type { ChatListResponse } from '@garcon/common/chat-list';
+import { stableJsonStringify } from '@garcon/common/json';
 import {
   parseChatSnapshotResponse,
   type ChatSnapshotResponse,
@@ -23,12 +30,24 @@ import type {
 } from '@garcon/common/chat-title-contracts';
 import type { ModelCatalogResponse } from '@garcon/common/model-catalog';
 import type { RemoteSettingsSnapshot } from '@garcon/common/settings';
+import {
+  parseTranscriptExportResponse,
+  type TranscriptExportCategory,
+  type TranscriptExportFormat,
+  type TranscriptExportResponse,
+} from '@garcon/common/chat-export-contracts';
+import {
+  parseChatHandoffArtifactResponse,
+  type ChatHandoffArtifactResponse,
+} from '@garcon/common/chat-handoff-artifact-contracts';
 import { normalizeRemoteSettingsSnapshot } from '@garcon/common/settings';
 import { abortableDelay } from './abortable-delay.js';
 import { CliError, type CliErrorPhase } from './errors.js';
 import { probeRuntime, type RuntimeConnection } from './discovery.js';
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const HANDOFF_REQUEST_TIMEOUT_MS = 10 * 60_000;
+const DOCUMENT_REQUEST_TIMEOUT_MS = 120_000;
 const SUBMISSION_ATTEMPTS = 3;
 const MAX_RETRY_AFTER_MS = 5_000;
 
@@ -54,7 +73,10 @@ export class GarconHttpError extends CliError {
         || errorCode === 'UNSUPPORTED_AGENT'
         || errorCode === 'EXPECTED_AGENT_MISMATCH'
         || errorCode === 'EXPLICIT_BYPASS_REQUIRED'
-        || ((phase === 'catalog resolution' || phase === 'title update') && status === 400)
+        || ((phase === 'catalog resolution'
+          || phase === 'title update'
+          || phase === 'export'
+          || phase === 'handoff artifact') && status === 400)
         ? 2
         : 3,
     );
@@ -271,12 +293,99 @@ export class GarconClient {
     return snapshot;
   }
 
+  async getTranscriptExport(
+    request: {
+      readonly chatId: string;
+      readonly format: TranscriptExportFormat;
+      readonly exclusions: readonly TranscriptExportCategory[];
+    },
+    signal?: AbortSignal,
+  ): Promise<TranscriptExportResponse> {
+    const query = new URLSearchParams({ chatId: request.chatId, format: request.format });
+    for (const category of request.exclusions) query.append('exclude', category);
+    const value = await this.#request(
+      'export',
+      'GET',
+      `/api/v1/chats/export?${query.toString()}`,
+      undefined,
+      signal,
+      DOCUMENT_REQUEST_TIMEOUT_MS,
+    );
+    let response: TranscriptExportResponse;
+    try {
+      response = parseTranscriptExportResponse(value);
+    } catch (error) {
+      throw new CliError('export', 'server returned an invalid transcript export', 3, {
+        cause: error,
+      });
+    }
+    if (
+      response.chatId !== request.chatId
+      || response.format !== request.format
+      || response.exclusions.length !== request.exclusions.length
+      || response.exclusions.some((category, index) => category !== request.exclusions[index])
+    ) {
+      throw new CliError('export', 'server returned an uncorrelated transcript export', 3);
+    }
+    return response;
+  }
+
+  async getChatHandoffArtifact(
+    request: {
+      readonly chatId: string;
+      readonly contextWindowTokens: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<ChatHandoffArtifactResponse> {
+    const query = new URLSearchParams({
+      chatId: request.chatId,
+      contextWindowTokens: String(request.contextWindowTokens),
+    });
+    const value = await this.#request(
+      'handoff artifact',
+      'GET',
+      `/api/v1/chats/handoff-artifact?${query.toString()}`,
+      undefined,
+      signal,
+      DOCUMENT_REQUEST_TIMEOUT_MS,
+    );
+    let response: ChatHandoffArtifactResponse;
+    try {
+      response = parseChatHandoffArtifactResponse(value);
+    } catch (error) {
+      throw new CliError(
+        'handoff artifact',
+        'server returned an invalid handoff artifact',
+        3,
+        { cause: error },
+      );
+    }
+    if (
+      response.chatId !== request.chatId
+      || response.contextWindowTokens !== request.contextWindowTokens
+    ) {
+      throw new CliError(
+        'handoff artifact',
+        'server returned an uncorrelated handoff artifact',
+        3,
+      );
+    }
+    return response;
+  }
+
   startChat(request: StartChatCommandRequest, signal?: AbortSignal): Promise<AgentTurnCommandResponse> {
     return this.#submitTurn('/api/v1/chats/start', 'chat-start', request, signal, isAmbiguousSubmissionError);
   }
 
   runChat(request: AgentRunCommandRequest, signal?: AbortSignal): Promise<AgentTurnCommandResponse> {
-    return this.#submitTurn('/api/v1/chats/run', 'agent-run', request, signal, isAmbiguousSubmissionError);
+    return this.#submitTurn(
+      '/api/v1/chats/run',
+      'agent-run',
+      request,
+      signal,
+      isAmbiguousSubmissionError,
+      request.handoff ? HANDOFF_REQUEST_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+    );
   }
 
   steerChat(request: SteerCommandRequest, signal?: AbortSignal): Promise<SteerCommandResponse> {
@@ -291,10 +400,61 @@ export class GarconClient {
   stopChat(request: AgentStopCommandRequest, signal?: AbortSignal): Promise<AgentStopResponse> {
     return this.#submitCorrelated({
       route: '/api/v1/chats/stop',
-      commandType: 'agent-stop',
       request,
       parse: parseStopResponse,
+      correlates: (response, submitted) => (
+        response.commandType === 'agent-stop'
+        && response.clientRequestId === submitted.clientRequestId
+        && response.chatId === submitted.chatId
+      ),
       ambiguityDescription: `the stop command for chat ${request.chatId}`,
+    }, signal);
+  }
+
+  async getChatRowTarget(
+    chatId: string,
+    signal?: AbortSignal,
+  ): Promise<ChatRowTargetResponse> {
+    const query = new URLSearchParams({ chatId });
+    const value = await this.#request(
+      'submission',
+      'GET',
+      `/api/v1/chats/rows?${query.toString()}`,
+      undefined,
+      signal,
+    );
+    const target = parseChatRowTargetResponse(value);
+    if (!target || target.chatId !== chatId) {
+      throw new CliError('submission', 'server returned an invalid chat row target', 3);
+    }
+    return target;
+  }
+
+  addChatRow(
+    request: AddChatRowRequest,
+    signal?: AbortSignal,
+  ): Promise<AddChatRowResponse> {
+    return this.#submitCorrelated({
+      route: '/api/v1/chats/rows',
+      request,
+      parse(value) {
+        const response = parseAddChatRowResponse(value);
+        if (!response) {
+          throw new CliError('submission', 'server returned an invalid add-row response', 3);
+        }
+        return response;
+      },
+      correlates: (response, submitted) => (
+        response.commandType === 'chat-row-add'
+        && response.clientRequestId === submitted.clientRequestId
+        && response.clientMessageId === submitted.clientMessageId
+        && response.chatId === submitted.chatId
+        && response.transcriptViewId === submitted.transcriptViewId
+        && stableJsonStringify(response.presentation) === stableJsonStringify(submitted.presentation)
+        && response.format === submitted.format
+        && response.disclosure === submitted.disclosure
+      ),
+      ambiguityDescription: `the add-row command for chat ${request.chatId}`,
     }, signal);
   }
 
@@ -346,28 +506,35 @@ export class GarconClient {
     request: StartChatCommandRequest | AgentRunCommandRequest | SteerCommandRequest,
     signal: AbortSignal | undefined,
     ambiguous: (error: unknown) => boolean,
+    timeoutMs = REQUEST_TIMEOUT_MS,
   ): Promise<AgentTurnCommandResponse> {
     return this.#submitCorrelated({
       route,
-      commandType,
       request,
       parse: parseAcceptedResponse,
+      correlates: (response, submitted) => (
+        response.commandType === commandType
+        && response.clientRequestId === submitted.clientRequestId
+        && response.chatId === submitted.chatId
+      ),
       ambiguityDescription: `the command for chat ${request.chatId}`,
       ambiguous,
+      timeoutMs,
     }, signal);
   }
 
   // Repeats one logical command identity after an ambiguous transport result,
   // always after verifying that the server instance is unchanged. Exact request
-  // replay is safe for run and stop because the server ledger is idempotent.
-  async #submitCorrelated<TResponse extends CommandAcceptedResponse>(
+  // replay is safe because each receiving mutation contract is idempotent.
+  async #submitCorrelated<TRequest extends { readonly clientRequestId: string }, TResponse>(
     options: {
       route: string;
-      commandType: string;
-      request: { clientRequestId: string; chatId?: string };
+      request: TRequest;
       parse: (value: unknown) => TResponse;
+      correlates: (response: TResponse, request: TRequest) => boolean;
       ambiguityDescription: string;
       ambiguous?: (error: unknown) => boolean;
+      timeoutMs?: number;
     },
     signal?: AbortSignal,
   ): Promise<TResponse> {
@@ -375,12 +542,17 @@ export class GarconClient {
     for (let attempt = 0; attempt < SUBMISSION_ATTEMPTS; attempt += 1) {
       try {
         const accepted = options.parse(
-          await this.#request('submission', 'POST', options.route, options.request, signal),
+          await this.#request(
+            'submission',
+            'POST',
+            options.route,
+            options.request,
+            signal,
+            options.timeoutMs,
+          ),
         );
         if (
-          accepted.commandType !== options.commandType
-          || accepted.clientRequestId !== options.request.clientRequestId
-          || accepted.chatId !== options.request.chatId
+          !options.correlates(accepted, options.request)
         ) {
           throw new CliError('submission', 'server returned an uncorrelated command acceptance', 3);
         }
@@ -426,9 +598,14 @@ export class GarconClient {
     route: string,
     body: unknown,
     signal?: AbortSignal,
+    timeoutMs: number | null = REQUEST_TIMEOUT_MS,
   ): Promise<unknown> {
-    const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-    const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+    // A null deadline is for maintenance calls whose server work is unbounded
+    // (a serial per-record drain); the caller's own signal still cancels.
+    const timeoutSignal = timeoutMs === null ? null : AbortSignal.timeout(timeoutMs);
+    const requestSignal = timeoutSignal
+      ? (signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal)
+      : signal;
     let response: Response;
     try {
       response = await this.#fetch(`${this.#baseUrl}${route}`, {

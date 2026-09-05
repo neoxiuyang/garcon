@@ -12,6 +12,7 @@ const routeLogger = {
   error: mock(() => undefined),
 };
 
+import { TranscriptHistoryUnavailableError } from '../../chats/errors.js';
 import { createChatSnapshotRoutes } from '../chat-snapshot.js';
 
 const CHAT_ID = '1785337200123456';
@@ -27,6 +28,8 @@ function fixture(overrides = {}) {
           id: CHAT_ID,
           title: 'Implement validation',
           agentId: 'codex',
+          agentOwnershipEpoch: 'epoch-1',
+          carryOverRevision: 'carry-v1:0',
           model: 'gpt-5.4',
           apiProviderId: null,
           modelEndpointId: null,
@@ -35,6 +38,7 @@ function fixture(overrides = {}) {
           thinkingMode: 'high',
           projectPath: '/missing/project',
           tags: ['cli'],
+          canReloadFromNativeHistory: true,
           activity: { createdAt: TIMESTAMP, lastActivityAt: TIMESTAMP },
         },
         processingPhase: 'running',
@@ -53,12 +57,13 @@ function fixture(overrides = {}) {
           updatedAt: TIMESTAMP,
           revision: 1,
           status: 'queued',
-          delivery: {
+          submission: {
             clientRequestId: 'private-request',
             clientMessageId: 'private-message',
-            turnId: 'private-turn',
+            transcriptViewId: 'generation-1',
           },
         }],
+        controlEntries: [],
         recentlyDispatched: [],
         appliedCommands: [{
           key: 'private-command',
@@ -74,41 +79,41 @@ function fixture(overrides = {}) {
     }),
   };
   const chatViews = overrides.chatViews ?? {
-    getOrCreatePage: mock(async (_chatId, limit) => {
+    page: mock(async (_chatId, limit) => {
       calls.push('messages');
       return {
-        generationId: 'generation-1',
+        transcriptViewId: 'generation-1',
         messages: [{
-          seq: 1,
+          ordinal: 1,
           message: { type: 'assistant-message', timestamp: TIMESTAMP, content: 'Working' },
         }],
-        lastSeq: 1,
-        pageOldestSeq: 1,
+        lastOrdinal: 1,
+        pageOldestOrdinal: 1,
+        pageNewestOrdinal: 1,
+        nextBeforeOrdinal: null,
         hasMore: false,
-        limit,
       };
     }),
   };
-  const pendingInputs = overrides.pendingInputs ?? {
-    reconcileRetainedHistory: mock(async () => { calls.push('reconcile'); }),
-    listForTransport: mock(() => [{
-      chatId: CHAT_ID,
-      clientRequestId: 'request-1',
-      content: 'Working',
-      createdAt: TIMESTAMP,
-      deliveryStatus: 'accepted',
-      attachments: [{ name: 'image.png', mimeType: 'image/png' }],
-    }]),
+  const transientFeeds = overrides.transientFeeds ?? {
+    currentSnapshot: mock(() => null),
+    snapshot: mock(({ chatId, transcriptViewId }) => ({
+      serverInstanceId: 'instance-1',
+      chatId,
+      transcriptViewId,
+      transientRevision: 0,
+      rows: [],
+    })),
   };
   const routes = createChatSnapshotRoutes({
     summaries,
     execution,
     chatViews,
-    pendingInputs,
+    transientFeeds,
     logger: routeLogger,
     now: () => new Date(TIMESTAMP),
   });
-  return { calls, summaries, execution, chatViews, pendingInputs, routes };
+  return { calls, summaries, execution, chatViews, transientFeeds, routes };
 }
 
 async function getSnapshot(testFixture, query) {
@@ -121,7 +126,7 @@ async function getSnapshot(testFixture, query) {
 }
 
 describe('GET /api/v1/chats/snapshot', () => {
-  test('returns a bounded provider-neutral snapshot with default limit', async () => {
+  test('[TLV5-L09.03-SNAPSHOT-ROUTE-UNIT-01] returns a bounded background snapshot without activation', async () => {
     const testFixture = fixture();
     const { response, body } = await getSnapshot(testFixture, `chatId=${CHAT_ID}`);
 
@@ -136,17 +141,20 @@ describe('GET /api/v1/chats/snapshot', () => {
         serverInstanceId: 'instance-1',
         queue: { entries: [{ id: 'queued-1', content: 'Queued work' }] },
       },
-      pendingUserInputs: [{ attachments: [{ name: 'image.png' }] }],
-      transcript: { availability: 'available', generationId: 'generation-1' },
+      transientFeed: {
+        transcriptViewId: 'generation-1',
+        rows: [],
+      },
+      transcript: { availability: 'available', transcriptViewId: 'generation-1' },
     });
     expect(JSON.stringify(body)).not.toContain('private-request');
     expect(JSON.stringify(body)).not.toContain('private-command');
     expect(parseChatSnapshotResponse(body)).toMatchObject({ chat: { id: CHAT_ID } });
-    expect(testFixture.chatViews.getOrCreatePage).toHaveBeenCalledWith(CHAT_ID, 10);
-    expect(testFixture.calls).toEqual(['summary', 'control', 'messages', 'reconcile']);
+    expect(testFixture.chatViews.page).toHaveBeenCalledWith(CHAT_ID, 10);
+    expect(testFixture.calls).toEqual(['summary', 'control', 'messages']);
   });
 
-  test('skips transcript loading at zero while reconciling pending inputs', async () => {
+  test('skips transcript loading at zero', async () => {
     const testFixture = fixture();
     const { body } = await getSnapshot(testFixture, `chatId=${CHAT_ID}&limit=0`);
 
@@ -154,8 +162,7 @@ describe('GET /api/v1/chats/snapshot', () => {
       messageLimit: 0,
       transcript: { availability: 'not-requested' },
     });
-    expect(testFixture.chatViews.getOrCreatePage).not.toHaveBeenCalled();
-    expect(testFixture.pendingInputs.reconcileRetainedHistory).toHaveBeenCalledWith(CHAT_ID);
+    expect(testFixture.chatViews.page).not.toHaveBeenCalled();
   });
 
   test('accepts the maximum transcript limit', async () => {
@@ -163,7 +170,7 @@ describe('GET /api/v1/chats/snapshot', () => {
     const { response } = await getSnapshot(testFixture, `chatId=${CHAT_ID}&limit=200`);
 
     expect(response.status).toBe(200);
-    expect(testFixture.chatViews.getOrCreatePage).toHaveBeenCalledWith(CHAT_ID, 200);
+    expect(testFixture.chatViews.page).toHaveBeenCalledWith(CHAT_ID, 200);
   });
 
   test.each(['-1', '201', '1.5', '1e2', '', 'abc'])('rejects invalid limit %s', async (limit) => {
@@ -198,7 +205,7 @@ describe('GET /api/v1/chats/snapshot', () => {
   test('returns partial status when the transcript is unavailable', async () => {
     const testFixture = fixture({
       chatViews: {
-        getOrCreatePage: mock(async () => {
+        page: mock(async () => {
           throw new AgentIntegrationError(
             'TRANSCRIPT_UNAVAILABLE',
             'private provider path',
@@ -217,13 +224,34 @@ describe('GET /api/v1/chats/snapshot', () => {
       retryable: true,
       message: TRANSCRIPT_TEMPORARILY_UNAVAILABLE_MESSAGE,
     });
-    expect(testFixture.pendingInputs.reconcileRetainedHistory).toHaveBeenCalled();
+  });
+
+  test('names a typed ledger failure in the transcript section', async () => {
+    const degradedFixture = fixture({
+      chatViews: {
+        page: mock(async () => {
+          throw new TranscriptHistoryUnavailableError({
+            kind: 'degraded',
+            errorCode: 'LEDGER_FENCED',
+            retryable: true,
+          });
+        }),
+      },
+    });
+    const degraded = await getSnapshot(degradedFixture, `chatId=${CHAT_ID}`);
+    expect(degraded.response.status).toBe(200);
+    expect(degraded.body.transcript).toMatchObject({
+      availability: 'unavailable',
+      errorCode: 'LEDGER_FENCED',
+      retryable: true,
+    });
+    expect(() => parseChatSnapshotResponse(degraded.body)).not.toThrow();
   });
 
   test('uses the standard error envelope for unexpected transcript failures', async () => {
     routeLogger.error.mockClear();
     const testFixture = fixture({
-      chatViews: { getOrCreatePage: mock(async () => { throw new Error('private path'); }) },
+      chatViews: { page: mock(async () => { throw new Error('private path'); }) },
     });
     const { response, body } = await getSnapshot(testFixture, `chatId=${CHAT_ID}`);
 

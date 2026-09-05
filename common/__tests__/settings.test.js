@@ -1,11 +1,65 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  normalizeAgentSwitchCompactionUiSettings,
   normalizeChatTitleUiSettings,
   normalizeCommitMessageUiSettings,
+  normalizePromptRefinementUiSettings,
+  normalizeRemoteFeatureSettings,
   normalizeRemoteSettingsSnapshot,
 } from '../settings.js';
+import { GENERATION_PROMPT_TEMPLATE_MAX_LENGTH } from '../generation-prompts.js';
 
 describe('generation settings contracts', () => {
+  it('defaults agent commands to enabled and normalizes partial command settings', () => {
+    expect(normalizeRemoteFeatureSettings(undefined)).toEqual({
+      transcriptSearch: { enabled: false },
+      agentCommands: {
+        enabled: true,
+        chatIdDiscovery: true,
+        sendMessage: true,
+      },
+    });
+    expect(normalizeRemoteFeatureSettings({
+      agentCommands: { enabled: false, sendMessage: false },
+    }).agentCommands).toEqual({
+      enabled: false,
+      chatIdDiscovery: true,
+      sendMessage: false,
+    });
+  });
+
+  it('migrates legacy discovery only when the agent command object is absent or invalid', () => {
+    expect(normalizeRemoteFeatureSettings({
+      chatIdDiscovery: { enabled: false },
+    }).agentCommands).toEqual({
+      enabled: true,
+      chatIdDiscovery: false,
+      sendMessage: true,
+    });
+    expect(normalizeRemoteFeatureSettings({
+      agentCommands: { enabled: true },
+      chatIdDiscovery: { enabled: false },
+    }).agentCommands.chatIdDiscovery).toBe(true);
+    expect(normalizeRemoteFeatureSettings({
+      agentCommands: 'invalid',
+      chatIdDiscovery: { enabled: false },
+    }).agentCommands.chatIdDiscovery).toBe(false);
+  });
+
+  it('accepts only supported compaction context-window presets', () => {
+    for (const contextWindowTokens of [200_000, 500_000, 1_000_000]) {
+      expect(normalizeAgentSwitchCompactionUiSettings({ contextWindowTokens }))
+        .toEqual({ contextWindowTokens });
+    }
+
+    for (const contextWindowTokens of ['500000', 500_000.5, 250_000, null]) {
+      expect(normalizeAgentSwitchCompactionUiSettings({
+        enabled: true,
+        contextWindowTokens,
+      })).toEqual({ enabled: true });
+    }
+  });
+
   it('keeps title settings limited to title generation fields', () => {
     expect(normalizeChatTitleUiSettings({
       enabled: true,
@@ -37,6 +91,28 @@ describe('generation settings contracts', () => {
     });
   });
 
+  it('keeps refinement prompt fields while dropping unrelated target fields', () => {
+    expect(normalizePromptRefinementUiSettings({
+      enabled: false,
+      agentId: 'codex',
+      model: 'gpt-5.5',
+      customPrompt: 'Refine {{USER_PROMPT}}',
+      useCommonDirPrefix: true,
+    })).toEqual({
+      agentId: 'codex',
+      model: 'gpt-5.5',
+      customPrompt: 'Refine {{USER_PROMPT}}',
+    });
+  });
+
+  it('drops oversized prompt templates without losing valid selection fields', () => {
+    const oversized = 'x'.repeat(GENERATION_PROMPT_TEMPLATE_MAX_LENGTH + 1);
+    expect(normalizeCommitMessageUiSettings({ agentId: 'codex', customPrompt: oversized }))
+      .toEqual({ agentId: 'codex' });
+    expect(normalizePromptRefinementUiSettings({ agentId: 'codex', customPrompt: oversized }))
+      .toEqual({ agentId: 'codex' });
+  });
+
   it('strips commit-only fields from persisted and effective title snapshots', () => {
     const snapshot = normalizeRemoteSettingsSnapshot({
       version: 1,
@@ -57,6 +133,14 @@ describe('generation settings contracts', () => {
           customPrompt: 'Summarize the diff',
           useCommonDirPrefix: true,
         },
+        promptRefinement: {
+          agentId: 'codex',
+          model: 'gpt-5.5',
+          thinkingMode: 'medium',
+          customPrompt: 'Refine {{USER_PROMPT}}',
+          enabled: false,
+          useCommonDirPrefix: true,
+        },
       },
       uiEffective: {
         chatTitle: {
@@ -72,6 +156,14 @@ describe('generation settings contracts', () => {
           model: 'gpt-5.5',
           thinkingMode: 'medium',
           customPrompt: 'Summarize the diff',
+          useCommonDirPrefix: true,
+        },
+        promptRefinement: {
+          agentId: 'codex',
+          model: 'gpt-5.5',
+          thinkingMode: 'medium',
+          customPrompt: 'Refine {{USER_PROMPT}}',
+          enabled: false,
           useCommonDirPrefix: true,
         },
       },
@@ -115,5 +207,72 @@ describe('generation settings contracts', () => {
       customPrompt: 'Summarize the diff',
       useCommonDirPrefix: true,
     });
+    expect(snapshot?.ui.promptRefinement).toEqual({
+      agentId: 'codex',
+      model: 'gpt-5.5',
+      thinkingMode: 'medium',
+      customPrompt: 'Refine {{USER_PROMPT}}',
+    });
+    expect(snapshot?.uiEffective.promptRefinement).toEqual({
+      agentId: 'codex',
+      model: 'gpt-5.5',
+      thinkingMode: 'medium',
+      customPrompt: 'Refine {{USER_PROMPT}}',
+    });
+  });
+
+  it('requires a supported context window in effective compaction settings', () => {
+    const base = {
+      version: 1,
+      features: { transcriptSearch: { enabled: false } },
+      ui: {},
+      paths: { pinnedProjectPaths: [], browseStartPath: '', recentProjectPaths: [] },
+      pinnedChatIds: [],
+      recentAgentSettings: [],
+      executionDefaults: {
+        global: {
+          permissionMode: 'default',
+          thinkingMode: 'none',
+          agentSettingsById: {},
+        },
+        byAgent: {},
+      },
+      projectBasePath: '',
+      telegram: {
+        botTokenAvailable: false,
+        botUsername: null,
+        botFirstName: null,
+        recipientUsername: null,
+        recipientDisplayName: null,
+        recipientLinked: false,
+        pendingLink: false,
+        linkUrl: null,
+      },
+    };
+    const compaction = {
+      enabled: true,
+      agentId: 'codex',
+      model: 'gpt-5.5',
+      thinkingMode: 'medium',
+    };
+
+    for (const contextWindowTokens of [200_000, 500_000, 1_000_000]) {
+      expect(normalizeRemoteSettingsSnapshot({
+        ...base,
+        uiEffective: {
+          agentSwitchCompaction: { ...compaction, contextWindowTokens },
+        },
+      })?.uiEffective.agentSwitchCompaction?.contextWindowTokens)
+        .toBe(contextWindowTokens);
+    }
+
+    for (const contextWindowTokens of [undefined, '500000', 500_000.5, 250_000, null]) {
+      expect(normalizeRemoteSettingsSnapshot({
+        ...base,
+        uiEffective: {
+          agentSwitchCompaction: { ...compaction, contextWindowTokens },
+        },
+      })?.uiEffective.agentSwitchCompaction).toBeUndefined();
+    }
   });
 });

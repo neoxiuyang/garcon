@@ -4,30 +4,59 @@ import type {
 	ModelSelectorChange,
 	ModelSelectorValue,
 } from '$lib/components/model-selector/model-selector-types';
-import { DEFAULT_COMMIT_MESSAGE_PROMPT } from '$lib/git/commit/commit-message-default-prompt.js';
 import * as m from '$lib/paraglide/messages.js';
-import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
 import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 import type { SessionAgentId } from '$lib/types/app';
 import type { ApiProtocol } from '$shared/api-providers';
 import { normalizeThinkingMode } from '$shared/chat-modes';
 import { generationModelTestConfigurationKey } from '$shared/generation-test-contracts';
+import {
+	DEFAULT_HANDOFF_CONTEXT_WINDOW_TOKENS,
+	type AgentSwitchContextWindowTokens,
+} from '$shared/handoff-sizing';
 import type {
+	AgentSwitchCompactionUiSettings,
 	ChatTitleUiSettings,
 	CommitMessageUiSettings,
 	GenerationSelectionUiSettings,
+	PromptRefinementUiSettings,
 	RemoteUiSettings,
 } from '$shared/settings';
+import type { ResolvedModelSelection } from '$shared/start-selection';
 
-export type GenerationSettingsKey = 'chatTitle' | 'commitMessage';
+export type GenerationSettingsKey =
+	| 'chatTitle'
+	| 'agentSwitchCompaction'
+	| 'commitMessage'
+	| 'promptRefinement';
+
+// Keys whose card owns an on/off switch above the model selector.
+const TOGGLEABLE_KEYS = new Set<GenerationSettingsKey>(['chatTitle', 'agentSwitchCompaction']);
+
+export interface RemoteGenerationSettingsStore {
+	snapshot: RemoteSettingsStore['snapshot'];
+	update: RemoteSettingsStore['update'];
+}
+
+export interface RemoteGenerationSettingsModelCatalog {
+	selectionFor(
+		agentId: SessionAgentId,
+		model: string,
+		modelEndpointId?: string | null,
+	): ResolvedModelSelection | null;
+	selectionValueFor(agentId: SessionAgentId, model: string, modelEndpointId?: string | null): string;
+}
 
 interface RemoteGenerationSettingsCardOptions {
-	remoteSettings: RemoteSettingsStore;
-	modelCatalog: ModelCatalogStore;
+	remoteSettings: RemoteGenerationSettingsStore;
+	modelCatalog: RemoteGenerationSettingsModelCatalog;
 	get settingsKey(): GenerationSettingsKey;
 	get enabledLabel(): string | undefined;
-	get showPrompt(): boolean;
 }
+
+export type GenerationPromptSaveResult =
+	| { ok: true }
+	| { ok: false; message: string };
 
 interface ConfigurationTestResult {
 	configurationKey: string;
@@ -46,15 +75,13 @@ export class RemoteGenerationSettingsCardState {
 	testing = $state(false);
 	testError = $state<ConfigurationTestError | null>(null);
 	testResult = $state<ConfigurationTestResult | null>(null);
-	promptDraft = $state(DEFAULT_COMMIT_MESSAGE_PROMPT);
 	#selectionSaveToken = 0;
 	#testRequestToken = 0;
-	#promptHydrationKey = '';
 
 	constructor(private readonly options: RemoteGenerationSettingsCardOptions) {}
 
 	get hasEnabledSwitch(): boolean {
-		return this.options.settingsKey === 'chatTitle' && Boolean(this.options.enabledLabel);
+		return TOGGLEABLE_KEYS.has(this.options.settingsKey) && Boolean(this.options.enabledLabel);
 	}
 
 	get persistedChatTitleSettings(): ChatTitleUiSettings {
@@ -65,16 +92,35 @@ export class RemoteGenerationSettingsCardState {
 		return this.options.remoteSettings.snapshot?.ui?.commitMessage ?? {};
 	}
 
+	get persistedCompactionSettings(): AgentSwitchCompactionUiSettings {
+		return this.options.remoteSettings.snapshot?.ui?.agentSwitchCompaction ?? {};
+	}
+
+	get persistedPromptRefinementSettings(): PromptRefinementUiSettings {
+		return this.options.remoteSettings.snapshot?.ui?.promptRefinement ?? {};
+	}
+
 	get effectiveSelection(): GenerationSelectionUiSettings {
-		return this.options.settingsKey === 'chatTitle'
-			? (this.options.remoteSettings.snapshot?.uiEffective?.chatTitle ?? {})
-			: (this.options.remoteSettings.snapshot?.uiEffective?.commitMessage ?? {});
+		const effective = this.options.remoteSettings.snapshot?.uiEffective;
+		if (this.options.settingsKey === 'chatTitle') return effective?.chatTitle ?? {};
+		if (this.options.settingsKey === 'agentSwitchCompaction') {
+			return effective?.agentSwitchCompaction ?? {};
+		}
+		if (this.options.settingsKey === 'commitMessage') return effective?.commitMessage ?? {};
+		return effective?.promptRefinement ?? {};
 	}
 
 	get enabled(): boolean {
-		return this.hasEnabledSwitch
-			? this.options.remoteSettings.snapshot?.uiEffective?.chatTitle?.enabled !== false
-			: true;
+		if (!this.hasEnabledSwitch) return true;
+		const effective = this.options.remoteSettings.snapshot?.uiEffective;
+		return this.options.settingsKey === 'agentSwitchCompaction'
+			? effective?.agentSwitchCompaction?.enabled === true
+			: effective?.chatTitle?.enabled !== false;
+	}
+
+	get contextWindowTokens(): AgentSwitchContextWindowTokens {
+		return this.options.remoteSettings.snapshot?.uiEffective.agentSwitchCompaction
+			?.contextWindowTokens ?? DEFAULT_HANDOFF_CONTEXT_WINDOW_TOKENS;
 	}
 
 	get provider(): SessionAgentId {
@@ -135,12 +181,18 @@ export class RemoteGenerationSettingsCardState {
 	}
 
 	get configurationKey(): string {
-		const configuration = this.selectionOverride
-			? this.options.modelCatalog.selectionFor(
-					this.provider,
-					this.modelValue,
-					this.modelEndpointId,
-				)
+		const override = this.selectionOverride;
+		const configuration = override
+			? (this.options.modelCatalog.selectionFor(
+					override.agentId,
+					override.model,
+					override.modelEndpointId,
+				) ?? {
+					model: override.model,
+					apiProviderId: override.apiProviderId ?? null,
+					modelEndpointId: override.modelEndpointId ?? null,
+					modelProtocol: override.modelProtocol ?? null,
+				})
 			: {
 					model: this.rawModel,
 					apiProviderId: this.apiProviderId,
@@ -169,26 +221,14 @@ export class RemoteGenerationSettingsCardState {
 			&& this.options.remoteSettings.snapshot?.uiEffective?.commitMessage?.useCommonDirPrefix === true;
 	}
 
-	get isDefaultPrompt(): boolean {
-		return (
-			this.promptDraft.trim().length === 0 ||
-			this.promptDraft === DEFAULT_COMMIT_MESSAGE_PROMPT
-		);
-	}
-
-	syncPromptDraft(): void {
-		if (this.options.settingsKey !== 'commitMessage' || !this.options.showPrompt) return;
-		const snapshotVersion = this.options.remoteSettings.snapshot?.version ?? 0;
-		const persistedPrompt =
-			typeof this.persistedCommitMessageSettings.customPrompt === 'string'
-				? this.persistedCommitMessageSettings.customPrompt
-				: '';
-		const nextHydrationKey = `${this.options.settingsKey}:${snapshotVersion}:${persistedPrompt}`;
-		if (this.#promptHydrationKey === nextHydrationKey) return;
-		this.promptDraft = persistedPrompt.trim()
-			? persistedPrompt
-			: DEFAULT_COMMIT_MESSAGE_PROMPT;
-		this.#promptHydrationKey = nextHydrationKey;
+	get customPrompt(): string {
+		if (this.options.settingsKey === 'commitMessage') {
+			return this.persistedCommitMessageSettings.customPrompt ?? '';
+		}
+		if (this.options.settingsKey === 'promptRefinement') {
+			return this.persistedPromptRefinementSettings.customPrompt ?? '';
+		}
+		return '';
 	}
 
 	#selectionSettings(
@@ -207,7 +247,14 @@ export class RemoteGenerationSettingsCardState {
 			nextProvider,
 			nextModelValue,
 			nextEndpointId,
-		);
+		) ?? {
+			model: typeof overrides.model === 'string' ? overrides.model : (this.rawModel || nextModelValue),
+			apiProviderId:
+				overrides.apiProviderId !== undefined ? overrides.apiProviderId : this.apiProviderId,
+			modelEndpointId: nextEndpointId,
+			modelProtocol:
+				overrides.modelProtocol !== undefined ? overrides.modelProtocol : this.modelProtocol,
+		};
 		return {
 			agentId: nextProvider,
 			model: selection.model,
@@ -222,12 +269,35 @@ export class RemoteGenerationSettingsCardState {
 	}
 
 	async persistEnabled(enabled: boolean): Promise<boolean> {
+		if (this.options.settingsKey === 'agentSwitchCompaction') {
+			return this.#saveUiSettings({
+				agentSwitchCompaction: {
+					...this.persistedCompactionSettings,
+					...this.#selectionSettings(),
+					enabled,
+				},
+			});
+		}
 		if (this.options.settingsKey !== 'chatTitle') return false;
 		return this.#saveUiSettings({
 			chatTitle: {
 				...this.persistedChatTitleSettings,
 				...this.#selectionSettings(),
 				enabled,
+			},
+		});
+	}
+
+	async persistContextWindowTokens(
+		contextWindowTokens: AgentSwitchContextWindowTokens,
+	): Promise<boolean> {
+		if (this.options.settingsKey !== 'agentSwitchCompaction') return false;
+		return this.#saveUiSettings({
+			agentSwitchCompaction: {
+				...this.persistedCompactionSettings,
+				...this.#selectionSettings(),
+				enabled: this.enabled,
+				contextWindowTokens,
 			},
 		});
 	}
@@ -263,45 +333,70 @@ export class RemoteGenerationSettingsCardState {
 			modelProtocol: next.modelProtocol,
 			thinkingMode: normalizeThinkingMode(next.thinkingMode),
 		};
-		const saved = this.options.settingsKey === 'chatTitle'
-			? await this.#saveUiSettings({
-					chatTitle: {
-						...this.persistedChatTitleSettings,
-						...selection,
-						enabled: this.enabled,
-					},
-				})
-			: await this.#saveUiSettings({
-					commitMessage: {
-						...this.persistedCommitMessageSettings,
-						...selection,
-					},
-				});
+		const saved = await this.#saveSelection(selection);
 		if (token !== this.#selectionSaveToken) return;
 		this.selectionOverride = saved ? null : previousOverride;
 	}
 
-	async persistPromptDraft(): Promise<void> {
-		if (this.options.settingsKey !== 'commitMessage') return;
-		await this.#saveUiSettings({
-			commitMessage: {
-				...this.persistedCommitMessageSettings,
-				...this.#selectionSettings(),
-				customPrompt: this.isDefaultPrompt ? '' : this.promptDraft,
-			},
+	async #saveSelection(selection: GenerationSelectionUiSettings): Promise<boolean> {
+		if (this.options.settingsKey === 'chatTitle') {
+			return this.#saveUiSettings({
+				chatTitle: { ...this.persistedChatTitleSettings, ...selection, enabled: this.enabled },
+			});
+		}
+		if (this.options.settingsKey === 'agentSwitchCompaction') {
+			return this.#saveUiSettings({
+				agentSwitchCompaction: {
+					...this.persistedCompactionSettings,
+					...selection,
+					enabled: this.enabled,
+				},
+			});
+		}
+		if (this.options.settingsKey === 'commitMessage') {
+			return this.#saveUiSettings({
+				commitMessage: { ...this.persistedCommitMessageSettings, ...selection },
+			});
+		}
+		return this.#saveUiSettings({
+			promptRefinement: { ...this.persistedPromptRefinementSettings, ...selection },
 		});
 	}
 
-	async restoreDefaultPrompt(): Promise<void> {
-		if (this.options.settingsKey !== 'commitMessage') return;
-		this.promptDraft = DEFAULT_COMMIT_MESSAGE_PROMPT;
-		await this.#saveUiSettings({
-			commitMessage: {
-				...this.persistedCommitMessageSettings,
-				...this.#selectionSettings(),
-				customPrompt: '',
-			},
-		});
+	async persistPrompt(customPrompt: string): Promise<GenerationPromptSaveResult> {
+		let ui: Partial<RemoteUiSettings>;
+		if (this.options.settingsKey === 'commitMessage') {
+			ui = {
+				commitMessage: {
+					...this.persistedCommitMessageSettings,
+					...this.#selectionSettings(),
+					customPrompt,
+				},
+			};
+		} else if (this.options.settingsKey === 'promptRefinement') {
+			ui = {
+				promptRefinement: {
+					...this.persistedPromptRefinementSettings,
+					...this.#selectionSettings(),
+					customPrompt,
+				},
+			};
+		} else {
+			return { ok: false, message: m.settings_save_failed() };
+		}
+
+		this.pendingSaveCount += 1;
+		try {
+			await this.options.remoteSettings.update({ ui });
+			return { ok: true };
+		} catch (error) {
+			return {
+				ok: false,
+				message: error instanceof Error ? error.message : m.settings_save_failed(),
+			};
+		} finally {
+			this.pendingSaveCount -= 1;
+		}
 	}
 
 	formatDuration(durationMs: number): string {
@@ -360,6 +455,8 @@ export class RemoteGenerationSettingsCardState {
 					return m.settings_generation_model_test_configuration_changed();
 				case 'GENERATION_TEST_UNSUPPORTED_EFFORT':
 					return m.settings_generation_model_test_unsupported_effort();
+				case 'GENERATION_TEST_UNSAFE_AGENT':
+					return m.settings_generation_model_test_unsafe_agent();
 				case 'GENERATION_TEST_EMPTY_RESPONSE':
 					return m.settings_generation_model_test_empty();
 				case 'GENERATION_TEST_TIMEOUT':

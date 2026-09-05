@@ -19,6 +19,7 @@
 	} from '$shared/snippets';
 	import ComposerSnippetArgumentsDialog from './ComposerSnippetArgumentsDialog.svelte';
 	import { ComposerSnippetPaletteState } from './composer-snippet-palette-state.svelte.js';
+	import { flushSync } from 'svelte';
 
 	interface Props {
 		open: boolean;
@@ -28,6 +29,7 @@
 		contextHint?: string | null;
 		onInsert: SnippetInsertionHandler;
 		onCancelled?: () => void;
+		onReturnFocus: () => void;
 		onEditSnippets: () => void;
 	}
 
@@ -39,6 +41,7 @@
 		contextHint = null,
 		onInsert,
 		onCancelled,
+		onReturnFocus,
 		onEditSnippets,
 	}: Props = $props();
 
@@ -61,6 +64,7 @@
 		onOpenChange: (nextOpen) => onOpenChange(nextOpen),
 		onInsert: (snippet, argumentsText) => onInsert(snippet, argumentsText),
 		onCancelled: () => onCancelled?.(),
+		onReturnFocus: () => onReturnFocus(),
 		onEditSnippets: () => onEditSnippets(),
 	});
 	const triggerHint = $derived(normalizeSnippetTrigger(localSettings.snippetTrigger));
@@ -81,9 +85,14 @@
 	function retryLoad(): void {
 		void snippets.refresh({ initial: true }).catch(() => undefined);
 	}
+
+	function handleOpenChange(nextOpen: boolean): void {
+		if (nextOpen) onOpenChange(true);
+		else flushSync(() => onOpenChange(false));
+	}
 </script>
 
-<Dialog.Root {open} {onOpenChange}>
+<Dialog.Root {open} onOpenChange={handleOpenChange}>
 	<Dialog.Content
 		class="top-[var(--app-viewport-center-y)] flex h-[min(42rem,calc(var(--app-height)-1rem))] w-[calc(100vw-1rem)] max-w-lg flex-col gap-0 overflow-hidden p-0"
 		showCloseButton={true}
@@ -142,7 +151,9 @@
 				<div class="space-y-1">
 					{#each palette.filteredSnippets as snippet (snippet.id)}
 						<svelte:boundary>
-							<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_interactive_supports_focus, a11y_click_events_have_key_events -- combobox pattern: focus stays in the search input, aria-activedescendant tracks this option, and keyboard selection runs through the input; follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register -->
+							<!-- The combobox keeps focus in the search input, tracks this option with aria-activedescendant, and handles keyboard selection through the input. Follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register. -->
+							<!-- eslint-disable-next-line svelte/no-unused-svelte-ignore -- The ESLint rule misses the compiler warnings reported by svelte-check for this option. -->
+							<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_interactive_supports_focus, a11y_click_events_have_key_events -->
 							<div
 								id={palette.optionIdFor(snippet.id)}
 								role="option"
@@ -206,13 +217,14 @@
 
 		{#if palette.highlightedSnippet && !mobileKeyboardVisible}
 			<div class="snippet-template-preview-shell shrink-0 border-t border-border px-4 py-3">
-				<!-- svelte-ignore a11y_no_noninteractive_tabindex -- overflow preview is keyboard-scrollable and exposes the complete template; follow-up: INLINE_SNIPPET_EXPANSION.md#a11y-suppression-register -->
+				<!-- The overflow preview is keyboard-scrollable and exposes the complete template. Follow-up: INLINE_SNIPPET_EXPANSION.md#a11y-suppression-register. -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<pre
 					role="region"
 					tabindex="0"
 					aria-label={m.snippets_template_preview_label()}
-					class="h-28 overflow-y-auto font-mono text-xs leading-4 whitespace-pre-wrap text-muted-foreground sm:h-40"
-				>{palette.highlightedSnippet.template}</pre>
+					class="h-28 overflow-y-auto font-mono text-xs leading-4 whitespace-pre-wrap text-muted-foreground sm:h-40">{palette
+						.highlightedSnippet.template}</pre>
 			</div>
 		{/if}
 
@@ -242,9 +254,11 @@
 	open={palette.argumentsDialogOpen}
 	snippet={palette.argumentsSnippet}
 	initialArguments={palette.argumentsDraft}
+	selectInitialArguments={palette.argumentsDraftIsFreshDefault}
 	onClose={() => palette.closeArguments()}
 	onSubmit={(snippet, argumentsText) => palette.submitArguments(snippet, argumentsText)}
-	onRequestComposerFocus={() => palette.settleArgumentsCancel()}
+	onCancelled={() => palette.settleArgumentsCancel()}
+	{onReturnFocus}
 />
 
 <style>

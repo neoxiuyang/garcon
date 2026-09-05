@@ -5,20 +5,33 @@ import type { GitSurfaceControllerDeps } from '$lib/git/surface/git-surface-cont
 import { GitTargetSessionController } from '$lib/git/targets/git-target-session.svelte.js';
 import {
 	GitComparisonController,
-	type GitComparisonDialogDefaults,
+	type GitComparisonSpecification,
 } from './git-comparison.svelte.js';
+import type { GitComparisonPreferences } from './git-comparison-preferences.js';
 
-export const DEFAULT_GIT_COMPARISON: GitComparisonDialogDefaults = {
+export const DEFAULT_GIT_COMPARISON: GitComparisonSpecification = {
 	fromRevision: 'HEAD',
 	toKind: 'working-tree',
+	mode: 'direct',
 };
+
+interface GitCompareSurfaceControllerDeps extends GitSurfaceControllerDeps {
+	comparisonPreferences: GitComparisonPreferences;
+}
+
+interface GitComparisonSessionIdentity {
+	readonly chatId: string;
+	readonly targetIdentity: string;
+	readonly projectPath: string;
+}
 
 export class GitCompareSurfaceController implements PortableSingletonController {
 	readonly comparison = new GitComparisonController();
 	readonly target: GitTargetSessionController;
 	presentationVisible = $state(false);
 
-	#loadedTargetIdentity: string | null = null;
+	#chatId: string | null = null;
+	#loadedSessionIdentity: GitComparisonSessionIdentity | null = null;
 	#unregisterReviewDisplay: () => void;
 
 	get isLoading(): boolean {
@@ -29,7 +42,7 @@ export class GitCompareSurfaceController implements PortableSingletonController 
 		);
 	}
 
-	constructor(private readonly deps: GitSurfaceControllerDeps) {
+	constructor(private readonly deps: GitCompareSurfaceControllerDeps) {
 		this.target = new GitTargetSessionController({
 			kind: 'git-compare',
 			createBranchSelector: deps.createGitBranchSelector,
@@ -44,32 +57,43 @@ export class GitCompareSurfaceController implements PortableSingletonController 
 					}
 					return;
 				}
+				this.#rememberConfirmedChatComparison();
 				this.comparison.reset();
-				this.#loadedTargetIdentity = null;
+				this.#loadedSessionIdentity = null;
 				if (this.presentationVisible) {
 					void this.#activateComparison();
 				}
 			},
 		});
-		this.#unregisterReviewDisplay = deps.reviewDisplay.register(
-			singletonSurfaceId('git-compare'),
-			{
-				isVisible: () => this.presentationVisible,
-				hasOpenCommentComposer: () => this.comparison.document.commentComposer.open,
-				markContextChangeBlocked: () =>
-					this.comparison.document.markContextChangeBlocked(),
-				apply: (diffMode, contextLines) => {
-					const projectPath = this.target.activeProjectPath;
-					if (projectPath && this.comparison.snapshot) {
-						this.comparison.setDisplayOptions(projectPath, diffMode, contextLines);
-					}
-				},
+		this.#unregisterReviewDisplay = deps.reviewDisplay.register(singletonSurfaceId('git-compare'), {
+			isVisible: () => this.presentationVisible,
+			hasOpenCommentComposer: () => this.comparison.document.commentComposer.open,
+			markContextChangeBlocked: () => this.comparison.document.markContextChangeBlocked(),
+			apply: (diffMode, contextLines) => {
+				const projectPath = this.target.activeProjectPath;
+				if (projectPath && this.comparison.snapshot) {
+					this.comparison.setDisplayOptions(projectPath, diffMode, contextLines);
+				}
 			},
-		);
+		});
 	}
 
 	setProjectState(projectState: WorkspaceProjectState): void {
+		const nextChatId = projectStateChatId(projectState);
+		const chatChanged = nextChatId !== this.#chatId;
+		if (chatChanged) {
+			this.#rememberConfirmedChatComparison();
+			this.comparison.reset();
+			this.#loadedSessionIdentity = null;
+			this.#chatId = nextChatId;
+		}
+		const wasProjectIdentityPending = this.target.projectIdentityPending;
 		this.target.setProjectState(projectState);
+		const completedProjectResolution =
+			wasProjectIdentityPending && projectState.kind === 'available';
+		if (this.presentationVisible && (chatChanged || completedProjectResolution)) {
+			void this.#activateComparison();
+		}
 	}
 
 	setPresentationVisible(visible: boolean): void {
@@ -87,40 +111,107 @@ export class GitCompareSurfaceController implements PortableSingletonController 
 		return this.target.refreshForInvalidation(effectiveProjectKey, version);
 	}
 
+	async compareCurrentSpecification(): Promise<boolean> {
+		const identity = this.#activeSessionIdentity();
+		if (!identity) return false;
+
+		this.#loadedSessionIdentity = identity;
+		const loaded = await this.comparison.compare(identity.projectPath);
+		if (this.#loadedSessionIdentity !== identity) return false;
+		if (loaded) this.#rememberConfirmedUserSelection(identity);
+		return loaded;
+	}
+
+	closeComparisonDialog(): void {
+		this.comparison.closeDialog();
+		// Keeps an empty cancelled session retryable on the next activation.
+		if (!this.comparison.snapshot) this.#loadedSessionIdentity = null;
+	}
+
 	dispose(): void {
+		this.#rememberConfirmedChatComparison();
 		this.#unregisterReviewDisplay();
 		this.target.dispose();
 		this.comparison.reset();
-		this.#loadedTargetIdentity = null;
+		this.#chatId = null;
+		this.#loadedSessionIdentity = null;
 	}
 
 	async #activateComparison(): Promise<void> {
-		if (
-			!this.presentationVisible ||
-			this.target.projectIdentityPending ||
-			!this.target.activeProjectPath ||
-			!this.target.appliedIdentity ||
-			this.target.appliedIdentity !== this.target.identity
-		) {
-			return;
-		}
+		if (!this.presentationVisible) return;
+		const identity = this.#activeSessionIdentity();
+		if (!identity) return;
+		if (sameSession(this.#loadedSessionIdentity, identity)) return;
 
-		const projectPath = this.target.activeProjectPath;
-		const targetIdentity = this.target.appliedIdentity;
-		if (!projectPath || !targetIdentity) return;
-		if (this.#loadedTargetIdentity === targetIdentity) return;
-		this.comparison.setSpecification(DEFAULT_GIT_COMPARISON, {
+		const specification =
+			this.deps.comparisonPreferences.recall({
+				chatId: identity.chatId,
+				projectPath: identity.projectPath,
+			}) ?? DEFAULT_GIT_COMPARISON;
+		this.comparison.setSpecification(specification, {
 			diffMode: this.deps.reviewDisplay.diffMode,
 			contextLines: this.deps.reviewDisplay.contextLines,
 		});
 		// Marked before the await so a concurrent activation for the same
-		// identity does not start a second default load.
-		this.#loadedTargetIdentity = targetIdentity;
-		const loaded = await this.comparison.compare(projectPath);
+		// session does not start a second load.
+		this.#loadedSessionIdentity = identity;
+		const loaded = await this.comparison.compare(identity.projectPath);
+		if (this.#loadedSessionIdentity !== identity) return;
 		// A failed default load must stay retryable on the next visibility or
-		// activation pass; a superseded identity keeps the newer marker.
-		if (!loaded && this.#loadedTargetIdentity === targetIdentity) {
-			this.#loadedTargetIdentity = null;
+		// activation pass; a superseded session keeps the newer marker.
+		if (!loaded) {
+			this.#loadedSessionIdentity = null;
+			return;
 		}
+		this.#rememberConfirmedChatComparison(identity);
 	}
+
+	#activeSessionIdentity(): GitComparisonSessionIdentity | null {
+		const chatId = this.#chatId;
+		const projectPath = this.target.activeProjectPath;
+		const targetIdentity = this.target.appliedIdentity;
+		if (
+			!chatId ||
+			!projectPath ||
+			!targetIdentity ||
+			this.target.projectIdentityPending ||
+			targetIdentity !== this.target.identity
+		) {
+			return null;
+		}
+		return { chatId, targetIdentity, projectPath };
+	}
+
+	#rememberConfirmedChatComparison(identity = this.#loadedSessionIdentity): void {
+		const specification = this.comparison.confirmedSpecification;
+		if (!identity || !specification) return;
+		this.deps.comparisonPreferences.rememberChat(identity.chatId, specification);
+	}
+
+	#rememberConfirmedUserSelection(identity: GitComparisonSessionIdentity): void {
+		const specification = this.comparison.confirmedSpecification;
+		if (!specification) return;
+		this.deps.comparisonPreferences.rememberUserSelection(
+			{ chatId: identity.chatId, projectPath: identity.projectPath },
+			specification,
+		);
+	}
+}
+
+function projectStateChatId(projectState: WorkspaceProjectState): string | null {
+	if (projectState.kind === 'absent') return null;
+	return projectState.kind === 'resolving'
+		? projectState.context.chatId
+		: projectState.project.chatId;
+}
+
+function sameSession(
+	left: GitComparisonSessionIdentity | null,
+	right: GitComparisonSessionIdentity,
+): boolean {
+	return (
+		left?.chatId === right.chatId &&
+		left.targetIdentity === right.targetIdentity &&
+		left.projectPath === right.projectPath
+	);
 }

@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { AssistantMessage, UserMessage } from '$shared/chat-types';
+import { AssistantMessage, BashToolUseMessage, ToolResultMessage, UserMessage } from '$shared/chat-types';
 import {
 	ActiveTranscriptState,
 	type ChatDisplayRow,
 } from '$lib/chat/transcript/active-transcript-state.svelte.js';
 import type { ConversationFeedMutationClock } from '$lib/chat/transcript/conversation-feed-mutations.js';
+import { compileHiddenBashCommandPatterns } from '$lib/chat/transcript/hidden-bash-commands.js';
+import { ACTIVE_TRANSCRIPT_RETENTION_LIMIT } from '$lib/chat/transcript/transcript-page-progress.js';
 import { ConversationFeedProjectionState } from '../ConversationFeedProjectionState.svelte.js';
 import { estimateConversationFeedItemSize } from '../conversation-feed-virtual-items.js';
 
@@ -12,7 +14,7 @@ const TS = '2026-08-03T00:00:00.000Z';
 type ProjectionInput = Parameters<ConversationFeedProjectionState['reconcile']>[0];
 
 const NO_HIDDEN_TOOL_TYPES: ProjectionInput['hiddenToolTypes'] = [];
-const NO_FLOATING_PERMISSIONS: ProjectionInput['floatingPermissions'] = [];
+const NO_PENDING_PERMISSIONS: ProjectionInput['pendingPermissions'] = [];
 
 function clock(
 	dataRevision: number,
@@ -49,15 +51,15 @@ function input(overrides: Partial<ProjectionInput> = {}): ProjectionInput {
 		rows: rows(),
 		mutationClock: clock(1, { replacement: 1 }),
 		hiddenToolTypes: NO_HIDDEN_TOOL_TYPES,
+		hiddenBashCommands: null,
 		showThinking: true,
-		textScale: 1,
 		isLiveWindow: true,
-		showTopToolbarSpacer: false,
 		showRefreshError: false,
 		showEarlierBoundary: false,
 		showLaterBoundary: false,
 		reserveComposerTraySpace: false,
-		floatingPermissions: NO_FLOATING_PERMISSIONS,
+		transcriptViewId: 'generation-1',
+		pendingPermissions: NO_PENDING_PERMISSIONS,
 		...overrides,
 	};
 }
@@ -69,6 +71,56 @@ describe('ConversationFeedProjectionState', () => {
 		expect(projection.model.items[0]?.key).toContain('chat-1:generation-1');
 		expect(projection.model.indexByRowId.get('generation-1:1')).toBe(1);
 		expect(projection.renderModel.items[0]?.id).toBe('generation-1:1');
+	});
+
+	it('hides pattern-matched bash rows and rebuilds geometry when the matcher changes', () => {
+		const bashRows: ChatDisplayRow[] = [
+			{ kind: 'message', id: 'generation-1:1', message: new UserMessage(TS, 'prompt') },
+			{
+				kind: 'message',
+				id: 'generation-1:2',
+				message: new BashToolUseMessage(TS, 'bash-1', 'git status'),
+			},
+			{
+				kind: 'message',
+				id: 'generation-1:3',
+				message: new ToolResultMessage(TS, 'bash-1', { raw: 'ok' }, false),
+			},
+			{ kind: 'message', id: 'generation-1:4', message: new AssistantMessage(TS, 'done') },
+		];
+		const mutationClock = clock(3, { replacement: 1, 'live-append': 3 });
+		const projections = new ConversationFeedProjectionState();
+		const initial = projections.reconcile(input({ rows: bashRows, mutationClock }));
+
+		expect(initial.model.indexByRowId.has('generation-1:2')).toBe(true);
+
+		const hidden = projections.reconcile(
+			input({
+				rows: bashRows,
+				mutationClock,
+				hiddenBashCommands: compileHiddenBashCommandPatterns([
+					{ pattern: 'git *', mode: 'glob' },
+				]),
+			}),
+		);
+
+		expect(hidden.model.indexByRowId.has('generation-1:2')).toBe(false);
+		expect(hidden.model.indexByRowId.has('generation-1:1')).toBe(true);
+		expect(hidden.model.indexByRowId.has('generation-1:4')).toBe(true);
+		expect(hidden.geometry).not.toBe(initial.geometry);
+
+		const restored = projections.reconcile(
+			input({
+				rows: bashRows,
+				mutationClock,
+				hiddenBashCommands: null,
+			}),
+		);
+
+		expect(restored.model.indexByRowId.has('generation-1:2')).toBe(true);
+		expect(restored.model.indexByRowId.has('generation-1:3')).toBe(false);
+		expect(restored.renderModel.items).toHaveLength(4);
+		expect(restored.geometry).not.toBe(hidden.geometry);
 	});
 
 	it('acknowledges content-only streaming without publishing new geometry', () => {
@@ -86,19 +138,21 @@ describe('ConversationFeedProjectionState', () => {
 		expect(streamed.renderModel).not.toBe(first.renderModel);
 	});
 
-	it('extends a fully revealed deep transcript incrementally for assistant appends', () => {
+	it('extends a retained transcript incrementally below the retention limit', () => {
 		const transcript = new ActiveTranscriptState();
 		const projections = new ConversationFeedProjectionState();
-		const deepEntries = Array.from({ length: 20_000 }, (_, index) => ({
-			seq: index + 1,
+		const initialCount = ACTIVE_TRANSCRIPT_RETENTION_LIMIT - 1;
+		const deepEntries = Array.from({ length: initialCount }, (_, index) => ({
+			ordinal: index + 1,
 			message:
 				index % 2 === 0
 					? new UserMessage(TS, `prompt ${index + 1}`)
 					: new AssistantMessage(TS, `response ${index + 1}`),
 		}));
 		transcript.replaceGeneration('chat-1', 'generation-1', deepEntries, {
-			lastSeq: 20_000,
-			pageOldestSeq: 1,
+			lastOrdinal: initialCount,
+			pageOldestOrdinal: 1,
+			nextBeforeOrdinal: null,
 			hasMore: false,
 		});
 		transcript.revealAllLoadedMessages();
@@ -108,9 +162,18 @@ describe('ConversationFeedProjectionState', () => {
 		);
 		const oldEndKey = first.model.items.at(-1)?.key;
 
-		transcript.applyMessages('chat-1', 'generation-1', [
-			{ seq: 20_001, message: new AssistantMessage(TS, 'new response') },
-		]);
+		transcript.applyMessages(
+			'chat-1',
+			'generation-1',
+			[
+				{
+					ordinal: ACTIVE_TRANSCRIPT_RETENTION_LIMIT,
+					message: new AssistantMessage(TS, 'new response'),
+				},
+			],
+			ACTIVE_TRANSCRIPT_RETENTION_LIMIT,
+			ACTIVE_TRANSCRIPT_RETENTION_LIMIT,
+		);
 		const appendedRows = transcript.visibleRows;
 		const appendedTail = appendedRows.at(-1);
 		if (appendedTail?.kind !== 'message') throw new Error('Expected an appended transcript row');
@@ -119,18 +182,19 @@ describe('ConversationFeedProjectionState', () => {
 			input({ rows: appendedRows, mutationClock: transcript.feedMutationClock }),
 		);
 
-		expect(appendedRows).toHaveLength(20_001);
+		const appendedRowId = `generation-1:${ACTIVE_TRANSCRIPT_RETENTION_LIMIT}`;
+		expect(appendedRows).toHaveLength(ACTIVE_TRANSCRIPT_RETENTION_LIMIT);
 		expect(appendedRows[0]?.id).toBe(initialRows[0]?.id);
-		expect(appended.renderModel.items[10_000]).toBe(first.renderModel.items[10_000]);
-		expect(appended.model.items[10_001]).toBe(first.model.items[10_001]);
+		expect(appended.renderModel.items[100]).toBe(first.renderModel.items[100]);
+		expect(appended.model.items[101]).toBe(first.model.items[101]);
 		expect(appended.model.indexByKey).not.toBe(first.model.indexByKey);
 		expect(appended.model.indexByRowId).not.toBe(first.model.indexByRowId);
 		expect(appended.model.targetByDomAnchorId).not.toBe(first.model.targetByDomAnchorId);
-		expect(first.model.indexByRowId.has('generation-1:20001')).toBe(false);
-		expect(first.model.targetByDomAnchorId.has('generation-1:20001')).toBe(false);
+		expect(first.model.indexByRowId.has(appendedRowId)).toBe(false);
+		expect(first.model.targetByDomAnchorId.has(appendedRowId)).toBe(false);
 		expect(oldEndKey).toBeDefined();
 		expect(first.model.indexByKey.get(oldEndKey!)).toBe(first.model.items.length - 1);
-		expect(appended.model.indexByRowId.get('generation-1:20001')).toBe(20_001);
+		expect(appended.model.indexByRowId.get(appendedRowId)).toBe(ACTIVE_TRANSCRIPT_RETENTION_LIMIT);
 		expect(appended.model.items.at(-2)).toMatchObject({
 			kind: 'transcript',
 			item: { message: appendedTail.message },
@@ -138,7 +202,7 @@ describe('ConversationFeedProjectionState', () => {
 		expect(appended.geometry.geometryRevision).toBeGreaterThan(first.geometry.geometryRevision);
 		expect(appended.geometry.keys).toEqual(appended.model.items.map((item) => item.key));
 		expect(appended.geometry.estimates).toEqual(
-			appended.model.items.map((item) => estimateConversationFeedItemSize(item, 1)),
+			appended.model.items.map(estimateConversationFeedItemSize),
 		);
 	});
 
@@ -155,16 +219,6 @@ describe('ConversationFeedProjectionState', () => {
 		expect(shrunk.geometry.keys.length).toBeLessThan(first.geometry.keys.length);
 		expect(shrunk.geometry.geometryRevision).toBeGreaterThan(first.geometry.geometryRevision);
 		expect(shrunk.geometry.measurementReset).toBe('none');
-	});
-
-	it('marks text scale as a full measurement reset while retaining stable keys', () => {
-		const projections = new ConversationFeedProjectionState();
-		const first = projections.reconcile(input());
-		const scaled = projections.reconcile(input({ textScale: 0.85 }));
-
-		expect(scaled.geometry.keys).toEqual(first.geometry.keys);
-		expect(scaled.geometry.geometryRevision).toBeGreaterThan(first.geometry.geometryRevision);
-		expect(scaled.geometry.measurementReset).toBe('all');
 	});
 
 	it('publishes changed end geometry when the composer tray reservation changes', () => {

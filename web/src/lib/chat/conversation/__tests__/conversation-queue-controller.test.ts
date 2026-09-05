@@ -9,6 +9,7 @@ import {
 import { ConversationUiState } from '../conversation-ui-state.svelte.js';
 import { submitIdempotentCommand } from '../idempotent-command.js';
 import * as m from '$lib/paraglide/messages.js';
+import type { ChatSessionRecord } from '$lib/types/chat-session.js';
 
 vi.mock('$lib/api/chats.js', () => ({
 	deleteQueuedInput: vi.fn(),
@@ -29,21 +30,86 @@ function queueEntry(id: string, revision: number) {
 	};
 }
 
+function chatRecord(): ChatSessionRecord {
+	return {
+		id: 'chat-1',
+		parentChat: null,
+		projectPath: '/repo',
+		effectiveProjectKey: '/repo',
+		projectIdentityState: 'available',
+		orderGroup: 'normal',
+		title: 'Chat 1',
+		agentId: 'claude',
+		model: 'opus',
+		permissionMode: 'default',
+		thinkingMode: 'none',
+		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: {} },
+		createdAt: null,
+		lastActivityAt: null,
+		lastReadAt: null,
+		isPinned: false,
+		isArchived: false,
+		isProcessing: false,
+		processingPhase: null,
+		isUnread: false,
+		canReloadFromNativeHistory: false,
+		status: 'running',
+		tags: [],
+		agentOwnershipEpoch: null,
+	};
+}
+
 function createHarness() {
-	const sessions = { selectedChatId: 'chat-1' as string | null };
+	const sessions = {
+		selectedChatId: 'chat-1' as string | null,
+		byId: { 'chat-1': chatRecord() } as Record<string, ChatSessionRecord>,
+	};
 	const chatState = {
 		activeChatId: 'chat-1' as string | null,
 		clearLocalNotices: vi.fn(),
 		appendLocalNotice: vi.fn(),
+		appendLocalNoticeForChat: vi.fn(),
 		loadMessages: vi.fn(async () => []),
+		getCursor: vi.fn(() => ({ transcriptViewId: 'view-1', lastOrdinal: 0 })),
+		getCursorForChat: vi.fn(() => ({ transcriptViewId: 'view-1', lastOrdinal: 0 })),
+		clearLocalNoticesForChat: vi.fn(),
 		upsertPendingUserInput: vi.fn(),
 	};
+	let inputText = '';
+	let images: File[] = [];
+	let draftRevision = 1;
 	const composerState = {
-		inputText: '',
-		images: [] as File[],
-		saveDraft: vi.fn(),
+		get inputText() {
+			return inputText;
+		},
+		set inputText(value: string) {
+			inputText = value;
+			draftRevision += 1;
+		},
+		get images() {
+			return images;
+		},
+		set images(value: File[]) {
+			images = value;
+			draftRevision += 1;
+		},
+		draftRevision: vi.fn((_chatId: string) => draftRevision),
+		isDraftEmpty: vi.fn((_chatId: string) => inputText.length === 0 && images.length === 0),
+		restoreDraftIfRevision: vi.fn(
+			(
+				_chatId: string,
+				expectedRevision: number,
+				text: string,
+				restoredImages: readonly File[],
+			) => {
+				if (draftRevision !== expectedRevision) return false;
+				inputText = text;
+				images = [...restoredImages];
+				draftRevision += 1;
+				return true;
+			},
+		),
 	};
-	const lifecycle = { currentChatId: 'chat-1' as string | null };
 	const conversationUi = {
 		setExecutionControlFromLiveUpdate: vi.fn(() => true),
 		setExecutionControlFromRefresh: vi.fn(() => true),
@@ -52,7 +118,7 @@ function createHarness() {
 	const acceptedInputs = {
 		enqueue: vi.fn(() => ({
 			clientRequestId: 'request-1',
-			clientMessageId: undefined,
+			clientMessageId: 'message-1',
 			submit: vi.fn(async () => ({
 				success: true as const,
 				commandType: 'queue-entry-create',
@@ -77,9 +143,6 @@ function createHarness() {
 		get composerState() {
 			return composerState;
 		},
-		get lifecycle() {
-			return lifecycle;
-		},
 		get conversationUi() {
 			return conversationUi;
 		},
@@ -92,7 +155,6 @@ function createHarness() {
 		sessions,
 		chatState,
 		composerState,
-		lifecycle,
 		conversationUi,
 		acceptedInputs,
 		scrollToBottom,
@@ -113,9 +175,6 @@ function controllerWithConversationUi(
 		get composerState() {
 			return harness.composerState;
 		},
-		get lifecycle() {
-			return harness.lifecycle;
-		},
 		get conversationUi() {
 			return conversationUi;
 		},
@@ -128,8 +187,9 @@ function controllerWithConversationUi(
 function queueSteerError(
 	errorCode: string,
 	deliveryOutcome: 'not-sent' | 'unknown' | 'accepted',
-	control: ReturnType<typeof emptyChatExecutionControlState> | null =
-		emptyChatExecutionControlState('server-instance-test'),
+	control: ReturnType<
+		typeof emptyChatExecutionControlState
+	> | null = emptyChatExecutionControlState('server-instance-test'),
 	serverInstanceId = control?.serverInstanceId ?? 'server-instance-test',
 ): ApiError {
 	return new ApiError(500, 'queued steer failed', errorCode, undefined, false, {
@@ -152,6 +212,7 @@ describe('ConversationQueueController', () => {
 		const { controller, composerState, chatState } = createHarness();
 		const first = controller.beginSubmission('chat-1');
 		const second = controller.beginSubmission('chat-1');
+		controller.recordComposerClear('chat-1', composerState.draftRevision('chat-1'));
 		controller.recordSubmissionFailure('chat-1', {
 			sequence: second,
 			text: 'second',
@@ -168,20 +229,21 @@ describe('ConversationQueueController', () => {
 		controller.finishSubmission('chat-1');
 
 		expect(composerState.inputText).toBe('first');
-		expect(composerState.saveDraft).toHaveBeenCalledWith('chat-1');
-		expect(chatState.clearLocalNotices).toHaveBeenCalledOnce();
+		expect(composerState.restoreDraftIfRevision).toHaveBeenCalledWith('chat-1', 1, 'first', []);
+		expect(chatState.clearLocalNoticesForChat).toHaveBeenCalledWith('chat-1');
 	});
 
 	it('does not overwrite composer text entered while a failed request was pending', () => {
 		const { controller, composerState } = createHarness();
 		const sequence = controller.beginSubmission('chat-1');
+		controller.recordComposerClear('chat-1', composerState.draftRevision('chat-1'));
 		controller.recordSubmissionFailure('chat-1', { sequence, text: 'failed', images: [] });
 		composerState.inputText = 'new text';
 
 		controller.finishSubmission('chat-1');
 
 		expect(composerState.inputText).toBe('new text');
-		expect(composerState.saveDraft).not.toHaveBeenCalled();
+		expect(composerState.restoreDraftIfRevision).not.toHaveBeenCalled();
 	});
 
 	it('applies refreshed execution control through the version-aware store method', async () => {
@@ -320,6 +382,7 @@ describe('ConversationQueueController', () => {
 
 		expect(acceptedInputs.steerQueuedEntry).toHaveBeenCalledWith({
 			chatId: 'chat-1',
+			transcriptViewId: 'view-1',
 			entryId: 'entry-head',
 			expectedRevision: 3,
 			expectedReorderRevision: 7,
@@ -359,7 +422,8 @@ describe('ConversationQueueController', () => {
 		).resolves.toBeUndefined();
 
 		expect(chatState.loadMessages).toHaveBeenCalledWith('chat-1');
-		expect(chatState.appendLocalNotice).toHaveBeenCalledWith(
+		expect(chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
 			'error',
 			m.chat_notice_steer_outcome_unconfirmed(),
 		);
@@ -389,6 +453,27 @@ describe('ConversationQueueController', () => {
 		expect(chatState.upsertPendingUserInput).not.toHaveBeenCalled();
 	});
 
+	it('does not recreate execution control when a refresh settles after chat deletion', async () => {
+		const { controller, sessions, conversationUi } = createHarness();
+		let resolve!: (value: Awaited<ReturnType<typeof getChatExecutionControl>>) => void;
+		vi.mocked(getChatExecutionControl).mockReturnValue(
+			new Promise((finish) => {
+				resolve = finish;
+			}),
+		);
+
+		const refresh = controller.startControlRefresh('chat-1');
+		delete sessions.byId['chat-1'];
+		resolve({
+			success: true,
+			chatId: 'chat-1',
+			control: emptyChatExecutionControlState('server-instance-test'),
+		});
+		await refresh;
+
+		expect(conversationUi.setExecutionControlFromRefresh).not.toHaveBeenCalled();
+	});
+
 	it('leaves an explicitly unknown queued steer pending row to server events', async () => {
 		const { controller, acceptedInputs, chatState, conversationUi } = createHarness();
 		const control = emptyChatExecutionControlState('server-instance-test');
@@ -407,7 +492,11 @@ describe('ConversationQueueController', () => {
 
 		expect(conversationUi.setExecutionControlFromRefresh).toHaveBeenCalledWith('chat-1', control);
 		expect(chatState.upsertPendingUserInput).not.toHaveBeenCalled();
-		expect(chatState.appendLocalNotice).toHaveBeenCalledWith('error', expect.any(String));
+		expect(chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
+			'error',
+			expect.any(String),
+		);
 	});
 
 	it('retains a structured unknown queued-steer outcome through an ambiguous retry', async () => {
@@ -433,7 +522,11 @@ describe('ConversationQueueController', () => {
 		expect(attempts).toBe(2);
 		expect(conversationUi.setExecutionControlFromRefresh).toHaveBeenCalledWith('chat-1', control);
 		expect(chatState.upsertPendingUserInput).not.toHaveBeenCalled();
-		expect(chatState.appendLocalNotice).toHaveBeenCalledWith('error', expect.any(String));
+		expect(chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
+			'error',
+			expect.any(String),
+		);
 	});
 
 	it('reconciles a successful queued-steer response from a superseded server instance', async () => {
@@ -467,7 +560,8 @@ describe('ConversationQueueController', () => {
 		expect(conversationUi.getExecutionControl('chat-1')).toEqual(serverBControl);
 		expect(harness.chatState.loadMessages).toHaveBeenCalledWith('chat-1');
 		expect(harness.chatState.upsertPendingUserInput).not.toHaveBeenCalled();
-		expect(harness.chatState.appendLocalNotice).toHaveBeenCalledWith(
+		expect(harness.chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
 			'error',
 			m.chat_notice_steer_outcome_unconfirmed(),
 		);
@@ -501,7 +595,8 @@ describe('ConversationQueueController', () => {
 		expect(conversationUi.getExecutionControl('chat-1')).toEqual(serverBControl);
 		expect(harness.chatState.loadMessages).toHaveBeenCalledWith('chat-1');
 		expect(harness.chatState.upsertPendingUserInput).not.toHaveBeenCalled();
-		expect(harness.chatState.appendLocalNotice).toHaveBeenCalledWith(
+		expect(harness.chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
 			'error',
 			m.chat_notice_steer_outcome_unconfirmed(),
 		);
@@ -527,7 +622,11 @@ describe('ConversationQueueController', () => {
 
 		expect(conversationUi.setExecutionControlFromRefresh).toHaveBeenCalledWith('chat-1', control);
 		expect(chatState.upsertPendingUserInput).not.toHaveBeenCalled();
-		expect(chatState.appendLocalNotice).toHaveBeenCalledWith('error', expect.any(String));
+		expect(chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
+			'error',
+			expect.any(String),
+		);
 	});
 
 	it('reconciles and warns after an unstructured ambiguous failure', async () => {
@@ -554,7 +653,8 @@ describe('ConversationQueueController', () => {
 		expect(conversationUi.setExecutionControlFromRefresh).toHaveBeenCalledWith('chat-1', control);
 		expect(chatState.loadMessages).toHaveBeenCalledWith('chat-1');
 		expect(chatState.upsertPendingUserInput).not.toHaveBeenCalled();
-		expect(chatState.appendLocalNotice).toHaveBeenCalledWith(
+		expect(chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
 			'error',
 			m.chat_notice_steer_outcome_unconfirmed(),
 		);
@@ -584,18 +684,17 @@ describe('ConversationQueueController', () => {
 		expect(conversationUi.isExecutionControlSocketInstanceConfirmed).toHaveBeenCalledWith(
 			'server-instance-test',
 		);
-		expect(chatState.appendLocalNotice).toHaveBeenCalledWith('error', expect.any(String));
+		expect(chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
+			'error',
+			expect.any(String),
+		);
 	});
 
 	it('rejects a queued-steer error whose envelope and control instances differ', async () => {
 		const { controller, acceptedInputs, chatState, conversationUi } = createHarness();
 		const control = emptyChatExecutionControlState('server-instance-test');
-		const error = queueSteerError(
-			'STEER_OUTCOME_UNKNOWN',
-			'unknown',
-			control,
-			'server-other',
-		);
+		const error = queueSteerError('STEER_OUTCOME_UNKNOWN', 'unknown', control, 'server-other');
 		acceptedInputs.steerQueuedEntry.mockReturnValue({
 			clientRequestId: 'request-steer',
 			clientMessageId: 'message-steer',
@@ -617,7 +716,8 @@ describe('ConversationQueueController', () => {
 		expect(conversationUi.isExecutionControlSocketInstanceConfirmed).not.toHaveBeenCalled();
 		expect(chatState.loadMessages).toHaveBeenCalledWith('chat-1');
 		expect(chatState.upsertPendingUserInput).not.toHaveBeenCalled();
-		expect(chatState.appendLocalNotice).toHaveBeenCalledWith(
+		expect(chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
 			'error',
 			m.chat_notice_steer_outcome_unconfirmed(),
 		);
@@ -649,7 +749,8 @@ describe('ConversationQueueController', () => {
 
 		expect(harness.chatState.upsertPendingUserInput).not.toHaveBeenCalled();
 		expect(harness.chatState.loadMessages).toHaveBeenCalledWith('chat-1');
-		expect(harness.chatState.appendLocalNotice).toHaveBeenCalledWith(
+		expect(harness.chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
 			'error',
 			m.chat_notice_steer_outcome_unconfirmed(),
 		);
@@ -659,7 +760,7 @@ describe('ConversationQueueController', () => {
 		warn.mockRestore();
 	});
 
-	it('does not write a late queued-steer result into the active transcript after a switch', async () => {
+	it('keeps a late queued-steer result on its admitted chat after a switch', async () => {
 		const { controller, acceptedInputs, chatState, sessions, scrollToBottom } = createHarness();
 		const error = queueSteerError('STEER_OUTCOME_UNKNOWN', 'unknown');
 		acceptedInputs.steerQueuedEntry.mockReturnValue({
@@ -677,7 +778,12 @@ describe('ConversationQueueController', () => {
 		).rejects.toBe(error);
 
 		expect(chatState.upsertPendingUserInput).not.toHaveBeenCalled();
-		expect(chatState.appendLocalNotice).not.toHaveBeenCalled();
+		expect(chatState.loadMessages).not.toHaveBeenCalled();
+		expect(chatState.appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
+			'error',
+			expect.any(String),
+		);
 		expect(scrollToBottom).not.toHaveBeenCalled();
 	});
 });

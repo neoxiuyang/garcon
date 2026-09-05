@@ -6,6 +6,7 @@ import type {
   StartChatCommandRequest,
 } from '@garcon/common/chat-command-contracts';
 import type { ChatListResponse } from '@garcon/common/chat-list';
+import type { ChatSnapshotResponse } from '@garcon/common/chat-snapshot';
 import type { UpdateChatTitleRequest } from '@garcon/common/chat-title-contracts';
 import type { ModelCatalogResponse } from '@garcon/common/model-catalog';
 import type { RemoteSettingsSnapshot } from '@garcon/common/settings';
@@ -35,6 +36,58 @@ const receipt: AgentTurnReceipt = {
   settledAt: new Date().toISOString(),
   output: { availability: 'available', completeness: 'complete', assistantMessages: ['Done'] },
 };
+
+function snapshot(): ChatSnapshotResponse {
+  return {
+    observedAt: new Date().toISOString(),
+    messageLimit: 1,
+    chat: {
+      id: CHAT_ID,
+      title: 'Chat',
+      agentId: 'codex',
+      agentOwnershipEpoch: 'epoch-1',
+      carryOverRevision: 'carry-v1:0',
+      model: 'gpt-5.4',
+      apiProviderId: null,
+      modelEndpointId: null,
+      modelProtocol: null,
+      permissionMode: 'acceptEdits',
+      thinkingMode: 'high',
+      projectPath: '/repo',
+      tags: [],
+      activity: { createdAt: null, lastActivityAt: null },
+    },
+    processingPhase: null,
+    control: {
+      serverInstanceId: 'id',
+      queue: {
+        entries: [],
+        steeringEntryId: null,
+        recentlyDispatched: [],
+        pause: null,
+        reorderRevision: 0,
+      },
+      version: 0,
+      updatedAt: null,
+    },
+    transientFeed: {
+      serverInstanceId: 'id',
+      chatId: CHAT_ID,
+      transcriptViewId: 'view-1',
+      transientRevision: 0,
+      rows: [],
+    },
+    transcript: {
+      availability: 'available',
+      transcriptViewId: 'view-1',
+      messages: [],
+      lastOrdinal: 0,
+      pageOldestOrdinal: 0,
+      pageNewestOrdinal: 0,
+      hasMore: false,
+    },
+  };
+}
 
 function catalog(): ModelCatalogResponse {
   return {
@@ -84,6 +137,7 @@ function client(overrides: Partial<ConsultationClient> = {}): ConsultationClient
 } {
   return {
     starts: [], runs: [], titles: [],
+    async getChatSnapshot() { return snapshot(); },
     async getModelCatalog() { return catalog(); },
     async getSettings() { return settings; },
     async listChats() { throw new Error('chat list should not be loaded'); },
@@ -102,6 +156,8 @@ describe('runConsultation', () => {
       kind: 'start', workspace: 'default', configDir: '/config', cwd: '/repo',
       agentId: 'codex', model: 'gpt-5.4', prompt: 'Implement it', readsPromptFromStdin: false,
       title: 'Implementation review',
+      parentChatId: '1785337200123455',
+      userMessagePresentation: { origin: 'cli', style: 'notice', title: 'Operator context' },
       additionalTags: ['review-needed'],
     };
     const testClient = client();
@@ -110,8 +166,16 @@ describe('runConsultation', () => {
       createId: () => 'request', createChatId: () => CHAT_ID,
     });
     expect(testClient.starts[0]).toMatchObject({
-      chatId: CHAT_ID, agentId: 'codex', projectPath: '/repo', command: 'Implement it',
-      permissionMode: 'acceptEdits', thinkingMode: 'high', tags: ['cli', 'review-needed'],
+      origin: 'cli',
+      chatId: CHAT_ID,
+      parentChatId: '1785337200123455',
+      agentId: 'codex',
+      projectPath: '/repo',
+      command: 'Implement it',
+      permissionMode: 'acceptEdits',
+      thinkingMode: 'high',
+      tags: ['cli', 'review-needed'],
+      userMessagePresentation: { origin: 'cli', style: 'notice', title: 'Operator context' },
     });
     expect(testOutput.acceptedHandles).toEqual([{ chatId: CHAT_ID, turnId: 'turn-1' }]);
     expect(testClient.titles).toEqual([{ chatId: CHAT_ID, title: 'Implementation review' }]);
@@ -151,6 +215,7 @@ describe('runConsultation', () => {
     const invocation: CliInvocation = {
       kind: 'start', workspace: 'default', configDir: '/config', cwd: '/repo',
       agentId: 'codex', model: 'gpt-5.4', prompt: 'Implement it', readsPromptFromStdin: false,
+      parentChatId: '1785337200123455',
     };
 
     await runConsultation(invocation, 'Implement it', testClient, output(), undefined, {
@@ -159,13 +224,27 @@ describe('runConsultation', () => {
     });
 
     expect(starts).toHaveLength(2);
-    expect(starts.map(({ chatId, clientRequestId, clientMessageId }) => ({
+    expect(starts.map(({ origin, chatId, parentChatId, clientRequestId, clientMessageId }) => ({
+      origin,
       chatId,
+      parentChatId,
       clientRequestId,
       clientMessageId,
     }))).toEqual([
-      { chatId: CHAT_ID, clientRequestId: 'request-1', clientMessageId: 'message-1' },
-      { chatId: '1785337200123457', clientRequestId: 'request-2', clientMessageId: 'message-2' },
+      {
+        origin: 'cli',
+        chatId: CHAT_ID,
+        parentChatId: '1785337200123455',
+        clientRequestId: 'request-1',
+        clientMessageId: 'message-1',
+      },
+      {
+        origin: 'cli',
+        chatId: '1785337200123457',
+        parentChatId: '1785337200123455',
+        clientRequestId: 'request-2',
+        clientMessageId: 'message-2',
+      },
     ]);
   });
 
@@ -174,6 +253,7 @@ describe('runConsultation', () => {
       kind: 'resume', workspace: 'default', configDir: '/config', chatId: CHAT_ID,
       prompt: 'Continue', readsPromptFromStdin: false,
       title: 'Follow-up review',
+      userMessagePresentation: { origin: 'cli', style: 'error' },
       additionalTags: ['follow-up'],
     };
     const testClient = client();
@@ -182,8 +262,10 @@ describe('runConsultation', () => {
     });
     expect(testClient.runs[0]).toEqual({
       clientRequestId: 'request', clientMessageId: 'request', chatId: CHAT_ID,
+      transcriptViewId: 'view-1',
       command: 'Continue', tagsToAdd: ['follow-up'],
       permissionFallbackPolicy: 'require-explicit-bypass',
+      userMessagePresentation: { origin: 'cli', style: 'error' },
     });
     expect(testClient.titles).toEqual([{ chatId: CHAT_ID, title: 'Follow-up review' }]);
   });
@@ -215,7 +297,9 @@ describe('runConsultation', () => {
 
   test('validates resume overrides against the persisted agent catalog', async () => {
     const chats = {
-      sessions: [{ id: CHAT_ID, agentId: 'codex' }], total: 1, lastSelectedChatId: null,
+      sessions: [{ id: CHAT_ID, agentId: 'codex', agentOwnershipEpoch: 'epoch-1' }],
+      total: 1,
+      lastSelectedChatId: null,
     } as ChatListResponse;
     const testClient = client({ async listChats() { return chats; } });
     const invocation: CliInvocation = {
@@ -233,11 +317,64 @@ describe('runConsultation', () => {
     expect(testClient.runs[0]).not.toHaveProperty('tagsToAdd');
   });
 
+  test('uses expectedAgentId when the explicit resume agent still owns the chat', async () => {
+    const chats = {
+      sessions: [{ id: CHAT_ID, agentId: 'codex', agentOwnershipEpoch: 'epoch-1' }],
+      total: 1,
+      lastSelectedChatId: null,
+    } as ChatListResponse;
+    const testClient = client({ async listChats() { return chats; } });
+
+    await runConsultation({
+      kind: 'resume', workspace: 'default', configDir: '/config', chatId: CHAT_ID,
+      agentId: 'codex', prompt: 'Continue', readsPromptFromStdin: false,
+    }, 'Continue', testClient, output(), undefined, { createId: () => 'request' });
+
+    expect(testClient.runs[0]).toMatchObject({ expectedAgentId: 'codex' });
+    expect(testClient.runs[0]).not.toHaveProperty('handoff');
+  });
+
+  test('submits an explicit cross-agent resume as one fenced handoff', async () => {
+    const chats = {
+      sessions: [{ id: CHAT_ID, agentId: 'claude', agentOwnershipEpoch: 'epoch-7' }],
+      total: 1,
+      lastSelectedChatId: null,
+    } as ChatListResponse;
+    const testClient = client({ async listChats() { return chats; } });
+
+    await runConsultation({
+      kind: 'resume', workspace: 'default', configDir: '/config', chatId: CHAT_ID,
+      agentId: 'codex', prompt: 'Continue with Codex', readsPromptFromStdin: false,
+    }, 'Continue with Codex', testClient, output(), undefined, { createId: () => 'request' });
+
+    expect(testClient.runs[0]).toMatchObject({
+      clientRequestId: 'request',
+      chatId: CHAT_ID,
+      command: 'Continue with Codex',
+      permissionFallbackPolicy: 'require-explicit-bypass',
+      handoff: {
+        expectedAgentOwnershipEpoch: 'epoch-7',
+        target: {
+          agentId: 'codex',
+          model: 'gpt-5.4',
+          apiProviderId: null,
+          modelEndpointId: null,
+          modelProtocol: null,
+          thinkingMode: 'high',
+          agentSettings: { ownerId: 'codex', schemaVersion: 1, values: {} },
+        },
+      },
+    });
+    expect(testClient.runs[0].handoff?.target).not.toHaveProperty('permissionMode');
+    expect(testClient.runs[0]).not.toHaveProperty('expectedAgentId');
+  });
+
   test('never prints partial text from a failed turn', async () => {
     const failed = {
       ...receipt,
       state: 'failed',
       error: 'provider failed',
+      errorCode: 'INTERNAL_ERROR',
       output: { availability: 'available', completeness: 'best-effort', assistantMessages: ['Partial'] },
     } as AgentTurnReceipt;
     const testOutput = output();
@@ -270,17 +407,4 @@ describe('runConsultation', () => {
     })).rejects.toThrow('server retention pressure');
   });
 
-  test('reports native recovery without printing a false empty success', async () => {
-    const unavailable = {
-      ...receipt,
-      output: { availability: 'unavailable', reason: 'recovery' },
-    } as AgentTurnReceipt;
-
-    await expect(runConsultation({
-      kind: 'resume', workspace: 'default', configDir: '/config', chatId: CHAT_ID,
-      prompt: 'Continue', readsPromptFromStdin: false,
-    }, 'Continue', client({ async getTurnReceipt() { return unavailable; } }), output(), undefined, {
-      createId: () => 'request',
-    })).rejects.toThrow('server recovery rebuilt the transcript');
-  });
 });

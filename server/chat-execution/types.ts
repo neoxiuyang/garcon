@@ -5,19 +5,17 @@ import type {
 } from '../../common/chat-command-contracts.ts';
 import type { AutomaticQueuePauseKind, QueueEntry } from '../../common/queue-state.ts';
 import type {
-  ChatImage,
-  ChatMessage,
   ChatStopIntent,
   ChatStopOutcome,
-  UserMessageDeliveryStatus,
+  UserMessagePresentation,
 } from '../../common/chat-types.ts';
-import type { ChatViewMessage } from '../../common/chat-view.ts';
 import type {
   AgentGoalControlHandoff,
   AgentSteerResult,
   AgentSteerTarget,
 } from '@garcon/server-agent-interface';
 import type {
+  AgentExecutionCommandType,
   AgentExecutionAdmission,
   AgentSteerOptions,
   RunAgentTurnOptions,
@@ -25,6 +23,7 @@ import type {
 import {
   cloneStoredChatExecutionControl,
   type StoredChatExecutionControlState,
+  type StoredControlInputEntry,
 } from './control-state.ts';
 import { DomainError } from '../lib/domain-error.ts';
 import type { TurnIdentity } from '../lib/turn-identity.ts';
@@ -36,11 +35,17 @@ import type {
   TransitionRejection,
 } from './chat-execution-control-transitions.ts';
 
-export type PendingUserInputRegistrationOptions = Pick<
+export type UserInputAdmissionOptions = Pick<
   RunAgentTurnOptions,
-  'clientRequestId' | 'clientMessageId' | 'turnId' | 'images'
+  | 'clientRequestId'
+  | 'clientMessageId'
+  | 'transcriptViewId'
+  | 'turnId'
+  | 'images'
+  | 'excludedResendOrdinals'
 > & {
-  deliveryStatus?: UserMessageDeliveryStatus;
+  commandType?: AgentExecutionCommandType | 'steer';
+  createdAt?: string; userMessagePresentation?: UserMessagePresentation;
 };
 
 export class QueueEntryMutationError extends DomainError {
@@ -121,12 +126,18 @@ export interface CommandSettlementPort {
     deliveryOutcome?: SteerDeliveryOutcome,
   ): Promise<void>;
   settleOperationFailure(command: AcceptedExecutionCommand, error: unknown): Promise<void>;
+  settleDuplicateInput(command: AcceptedExecutionCommand): Promise<void>;
 }
 
 export interface DirectInputPreparation {
-  operation: 'chat-start' | 'fork-run';
-  prepare(): Promise<void>;
+  operation: 'chat-start' | 'fork-run' | 'agent-handoff';
+  prepare(context: DirectInputPreparationContext): Promise<void>;
   compensate(): Promise<void>;
+}
+
+export interface DirectInputPreparationContext {
+  readonly signal: AbortSignal;
+  assertAdmissionActive(): void;
 }
 
 export interface AcceptedDirectInput {
@@ -135,7 +146,7 @@ export interface AcceptedDirectInput {
   options: RunAgentTurnOptions;
   settlement: CommandSettlementPort;
   preparation?: DirectInputPreparation;
-  dispatch?: (admission: AgentExecutionAdmission) => Promise<void>;
+  dispatch?: (admission: AgentExecutionAdmission) => Promise<void>; userMessagePresentation?: UserMessagePresentation;
 }
 
 export interface AcceptedDirectOperation {
@@ -147,11 +158,17 @@ export interface AcceptedDirectOperation {
 export interface AcceptedQueueCreate {
   command: AcceptedExecutionCommand & { entryId: string };
   content: string;
+  clientMessageId: string;
+  transcriptViewId: string;
+  excludedResendOrdinals?: readonly number[];
   settlement: CommandSettlementPort;
 }
 
-export interface AcceptedQueueReplace extends AcceptedQueueCreate {
+export interface AcceptedQueueReplace {
+  command: AcceptedExecutionCommand & { entryId: string };
+  content: string;
   expectedRevision: number;
+  settlement: CommandSettlementPort;
 }
 
 export interface AcceptedQueueDelete {
@@ -172,6 +189,8 @@ export interface AcceptedQueueMove {
 export interface AcceptedGoalControl {
   command: AcceptedExecutionCommand & { entryId: string };
   content: string;
+  clientMessageId: string;
+  transcriptViewId: string;
   settlement: CommandSettlementPort;
 }
 
@@ -187,13 +206,18 @@ export interface CapturedSteerTarget {
   readonly providerTarget: AgentSteerTarget | null;
 }
 
+export type ServerControlInput = Omit<StoredControlInputEntry, 'id'>;
+
+export type ServerControlDisposition = 'delivered' | 'queued';
+
 export interface AcceptedSteerInput {
   command: AcceptedExecutionCommand;
   content: string;
   providerContent: string;
   clientMessageId: string;
+  transcriptViewId: string;
   target: CapturedSteerTarget;
-  settlement: CommandSettlementPort;
+  settlement: CommandSettlementPort; userMessagePresentation?: UserMessagePresentation;
 }
 
 export interface AcceptedQueueEntrySteer extends AcceptedSteerInput {
@@ -208,6 +232,7 @@ export interface AcceptedQueueEntrySteerOutcome extends AcceptedSteerOutcome {
 
 export interface AcceptedSteerOutcome {
   turnId: string;
+  duplicate: boolean;
 }
 
 export interface DirectTurnReservation {
@@ -239,54 +264,16 @@ export interface AgentTurnRunnerPort {
   ): Promise<boolean>;
   abortSession(chatId: string): Promise<boolean>;
   isChatRunning(chatId: string): boolean;
-  waitUntilTurnAbortable(
-    chatId: string,
-    turn: TurnIdentity,
-    signal?: AbortSignal,
-  ): Promise<boolean>;
-}
-
-export interface PendingInputsPort {
-  register(
-    chatId: string,
-    content: string,
-    options?: {
-      clientRequestId?: string;
-      clientMessageId?: string;
-      turnId?: string;
-      images?: ChatImage[];
-      deliveryStatus?: UserMessageDeliveryStatus;
-    },
-  ): Promise<unknown>;
-  discard(chatId: string, clientRequestId: string): boolean;
-  markFailed(chatId: string, clientRequestId: string): boolean;
-  markUnconfirmed(chatId: string, clientRequestId: string): boolean;
-}
-
-export interface ChatMessagesPort {
-  appendMessages(
-    chatId: string,
-    messages: ChatMessage[],
-  ): Promise<{ generationId: string; messages: ChatViewMessage[] }>;
 }
 
 export type ExecutionControlUpdatedCallback = (
   chatId: string,
   control: StoredChatExecutionControlState,
 ) => void;
-export type DispatchingCallback = (chatId: string, entryId: string, content: string) => void;
-export type SessionStopRequestedCallback = (
-  chatId: string,
-  stopId: string,
-  turn: TurnIdentity | undefined,
-  intent: ChatStopIntent,
-) => void;
 export type SessionStoppedCallback = (
   chatId: string,
   outcome: ChatStopOutcome,
   intent: ChatStopIntent,
-  stopId: string,
-  waitMs: number,
 ) => void;
 export type ChatIdleCallback = (chatId: string) => void;
 export type ProcessingInvalidatedCallback = (chatId: string) => void;
@@ -296,24 +283,16 @@ export type TurnFailedCallback = (
   options: RunAgentTurnOptions,
 ) => void;
 export type TurnSettledCallback = (chatId: string, turn: TurnIdentity | undefined) => void;
-export type ChatMessagesCallback = (
-  chatId: string,
-  generationId: string,
-  messages: ChatViewMessage[],
-  metadata?: { clientRequestId?: string; turnId?: string },
-) => void;
 export type QueueDrainOptionsResolver = (chatId: string) => RunAgentTurnOptions;
 export type ChatExistsResolver = (chatId: string) => boolean;
 
-export interface SessionStopInFlight {
-  intent: ChatStopIntent;
-  stopId: string;
-  promise: Promise<ChatStopOutcome>;
-  resolve(outcome: ChatStopOutcome): void;
-  reject(error: unknown): void;
-  started: boolean;
-  phase: 'requesting' | 'settling';
-  outcome?: ChatStopOutcome;
+export interface ChatExecutionCoordinatorEvents {
+  'execution-control-updated': Parameters<ExecutionControlUpdatedCallback>;
+  'session-stopped': Parameters<SessionStoppedCallback>;
+  'chat-idle': Parameters<ChatIdleCallback>;
+  'turn-failed': Parameters<TurnFailedCallback>;
+  'turn-settled': Parameters<TurnSettledCallback>;
+  'processing-invalidated': Parameters<ProcessingInvalidatedCallback>;
 }
 
 export type DrainSuppressionReason = 'abort' | 'manual-stop' | 'deletion';
@@ -335,12 +314,15 @@ export interface ChatExecutionCommands {
   ): Promise<AcceptedQueueEntrySteerOutcome>;
   recoverQueueEntrySteer(chatId: string, entryId: string): Promise<StoredChatExecutionControlState>;
   deliverAcceptedGoalControl(input: AcceptedGoalControl): Promise<AcceptedGoalControlOutcome>;
-  recoverAcceptedGoalControl(input: AcceptedGoalControl): Promise<AcceptedGoalControlOutcome>;
   stopActiveTurn(chatId: string): Promise<StopActiveTurnResult>;
   interruptActiveTurn(chatId: string): Promise<ChatStopOutcome>;
   abortForChatDeletion(chatId: string): Promise<boolean>;
   rollbackChatDeletion(chatId: string): void;
   reserveTranscriptSnapshot(chatId: string): TranscriptSnapshotReservation;
+  replaceTurnWithTranscriptSnapshotReservation(
+    chatId: string,
+    turn: TurnIdentity,
+  ): TranscriptSnapshotReservation | null;
   releaseTranscriptSnapshot(reservation: TranscriptSnapshotReservation): Promise<void>;
   waitForDispatches(): Promise<void>;
   ownsExecution(chatId: string): boolean;
@@ -376,11 +358,11 @@ export interface ChatExecutionQueries {
 // queue operations that no external consumer needs through a facet.
 export interface ChatExecutionService
   extends ChatExecutionCommands, ChatExecutionLifecycle, ChatExecutionQueries {
-  registerPendingUserInput(
+  admitUserInput(
     chatId: string,
     command: string,
-    options: PendingUserInputRegistrationOptions,
-  ): Promise<void>;
+    options: UserInputAdmissionOptions,
+  ): Promise<boolean>;
   reserveDirectTurn(chatId: string, turn?: TurnIdentity): DirectTurnReservation;
   assertDirectTurnReservationActive(reservation: DirectTurnReservation): void;
   releaseDirectTurn(reservation: DirectTurnReservation): Promise<void>;
@@ -392,7 +374,6 @@ export interface ChatExecutionService
     options: RunAgentTurnOptions,
   ): Promise<void>;
   triggerDrain(chatId: string): Promise<void>;
-  hasAppliedQueueCreateCommand(chatId: string, commandKey: string, entryId: string): Promise<boolean>;
   createChatQueueEntry(
     chatId: string,
     content: string,
@@ -428,15 +409,6 @@ export interface ChatExecutionService
     options?: RunAgentTurnOptions,
     afterPendingRegistered?: () => Promise<void>,
   ): Promise<boolean>;
-  steerInput(
-    chatId: string,
-    content: string,
-    providerContent: string,
-    options: AgentSteerOptions,
-    target: CapturedSteerTarget,
-    afterPendingRegistered: (turnId: string) => Promise<void>,
-    notSentDisposition?: 'mark-failed' | 'queue-handler-settles',
-  ): Promise<AcceptedSteerOutcome>;
   requeueAndPauseChat(
     chatId: string,
     entryId: string,
@@ -467,6 +439,12 @@ export function transitionError(
   control: StoredChatExecutionControlState,
 ): DomainError {
   switch (rejection.code) {
+    case 'IDEMPOTENCY_CONFLICT':
+      return new DomainError(
+        'IDEMPOTENCY_CONFLICT',
+        `Client message ${rejection.clientMessageId} was already queued with different content`,
+        409,
+      );
     case 'QUEUE_ENTRY_NOT_FOUND':
       return new QueueEntryMutationError(
         rejection.code,
@@ -499,5 +477,11 @@ export function transitionError(
       );
     case 'QUEUE_PAUSE_CHANGED':
       return new QueuePauseChangedError(control);
+    case 'CONTROL_INPUT_QUEUE_FULL':
+      return new DomainError(
+        'CONTROL_INPUT_QUEUE_FULL',
+        'The inter-agent control input lane is full',
+        409,
+      );
   }
 }

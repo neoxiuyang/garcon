@@ -5,11 +5,8 @@
 	import Undo2 from '@lucide/svelte/icons/undo-2';
 	import type { GitCommitSnapshotReady } from '$lib/api/git.js';
 	import type { DiffMode } from '$lib/git/workbench/git-workbench-types.js';
-	import type { HostId } from '$lib/workspace/surface-types.js';
-	import WorkspaceFullscreenButton from '$lib/components/workspace/WorkspaceFullscreenButton.svelte';
 	import GitDiffSettingsMenu from './GitDiffSettingsMenu.svelte';
 	import GitFileTreeToggleButton from './GitFileTreeToggleButton.svelte';
-	import * as m from '$lib/paraglide/messages.js';
 
 	interface GitCommitDetailsHeaderProps {
 		snapshot: GitCommitSnapshotReady;
@@ -25,7 +22,6 @@
 		showFileTreeToggle: boolean;
 		fileTreeVisible: boolean;
 		onToggleFileTree: () => void;
-		fullscreenHost: HostId | null;
 	}
 
 	let {
@@ -42,7 +38,6 @@
 		showFileTreeToggle,
 		fileTreeVisible,
 		onToggleFileTree,
-		fullscreenHost,
 	}: GitCommitDetailsHeaderProps = $props();
 
 	let copied = $state(false);
@@ -133,9 +128,6 @@
 		{#if showFileTreeToggle}
 			<div class="flex shrink-0 items-center gap-1">
 				<GitFileTreeToggleButton visible={fileTreeVisible} onToggle={onToggleFileTree} />
-				{#if fullscreenHost}
-					<WorkspaceFullscreenButton host={fullscreenHost} />
-				{/if}
 			</div>
 		{/if}
 	</div>
@@ -153,7 +145,7 @@
 						value={snapshot.selectedParent ?? ''}
 						onchange={(event) => onSelectParent(event.currentTarget.value || null)}
 					>
-						{#each snapshot.parentOptions as parent}
+						{#each snapshot.parentOptions as parent (parent.hash)}
 							<option value={parent.hash}>{parent.label} {parent.shortHash}</option>
 						{/each}
 					</select>

@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { createLocalSettingsStore, HIDEABLE_TOOL_GROUPS } from '../local-settings.svelte';
+import {
+	createLocalSettingsStore,
+	HIDEABLE_TOOL_GROUPS,
+	SIDEBAR_INACTIVITY_DURATION_VALUES,
+} from '../local-settings.svelte';
 import { LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence';
 
 describe('LocalSettingsStore', () => {
@@ -10,40 +14,127 @@ describe('LocalSettingsStore', () => {
 	it('defaults max chat width and file opening preferences', () => {
 		const store = createLocalSettingsStore();
 
-		expect(store.desktopLayoutOrder).toEqual(['chat-list', 'main', 'workspace-sidebar']);
+		expect(store.chatListDock).toBe('left');
+		expect(store.chatListAutohide).toBe(false);
 		expect(store.chatMaxWidth).toBe('none');
 		expect(store.overlayBackdropEffects).toBe(true);
+		expect(store.alwaysExpandCliMessages).toBe(false);
 		expect(store.allowDirectChats).toBe(false);
-		expect(store.sidebarGroupByProject).toBe(true);
+		expect(store.sidebarGrouping).toBe('project-and-activity');
+		expect(store.sidebarInactivityDuration).toBe('3-days');
 		expect(store.sidebarGroupNestedProjectPaths).toBe(false);
-		expect(store.sidebarCompactChatItems).toBe(false);
+		expect(store.sidebarChatItemLayout).toBe('compact');
 		expect(store.sidebarSortMode).toBe('manual');
 		expect(store.reduceMotion).toBe(false);
 		expect(store.showQuickCommitTray).toBe(true);
-		expect(store.textEditorOpenPlacement).toBe('source');
-		expect(store.imageViewerOpenPlacement).toBe('source');
-		expect(store.markdownViewerOpenPlacement).toBe('source');
+		expect(store.textEditorOpenPlacement).toBe('same-window');
+		expect(store.imageViewerOpenPlacement).toBe('same-window');
+		expect(store.markdownViewerOpenPlacement).toBe('same-window');
 		expect(store.terminalFontSize).toBe('13');
 		expect(store.hiddenToolTypes).toEqual([]);
+		expect(store.steerWithCtrlEnter).toBe(true);
 
 		store.destroy();
 	});
 
-	it('persists and restores the desktop layout order', () => {
+	it('persists the CLI message expansion preference', () => {
 		const store = createLocalSettingsStore();
-		store.set('desktopLayoutOrder', ['workspace-sidebar', 'chat-list', 'main']);
+		store.toggle('alwaysExpandCliMessages');
+
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ alwaysExpandCliMessages: true });
+		const restored = createLocalSettingsStore();
+		expect(restored.alwaysExpandCliMessages).toBe(true);
+
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('persists every chat item layout and defaults malformed values to compact', () => {
+		const store = createLocalSettingsStore();
+
+		store.set('sidebarChatItemLayout', 'single-line');
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ sidebarChatItemLayout: 'single-line' });
+
+		const restored = createLocalSettingsStore();
+		expect(restored.sidebarChatItemLayout).toBe('single-line');
+		store.destroy();
+		restored.destroy();
+
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ sidebarChatItemLayout: 'condensed' }),
+		);
+		const malformed = createLocalSettingsStore();
+		expect(malformed.sidebarChatItemLayout).toBe('compact');
+		malformed.destroy();
+	});
+
+	it('persists Ctrl+Enter steering and defaults malformed values to enabled', () => {
+		const store = createLocalSettingsStore();
+		store.toggle('steerWithCtrlEnter');
+
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ steerWithCtrlEnter: false });
+		const restored = createLocalSettingsStore();
+		expect(restored.steerWithCtrlEnter).toBe(false);
+		store.destroy();
+		restored.destroy();
+
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ steerWithCtrlEnter: 'enabled' }),
+		);
+		const malformed = createLocalSettingsStore();
+		expect(malformed.steerWithCtrlEnter).toBe(true);
+		malformed.destroy();
+	});
+
+	it('persists and restores the chat list dock', () => {
+		const store = createLocalSettingsStore();
+		store.set('chatListDock', 'right');
 
 		expect(
 			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
 		).toMatchObject({
-			desktopLayoutOrder: ['workspace-sidebar', 'chat-list', 'main'],
+			chatListDock: 'right',
 		});
 
 		const restored = createLocalSettingsStore();
-		expect(restored.desktopLayoutOrder).toEqual(['workspace-sidebar', 'chat-list', 'main']);
+		expect(restored.chatListDock).toBe('right');
 
 		store.destroy();
 		restored.destroy();
+	});
+
+	it('persists and restores chat list autohide', () => {
+		const store = createLocalSettingsStore();
+		store.toggle('chatListAutohide');
+
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ chatListAutohide: true });
+
+		const restored = createLocalSettingsStore();
+		expect(restored.chatListAutohide).toBe(true);
+
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('defaults malformed chat list autohide values to disabled', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ chatListAutohide: 'enabled' }),
+		);
+
+		const store = createLocalSettingsStore();
+		expect(store.chatListAutohide).toBe(false);
+		store.destroy();
 	});
 
 	it('persists and sanitizes global shortcut overrides', () => {
@@ -79,40 +170,22 @@ describe('LocalSettingsStore', () => {
 		store.destroy();
 	});
 
-	it.each([
-		['chat-list', 'main'],
-		['chat-list', 'main', 'main'],
-		['chat-list', 'main', 'unknown'],
-		'chat-list,main,workspace-sidebar',
-	])('falls back atomically for malformed desktop layout order %j', (desktopLayoutOrder) => {
-		localStorage.setItem(
-			LOCAL_STORAGE_KEYS.localSettings,
-			JSON.stringify({ desktopLayoutOrder }),
-		);
-
-		const store = createLocalSettingsStore();
-
-		expect(store.desktopLayoutOrder).toEqual(['chat-list', 'main', 'workspace-sidebar']);
-		store.destroy();
-	});
-
-	it('copies desktop layout arrays between stores and snapshots', () => {
+	it('copies chat-list dock values between stores and snapshots', () => {
 		const first = createLocalSettingsStore();
 		const second = createLocalSettingsStore();
 
-		expect(first.desktopLayoutOrder).not.toBe(second.desktopLayoutOrder);
-		expect(first.snapshot().desktopLayoutOrder).not.toBe(first.desktopLayoutOrder);
+		expect(first.chatListDock).toBe(second.chatListDock);
 
 		first.destroy();
 		second.destroy();
 	});
 
-	it('normalizes malformed desktop layout orders passed to set', () => {
+	it('normalizes malformed chat-list dock values passed to set', () => {
 		const store = createLocalSettingsStore();
 
-		store.set('desktopLayoutOrder', ['main', 'main', 'chat-list']);
+		store.set('chatListDock', 'middle' as never);
 
-		expect(store.desktopLayoutOrder).toEqual(['chat-list', 'main', 'workspace-sidebar']);
+		expect(store.chatListDock).toBe('left');
 		store.destroy();
 	});
 
@@ -194,56 +267,35 @@ describe('LocalSettingsStore', () => {
 
 	it('persists and restores independent file opening preferences', () => {
 		const store = createLocalSettingsStore();
-		store.set('textEditorOpenPlacement', 'other');
-		store.set('imageViewerOpenPlacement', 'sidebar');
-		store.set('markdownViewerOpenPlacement', 'dialog');
+		store.set('textEditorOpenPlacement', 'new-window');
+		store.set('imageViewerOpenPlacement', 'dialog');
+		store.set('markdownViewerOpenPlacement', 'same-window');
 
 		expect(
 			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
 		).toMatchObject({
-			textEditorOpenPlacement: 'other',
-			imageViewerOpenPlacement: 'sidebar',
-			markdownViewerOpenPlacement: 'dialog',
+			textEditorOpenPlacement: 'new-window',
+			imageViewerOpenPlacement: 'dialog',
+			markdownViewerOpenPlacement: 'same-window',
 		});
 
 		const restored = createLocalSettingsStore();
-		expect(restored.textEditorOpenPlacement).toBe('other');
-		expect(restored.imageViewerOpenPlacement).toBe('sidebar');
-		expect(restored.markdownViewerOpenPlacement).toBe('dialog');
+		expect(restored.textEditorOpenPlacement).toBe('new-window');
+		expect(restored.imageViewerOpenPlacement).toBe('dialog');
+		expect(restored.markdownViewerOpenPlacement).toBe('same-window');
 
 		store.destroy();
 		restored.destroy();
 	});
 
-	it('preserves valid legacy fixed placement values', () => {
-		localStorage.setItem(
-			LOCAL_STORAGE_KEYS.localSettings,
-			JSON.stringify({
-				textEditorOpenPlacement: 'main',
-				imageViewerOpenPlacement: 'sidebar',
-				markdownViewerOpenPlacement: 'dialog',
-			}),
-		);
+	it('defaults missing file opening preferences to the same window', () => {
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, JSON.stringify({}));
 
 		const store = createLocalSettingsStore();
 
-		expect(store.textEditorOpenPlacement).toBe('main');
-		expect(store.imageViewerOpenPlacement).toBe('sidebar');
-		expect(store.markdownViewerOpenPlacement).toBe('dialog');
-		store.destroy();
-	});
-
-	it('defaults missing file opening preferences to source', () => {
-		localStorage.setItem(
-			LOCAL_STORAGE_KEYS.localSettings,
-			JSON.stringify({ imageViewerOpenPlacement: 'main' }),
-		);
-
-		const store = createLocalSettingsStore();
-
-		expect(store.textEditorOpenPlacement).toBe('source');
-		expect(store.imageViewerOpenPlacement).toBe('main');
-		expect(store.markdownViewerOpenPlacement).toBe('source');
+		expect(store.textEditorOpenPlacement).toBe('same-window');
+		expect(store.imageViewerOpenPlacement).toBe('same-window');
+		expect(store.markdownViewerOpenPlacement).toBe('same-window');
 		store.destroy();
 	});
 
@@ -252,16 +304,16 @@ describe('LocalSettingsStore', () => {
 			LOCAL_STORAGE_KEYS.localSettings,
 			JSON.stringify({
 				textEditorOpenPlacement: 'floating',
-				imageViewerOpenPlacement: 'sidebar',
+				imageViewerOpenPlacement: 'retired-value',
 				markdownViewerOpenPlacement: 42,
 			}),
 		);
 
 		const store = createLocalSettingsStore();
 
-		expect(store.textEditorOpenPlacement).toBe('source');
-		expect(store.imageViewerOpenPlacement).toBe('sidebar');
-		expect(store.markdownViewerOpenPlacement).toBe('source');
+		expect(store.textEditorOpenPlacement).toBe('same-window');
+		expect(store.imageViewerOpenPlacement).toBe('same-window');
+		expect(store.markdownViewerOpenPlacement).toBe('same-window');
 		store.destroy();
 	});
 
@@ -368,6 +420,89 @@ describe('LocalSettingsStore', () => {
 		store.destroy();
 	});
 
+	it('persists and restores hidden bash command patterns', () => {
+		const store = createLocalSettingsStore();
+		store.addHiddenBashCommandPattern({ pattern: 'git *', mode: 'glob' });
+		store.addHiddenBashCommandPattern({ pattern: '^cargo', mode: 'regex' });
+
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({
+			hiddenBashCommandPatterns: [
+				{ pattern: 'git *', mode: 'glob' },
+				{ pattern: '^cargo', mode: 'regex' },
+			],
+		});
+
+		const restored = createLocalSettingsStore();
+		expect(restored.hiddenBashCommandPatterns).toEqual([
+			{ pattern: 'git *', mode: 'glob' },
+			{ pattern: '^cargo', mode: 'regex' },
+		]);
+		restored.removeHiddenBashCommandPattern({ pattern: 'git *', mode: 'glob' });
+		expect(restored.hiddenBashCommandPatterns).toEqual([{ pattern: '^cargo', mode: 'regex' }]);
+
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('preserves the hidden bash command pattern reference across unrelated writes', () => {
+		const store = createLocalSettingsStore();
+		store.addHiddenBashCommandPattern({ pattern: 'git *', mode: 'glob' });
+		const patterns = store.hiddenBashCommandPatterns;
+
+		store.set('sidebarWidth', 360);
+
+		expect(store.hiddenBashCommandPatterns).toBe(patterns);
+		store.destroy();
+	});
+
+	it('preserves the hidden bash command pattern reference across unrelated storage events', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ hiddenBashCommandPatterns: [{ pattern: 'git *', mode: 'glob' }] }),
+		);
+		const store = createLocalSettingsStore();
+		const patterns = store.hiddenBashCommandPatterns;
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ ...store.snapshot(), sidebarWidth: 360 }),
+		);
+
+		window.dispatchEvent(
+			new StorageEvent('storage', {
+				key: LOCAL_STORAGE_KEYS.localSettings,
+				newValue: localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings),
+			}),
+		);
+
+		expect(store.sidebarWidth).toBe(360);
+		expect(store.hiddenBashCommandPatterns).toBe(patterns);
+		store.destroy();
+	});
+
+	it('drops malformed and duplicate persisted bash command patterns', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({
+				hiddenBashCommandPatterns: [
+					{ pattern: 'git *', mode: 'glob' },
+					{ pattern: 'git *', mode: 'glob' },
+					{ pattern: '', mode: 'glob' },
+					{ pattern: '([unclosed', mode: 'regex' },
+					{ pattern: 'x', mode: 'shell' },
+					'string',
+					null,
+				],
+			}),
+		);
+
+		const store = createLocalSettingsStore();
+
+		expect(store.hiddenBashCommandPatterns).toEqual([{ pattern: 'git *', mode: 'glob' }]);
+		store.destroy();
+	});
+
 	it('persists and restores the sidebar sort mode', () => {
 		const store = createLocalSettingsStore();
 		store.set('sidebarSortMode', 'recent');
@@ -396,13 +531,56 @@ describe('LocalSettingsStore', () => {
 		store.destroy();
 	});
 
+	it('persists every sidebar inactivity duration and rejects malformed values', () => {
+		for (const duration of SIDEBAR_INACTIVITY_DURATION_VALUES) {
+			const store = createLocalSettingsStore();
+			store.set('sidebarInactivityDuration', duration);
+
+			expect(
+				JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+			).toMatchObject({ sidebarInactivityDuration: duration });
+
+			const restored = createLocalSettingsStore();
+			expect(restored.sidebarInactivityDuration).toBe(duration);
+			store.destroy();
+			restored.destroy();
+		}
+
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ sidebarInactivityDuration: '6-days' }),
+		);
+		const malformed = createLocalSettingsStore();
+		expect(malformed.sidebarInactivityDuration).toBe('3-days');
+		malformed.destroy();
+	});
+
+	it('persists activity grouping and rejects the unused project-and-time token', () => {
+		const store = createLocalSettingsStore();
+		store.set('sidebarGrouping', 'activity');
+
+		const restored = createLocalSettingsStore();
+		expect(restored.sidebarGrouping).toBe('activity');
+		store.destroy();
+		restored.destroy();
+
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ sidebarGrouping: 'project-and-time' }),
+		);
+		const oldToken = createLocalSettingsStore();
+		expect(oldToken.sidebarGrouping).toBe('project-and-activity');
+		oldToken.destroy();
+	});
+
 	it('persists max chat width', () => {
 		const store = createLocalSettingsStore();
 
 		store.set('chatMaxWidth', 'medium');
-		store.set('sidebarGroupByProject', false);
+		store.set('sidebarGrouping', 'project-and-activity');
+		store.set('sidebarInactivityDuration', '2-weeks');
 		store.set('sidebarGroupNestedProjectPaths', true);
-		store.set('sidebarCompactChatItems', true);
+		store.set('sidebarChatItemLayout', 'compact');
 		store.set('showQuickCommitTray', false);
 		store.toggle('reduceMotion');
 
@@ -410,9 +588,10 @@ describe('LocalSettingsStore', () => {
 			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
 		).toMatchObject({
 			chatMaxWidth: 'medium',
-			sidebarGroupByProject: false,
+			sidebarGrouping: 'project-and-activity',
+			sidebarInactivityDuration: '2-weeks',
 			sidebarGroupNestedProjectPaths: true,
-			sidebarCompactChatItems: true,
+			sidebarChatItemLayout: 'compact',
 			showQuickCommitTray: false,
 			reduceMotion: true,
 		});
@@ -434,15 +613,19 @@ describe('LocalSettingsStore', () => {
 				...firstStore.snapshot(),
 				chatMaxWidth: 'small',
 				overlayBackdropEffects: false,
-				sidebarGroupByProject: true,
+				sidebarGrouping: 'project',
+				sidebarInactivityDuration: '1-month',
 				sidebarGroupNestedProjectPaths: true,
-				sidebarCompactChatItems: true,
+				sidebarChatItemLayout: 'compact',
 				showQuickCommitTray: false,
 				allowDirectChats: true,
-				desktopLayoutOrder: ['main', 'workspace-sidebar', 'chat-list'],
-				textEditorOpenPlacement: 'source',
-				imageViewerOpenPlacement: 'sidebar',
-				markdownViewerOpenPlacement: 'main',
+				steerWithCtrlEnter: false,
+				chatListAutohide: true,
+				chatListDock: 'right',
+				textEditorOpenPlacement: 'same-window',
+				imageViewerOpenPlacement: 'new-window',
+				markdownViewerOpenPlacement: 'same-window',
+				hiddenBashCommandPatterns: [{ pattern: 'git *', mode: 'glob' }],
 			}),
 		);
 		window.dispatchEvent(
@@ -454,19 +637,19 @@ describe('LocalSettingsStore', () => {
 
 		expect(secondStore.chatMaxWidth).toBe('small');
 		expect(secondStore.overlayBackdropEffects).toBe(false);
-		expect(secondStore.sidebarGroupByProject).toBe(true);
+		expect(secondStore.sidebarGrouping).toBe('project');
+		expect(secondStore.sidebarInactivityDuration).toBe('1-month');
 		expect(secondStore.sidebarGroupNestedProjectPaths).toBe(true);
-		expect(secondStore.sidebarCompactChatItems).toBe(true);
+		expect(secondStore.sidebarChatItemLayout).toBe('compact');
 		expect(secondStore.showQuickCommitTray).toBe(false);
 		expect(secondStore.allowDirectChats).toBe(true);
-		expect(secondStore.desktopLayoutOrder).toEqual([
-			'main',
-			'workspace-sidebar',
-			'chat-list',
-		]);
-		expect(secondStore.textEditorOpenPlacement).toBe('source');
-		expect(secondStore.imageViewerOpenPlacement).toBe('sidebar');
-		expect(secondStore.markdownViewerOpenPlacement).toBe('main');
+		expect(secondStore.steerWithCtrlEnter).toBe(false);
+		expect(secondStore.chatListAutohide).toBe(true);
+		expect(secondStore.chatListDock).toBe('right');
+		expect(secondStore.textEditorOpenPlacement).toBe('same-window');
+		expect(secondStore.imageViewerOpenPlacement).toBe('new-window');
+		expect(secondStore.markdownViewerOpenPlacement).toBe('same-window');
+		expect(secondStore.hiddenBashCommandPatterns).toEqual([{ pattern: 'git *', mode: 'glob' }]);
 
 		firstStore.destroy();
 		secondStore.destroy();
@@ -524,5 +707,43 @@ describe('LocalSettingsStore', () => {
 		const restored = createLocalSettingsStore();
 		expect(restored.snippetTrigger).toBe(';;');
 		restored.destroy();
+	});
+
+	it('defaults, persists, and restores completion sound preferences', () => {
+		const store = createLocalSettingsStore();
+		expect(store.completionSoundMode).toBe('off');
+		expect(store.completionSoundVolume).toBe(0.7);
+		expect(store.completionSoundVisibility).toBe('unfocused');
+
+		store.set('completionSoundMode', 'custom');
+		store.set('completionSoundVolume', 0.45);
+		store.set('completionSoundVisibility', 'always');
+		store.set('customCompletionSoundName', 'done.ogg');
+
+		const restored = createLocalSettingsStore();
+		expect(restored.completionSoundMode).toBe('custom');
+		expect(restored.completionSoundVolume).toBe(0.45);
+		expect(restored.completionSoundVisibility).toBe('always');
+		expect(restored.customCompletionSoundName).toBe('done.ogg');
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('sanitizes malformed completion sound preferences', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({
+				completionSoundMode: 'loud',
+				completionSoundVolume: 3,
+				completionSoundVisibility: 'sometimes',
+				customCompletionSoundName: 42,
+			}),
+		);
+		const store = createLocalSettingsStore();
+		expect(store.completionSoundMode).toBe('off');
+		expect(store.completionSoundVolume).toBe(1);
+		expect(store.completionSoundVisibility).toBe('unfocused');
+		expect(store.customCompletionSoundName).toBeNull();
+		store.destroy();
 	});
 });

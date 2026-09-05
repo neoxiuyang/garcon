@@ -24,8 +24,11 @@ function makeServerSession(overrides: Partial<ChatSession> = {}): ChatSession {
 		isProcessing: processingPhase !== null,
 		processingPhase,
 		isUnread: false,
+		canReloadFromNativeHistory: false,
 		agentSettings: { ownerId: 'claude', schemaVersion: 1, values: { thinkingMode: 'auto' } },
 		...overrides,
+		parentChat: overrides.parentChat ?? null,
+		agentOwnershipEpoch: overrides.agentOwnershipEpoch ?? 'epoch-1',
 	};
 }
 
@@ -43,6 +46,129 @@ describe('ChatSessionsStore', () => {
 
 		expect(store.byId['a']).toBe(ref);
 		expect(store.byId['b']).toBeTruthy();
+	});
+
+	it('preserves identity when agent setting keys are reordered', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([
+			makeServerSession({
+				agentSettings: {
+					ownerId: 'claude',
+					schemaVersion: 1,
+					values: { nested: { first: true, second: false }, mode: 'auto' },
+				},
+			}),
+		]);
+		const original = store.byId['a'];
+
+		store.upsertFromServer([
+			makeServerSession({
+				agentSettings: {
+					ownerId: 'claude',
+					schemaVersion: 1,
+					values: { mode: 'auto', nested: { second: false, first: true } },
+				},
+			}),
+		]);
+
+		expect(store.byId['a']).toBe(original);
+	});
+
+	it('preserves identity for structurally equal parent references', () => {
+		const store = new ChatSessionsStore();
+		const parentChat = {
+			chatId: '1783725900000000',
+			relation: 'fork' as const,
+			transcriptViewId: 'view-parent',
+			ordinal: 7,
+		};
+
+		store.upsertFromServer([makeServerSession({ id: 'a', parentChat })]);
+		const ref = store.byId['a'];
+
+		store.upsertFromServer([makeServerSession({ id: 'a', parentChat: { ...parentChat } })]);
+
+		expect(store.byId['a']).toBe(ref);
+	});
+
+	it('preserves identity for structurally equal delegation references', () => {
+		const store = new ChatSessionsStore();
+		const parentChat = {
+			chatId: '1783725900000000',
+			relation: 'delegation' as const,
+		};
+
+		store.upsertFromServer([makeServerSession({ id: 'a', parentChat })]);
+		const ref = store.byId['a'];
+
+		store.upsertFromServer([makeServerSession({ id: 'a', parentChat: { ...parentChat } })]);
+
+		expect(store.byId['a']).toBe(ref);
+	});
+
+	it('replaces a record when its parent relation changes', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([
+			makeServerSession({
+				id: 'a',
+				parentChat: {
+					chatId: '1783725900000000',
+					relation: 'fork',
+					transcriptViewId: 'view-parent',
+					ordinal: 7,
+				},
+			}),
+		]);
+		const ref = store.byId['a'];
+
+		store.upsertFromServer([
+			makeServerSession({
+				id: 'a',
+				parentChat: { chatId: '1783725900000000', relation: 'delegation' },
+			}),
+		]);
+
+		expect(store.byId['a']).not.toBe(ref);
+		expect(store.byId['a']?.parentChat).toEqual({
+			chatId: '1783725900000000',
+			relation: 'delegation',
+		});
+	});
+
+	it('replaces a record when its parent reference changes', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([
+			makeServerSession({
+				id: 'a',
+				parentChat: {
+					chatId: '1783725900000000',
+					relation: 'fork',
+					transcriptViewId: 'view-parent',
+					ordinal: 7,
+				},
+			}),
+		]);
+		const ref = store.byId['a'];
+
+		store.upsertFromServer([
+			makeServerSession({
+				id: 'a',
+				parentChat: {
+					chatId: '1783725900000000',
+					relation: 'fork',
+					transcriptViewId: 'view-parent',
+					ordinal: 8,
+				},
+			}),
+		]);
+
+		expect(store.byId['a']).not.toBe(ref);
+		const parentChat = store.byId['a']?.parentChat;
+		expect(parentChat?.relation).toBe('fork');
+		if (parentChat?.relation !== 'fork') {
+			throw new Error('Expected fork parentage after the watermark changed.');
+		}
+		expect(parentChat.ordinal).toBe(8);
 	});
 
 	it('replaces record when fields change', () => {
@@ -74,6 +200,7 @@ describe('ChatSessionsStore', () => {
 		});
 
 		expect(store.byId['draft-1']?.status).toBe('draft');
+		expect(store.byId['draft-1']?.parentChat).toBeNull();
 		expect(store.byId['draft-1']?.title).toBe('Hello');
 		expect(store.startupByChatId['draft-1']).toBeTruthy();
 		expect(store.selectedChatId).toBe('draft-1');
@@ -173,6 +300,20 @@ describe('ChatSessionsStore', () => {
 		expect(store.selectedChatId).toBeNull();
 	});
 
+	it('deselects a server chat omitted from a replacement snapshot', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([
+			makeServerSession({ id: 'selected' }),
+			makeServerSession({ id: 'remaining' }),
+		]);
+		store.setSelectedChatId('selected');
+
+		store.upsertFromServer([makeServerSession({ id: 'remaining' })]);
+
+		expect(store.selectedChatId).toBeNull();
+		expect(store.selectedChat).toBeNull();
+	});
+
 	it('upsertFromServer cleans up startup for server-known chats', () => {
 		const store = new ChatSessionsStore();
 
@@ -241,6 +382,31 @@ describe('ChatSessionsStore', () => {
 
 		expect(store.byId['a']?.lastMessage).toBe('Hello world');
 		expect(store.byId['a']?.lastActivityAt).toBe('2026-02-25T12:00:00.000Z');
+	});
+
+	it('patchActivity advances unread activity without replacing preview text', () => {
+		const store = new ChatSessionsStore();
+		store.upsertFromServer([
+			makeServerSession({
+				id: 'a',
+				preview: { lastMessage: 'Visible answer' },
+				activity: {
+					createdAt: null,
+					lastActivityAt: '2026-02-25T10:00:00.000Z',
+					lastReadAt: '2026-02-25T10:00:00.000Z',
+				},
+				isUnread: false,
+			}),
+		]);
+
+		store.patchActivity('a', '2026-02-25T12:00:00.000Z');
+		store.patchActivity('a', '2026-02-25T11:00:00.000Z');
+
+		expect(store.byId['a']).toMatchObject({
+			lastMessage: 'Visible answer',
+			lastActivityAt: '2026-02-25T12:00:00.000Z',
+			isUnread: true,
+		});
 	});
 
 	it('patchPreview derives unread state when live activity advances past the read receipt', () => {

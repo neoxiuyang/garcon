@@ -1,18 +1,25 @@
-import { isToolUseMessage } from '$shared/chat-types';
+import { isToolUseMessage, ToolResultMessage } from '$shared/chat-types';
+import {
+	isHandoffSummaryNoticeDetail,
+	isInterAgentMessageOutcomeNoticeDetail,
+	isInterAgentMessageReceivedNoticeDetail,
+} from '$shared/transcript-notice-details';
 import type { PendingPermissionRequest } from '$lib/types/chat';
-import type { ReconciledConversationFeedRenderItem } from '$lib/chat/transcript/conversation-feed-render-model.js';
+import {
+	conversationFeedItemLayout,
+	type ConversationFeedRenderItem,
+} from '$lib/chat/transcript/conversation-feed-items.js';
 
-export type ConversationFeedSpacing = 'responsive-feed' | 'scaled-transcript' | 'none';
+export type ConversationFeedSpacing = 'responsive-feed' | 'transcript' | 'none';
 
 export type ConversationVirtualFeedItem =
 	| { kind: 'viewport-start-spacer'; key: string; spacingAfter: 'none' }
-	| { kind: 'top-toolbar-spacer'; key: string; spacingAfter: 'none' }
 	| { kind: 'refresh-error'; key: string; spacingAfter: 'none' }
 	| { kind: 'earlier-boundary'; key: string; spacingAfter: 'none' }
 	| {
 			kind: 'transcript';
 			key: string;
-			item: ReconciledConversationFeedRenderItem;
+			item: ConversationFeedRenderItem;
 			spacingAfter: ConversationFeedSpacing;
 	  }
 	| { kind: 'later-boundary'; key: string; spacingAfter: 'none' }
@@ -45,30 +52,44 @@ export interface ConversationVirtualFeedModel {
 }
 
 export interface ConversationVirtualFeedInput {
-	showTopToolbarSpacer: boolean;
 	showRefreshError: boolean;
 	showEarlierBoundary: boolean;
 	showLaterBoundary: boolean;
 	reserveComposerTraySpace: boolean;
 	surfaceIdentity: string;
-	transcriptItems: ReconciledConversationFeedRenderItem[];
-	floatingPermissions: PendingPermissionRequest[];
+	transcriptItems: ConversationFeedRenderItem[];
+	transcriptViewId: string;
+	pendingPermissions: PendingPermissionRequest[];
 }
 
 function namespacedKey(surfaceIdentity: string, localKey: string): string {
 	return JSON.stringify([surfaceIdentity, localKey]);
 }
 
-function toolMembers(
-	item: ReconciledConversationFeedRenderItem,
-): Array<{ rowId: string; toolId: string }> {
-	if (item.kind === 'bash-group' || item.kind === 'read-group') {
-		return item.rows.map((row) => ({ rowId: row.id, toolId: row.message.toolId }));
+function toolAnchorIds(item: ConversationFeedRenderItem): string[] {
+	if (item.kind !== 'message') return [];
+	if (isToolUseMessage(item.message)) {
+		return [`tool-input-${item.message.toolId}`];
 	}
-	if (item.kind === 'message' && isToolUseMessage(item.message)) {
-		return [{ rowId: item.rowIds[0], toolId: item.message.toolId }];
+	if (item.message instanceof ToolResultMessage) {
+		return [`tool-result-${item.id}`];
 	}
 	return [];
+}
+
+function transcriptSpacing(item: ConversationFeedRenderItem): ConversationFeedSpacing {
+	return conversationFeedItemLayout(item) === 'hidden' ? 'none' : 'transcript';
+}
+
+// Consumes the requests anchored to this row so a later row cannot claim them again.
+function takeAnchoredPermissions(
+	permissionsByAnchor: Map<number, PendingPermissionRequest[]>,
+	item: ConversationFeedRenderItem,
+): PendingPermissionRequest[] {
+	if (item.kind !== 'message' || item.ordinal === undefined) return [];
+	const anchored = permissionsByAnchor.get(item.ordinal) ?? [];
+	permissionsByAnchor.delete(item.ordinal);
+	return anchored;
 }
 
 export function buildConversationVirtualFeedModel(
@@ -82,13 +103,6 @@ export function buildConversationVirtualFeedModel(
 		spacingAfter: 'none',
 	});
 
-	if (input.showTopToolbarSpacer) {
-		items.push({
-			kind: 'top-toolbar-spacer',
-			key: key('prefix:top-toolbar-spacer'),
-			spacingAfter: 'none',
-		});
-	}
 	if (input.showRefreshError) {
 		items.push({
 			kind: 'refresh-error',
@@ -105,15 +119,39 @@ export function buildConversationVirtualFeedModel(
 	}
 	const transcriptStartIndex = items.length;
 
+	// A permission request renders after the row it was raised against, so it stays put as
+	// the transcript grows. Requests whose anchor belongs to another view, or to a row this
+	// window has not loaded, fall through to the end of the feed.
+	const permissionsByAnchor = new Map<number, PendingPermissionRequest[]>();
+	const detachedPermissions: PendingPermissionRequest[] = [];
+	for (const permission of input.pendingPermissions) {
+		const anchor = permission.transcript;
+		if (!anchor || anchor.transcriptViewId !== input.transcriptViewId) {
+			detachedPermissions.push(permission);
+			continue;
+		}
+		const anchored = permissionsByAnchor.get(anchor.afterOrdinal) ?? [];
+		anchored.push(permission);
+		permissionsByAnchor.set(anchor.afterOrdinal, anchored);
+	}
+
 	for (const [transcriptIndex, item] of input.transcriptItems.entries()) {
+		const anchored = takeAnchoredPermissions(permissionsByAnchor, item);
+		const isLastItem = transcriptIndex === input.transcriptItems.length - 1;
 		items.push({
 			kind: 'transcript',
-			key: key(`transcript:${item.virtualKey}`),
+			key: key(`transcript:${item.id}`),
 			item,
-			spacingAfter:
-				transcriptIndex < input.transcriptItems.length - 1 ? 'scaled-transcript' : 'none',
+			spacingAfter: anchored.length > 0 ? 'none' : transcriptSpacing(item),
 		});
+		for (const [permissionIndex, request] of anchored.entries()) {
+			const isLastAnchored = permissionIndex === anchored.length - 1;
+			items.push(
+				permissionItem(key, request, permissionIndex === 0, !(isLastAnchored && isLastItem)),
+			);
+		}
 	}
+	for (const permissions of permissionsByAnchor.values()) detachedPermissions.push(...permissions);
 	const transcriptEndIndex = items.length;
 
 	if (input.showLaterBoundary) {
@@ -123,15 +161,15 @@ export function buildConversationVirtualFeedModel(
 			spacingAfter: 'none',
 		});
 	}
-	for (const [permissionIndex, request] of input.floatingPermissions.entries()) {
-		items.push({
-			kind: 'permission',
-			key: key(`suffix:permission:${request.permissionRequestId}`),
-			request,
-			leadingSpacing: permissionIndex === 0,
-			spacingAfter:
-				permissionIndex < input.floatingPermissions.length - 1 ? 'responsive-feed' : 'none',
-		});
+	for (const [permissionIndex, request] of detachedPermissions.entries()) {
+		items.push(
+			permissionItem(
+				key,
+				request,
+				permissionIndex === 0,
+				permissionIndex < detachedPermissions.length - 1,
+			),
+		);
 	}
 	items.push({
 		kind: 'viewport-end-spacer',
@@ -150,14 +188,13 @@ export function buildConversationVirtualFeedModel(
 		indexByKey.set(virtualItem.key, index);
 		if (virtualItem.kind !== 'transcript') continue;
 
-		for (const rowId of virtualItem.item.rowIds) {
-			indexByRowId.set(rowId, index);
-			targetByDomAnchorId.set(rowId, { index, innerRowId: rowId });
-		}
-		for (const member of toolMembers(virtualItem.item)) {
-			const target = { index, innerRowId: member.rowId };
-			targetByDomAnchorId.set(`tool-input-${member.toolId}`, target);
-			targetByDomAnchorId.set(`tool-result-${member.toolId}`, target);
+		indexByRowId.set(virtualItem.item.id, index);
+		targetByDomAnchorId.set(virtualItem.item.id, {
+			index,
+			innerRowId: virtualItem.item.id,
+		});
+		for (const anchorId of toolAnchorIds(virtualItem.item)) {
+			targetByDomAnchorId.set(anchorId, { index, innerRowId: virtualItem.item.id });
 		}
 	}
 
@@ -174,26 +211,19 @@ export function buildConversationVirtualFeedModel(
 export function appendConversationVirtualTranscriptTail(
 	model: ConversationVirtualFeedModel,
 	surfaceIdentity: string,
-	appendedItems: ReconciledConversationFeedRenderItem[],
+	appendedItems: ConversationFeedRenderItem[],
 ): ConversationVirtualFeedModel | null {
-	if (appendedItems.length === 0 || appendedItems.some((item) => item.rowIds.length !== 1)) {
-		return null;
-	}
+	if (appendedItems.length === 0) return null;
 	const insertIndex = model.transcriptEndIndex;
-	const appendedVirtualItems = appendedItems.map((item, index): ConversationVirtualFeedItem => ({
+	const appendedVirtualItems = appendedItems.map((item): ConversationVirtualFeedItem => ({
 		kind: 'transcript',
-		key: namespacedKey(surfaceIdentity, `transcript:${item.virtualKey}`),
+		key: namespacedKey(surfaceIdentity, `transcript:${item.id}`),
 		item,
-		spacingAfter: index < appendedItems.length - 1 ? 'scaled-transcript' : 'none',
+		spacingAfter: transcriptSpacing(item),
 	}));
 	if (appendedVirtualItems.some((item) => model.indexByKey.has(item.key))) return null;
 
 	const items = model.items.slice();
-	if (insertIndex > model.transcriptStartIndex) {
-		const priorTail = items[insertIndex - 1];
-		if (priorTail?.kind !== 'transcript') return null;
-		items[insertIndex - 1] = { ...priorTail, spacingAfter: 'scaled-transcript' };
-	}
 	items.splice(insertIndex, 0, ...appendedVirtualItems);
 
 	const indexByKey = new Map(model.indexByKey);
@@ -205,14 +235,13 @@ export function appendConversationVirtualTranscriptTail(
 	for (const [offset, virtualItem] of appendedVirtualItems.entries()) {
 		if (virtualItem.kind !== 'transcript') continue;
 		const index = insertIndex + offset;
-		for (const rowId of virtualItem.item.rowIds) {
-			indexByRowId.set(rowId, index);
-			targetByDomAnchorId.set(rowId, { index, innerRowId: rowId });
-		}
-		for (const member of toolMembers(virtualItem.item)) {
-			const target = { index, innerRowId: member.rowId };
-			targetByDomAnchorId.set(`tool-input-${member.toolId}`, target);
-			targetByDomAnchorId.set(`tool-result-${member.toolId}`, target);
+		indexByRowId.set(virtualItem.item.id, index);
+		targetByDomAnchorId.set(virtualItem.item.id, {
+			index,
+			innerRowId: virtualItem.item.id,
+		});
+		for (const anchorId of toolAnchorIds(virtualItem.item)) {
+			targetByDomAnchorId.set(anchorId, { index, innerRowId: virtualItem.item.id });
 		}
 	}
 
@@ -228,12 +257,10 @@ export function appendConversationVirtualTranscriptTail(
 
 export function estimateConversationFeedItemSize(
 	item: ConversationVirtualFeedItem | undefined,
-	textScale: number,
 ): number {
 	if (!item) return 120;
 	if (item.kind === 'viewport-start-spacer') return 16;
 	if (item.kind === 'viewport-end-spacer') return item.reserveComposerTraySpace ? 56 : 16;
-	if (item.kind === 'top-toolbar-spacer') return 48;
 	if (
 		item.kind === 'refresh-error' ||
 		item.kind === 'earlier-boundary' ||
@@ -248,14 +275,43 @@ export function estimateConversationFeedItemSize(
 	}
 
 	const renderItem = item.item;
-	const scale = Math.max(0.5, Math.min(textScale, 2));
-	const spacing = item.spacingAfter === 'scaled-transcript' ? 12 * scale : 0;
-	if (renderItem.kind === 'local-notice') return 52 * scale + spacing;
-	if (renderItem.kind === 'bash-group' || renderItem.kind === 'read-group') {
-		return (44 + renderItem.rows.length * 34) * scale + spacing;
+	const spacing = item.spacingAfter === 'transcript' ? 12 : 0;
+	const layout = conversationFeedItemLayout(renderItem);
+	if (layout === 'hidden') return 0;
+	if (layout === 'permission') return 240 + spacing;
+	if (renderItem.kind === 'local-notice') return 52 + spacing;
+	if (renderItem.message.type === 'transcript-notice') {
+		if (isInterAgentMessageOutcomeNoticeDetail(renderItem.message.detail)) {
+			const additionalRecipients = Math.max(0, renderItem.message.detail.results.length - 1);
+			return 230 + additionalRecipients * 26 + spacing;
+		}
+		if (isInterAgentMessageReceivedNoticeDetail(renderItem.message.detail)) {
+			return 230 + spacing;
+		}
+		// The collapsed handoff body is clamp-bounded, so its default height is stable
+		// enough to estimate even though expansion is measured after render.
+		return (isHandoffSummaryNoticeDetail(renderItem.message.detail) ? 230 : 52) + spacing;
 	}
-	if (renderItem.message.type === 'user-message') return 112 * scale + spacing;
-	if (renderItem.message.type === 'assistant-message') return 180 * scale + spacing;
-	if (renderItem.message.type === 'thinking') return 160 * scale + spacing;
-	return 96 * scale + spacing;
+	if (renderItem.message.type === 'user-message') {
+		return (renderItem.message.presentation?.style ? 144 : 112) + spacing;
+	}
+	if (renderItem.message.type === 'assistant-message') return 180 + spacing;
+	if (renderItem.message.type === 'thinking') return 160 + spacing;
+	if (renderItem.message.type === 'cli-row') return 112 + spacing;
+	return 96 + spacing;
+}
+
+function permissionItem(
+	key: (localKey: string) => string,
+	request: PendingPermissionRequest,
+	leadingSpacing: boolean,
+	trailingSpacing: boolean,
+): ConversationVirtualFeedItem {
+	return {
+		kind: 'permission',
+		key: key(`permission:${request.permissionOccurrenceId}`),
+		request,
+		leadingSpacing,
+		spacingAfter: trailingSpacing ? 'responsive-feed' : 'none',
+	};
 }

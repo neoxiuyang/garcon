@@ -8,6 +8,7 @@ import {
 } from '$shared/chat-modes';
 import type { AgentSettingsEnvelope } from '$shared/agent-integration';
 import { createEmptyAgentSettings, normalizeAgentSettings } from '$shared/agent-settings';
+import { stableJsonStringify } from '$shared/json';
 import {
 	deleteChat as deleteChatApi,
 	generateChatTitle,
@@ -26,6 +27,10 @@ import type {
 	ChatOrderBoundary,
 	ReorderChatResponse,
 } from '$shared/chat-order-contracts';
+import {
+	chatExecutionDraftStorageKey,
+	removeLocalStorageItem,
+} from '$lib/utils/local-persistence.js';
 
 export interface ChatProcessingTransition {
 	chatId: string;
@@ -65,6 +70,7 @@ export interface ChatSessionsPort {
 	upsertServerChat(entry: ChatListEntry): void;
 	removeChat(chatId: string): void;
 	patchPreview(chatId: string, content: string, timestamp?: string): void;
+	patchActivity(chatId: string, timestamp: string): void;
 	patchChat(chatId: string, patch: Partial<ChatSessionRecord>): void;
 	patchLastReadAt(chatId: string, lastReadAt: string): void;
 	isChatProcessing(chatId: string): boolean;
@@ -100,6 +106,7 @@ function toRecord(session: ChatSession): ChatSessionRecord {
 	}
 	return {
 		id: session.id,
+		parentChat: session.parentChat,
 		projectPath: session.projectPath,
 		effectiveProjectKey: session.effectiveProjectKey,
 		projectIdentityState: 'available',
@@ -118,8 +125,10 @@ function toRecord(session: ChatSession): ChatSessionRecord {
 		isArchived: session.isArchived ?? false,
 		isProcessing: session.processingPhase !== null,
 		processingPhase: session.processingPhase,
+		canReloadFromNativeHistory: session.canReloadFromNativeHistory === true,
 		isUnread: session.isUnread ?? false,
 		status: 'running',
+		agentOwnershipEpoch: session.agentOwnershipEpoch,
 		lastMessage: session.preview?.lastMessage || undefined,
 		tags: session.tags ?? [],
 		firstMessage: session.preview?.firstMessage || undefined,
@@ -134,9 +143,24 @@ function arraysEqual(a: string[], b: string[]): boolean {
 	return true;
 }
 
+function sameParentChat(
+	left: ChatSessionRecord['parentChat'],
+	right: ChatSessionRecord['parentChat'],
+): boolean {
+	if (left === right) return true;
+	if (left === null || right === null) return false;
+	if (left.chatId !== right.chatId) return false;
+	if (left.relation === 'delegation') return right.relation === 'delegation';
+	if (right.relation === 'delegation') return false;
+	return left.relation === right.relation
+		&& left.transcriptViewId === right.transcriptViewId
+		&& left.ordinal === right.ordinal;
+}
+
 function sameRecord(a: ChatSessionRecord, b: ChatSessionRecord): boolean {
 	return (
 		a.id === b.id &&
+		sameParentChat(a.parentChat, b.parentChat) &&
 		a.projectPath === b.projectPath &&
 		a.effectiveProjectKey === b.effectiveProjectKey &&
 		a.projectIdentityState === b.projectIdentityState &&
@@ -149,7 +173,7 @@ function sameRecord(a: ChatSessionRecord, b: ChatSessionRecord): boolean {
 		a.modelProtocol === b.modelProtocol &&
 		a.permissionMode === b.permissionMode &&
 		a.thinkingMode === b.thinkingMode &&
-		JSON.stringify(a.agentSettings) === JSON.stringify(b.agentSettings) &&
+		stableJsonStringify(a.agentSettings) === stableJsonStringify(b.agentSettings) &&
 		a.createdAt === b.createdAt &&
 		a.lastActivityAt === b.lastActivityAt &&
 		a.lastReadAt === b.lastReadAt &&
@@ -157,8 +181,10 @@ function sameRecord(a: ChatSessionRecord, b: ChatSessionRecord): boolean {
 		a.isArchived === b.isArchived &&
 		a.isProcessing === b.isProcessing &&
 		a.processingPhase === b.processingPhase &&
+		a.canReloadFromNativeHistory === b.canReloadFromNativeHistory &&
 		a.isUnread === b.isUnread &&
 		a.status === b.status &&
+		a.agentOwnershipEpoch === b.agentOwnershipEpoch &&
 		a.lastMessage === b.lastMessage &&
 		a.firstMessage === b.firstMessage &&
 		arraysEqual(a.tags, b.tags)
@@ -536,6 +562,9 @@ export class ChatSessionsStore implements ChatSessionsPort {
 
 		this.byId = nextById;
 		this.order = [...draftOrder, ...nextOrder];
+		if (this.selectedChatId && !nextById[this.selectedChatId]) {
+			this.selectedChatId = null;
+		}
 	}
 
 	createDraft(params: { id: string; projectPath: string; startup: ChatStartupConfig }): void {
@@ -547,6 +576,7 @@ export class ChatSessionsStore implements ChatSessionsPort {
 
 		const draft: ChatSessionRecord = {
 			id,
+			parentChat: null,
 			projectPath,
 			effectiveProjectKey: null,
 			projectIdentityState: 'pending',
@@ -565,8 +595,10 @@ export class ChatSessionsStore implements ChatSessionsPort {
 			isArchived: false,
 			isProcessing: false,
 			processingPhase: null,
+			canReloadFromNativeHistory: false,
 			isUnread: false,
 			status: 'draft',
+			agentOwnershipEpoch: null,
 			tags: normalizedStartup.tags ?? [],
 			firstMessage: undefined,
 		};
@@ -622,6 +654,7 @@ export class ChatSessionsStore implements ChatSessionsPort {
 	removeChat(chatId: string): void {
 		this.#processingOverrides.delete(chatId);
 		this.#processingSnapshot?.delete(chatId);
+		removeLocalStorageItem(chatExecutionDraftStorageKey(chatId));
 		if (!this.byId[chatId]) return;
 
 		const nextById = { ...this.byId };
@@ -656,6 +689,18 @@ export class ChatSessionsStore implements ChatSessionsPort {
 		this.byId = {
 			...this.byId,
 			[chatId]: { ...chat, lastMessage: content, lastActivityAt, isUnread },
+		};
+	}
+
+	/** Advances live activity without changing the user/assistant preview text. */
+	patchActivity(chatId: string, timestamp: string): void {
+		const chat = this.byId[chatId];
+		if (!chat || (chat.lastActivityAt && timestamp < chat.lastActivityAt)) return;
+		const isUnread = Boolean(!chat.lastReadAt || timestamp > chat.lastReadAt);
+		if (chat.lastActivityAt === timestamp && chat.isUnread === isUnread) return;
+		this.byId = {
+			...this.byId,
+			[chatId]: { ...chat, lastActivityAt: timestamp, isUnread },
 		};
 	}
 

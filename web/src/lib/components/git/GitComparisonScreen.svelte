@@ -3,7 +3,7 @@
 	import AlertTriangle from '@lucide/svelte/icons/triangle-alert';
 	import type { GitComparisonController } from '$lib/git/review/git-comparison.svelte.js';
 	import type { ChatDraftAppend } from '$lib/chat/composer/chat-draft-append.js';
-	import type { HostId } from '$lib/workspace/surface-types.js';
+	import type { WorkspaceWindowId } from '$lib/workspace/surface-types.js';
 	import GitComparisonHeader from './GitComparisonHeader.svelte';
 	import GitDiffDocumentScreen from './GitDiffDocumentScreen.svelte';
 	import * as m from '$lib/paraglide/messages.js';
@@ -11,7 +11,7 @@
 	interface GitComparisonScreenProps {
 		comparison: GitComparisonController;
 		isLoading: boolean;
-		presentation: HostId | 'mobile';
+		presentation: WorkspaceWindowId | 'mobile';
 		active?: boolean;
 		fontSize: number;
 		onBack?: () => void;
@@ -36,7 +36,6 @@
 		onOpenChat,
 	}: GitComparisonScreenProps = $props();
 	const isMobile = $derived(presentation === 'mobile');
-	const fullscreenHost = $derived<HostId | null>(presentation === 'mobile' ? null : presentation);
 </script>
 
 {#snippet header(
@@ -51,7 +50,7 @@
 			{fileTreeVisible}
 			{onToggleFileTree}
 			{onBack}
-			{fullscreenHost}
+			{onEdit}
 		/>
 		{#if comparison.staleMessage}
 			<div
@@ -78,7 +77,7 @@
 			class="rounded border border-border px-3 py-1.5 text-sm hover:bg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent"
 			onclick={onEdit}
 		>
-			{m.git_compare_edit()}
+			{m.git_compare_edit_comparison()}
 		</button>
 	{/if}
 {/snippet}

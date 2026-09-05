@@ -1,15 +1,26 @@
-import type { SidebarSortMode } from '$lib/stores/local-settings.svelte';
+import type {
+	SidebarChatGrouping,
+	SidebarChatItemLayout,
+	SidebarInactivityDuration,
+	SidebarSortMode,
+} from '$lib/stores/local-settings.svelte';
 
 export interface SidebarDisplayOptions {
-	groupByProject: boolean;
+	grouping: SidebarChatGrouping;
+	inactivityDuration: SidebarInactivityDuration;
 	groupNestedProjectPaths: boolean;
-	compactChatItems: boolean;
+	chatItemLayout: SidebarChatItemLayout;
 	sortMode: SidebarSortMode;
 }
 
 export const DEFAULT_SIDEBAR_DISPLAY_OPTIONS: SidebarDisplayOptions = {
-	groupByProject: true,
+	grouping: 'project-and-activity',
+	inactivityDuration: '3-days',
 	groupNestedProjectPaths: false,
-	compactChatItems: false,
+	chatItemLayout: 'compact',
 	sortMode: 'manual',
 };
+
+export function sidebarGroupingUsesProjects(grouping: SidebarChatGrouping): boolean {
+	return grouping === 'project' || grouping === 'project-and-activity';
+}

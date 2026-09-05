@@ -10,15 +10,20 @@ import type {
 } from '../../common/chat-order-contracts.js';
 import type {
   AppIdentityUiSettings,
+  AgentCommandsFeatureSettings,
   ChatTitleUiSettings,
   CommitMessageUiSettings,
+  PromptRefinementUiSettings,
   TranscriptSearchFeatureSettings,
+  AgentSwitchCompactionUiSettings,
 } from '../../common/settings.js';
 
 export interface UiSettings {
   pinnedInsertPosition?: 'top' | 'bottom';
   chatTitle?: ChatTitleUiSettings;
+  agentSwitchCompaction?: AgentSwitchCompactionUiSettings;
   commitMessage?: CommitMessageUiSettings;
+  promptRefinement?: PromptRefinementUiSettings;
   appIdentity?: AppIdentityUiSettings;
   [key: string]: unknown;
 }
@@ -68,6 +73,7 @@ export interface ProjectSettings {
 
 export interface FeatureSettings {
   transcriptSearch: TranscriptSearchFeatureSettings;
+  agentCommands: AgentCommandsFeatureSettings;
 }
 
 export interface RecentAgentSetting {
@@ -90,6 +96,21 @@ export interface ExecutionDefaultsSettings {
 }
 
 export type SettingsMutation<T> = () => T | Promise<T>;
+
+// Chat-start records carry startup preferences as unsanitized fields; the
+// store reads only these and ignores the rest of the start command.
+export interface ChatStartupPreferences {
+  agentId?: unknown;
+  projectPath?: unknown;
+  model?: unknown;
+  apiProviderId?: unknown;
+  modelEndpointId?: unknown;
+  modelProtocol?: unknown;
+  permissionMode?: unknown;
+  thinkingMode?: unknown;
+  agentSettings?: unknown;
+  agentSettingsById?: unknown;
+}
 
 export interface SettingsStoreContext {
   readSettings(): ProjectSettings;

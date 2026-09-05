@@ -2,8 +2,13 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PromptComposerTestHost from './PromptComposerTestHost.svelte';
+import {
+	emitLastPromptEditorTextChange,
+	resetPromptEditorStub,
+} from '$lib/components/prompt-editor/__tests__/PromptEditorStub.svelte';
 import type { GitQuickSummaryReady } from '$lib/api/git.js';
-import { chatDraftStorageKey } from '$lib/utils/local-persistence.js';
+import { ImageAttachmentState } from '$lib/chat/composer/image-attachment.svelte.js';
+import { chatDraftStorageKey, LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence.js';
 import * as snippetsApi from '$lib/api/snippets';
 
 const appCss = readFileSync('src/app.css', 'utf8');
@@ -12,6 +17,11 @@ vi.mock('$lib/api/snippets', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/api/snippets')>();
 	return { ...actual, expandSnippet: vi.fn() };
 });
+
+vi.mock('$lib/components/prompt-editor/PromptEditor.svelte', async () => ({
+	default: (await import('$lib/components/prompt-editor/__tests__/PromptEditorStub.svelte'))
+		.default,
+}));
 
 function nextAnimationFrame(): Promise<void> {
 	return new Promise((resolve) => {
@@ -60,8 +70,10 @@ function quickSummary(overrides: Partial<GitQuickSummaryReady> = {}): GitQuickSu
 describe('PromptComposer focus', () => {
 	afterEach(() => {
 		cleanup();
+		resetPromptEditorStub();
 		vi.mocked(snippetsApi.expandSnippet).mockReset();
 		document.querySelector('[data-testid="outside-focus"]')?.remove();
+		localStorage.removeItem(LOCAL_STORAGE_KEYS.composerHeight);
 	});
 
 	it('renders without a surface shadow', () => {
@@ -74,6 +86,305 @@ describe('PromptComposer focus', () => {
 
 		expect(composer?.className).toContain('shadow-none');
 		expect(composer?.className).not.toContain('shadow-sm');
+	});
+
+	it('keeps manual resizing live after content auto-expands while the selected chat is processing', async () => {
+		const { rerender } = render(PromptComposerTestHost, {
+			selectedChatId: 'chat-1',
+			selectedStatus: 'running',
+			selectedIsProcessing: true,
+			isSubmitting: false,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		const slider = screen.getByRole('slider', { name: 'Resize message composer' });
+		slider.setPointerCapture = vi.fn();
+		slider.hasPointerCapture = vi.fn(() => true);
+		slider.releasePointerCapture = vi.fn();
+		Object.defineProperty(textarea, 'scrollHeight', { configurable: true, value: 420 });
+
+		await fireEvent.input(textarea, { target: { value: 'A long prompt' } });
+		expect(textarea.style.height).toBe('300px');
+		await fireEvent.pointerDown(slider, {
+			pointerId: 11,
+			clientY: 400,
+			button: 0,
+			isPrimary: true,
+		});
+		await fireEvent.pointerMove(slider, { pointerId: 11, clientY: 540 });
+
+		expect(textarea.style.height).toBe('160px');
+		expect(localStorage.getItem(LOCAL_STORAGE_KEYS.composerHeight)).toBeNull();
+
+		await rerender({
+			selectedChatId: 'chat-1',
+			selectedStatus: 'running',
+			selectedIsProcessing: true,
+			isSubmitting: false,
+			quickCommitRefreshing: true,
+		});
+		expect(textarea.style.height).toBe('160px');
+
+		await fireEvent.pointerUp(slider, { pointerId: 11, clientY: 540 });
+
+		expect(textarea.style.height).toBe('160px');
+		expect(localStorage.getItem(LOCAL_STORAGE_KEYS.composerHeight)).toBe('160');
+	});
+
+	it('removes stale content height when the draft is cleared programmatically', async () => {
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-programmatic-clear',
+			selectedStatus: 'running',
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		Object.defineProperty(textarea, 'scrollHeight', {
+			configurable: true,
+			get: () => (textarea.value ? 420 : 48),
+		});
+
+		await fireEvent.input(textarea, { target: { value: 'A long prompt' } });
+		expect(textarea.style.height).toBe('300px');
+
+		await fireEvent.click(screen.getByTestId('clear-draft'));
+
+		expect(textarea.value).toBe('');
+		expect(textarea.style.height).toBe('140px');
+	});
+
+	it('does not resync attachment URLs for text-only draft changes', async () => {
+		const syncUrls = vi.spyOn(ImageAttachmentState.prototype, 'syncUrls');
+		try {
+			const { container } = render(PromptComposerTestHost, {
+				selectedChatId: 'chat-attachment-sync',
+			});
+			const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+			const attachment = new File(['notes'], 'notes.pdf', { type: 'application/pdf' });
+
+			await fireEvent.change(container.querySelector('input[type="file"]') as HTMLInputElement, {
+				target: { files: [attachment] },
+			});
+			await waitFor(() => expect(syncUrls).toHaveBeenCalledTimes(1));
+
+			await fireEvent.input(textarea, { target: { value: 'Text-only change' } });
+			await nextAnimationFrame();
+			expect(syncUrls).toHaveBeenCalledTimes(1);
+
+			await fireEvent.click(screen.getByRole('button', { name: /notes\.pdf/ }));
+			await waitFor(() => expect(syncUrls).toHaveBeenCalledTimes(2));
+		} finally {
+			syncUrls.mockRestore();
+		}
+	});
+
+	it('opens a live expanded editor and restores directional selection on Escape', async () => {
+		const chatId = 'chat-expanded-live';
+		localStorage.removeItem(chatDraftStorageKey(chatId));
+		const { rerender } = render(PromptComposerTestHost, {
+			selectedChatId: chatId,
+			composerEditorOpenRequestId: 0,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: 'alpha\nbeta' } });
+		textarea.setSelectionRange(2, 7, 'backward');
+
+		await rerender({ selectedChatId: chatId, composerEditorOpenRequestId: 1 });
+		const editor = (await screen.findByRole('textbox', {
+			name: 'Expanded composer text',
+		})) as HTMLTextAreaElement;
+		expect(editor.value).toBe('alpha\nbeta');
+		editor.value = 'alpha\nbeta\ngamma';
+		editor.setSelectionRange(3, 16, 'backward');
+		await fireEvent.input(editor);
+		await fireEvent.pointerUp(editor);
+		await waitFor(() => expect(textarea.value).toBe('alpha\nbeta\ngamma'));
+		await waitFor(() =>
+			expect(localStorage.getItem(chatDraftStorageKey(chatId))).toBe('alpha\nbeta\ngamma'),
+		);
+
+		await fireEvent.keyDown(editor, { key: 'Escape' });
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await waitFor(() => expect(document.activeElement).toBe(textarea));
+		expect(textarea.selectionStart).toBe(3);
+		expect(textarea.selectionEnd).toBe(16);
+		expect(textarea.selectionDirection).toBe('backward');
+		localStorage.removeItem(chatDraftStorageKey(chatId));
+	});
+
+	it('synchronizes external composer changes without echoing a second revision', async () => {
+		render(PromptComposerTestHost, { selectedChatId: 'chat-expanded-external' });
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: 'before' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Open expanded composer' }));
+		const editor = await screen.findByRole('textbox', { name: 'Expanded composer text' });
+		await fireEvent.input(textarea, { target: { value: 'external replacement' } });
+
+		await waitFor(() => expect((editor as HTMLTextAreaElement).value).toBe('external replacement'));
+	});
+
+	it('opens and refocuses the existing editor from monotonic workspace requests', async () => {
+		const { rerender } = render(PromptComposerTestHost, {
+			selectedChatId: 'chat-expanded-request',
+			composerEditorOpenRequestId: 0,
+		});
+
+		await rerender({
+			selectedChatId: 'chat-expanded-request',
+			composerEditorOpenRequestId: 1,
+		});
+		const editor = await screen.findByRole('textbox', { name: 'Expanded composer text' });
+		await waitFor(() => expect(document.activeElement).toBe(editor));
+		screen.getByRole('button', { name: 'Close expanded editor' }).focus();
+
+		await rerender({
+			selectedChatId: 'chat-expanded-request',
+			isVisible: false,
+			isPresented: true,
+			composerEditorOpenRequestId: 2,
+		});
+		expect(screen.getAllByRole('dialog')).toHaveLength(1);
+		await waitFor(() => expect(document.activeElement).toBe(editor));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Close expanded editor' }));
+		await rerender({
+			selectedChatId: 'chat-expanded-request',
+			isVisible: true,
+			isPresented: true,
+			composerEditorOpenRequestId: 2,
+		});
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('distinguishes modal interactivity from Chat surface presentation', async () => {
+		const chatId = 'chat-expanded-presentation';
+		const { rerender } = render(PromptComposerTestHost, {
+			selectedChatId: chatId,
+			isVisible: true,
+			isPresented: true,
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Open expanded composer' }));
+		await screen.findByRole('dialog');
+
+		await rerender({ selectedChatId: chatId, isVisible: false, isPresented: true });
+		expect(screen.getByRole('dialog')).toBeTruthy();
+
+		await rerender({ selectedChatId: chatId, isVisible: false, isPresented: false });
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('closes on chat switch and rejects late writes from the outgoing editor', async () => {
+		const firstChatId = 'chat-expanded-switch-a';
+		const secondChatId = 'chat-expanded-switch-b';
+		const { rerender } = render(PromptComposerTestHost, { selectedChatId: firstChatId });
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: 'first draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Open expanded composer' }));
+		await screen.findByRole('dialog');
+
+		await rerender({ selectedChatId: secondChatId });
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await fireEvent.input(textarea, { target: { value: 'second draft' } });
+		emitLastPromptEditorTextChange('stale first-chat write');
+
+		expect(textarea.value).toBe('second draft');
+		await waitFor(() =>
+			expect(localStorage.getItem(chatDraftStorageKey(secondChatId))).toBe('second draft'),
+		);
+		expect(localStorage.getItem(chatDraftStorageKey(secondChatId))).not.toBe(
+			'stale first-chat write',
+		);
+		localStorage.removeItem(chatDraftStorageKey(firstChatId));
+		localStorage.removeItem(chatDraftStorageKey(secondChatId));
+	});
+
+	it('routes exact enabled Ctrl+Enter through steer-preferred submission', async () => {
+		const onsubmit = vi.fn();
+		const onSteerPreferredSubmit = vi.fn();
+		render(PromptComposerTestHost, { onsubmit, onSteerPreferredSubmit });
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: 'Focus on the failing test' } });
+		const event = new KeyboardEvent('keydown', {
+			key: 'Enter',
+			ctrlKey: true,
+			bubbles: true,
+			cancelable: true,
+		});
+
+		textarea.dispatchEvent(event);
+
+		expect(event.defaultPrevented).toBe(true);
+		expect(onSteerPreferredSubmit).toHaveBeenCalledOnce();
+		expect(onsubmit).not.toHaveBeenCalled();
+	});
+
+	it('uses the shared button and keyboard gate for image-only submission', async () => {
+		const onsubmit = vi.fn();
+		const onSteerPreferredSubmit = vi.fn();
+		const { container } = render(PromptComposerTestHost, { onsubmit, onSteerPreferredSubmit });
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+		const image = new File(['image'], 'capture.png', { type: 'image/png' });
+
+		await fireEvent.change(input, { target: { files: [image] } });
+		const send = screen.getByRole('button', { name: 'Send message' }) as HTMLButtonElement;
+		expect(send.disabled).toBe(false);
+
+		await fireEvent.click(send);
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		await fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+
+		expect(onsubmit).toHaveBeenCalledTimes(2);
+		expect(onSteerPreferredSubmit).toHaveBeenCalledOnce();
+	});
+
+	it('leaves Ctrl+Enter native when steer preference is disabled', async () => {
+		const onsubmit = vi.fn();
+		const onSteerPreferredSubmit = vi.fn();
+		render(PromptComposerTestHost, {
+			steerWithCtrlEnter: false,
+			onsubmit,
+			onSteerPreferredSubmit,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: 'Keep editing' } });
+		const event = new KeyboardEvent('keydown', {
+			key: 'Enter',
+			ctrlKey: true,
+			bubbles: true,
+			cancelable: true,
+		});
+
+		textarea.dispatchEvent(event);
+
+		expect(event.defaultPrevented).toBe(false);
+		expect(onSteerPreferredSubmit).not.toHaveBeenCalled();
+		expect(onsubmit).not.toHaveBeenCalled();
+	});
+
+	it('applies the shared submit gate before Ctrl+Enter steering', async () => {
+		const onSteerPreferredSubmit = vi.fn();
+		const { rerender } = render(PromptComposerTestHost, { onSteerPreferredSubmit });
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+
+		await fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+		expect(onSteerPreferredSubmit).not.toHaveBeenCalled();
+
+		await rerender({ directAdmissionPending: true, onSteerPreferredSubmit });
+		await fireEvent.input(textarea, { target: { value: 'Wait for admission' } });
+		await fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+		expect(onSteerPreferredSubmit).not.toHaveBeenCalled();
+	});
+
+	it('gives completion menus first refusal over Ctrl+Enter', async () => {
+		const onsubmit = vi.fn();
+		const onSteerPreferredSubmit = vi.fn();
+		render(PromptComposerTestHost, { onsubmit, onSteerPreferredSubmit });
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await inputAtCaret(textarea, '/', 1);
+		await screen.findByText('/compact');
+
+		await fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+
+		expect(onSteerPreferredSubmit).not.toHaveBeenCalled();
+		expect(onsubmit).not.toHaveBeenCalled();
 	});
 
 	it('resizes and reveals a draft block appended from another surface', async () => {
@@ -108,7 +419,7 @@ describe('PromptComposer focus', () => {
 		expect(textarea.scrollTop).toBe(100);
 	});
 
-	it('focuses the composer after disabled chat startup and on each next selected chat', async () => {
+	it('keeps pane focus on chat switch until explicit navigation requests the composer', async () => {
 		const outsideButton = document.createElement('button');
 		outsideButton.dataset.testid = 'outside-focus';
 		outsideButton.textContent = 'Outside focus';
@@ -128,38 +439,47 @@ describe('PromptComposer focus', () => {
 
 		await rerender({
 			selectedChatId: 'chat-2',
-			selectedStatus: 'draft',
-			isSubmitting: true,
-		});
-		await nextAnimationFrame();
-
-		expect(textarea.disabled).toBe(true);
-		expect(
-			(screen.getByRole('button', { name: 'Add to prompt' }) as HTMLButtonElement).disabled,
-		).toBe(true);
-		expect(document.activeElement).toBe(outsideButton);
-
-		await rerender({
-			selectedChatId: 'chat-2',
-			selectedStatus: 'draft',
+			selectedStatus: 'running',
 			isSubmitting: false,
 		});
+		await nextAnimationFrame();
+		expect(document.activeElement).toBe(outsideButton);
+
+		await rerender({ focusRequestToken: 1 });
 		await expectComposerFocus(textarea);
-		expect(
-			(screen.getByRole('button', { name: 'Add to prompt' }) as HTMLButtonElement).disabled,
-		).toBe(false);
+	});
 
-		for (const chatId of ['chat-3', 'chat-4', 'chat-5']) {
-			outsideButton.focus();
-			expect(document.activeElement).toBe(outsideButton);
+	it('does not recenter the sidebar when the composer receives focus', async () => {
+		render(PromptComposerTestHost, { selectedChatId: 'chat-focus-without-recenter' });
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
 
-			await rerender({
-				selectedChatId: chatId,
-				selectedStatus: 'running',
-				isSubmitting: false,
-			});
-			await expectComposerFocus(textarea);
-		}
+		await expectComposerFocus(textarea);
+		await fireEvent.focus(textarea);
+
+		expect(screen.getByTestId('sidebar-recenter-request-count').textContent).toBe('0');
+	});
+
+	it('names permission and thinking controls by purpose and active value', () => {
+		render(PromptComposerTestHost);
+
+		expect(screen.getByRole('button', { name: 'Permission mode: Default' })).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Thinking effort: Default' })).toBeTruthy();
+	});
+
+	it('hides Amp effort across persisted selections and live agent transitions', async () => {
+		const { rerender } = render(PromptComposerTestHost, {
+			selectedAgentId: 'amp',
+			selectedThinkingMode: 'high',
+			selectableAgents: ['claude', 'amp'],
+		});
+
+		expect(screen.queryByRole('button', { name: /Thinking effort/ })).toBeNull();
+
+		await rerender({ selectedAgentId: 'claude', selectedThinkingMode: 'high' });
+		expect(screen.getByRole('button', { name: 'Thinking effort: High' })).toBeTruthy();
+
+		await rerender({ selectedAgentId: 'amp', selectedThinkingMode: 'high' });
+		expect(screen.queryByRole('button', { name: /Thinking effort/ })).toBeNull();
 	});
 
 	it('keeps the next draft editable but blocks sending during direct admission', async () => {
@@ -187,6 +507,72 @@ describe('PromptComposer focus', () => {
 		const queueButton = screen.getByRole('button', { name: 'Queue message' }) as HTMLButtonElement;
 		expect(queueButton.disabled).toBe(false);
 		await fireEvent.click(queueButton);
+		expect(onsubmit).toHaveBeenCalledOnce();
+	});
+
+	it('blocks picker, paste, and drop attachment admission when submission requires the queue', async () => {
+		const { container } = render(PromptComposerTestHost, {
+			selectedChatId: 'chat-queued-attachments',
+			selectedStatus: 'running',
+			requiresQueuedSubmission: true,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+		const image = new File(['image'], 'blocked.png', { type: 'image/png' });
+		const transfer = new DataTransfer();
+		transfer.items.add(image);
+
+		expect(input.disabled).toBe(true);
+		expect(screen.getByRole('button', { name: 'Queue message' })).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Add to prompt' }));
+		const attachmentAction = screen.getByRole('menuitem', { name: /Add image/ });
+		expect(attachmentAction.hasAttribute('data-disabled')).toBe(true);
+		expect(attachmentAction.textContent).toContain(
+			'Attachments are not supported in queued messages.',
+		);
+
+		await fireEvent.paste(textarea, { clipboardData: transfer });
+		const dropTarget = textarea.closest('[role="region"]');
+		if (!dropTarget) throw new Error('Missing composer drop target');
+		await fireEvent.drop(dropTarget, { dataTransfer: transfer });
+
+		expect(screen.getByTestId('composer-attachment-count').textContent).toBe('0');
+		expect(screen.getAllByTestId('notification')).toHaveLength(2);
+		expect(screen.getAllByTestId('notification')[0]?.textContent).toBe(
+			'Attachments are not supported in queued messages.',
+		);
+	});
+
+	it('retains existing images but blocks every submit path after the chat enters queue mode', async () => {
+		const onsubmit = vi.fn();
+		const { rerender } = render(PromptComposerTestHost, {
+			selectedChatId: 'chat-queue-transition',
+			selectedStatus: 'running',
+			requiresQueuedSubmission: false,
+			onsubmit,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		const image = new File(['image'], 'retained.png', { type: 'image/png' });
+		const transfer = new DataTransfer();
+		transfer.items.add(image);
+
+		await fireEvent.paste(textarea, { clipboardData: transfer });
+		expect(screen.getByTestId('composer-attachment-count').textContent).toBe('1');
+
+		await rerender({ requiresQueuedSubmission: true });
+		const blockedSend = screen.getByRole('button', {
+			name: 'Attachments are not supported in queued messages.',
+		}) as HTMLButtonElement;
+		expect(blockedSend.disabled).toBe(true);
+		await fireEvent.click(blockedSend);
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		expect(onsubmit).not.toHaveBeenCalled();
+		expect(screen.getByTestId('composer-attachment-count').textContent).toBe('1');
+
+		await rerender({ requiresQueuedSubmission: false });
+		const sendButton = screen.getByRole('button', { name: 'Send message' }) as HTMLButtonElement;
+		expect(sendButton.disabled).toBe(false);
+		await fireEvent.click(sendButton);
 		expect(onsubmit).toHaveBeenCalledOnce();
 	});
 
@@ -227,6 +613,61 @@ describe('PromptComposer focus', () => {
 		await expectComposerFocus(textarea);
 	});
 
+	it('retries a visible focus request until focus actually lands', async () => {
+		const { rerender } = render(PromptComposerTestHost, {
+			selectedChatId: 'chat-focus-retry',
+			focusRequestToken: 0,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await expectComposerFocus(textarea);
+
+		const outsideButton = document.createElement('button');
+		outsideButton.dataset.testid = 'outside-focus';
+		document.body.append(outsideButton);
+		outsideButton.focus();
+		const nativeFocus = textarea.focus.bind(textarea);
+		const focus = vi.spyOn(textarea, 'focus');
+		focus.mockImplementationOnce(() => undefined);
+		focus.mockImplementation(() => nativeFocus());
+
+		await rerender({
+			selectedChatId: 'chat-focus-retry',
+			focusRequestToken: 1,
+		});
+		await waitFor(() => expect(document.activeElement).toBe(textarea));
+
+		expect(focus.mock.calls.length).toBeGreaterThanOrEqual(2);
+	});
+
+	it('cancels focus retries when the user starts another interaction', async () => {
+		const { rerender } = render(PromptComposerTestHost, {
+			selectedChatId: 'chat-focus-cancel',
+			focusRequestToken: 0,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await expectComposerFocus(textarea);
+
+		const outsideButton = document.createElement('button');
+		outsideButton.dataset.testid = 'outside-focus';
+		document.body.append(outsideButton);
+		outsideButton.focus();
+		const focus = vi.spyOn(textarea, 'focus').mockImplementation(() => undefined);
+
+		await rerender({
+			selectedChatId: 'chat-focus-cancel',
+			focusRequestToken: 1,
+		});
+		await nextAnimationFrame();
+		await fireEvent.pointerDown(outsideButton);
+		const callsAfterCancellation = focus.mock.calls.length;
+		await nextAnimationFrame();
+		await nextAnimationFrame();
+
+		expect(focus).toHaveBeenCalled();
+		expect(focus).toHaveBeenCalledTimes(callsAfterCancellation);
+		expect(document.activeElement).toBe(outsideButton);
+	});
+
 	it('keeps focused input editable while quick commit tray props refresh', async () => {
 		const { rerender } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
@@ -265,9 +706,12 @@ describe('PromptComposer focus', () => {
 			quickCommitTrayVisible: false,
 		});
 		const composer = container.querySelector('[data-composer]');
+		const composerShell = container.querySelector('[data-composer-shell]');
+		const statusAnchor = container.querySelector('[data-conversation-panel-status-anchor]');
 		const processingTray = screen.getByRole('status');
 
 		expect(composer).toBeTruthy();
+		expect(composerShell?.className).not.toMatch(/(^|\s)bg-/);
 		expect(composer?.className).toContain('rounded-2xl');
 		expect(composer?.className).toContain('z-20');
 		expect(composer?.className).not.toContain('rounded-t-none');
@@ -277,6 +721,7 @@ describe('PromptComposer focus', () => {
 		expect(processingTray.className).toContain('min-h-14');
 		expect(processingTray.className).toContain('border-b-0');
 		expect(processingTray.className).toContain('pb-5');
+		expect(statusAnchor?.className).toContain('composer-thinking-active');
 
 		await rerender({
 			selectedChatId: 'chat-1',
@@ -296,6 +741,7 @@ describe('PromptComposer focus', () => {
 		expect(gitTray.className).toContain('min-h-14');
 		expect(gitTray.className).toContain('border-b-0');
 		expect(gitTray.className).toContain('pb-5');
+		expect(statusAnchor?.className).not.toContain('composer-thinking-active');
 	});
 
 	it('always decorates processing and uses the static treatment when motion is reduced', async () => {
@@ -307,9 +753,12 @@ describe('PromptComposer focus', () => {
 			reduceMotion: false,
 		});
 		const frame = container.querySelector('[data-composer]')?.parentElement;
+		const statusAnchor = container.querySelector('[data-conversation-panel-status-anchor]');
 
 		expect(frame?.className).not.toContain('composer-thinking-active');
 		expect(frame?.className).not.toContain('composer-reduce-motion');
+		expect(statusAnchor?.className).not.toContain('composer-thinking-active');
+		expect(statusAnchor?.className).not.toContain('composer-reduce-motion');
 
 		await rerender({
 			selectedChatId: 'chat-1',
@@ -320,6 +769,8 @@ describe('PromptComposer focus', () => {
 		});
 		expect(frame?.className).toContain('composer-thinking-active');
 		expect(frame?.className).not.toContain('composer-reduce-motion');
+		expect(statusAnchor?.className).toContain('composer-thinking-active');
+		expect(statusAnchor?.className).not.toContain('composer-reduce-motion');
 
 		await rerender({
 			selectedChatId: 'chat-1',
@@ -330,6 +781,8 @@ describe('PromptComposer focus', () => {
 		});
 		expect(frame?.className).toContain('composer-thinking-active');
 		expect(frame?.className).toContain('composer-reduce-motion');
+		expect(statusAnchor?.className).toContain('composer-thinking-active');
+		expect(statusAnchor?.className).toContain('composer-reduce-motion');
 	});
 
 	it('defaults to static and pulses only when motion is allowed', () => {
@@ -653,23 +1106,6 @@ describe('PromptComposer focus', () => {
 		expect(screen.queryByText('/in')).toBeNull();
 	});
 
-	it('flushes the latest textarea value to its chat draft on pagehide', async () => {
-		localStorage.removeItem(chatDraftStorageKey('chat-draft-persist'));
-		render(PromptComposerTestHost, {
-			selectedChatId: 'chat-draft-persist',
-			selectedStatus: 'running',
-			isSubmitting: false,
-		});
-		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
-
-		await fireEvent.input(textarea, { target: { value: 'survives refresh' } });
-		window.dispatchEvent(new Event('pagehide'));
-
-		expect(localStorage.getItem(chatDraftStorageKey('chat-draft-persist'))).toBe(
-			'survives refresh',
-		);
-	});
-
 	it('expands /s for review and sends only on a second explicit submit', async () => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
@@ -701,7 +1137,7 @@ describe('PromptComposer focus', () => {
 		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
 			{
 				shortName: 'review',
-				arguments: 'the API',
+				arguments: { type: 'value', value: 'the API' },
 				context: { type: 'chat', chatId: 'chat-snippet-review' },
 			},
 			expect.objectContaining({ signal: expect.any(AbortSignal) }),
@@ -711,7 +1147,82 @@ describe('PromptComposer focus', () => {
 		expect(onsubmit).toHaveBeenCalledTimes(1);
 	});
 
-	it('locks the prompt during expansion and Escape preserves the invocation', async () => {
+	it('uses a new-chat expansion context for a local draft', async () => {
+		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'draft expansion',
+		});
+		render(PromptComposerTestHost, {
+			selectedChatId: '1787471053739199',
+			selectedStatus: 'draft',
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: '/s review' } });
+
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+
+		await waitFor(() => expect(textarea.value).toBe('draft expansion'));
+		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
+			{
+				shortName: 'review',
+				arguments: { type: 'default' },
+				context: {
+					type: 'new-chat',
+					chatId: '1787471053739199',
+					projectPath: '/workspace/project',
+				},
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+	});
+
+	it('distinguishes omitted slash arguments from an explicit empty value', async () => {
+		vi.mocked(snippetsApi.expandSnippet).mockResolvedValue({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'expanded',
+		});
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-snippet-default',
+			selectedStatus: 'running',
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+
+		await fireEvent.input(textarea, { target: { value: '/s review' } });
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		await waitFor(() => expect(textarea.value).toBe('expanded'));
+		await fireEvent.input(textarea, { target: { value: '/s review ' } });
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		await waitFor(() => expect(textarea.value).toBe('expanded'));
+
+		expect(snippetsApi.expandSnippet).toHaveBeenNthCalledWith(
+			1,
+			{
+				shortName: 'review',
+				arguments: { type: 'default' },
+				context: { type: 'chat', chatId: 'chat-snippet-default' },
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+		expect(snippetsApi.expandSnippet).toHaveBeenNthCalledWith(
+			2,
+			{
+				shortName: 'review',
+				arguments: { type: 'value', value: '' },
+				context: { type: 'chat', chatId: 'chat-snippet-default' },
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+	});
+
+	it('keeps submission controls gated during expansion and Escape preserves the invocation', async () => {
 		const pending = deferredSnippetExpansion();
 		vi.mocked(snippetsApi.expandSnippet).mockReturnValueOnce(pending.promise);
 		const onsubmit = vi.fn();
@@ -722,15 +1233,24 @@ describe('PromptComposer focus', () => {
 		});
 		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
 		await fireEvent.input(textarea, { target: { value: '/snippet review cancellable' } });
-		await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+		const send = screen.getByRole('button', { name: 'Send message' });
+		send.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		expect(document.activeElement).toBe(textarea);
 
 		const pendingSend = await screen.findByRole('button', { name: 'Expanding snippet' });
-		expect(textarea.readOnly).toBe(true);
+		expect(textarea.readOnly).toBe(false);
 		expect(textarea.getAttribute('aria-busy')).toBe('true');
 		expect((pendingSend as HTMLButtonElement).disabled).toBe(true);
 		expect(
 			(screen.getByRole('button', { name: 'Add to prompt' }) as HTMLButtonElement).disabled,
 		).toBe(true);
+		const pendingEnter = new KeyboardEvent('keydown', {
+			key: 'Enter',
+			bubbles: true,
+			cancelable: true,
+		});
+		textarea.dispatchEvent(pendingEnter);
+		expect(pendingEnter.defaultPrevented).toBe(true);
 
 		await fireEvent.keyDown(textarea, { key: 'Escape' });
 		expect(textarea.value).toBe('/snippet review cancellable');
@@ -763,7 +1283,6 @@ describe('PromptComposer focus', () => {
 		await fireEvent.input(textarea, { target: { value: '/snippet review cancellable' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
 		await screen.findByRole('button', { name: 'Expanding snippet' });
-		expect(document.activeElement).toBe(textarea);
 
 		const permissionButton = screen.getAllByTitle('Default')[0];
 		expect(permissionButton).toBeTruthy();
@@ -801,6 +1320,7 @@ describe('PromptComposer focus', () => {
 		render(PromptComposerTestHost, {
 			selectedChatId: 'chat-snippet-insert',
 			selectedStatus: 'running',
+			snippetDefaultArguments: 'the API',
 			onsubmit,
 		});
 		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
@@ -809,8 +1329,10 @@ describe('PromptComposer focus', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Add to prompt' }));
 		await fireEvent.click(await screen.findByRole('menuitem', { name: /Snippets/ }));
 		await fireEvent.click(await screen.findByRole('option', { name: /^review/ }));
-		const argumentsInput = await screen.findByRole('textbox', { name: 'Arguments' });
-		await fireEvent.input(argumentsInput, { target: { value: 'the API' } });
+		const argumentsInput = (await screen.findByRole('textbox', {
+			name: 'Arguments',
+		})) as HTMLTextAreaElement;
+		expect(argumentsInput.value).toBe('the API');
 		await fireEvent.keyDown(argumentsInput, { key: 'Enter' });
 
 		await waitFor(() => expect(textarea.value).toBe('Before EXPANDED after'));
@@ -819,11 +1341,83 @@ describe('PromptComposer focus', () => {
 		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
 			{
 				shortName: 'review',
-				arguments: 'the API',
+				arguments: { type: 'value', value: 'the API' },
 				context: { type: 'chat', chatId: 'chat-snippet-insert' },
 			},
 			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
+	});
+
+	it('keeps focus and accepts user edits while a menu expansion is pending', async () => {
+		const pending = deferredSnippetExpansion();
+		vi.mocked(snippetsApi.expandSnippet).mockReturnValueOnce(pending.promise);
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-snippet-edit-during-expansion',
+			selectedStatus: 'running',
+			snippetTemplate: 'Expanded review',
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: 'Original draft' } });
+		textarea.focus();
+		await fireEvent.click(screen.getByRole('button', { name: 'Add to prompt' }));
+		await fireEvent.click(await screen.findByRole('menuitem', { name: /Snippets/ }));
+		const option = await screen.findByRole('option', { name: /^review/ });
+
+		option.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		expect(document.activeElement).toBe(textarea);
+		await screen.findByRole('button', { name: 'Expanding snippet' });
+		expect(textarea.readOnly).toBe(false);
+
+		await fireEvent.input(textarea, { target: { value: 'User edit wins' } });
+		pending.resolve({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'must not apply',
+		});
+
+		await pending.promise;
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(textarea.value).toBe('User edit wins');
+	});
+
+	it('accepts a dropped attachment and cancels a pending menu expansion', async () => {
+		const pending = deferredSnippetExpansion();
+		vi.mocked(snippetsApi.expandSnippet).mockReturnValueOnce(pending.promise);
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-snippet-attachment-during-expansion',
+			selectedStatus: 'running',
+			snippetTemplate: 'Expanded review',
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: 'Original draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add to prompt' }));
+		await fireEvent.click(await screen.findByRole('menuitem', { name: /Snippets/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: /^review/ }));
+		await screen.findByRole('button', { name: 'Expanding snippet' });
+
+		const attachment = new File(['image'], 'dropped.png', { type: 'image/png' });
+		const dropTarget = textarea.closest('[role="region"]');
+		if (!dropTarget) throw new Error('Missing composer drop target');
+		await fireEvent.drop(dropTarget, { dataTransfer: { files: [attachment] } });
+
+		expect(screen.getByTestId('composer-attachment-count').textContent).toBe('1');
+		const expansionOptions = vi.mocked(snippetsApi.expandSnippet).mock.calls[0]?.[1];
+		expect(expansionOptions?.signal?.aborted).toBe(true);
+		pending.resolve({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'must not apply',
+		});
+
+		await pending.promise;
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(textarea.value).toBe('Original draft');
 	});
 
 	it('opens from an inline trigger and replaces only the captured span', async () => {
@@ -856,7 +1450,7 @@ describe('PromptComposer focus', () => {
 		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
 			{
 				shortName: 'review',
-				arguments: '',
+				arguments: { type: 'value', value: '' },
 				context: { type: 'chat', chatId: 'chat-inline-snippet' },
 			},
 			expect.objectContaining({ signal: expect.any(AbortSignal) }),

@@ -1,5 +1,6 @@
 import type { ChatSnapshotResponse } from '@garcon/common/chat-snapshot';
-import type { ChatViewMessage } from '@garcon/common/chat-view';
+import type { TranscriptMessage } from '@garcon/common/chat-view';
+import { CliRowMessage } from '@garcon/common/chat-types';
 import type { StatusCliCommand } from './args.js';
 import { CliError } from './errors.js';
 import { GarconHttpError } from './garcon-client.js';
@@ -7,7 +8,7 @@ import type { CliOutput } from './output.js';
 
 const STATUS_MESSAGE_TEXT_LIMIT = 4_000;
 const DATA_URL_OMISSION = '[data URL omitted from text output]';
-const TRUNCATION_MARKER = '... [truncated; use --json for the complete snapshot]';
+const TRUNCATION_MARKER = '... [truncated; use export for the complete transcript]';
 
 export interface ChatStatusClient {
   getChatSnapshot(
@@ -50,6 +51,8 @@ export function formatChatStatus(snapshot: ChatSnapshotResponse): string {
     `observed at: ${snapshot.observedAt}`,
     `title: ${snapshot.chat.title}`,
     `agent: ${snapshot.chat.agentId}`,
+    `ownership epoch: ${snapshot.chat.agentOwnershipEpoch}`,
+    `carryover revision: ${snapshot.chat.carryOverRevision}`,
   ];
   if (snapshot.chat.model !== null) lines.push(`model: ${snapshot.chat.model}`);
   if (snapshot.chat.apiProviderId !== null) {
@@ -66,17 +69,12 @@ export function formatChatStatus(snapshot: ChatSnapshotResponse): string {
     `tags: ${snapshot.chat.tags.length > 0 ? snapshot.chat.tags.join(', ') : 'none'}`,
     `queue: ${snapshot.control.queue.entries.length}`,
   );
-  if (snapshot.control.queue.dispatchingEntryId !== null) {
-    lines.push(`queue dispatching: ${snapshot.control.queue.dispatchingEntryId}`);
-  }
   if (snapshot.control.queue.steeringEntryId !== null) {
     lines.push(`queue steering: ${snapshot.control.queue.steeringEntryId}`);
   }
   if (snapshot.control.queue.pause !== null) {
     lines.push(`queue paused: ${snapshot.control.queue.pause.kind}`);
   }
-  lines.push(`pending inputs: ${snapshot.pendingUserInputs.length}`);
-
   if (snapshot.transcript.availability === 'unavailable') {
     lines.push(
       `transcript: unavailable (${snapshot.transcript.errorCode}, retryable: `
@@ -85,8 +83,8 @@ export function formatChatStatus(snapshot: ChatSnapshotResponse): string {
     );
   } else if (snapshot.transcript.availability === 'available') {
     lines.push(
-      `transcript: generation ${snapshot.transcript.generationId}, `
-        + `last seq ${snapshot.transcript.lastSeq}, `
+      `transcript: view ${snapshot.transcript.transcriptViewId}, `
+        + `last ordinal ${snapshot.transcript.lastOrdinal}, `
         + `showing ${snapshot.transcript.messages.length}`
         + (snapshot.transcript.hasMore ? ', older messages available' : ''),
     );
@@ -97,20 +95,36 @@ export function formatChatStatus(snapshot: ChatSnapshotResponse): string {
   return lines.join('\n');
 }
 
-function formatMessage(entry: ChatViewMessage): string {
+function formatMessage(entry: TranscriptMessage): string {
   const { type, timestamp, ...payload } = entry.message;
   const images = 'images' in payload && Array.isArray(payload.images)
     ? payload.images
     : undefined;
   const textPayload = { ...payload } as Record<string, unknown>;
   delete textPayload.images;
+  delete textPayload.title;
+  delete textPayload.presentation;
   let content = typeof textPayload.content === 'string'
     ? redactDataUrl(textPayload.content)
     : JSON.stringify(textPayload, redactDataUrls, 2) ?? '{}';
   if (images && images.length > 0) {
     content += `\n[${images.length} image attachments omitted from text output]`;
   }
-  return `[${entry.seq}] ${timestamp} ${type}\n${truncateStatusText(content)}`;
+  const userPresentation = entry.message.type === 'user-message'
+    ? entry.message.presentation
+    : undefined;
+  const titleValue = userPresentation?.title
+    ?? ('title' in entry.message && typeof entry.message.title === 'string'
+      ? entry.message.title
+      : undefined);
+  const title = titleValue ? ` — ${titleValue}` : '';
+  const cliLabel = userPresentation
+    ? ` (CLI${userPresentation.style ? ` ${userPresentation.style}` : ''})`
+    : entry.message instanceof CliRowMessage
+      ? ` (CLI ${entry.message.presentation.style})`
+      : '';
+  return `[${entry.ordinal}] ${timestamp} ${type}${cliLabel}${title}\n`
+    + truncateStatusText(content);
 }
 
 function redactDataUrls(_key: string, value: unknown): unknown {

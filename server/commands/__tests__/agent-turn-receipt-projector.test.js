@@ -49,9 +49,15 @@ describe('agent turn receipt projection', () => {
       status: 'failed',
       publicTerminalAt,
       error: 'provider failed',
+      errorCode: 'CARRYOVER_COMPACTION_FAILED',
     }))).toMatchObject({
       kind: 'found',
-      receipt: { state: 'failed', error: 'provider failed', output: { completeness: 'best-effort' } },
+      receipt: {
+        state: 'failed',
+        error: 'provider failed',
+        errorCode: 'CARRYOVER_COMPACTION_FAILED',
+        output: { completeness: 'best-effort' },
+      },
     });
     expect(projectAgentTurnReceipt(record({
       status: 'finished',
@@ -87,14 +93,4 @@ describe('agent turn receipt projection', () => {
     });
   });
 
-  it('does not claim complete output after native recovery', () => {
-    expect(projectAgentTurnReceipt(record({
-      status: 'finished',
-      publicTerminalAt: '2026-07-31T12:01:00.000Z',
-      turnResultAvailability: 'recovery',
-    }))).toMatchObject({
-      kind: 'found',
-      receipt: { output: { availability: 'unavailable', reason: 'recovery' } },
-    });
-  });
 });

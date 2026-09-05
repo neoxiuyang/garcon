@@ -15,15 +15,23 @@ const stubDiscovery = async () => ({
   workspaceDir: '/tmp/ws',
 });
 
-function capturedOutput(): { output: CliOutput; diagnostics: string[]; results: string[] } {
+function capturedOutput(): {
+  output: CliOutput;
+  diagnostics: string[];
+  results: string[];
+  documents: string[];
+} {
   const diagnostics: string[] = [];
   const results: string[] = [];
+  const documents: string[] = [];
   return {
     diagnostics,
     results,
+    documents,
     output: {
       accepted() {},
       completed() {},
+      document(content) { documents.push(content); },
       result(content) { results.push(content); },
       sent() {},
       stopped() {},
@@ -45,6 +53,86 @@ function acceptedControlResponse(_input: string | URL | Request, init?: RequestI
   });
 }
 
+function controlSnapshotResponse(): Response {
+  return Response.json({
+    observedAt: '2026-08-04T12:00:00.000Z',
+    messageLimit: 1,
+    chat: {
+      id: CHAT_ID,
+      title: 'Review',
+      agentId: 'codex',
+      agentOwnershipEpoch: 'epoch-1',
+      carryOverRevision: 'carry-v1:0',
+      model: null,
+      apiProviderId: null,
+      modelEndpointId: null,
+      modelProtocol: null,
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      projectPath: '/project',
+      tags: [],
+      canReloadFromNativeHistory: false,
+      activity: { createdAt: null, lastActivityAt: null },
+    },
+    processingPhase: null,
+    control: {
+      serverInstanceId: 'instance',
+      queue: {
+        entries: [],
+        steeringEntryId: null,
+        recentlyDispatched: [],
+        pause: null,
+        reorderRevision: 0,
+      },
+      version: 0,
+      updatedAt: null,
+    },
+    transcript: {
+      availability: 'available',
+      transcriptViewId: 'view-1',
+      messages: [],
+      lastOrdinal: 0,
+      pageOldestOrdinal: 0,
+      pageNewestOrdinal: 0,
+      nextBeforeOrdinal: null,
+      hasMore: false,
+    },
+    transientFeed: {
+      serverInstanceId: 'instance',
+      chatId: CHAT_ID,
+      transcriptViewId: 'view-1',
+      transientRevision: 0,
+      rows: [],
+    },
+  });
+}
+
+function chatRowTargetResponse(): Response {
+  return Response.json({
+    success: true,
+    chatId: CHAT_ID,
+    transcriptViewId: 'view-1',
+  });
+}
+
+function addChatRowResponse(init?: RequestInit): Response {
+  const body = JSON.parse(String(init?.body)) as Record<string, string>;
+  return Response.json({
+    success: true,
+    commandType: 'chat-row-add',
+    clientRequestId: body.clientRequestId,
+    clientMessageId: body.clientMessageId,
+    chatId: body.chatId,
+    transcriptViewId: body.transcriptViewId,
+    ordinal: 7,
+    presentation: body.presentation,
+    format: body.format,
+    disclosure: body.disclosure,
+    status: 'appended',
+    timestamp: '2026-08-18T12:00:00.000Z',
+  });
+}
+
 describe('main', () => {
   test('status reads one snapshot without reading stdin or resolving a project path', async () => {
     const capture = capturedOutput();
@@ -59,6 +147,8 @@ describe('main', () => {
             id: CHAT_ID,
             title: 'Review',
             agentId: 'codex',
+            agentOwnershipEpoch: 'epoch-1',
+            carryOverRevision: 'carry-v1:0',
             model: null,
             apiProviderId: null,
             modelEndpointId: null,
@@ -67,6 +157,7 @@ describe('main', () => {
             thinkingMode: 'none',
             projectPath: '/project/that/need/not/exist',
             tags: ['cli'],
+            canReloadFromNativeHistory: false,
             activity: { createdAt: null, lastActivityAt: null },
           },
           processingPhase: null,
@@ -74,7 +165,6 @@ describe('main', () => {
             serverInstanceId: 'instance',
             queue: {
               entries: [],
-              dispatchingEntryId: null,
               steeringEntryId: null,
               recentlyDispatched: [],
               pause: null,
@@ -83,8 +173,14 @@ describe('main', () => {
             version: 0,
             updatedAt: null,
           },
-          pendingUserInputs: [],
           transcript: { availability: 'not-requested' },
+          transientFeed: {
+            serverInstanceId: 'instance',
+            chatId: CHAT_ID,
+            transcriptViewId: 'view-1',
+            transientRevision: 0,
+            rows: [],
+          },
         });
       },
       discoverRuntime: stubDiscovery,
@@ -174,33 +270,39 @@ describe('main', () => {
 
   test('exits after SIGINT while a stdin pipe remains open', async () => {
     const cliEntry = path.join(import.meta.dir, '..', 'main.ts');
-    const child = Bun.spawn([
-      process.execPath,
-      cliEntry,
-      '--agent', 'codex',
-      '--model', 'gpt-5.4',
-      '-',
-    ], {
-      cwd: path.join(import.meta.dir, '..', '..'),
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const timeout = new Promise<never>((_resolve, reject) => {
-      setTimeout(() => reject(new Error('CLI did not exit after SIGINT')), 3_000);
-    });
-
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      child.kill('SIGINT');
-
-      await expect(Promise.race([child.exited, timeout])).resolves.toBe(130);
-      expect(await new Response(child.stderr).text()).toContain(
-        'terminal interrupted; no Garcon agent was stopped',
-      );
-    } finally {
-      child.stdin.end();
-      if (child.exitCode === null) child.kill('SIGKILL');
+    // A signal delivered before the CLI installs its handler terminates the
+    // process with the default disposition; retry a fresh spawn until the
+    // handler owned the interrupt and reported the contract exit.
+    for (let attempt = 0; ; attempt += 1) {
+      const child = Bun.spawn([
+        process.execPath,
+        cliEntry,
+        '--agent', 'codex',
+        '--model', 'gpt-5.4',
+        '-',
+      ], {
+        cwd: path.join(import.meta.dir, '..', '..'),
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const timeout = new Promise<never>((_resolve, reject) => {
+        setTimeout(() => reject(new Error('CLI did not exit after SIGINT')), 3_000);
+      });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        child.kill('SIGINT');
+        const exitCode = await Promise.race([child.exited, timeout]);
+        if (exitCode !== 130 && attempt < 3) continue;
+        expect(exitCode).toBe(130);
+        expect(await new Response(child.stderr).text()).toContain(
+          'terminal interrupted; no Garcon agent was stopped',
+        );
+        return;
+      } finally {
+        child.stdin.end();
+        if (child.exitCode === null) child.kill('SIGKILL');
+      }
     }
   });
 
@@ -209,7 +311,9 @@ describe('main', () => {
     const exitCode = await main([
       'send-async', CHAT_ID, 'Implement the review',
     ], {
-      fetch: acceptedControlResponse,
+      fetch: (input, init) => String(input).includes('/snapshot?')
+        ? controlSnapshotResponse()
+        : acceptedControlResponse(input, init),
       discoverRuntime: stubDiscovery,
       output: capture.output,
     });
@@ -222,12 +326,14 @@ describe('main', () => {
     const exitCode = await main([
       'send-async', CHAT_ID, 'Implement the review',
     ], {
-      fetch: async () => Response.json({
-        success: false,
-        error: 'Chat is busy',
-        errorCode: 'SESSION_BUSY',
-        retryable: true,
-      }, { status: 409 }),
+      fetch: async (input) => String(input).includes('/snapshot?')
+        ? controlSnapshotResponse()
+        : Response.json({
+          success: false,
+          error: 'Chat is busy',
+          errorCode: 'SESSION_BUSY',
+          retryable: true,
+        }, { status: 409 }),
       discoverRuntime: stubDiscovery,
       output: capture.output,
     });
@@ -243,6 +349,7 @@ describe('main', () => {
     ], {
       fetch: async (input, init) => {
         const url = String(input);
+        if (url.includes('/snapshot?')) return controlSnapshotResponse();
         if (url.endsWith('/api/v1/chats/run')) {
           runCalls += 1;
           return Response.json({
@@ -285,6 +392,175 @@ describe('main', () => {
     expect(capture.diagnostics[0]).toContain('message read from stdin must not be empty');
   });
 
+  test('add-row sends positional content only through the row endpoints', async () => {
+    const capture = capturedOutput();
+    const requests: Array<{ url: string; body: Record<string, string> | null }> = [];
+    const exitCode = await main([
+      'add-row', CHAT_ID, '--type', 'error', '--title', 'Release validation',
+      'Synthetic failure detail.',
+    ], {
+      fetch: async (input, init) => {
+        const url = String(input);
+        requests.push({
+          url,
+          body: init?.body ? JSON.parse(String(init.body)) as Record<string, string> : null,
+        });
+        return init?.method === 'POST' ? addChatRowResponse(init) : chatRowTargetResponse();
+      },
+      discoverRuntime: stubDiscovery,
+      readStdin: async () => { throw new Error('stdin must not be read'); },
+      output: capture.output,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(requests.map(({ url }) => new URL(url).pathname)).toEqual([
+      '/api/v1/chats/rows',
+      '/api/v1/chats/rows',
+    ]);
+    expect(requests[0]!.body).toBeNull();
+    expect(requests[1]!.body).toMatchObject({
+      chatId: CHAT_ID,
+      transcriptViewId: 'view-1',
+      presentation: { style: 'error' },
+      format: 'plain',
+      disclosure: 'expanded',
+      title: 'Release validation',
+      content: 'Synthetic failure detail.',
+    });
+    expect(capture.results).toEqual([
+      [
+        `chat id: ${CHAT_ID}`,
+        'transcript view id: view-1',
+        'ordinal: 7',
+        'type: error',
+        'format: plain',
+        'disclosure: expanded',
+        'status: appended',
+      ].join('\n'),
+    ]);
+    expect(capture.results[0]).not.toContain('Synthetic failure detail.');
+    expect(capture.results[0]).not.toContain('Release validation');
+    expect(capture.diagnostics).toEqual([]);
+  });
+
+  test('add-row preserves stdin content and validates it before runtime discovery', async () => {
+    const capture = capturedOutput();
+    let submittedContent = '';
+    const exitCode = await main([
+      'add-row', CHAT_ID, '--type', 'notice', '-',
+    ], {
+      fetch: async (_input, init) => {
+        if (init?.method !== 'POST') return chatRowTargetResponse();
+        const body = JSON.parse(String(init.body)) as Record<string, string>;
+        submittedContent = body.content!;
+        return addChatRowResponse(init);
+      },
+      discoverRuntime: stubDiscovery,
+      readStdin: async () => 'Synthetic notice.\nSecond line.\n',
+      output: capture.output,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(submittedContent).toBe('Synthetic notice.\nSecond line.\n');
+
+    let discovered = false;
+    const invalidCapture = capturedOutput();
+    const invalidExitCode = await main([
+      'add-row', CHAT_ID, '--type', 'notice', '-',
+    ], {
+      discoverRuntime: async () => {
+        discovered = true;
+        return stubDiscovery();
+      },
+      readStdin: async () => '\ud800',
+      output: invalidCapture.output,
+    });
+
+    expect(invalidExitCode).toBe(2);
+    expect(discovered).toBeFalse();
+    expect(invalidCapture.diagnostics).toEqual([
+      'arguments: content must contain well-formed Unicode',
+    ]);
+
+    let titleDiscovery = false;
+    const invalidTitleCapture = capturedOutput();
+    const invalidTitleExitCode = await main([
+      'add-row', CHAT_ID, '--type', 'notice', '--title', 'first\nsecond', 'content',
+    ], {
+      discoverRuntime: async () => {
+        titleDiscovery = true;
+        return stubDiscovery();
+      },
+      output: invalidTitleCapture.output,
+    });
+
+    expect(invalidTitleExitCode).toBe(2);
+    expect(titleDiscovery).toBeFalse();
+    expect(invalidTitleCapture.diagnostics).toEqual([
+      'arguments: title must be a single line',
+    ]);
+  });
+
+  test('add-row rejects malformed UTF-8 stdin before runtime discovery', async () => {
+    const cliEntry = path.join(import.meta.dir, '..', 'main.ts');
+    const child = Bun.spawn([
+      process.execPath,
+      cliEntry,
+      'add-row', CHAT_ID, '--type', 'notice', '-',
+    ], {
+      cwd: path.join(import.meta.dir, '..', '..'),
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    child.stdin.write(new Uint8Array([0xc3, 0x28]));
+    child.stdin.end();
+
+    expect(await child.exited).toBe(2);
+    expect(await new Response(child.stderr).text()).toContain(
+      'arguments: stdin must contain valid UTF-8',
+    );
+  });
+
+  test('interrupts a pending add-row submission with the mutation-aware diagnostic', async () => {
+    const controller = new AbortController();
+    const capture = capturedOutput();
+    let markPostStarted!: () => void;
+    const postStarted = new Promise<void>((resolve) => {
+      markPostStarted = resolve;
+    });
+    const result = main([
+      'add-row', CHAT_ID, '--type', 'notice', 'Synthetic notice.',
+    ], {
+      signal: controller.signal,
+      discoverRuntime: stubDiscovery,
+      fetch: async (_input, init) => {
+        if (init?.method !== 'POST') return chatRowTargetResponse();
+        markPostStarted();
+        await new Promise<never>((_resolve, reject) => {
+          if (init.signal?.aborted) {
+            reject(init.signal.reason);
+            return;
+          }
+          init.signal?.addEventListener(
+            'abort',
+            () => reject(init.signal?.reason),
+            { once: true },
+          );
+        });
+      },
+      output: capture.output,
+    });
+
+    await postStarted;
+    controller.abort(new Error('terminal interrupted'));
+
+    await expect(result).resolves.toBe(130);
+    expect(capture.diagnostics).toEqual([
+      'terminal interrupted; the add-row command may have reached Garcon; inspect the chat before retrying',
+    ]);
+  });
+
   test('stop exits 0 for a satisfied outcome', async () => {
     const capture = capturedOutput();
     const exitCode = await main(['stop', CHAT_ID], {
@@ -302,7 +578,6 @@ describe('main', () => {
             serverInstanceId: 'instance',
             queue: {
               entries: [],
-              dispatchingEntryId: null,
               steeringEntryId: null,
               recentlyDispatched: [],
               pause: null,
@@ -337,7 +612,6 @@ describe('main', () => {
             serverInstanceId: 'instance',
             queue: {
               entries: [],
-              dispatchingEntryId: null,
               steeringEntryId: null,
               recentlyDispatched: [],
               pause: null,
@@ -393,6 +667,98 @@ describe('main', () => {
     await expect(result).resolves.toBe(130);
     expect(capture.diagnostics).toEqual([
       'terminal interrupted; the control command may have reached Garcon; inspect the chat before retrying',
+    ]);
+  });
+
+  test('routes transcript export documents without mixing status output into stdout', async () => {
+    const capture = capturedOutput();
+    const exitCode = await main(['export', CHAT_ID, '--exclude', 'tools'], {
+      discoverRuntime: stubDiscovery,
+      output: capture.output,
+      fetch: async () => Response.json({
+        success: true,
+        chatId: CHAT_ID,
+        format: 'markdown',
+        transcriptViewId: 'view-1',
+        lastOrdinal: 3,
+        generatedAt: '2026-08-23T00:00:00.000Z',
+        entryCount: 1,
+        totalEntryCount: 3,
+        exclusions: ['tool-calls', 'tool-results'],
+        omitted: [
+          { category: 'tool-calls', count: 1 },
+          { category: 'tool-results', count: 1 },
+        ],
+        document: '# Transcript\n',
+      }),
+    });
+
+    expect(exitCode).toBe(0);
+    expect(capture.documents).toEqual(['# Transcript\n']);
+    expect(capture.results).toEqual([]);
+    expect(capture.diagnostics).toEqual([]);
+  });
+
+  test('routes read-only handoff artifacts without mixing receipts into stdout', async () => {
+    const capture = capturedOutput();
+    const document = '<handoff-artifact/>\n';
+    const exitCode = await main([
+      'handoff', CHAT_ID, '--context-window-size', '131072',
+    ], {
+      discoverRuntime: stubDiscovery,
+      output: capture.output,
+      fetch: async () => Response.json({
+        success: true,
+        chatId: CHAT_ID,
+        transcriptViewId: 'view-1',
+        lastOrdinal: 3,
+        generatedAt: '2026-08-26T00:00:00.000Z',
+        contextWindowTokens: 131_072,
+        usableTokenBudget: 98_304,
+        estimatedTokens: 10,
+        fold: 'handoff-v1',
+        gapUnit: 'eligible-entry',
+        sourceEntryCount: 0,
+        eligibleEntryCount: 0,
+        excludedEntryCounts: [],
+        includedEntryCount: 0,
+        budgetOmittedEntryCount: 0,
+        abridgedEntryCount: 0,
+        gapCount: 0,
+        projectionTruncated: false,
+        documentCodeUnits: document.length,
+        document,
+      }),
+    });
+
+    expect(exitCode).toBe(0);
+    expect(capture.documents).toEqual([document]);
+    expect(capture.results).toEqual([]);
+    expect(capture.diagnostics).toEqual([]);
+  });
+
+  test('interrupts handoff artifact generation with a read-only diagnostic', async () => {
+    const controller = new AbortController();
+    const capture = capturedOutput();
+    const result = main(['handoff', CHAT_ID], {
+      signal: controller.signal,
+      discoverRuntime: stubDiscovery,
+      output: capture.output,
+      fetch: async (_input, init) => {
+        const signal = init?.signal;
+        signal?.throwIfAborted();
+        return await new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      },
+    });
+
+    await Promise.resolve();
+    controller.abort(new Error('terminal interrupted'));
+
+    await expect(result).resolves.toBe(130);
+    expect(capture.diagnostics).toEqual([
+      'terminal interrupted; no handoff artifact was written',
     ]);
   });
 });

@@ -1,11 +1,23 @@
 import { tick } from 'svelte';
+import type { ConversationScrollControllerDeps } from '$lib/chat/transcript/conversation-scroll-controller-contract.js';
 import type {
-	ActiveTranscriptState,
+	TranscriptPageApplicationGate,
 	TranscriptPageDirection,
 	TranscriptPageLoadResult,
 	TranscriptWindowTarget,
-} from '$lib/chat/transcript/active-transcript-state.svelte.js';
-import type { ConversationViewportPort } from '$lib/chat/transcript/conversation-viewport-port.js';
+} from '$lib/chat/transcript/transcript-page-progress.js';
+import { ConversationNativeScrollSettlement } from '$lib/chat/transcript/conversation-native-scroll-settlement.js';
+import type { ConversationNativeTouchPhase } from '$lib/chat/transcript/conversation-scroll-gesture.js';
+import type {
+	ConversationViewportIntentCancellationResult,
+	ConversationViewportPort,
+	ConversationViewportPosition,
+} from '$lib/chat/transcript/conversation-viewport-port.js';
+import {
+	inferConversationScrollDirection,
+	isConversationViewportAtStart,
+	isNearConversationPageBoundary,
+} from '$lib/chat/transcript/conversation-scroll-position.js';
 import type {
 	UserMessageNavigatorSelectionResult,
 	UserMessageNavigatorTarget,
@@ -15,57 +27,26 @@ const USER_SCROLL_INTENT_WINDOW_MS = 2_000;
 const MIN_PAGE_PREFETCH_DISTANCE_PX = 100;
 const EARLIER_PAGE_PREFETCH_VIEWPORTS = 2;
 const LIVE_END_REPIN_THRESHOLD_PX = 50;
-
-// Buffers extra earlier history while preserving one-viewport later paging.
-function pagePrefetchDistance(direction: TranscriptPageDirection, viewportHeight: number): number {
-	const viewportCount = direction === 'earlier' ? EARLIER_PAGE_PREFETCH_VIEWPORTS : 1;
-	return Math.max(MIN_PAGE_PREFETCH_DISTANCE_PX, viewportHeight * viewportCount);
-}
+const FEED_START_THRESHOLD_PX = 1;
 
 type PageRequestReason = 'scroll' | 'button';
+type PageApplicationPolicy = 'immediate' | 'after-native-scroll';
+type UserScrollIntentSource = 'native-touch' | 'other';
 type WindowNavigationResult = 'settled' | 'committed-unsettled' | 'invalidated';
-
 interface UserScrollIntent {
 	epoch: number;
 	direction: TranscriptPageDirection | null;
 	receivedAt: number;
 }
-
-export type ConversationScrollState = Pick<
-	ActiveTranscriptState,
-	| 'compactToRecentMessages'
-	| 'canAutoFillEarlier'
-	| 'canLoadEarlier'
-	| 'canLoadLater'
-	| 'displayMessageCount'
-	| 'feedMutationClock'
-	| 'generationId'
-	| 'hasLaterMessages'
-	| 'isLoadingMessages'
-	| 'isUserScrolledUp'
-	| 'invalidatePendingHistoryLoad'
-	| 'invalidatePendingWindowNavigation'
-	| 'loadEarlierPage'
-	| 'loadLaterPage'
-	| 'loadStatus'
-	| 'navigateToWindow'
-	| 'pageStates'
-	| 'revealEarlierLoadedRows'
-	| 'windowRevision'
->;
-
-export interface ScrollControllerDeps {
-	getScrollContainer: () => HTMLDivElement | null;
-	getViewport: () => ConversationViewportPort | null;
-	getQueueContainer: () => HTMLDivElement | undefined;
-	chatState: ConversationScrollState;
-	sessions: { selectedChatId: string | null };
-}
+type DeferredLiveEdgeIntent = { chatId: string; epoch: number };
+type NativeScrollHandoff = DeferredLiveEdgeIntent & { direction: TranscriptPageDirection | null };
 
 export class ConversationScrollController {
 	isPinnedToBottom = $state(true);
 	isScrollingToTop = $state(false);
+	isScrollingToBottom = $state(false);
 	#isAutoFillingViewport = $state(false);
+	#isViewportAtStart = $state(true);
 	#refillViewportAfterCurrentFill = false;
 	#isViewportVisible = true;
 	#initialBottomRestoreChatId = $state<string | null>(null);
@@ -75,13 +56,30 @@ export class ConversationScrollController {
 	#laterBoundaryArmed = true;
 	#earlierBoundaryRequestSignature: string | null = null;
 	#followLiveRequiresIntentAfter = 0;
-	#previousScrollTop: number | null = null;
+	#previousLogicalOffset: number | null = null;
 	#viewportOperationEpoch = 0;
+	#deferredLiveEdgeIntent: DeferredLiveEdgeIntent | null = null;
+	#nativeScrollHandoff: NativeScrollHandoff | null = null;
+	#nativeScrollSettlement: ConversationNativeScrollSettlement;
 	#isPageMutationInProgress = false;
 	#activeTargetNavigations = $state(0);
 	#resumeAutoFillAfterTargets = false;
+	#lastObservedFeedChatId: string | null;
+	#lastObservedTranscriptViewId: string;
+	#lastObservedFeedDataRevision: number;
 
-	constructor(private deps: ScrollControllerDeps) {}
+	constructor(private deps: ConversationScrollControllerDeps) {
+		this.#nativeScrollSettlement = new ConversationNativeScrollSettlement((activity) => {
+			this.deps.getViewport()?.setNativeScrollActivity(activity);
+		});
+		this.#lastObservedFeedChatId = deps.getChatId();
+		this.#lastObservedTranscriptViewId = deps.chatState.transcriptViewId;
+		this.#lastObservedFeedDataRevision = deps.chatState.feedMutationClock.dataRevision;
+		const position = deps.getViewport()?.viewportPosition() ?? null;
+		this.#previousLogicalOffset = position?.logicalOffset ?? null;
+		const isAtStart = isConversationViewportAtStart(position, FEED_START_THRESHOLD_PX);
+		if (isAtStart !== null) this.#isViewportAtStart = isAtStart;
+	}
 
 	isNearBottom(): boolean {
 		return this.deps.getViewport()?.isAtEnd(LIVE_END_REPIN_THRESHOLD_PX) ?? false;
@@ -89,27 +87,32 @@ export class ConversationScrollController {
 
 	get isPreparingInitialScroll(): boolean {
 		return (
-			this.#initialBottomPaintChatId === this.deps.sessions.selectedChatId &&
+			this.#initialBottomPaintChatId === this.deps.getChatId() &&
 			this.deps.chatState.displayMessageCount > 0 &&
 			!this.deps.chatState.isUserScrolledUp
 		);
+	}
+
+	get canScrollToTop(): boolean {
+		return this.isScrollingToTop || this.deps.chatState.canLoadEarlier || !this.#isViewportAtStart;
 	}
 
 	scrollToBottom(): void {
 		const viewport = this.deps.getViewport();
 		if (!viewport) return;
 		viewport.scrollToEnd();
-		this.#previousScrollTop = this.deps.getScrollContainer()?.scrollTop ?? this.#previousScrollTop;
+		this.#isViewportAtStart = false;
+		this.#previousLogicalOffset =
+			this.deps.getViewport()?.viewportPosition()?.logicalOffset ?? this.#previousLogicalOffset;
 		this.deps.chatState.isUserScrolledUp = false;
 		this.setPinnedToBottom(true);
 	}
 
 	async scrollToLatest(): Promise<void> {
-		const chatId = this.deps.sessions.selectedChatId;
+		const chatId = this.deps.getChatId();
 		if (!chatId) return;
 		if (!this.deps.chatState.hasLaterMessages && !this.isScrollingToTop) {
 			this.scrollToBottom();
-			this.deps.chatState.compactToRecentMessages();
 			return;
 		}
 		const result = await this.#navigateToWindow(chatId, 'latest', () =>
@@ -117,7 +120,17 @@ export class ConversationScrollController {
 		);
 		if (result === 'invalidated') return;
 		this.scrollToBottom();
-		this.deps.chatState.compactToRecentMessages();
+	}
+
+	async scrollToLatestAndFill(): Promise<void> {
+		if (this.isScrollingToBottom) return;
+		this.isScrollingToBottom = true;
+		try {
+			await this.scrollToLatest();
+			await this.fillUnderfilledViewport();
+		} finally {
+			this.isScrollingToBottom = false;
+		}
 	}
 
 	async restoreLatestWindow(chatId: string): Promise<boolean> {
@@ -130,14 +143,64 @@ export class ConversationScrollController {
 	setPinnedToBottom(isPinned: boolean): void {
 		this.isPinnedToBottom = isPinned;
 		this.deps.chatState.isUserScrolledUp = !isPinned;
+		if (!isPinned) {
+			this.#deferredLiveEdgeIntent = null;
+		}
 	}
 
 	reconcilePinnedProjection(): void {
+		const chatId = this.deps.getChatId();
+		const transcriptViewId = this.deps.chatState.transcriptViewId;
+		const dataRevision = this.deps.chatState.feedMutationClock.dataRevision;
+		const feedChanged =
+			chatId !== this.#lastObservedFeedChatId ||
+			transcriptViewId !== this.#lastObservedTranscriptViewId ||
+			dataRevision !== this.#lastObservedFeedDataRevision;
+		this.#lastObservedFeedChatId = chatId;
+		this.#lastObservedTranscriptViewId = transcriptViewId;
+		this.#lastObservedFeedDataRevision = dataRevision;
 		this.deps.chatState.isUserScrolledUp = !this.isPinnedToBottom;
+		const deferredIntent = this.#deferredLiveEdgeIntent;
+		const viewport = this.deps.getViewport();
+		if (
+			feedChanged &&
+			deferredIntent?.chatId === chatId &&
+			deferredIntent.epoch === this.#userScrollIntent.epoch &&
+			deferredIntent.epoch > this.#followLiveRequiresIntentAfter &&
+			!this.deps.chatState.hasLaterMessages &&
+			!viewport?.ownsScrollPosition() &&
+			this.isNearBottom()
+		) {
+			this.#deferredLiveEdgeIntent = null;
+			this.setPinnedToBottom(true);
+			this.#expireUserScrollIntent();
+			viewport?.scrollToEnd();
+		}
 	}
 
-	noteUserScrollIntent(direction: TranscriptPageDirection | null = null): void {
-		this.deps.getViewport()?.cancelForUserIntent(direction);
+	noteNativeTouchLifecycle(phase: ConversationNativeTouchPhase): void {
+		this.#nativeScrollSettlement.noteTouch(phase);
+	}
+
+	finishDirectionlessUserScrollIntent(): void {
+		if (this.#userScrollIntent.direction !== null) return;
+		this.#expireUserScrollIntent();
+		this.#nativeScrollHandoff = null;
+	}
+
+	cancelNativeScroll(viewport = this.deps.getViewport()): void {
+		this.#nativeScrollSettlement.cancel();
+		viewport?.setNativeScrollActivity('idle');
+	}
+
+	noteUserScrollIntent(
+		direction: TranscriptPageDirection | null = null,
+		source: UserScrollIntentSource = 'other',
+	): void {
+		if (source === 'other') this.cancelNativeScroll();
+		this.#deferredLiveEdgeIntent = null;
+		this.#nativeScrollHandoff = null;
+		const cancellation = this.deps.getViewport()?.cancelForUserIntent(direction);
 		// Continued scrolling owns the page's viewport position without cancelling its
 		// data request. Explicit navigation still advances the shared operation epoch.
 		if (this.#isPageMutationInProgress) {
@@ -146,22 +209,24 @@ export class ConversationScrollController {
 			this.#cancelViewportOperations();
 		}
 		this.#clearInitialBottomRestore();
-		this.#previousScrollTop = this.deps.getScrollContainer()?.scrollTop ?? this.#previousScrollTop;
+		this.#previousLogicalOffset =
+			this.deps.getViewport()?.viewportPosition()?.logicalOffset ?? this.#previousLogicalOffset;
 		const intentEpoch = this.#userScrollIntent.epoch + 1;
 		this.#userScrollIntent = {
 			epoch: intentEpoch,
 			direction,
 			receivedAt: performance.now(),
 		};
+		this.#recordNativeScrollHandoff(cancellation, intentEpoch, direction);
 		// Evaluates a clamped edge after the gesture because another wheel or key input
 		// at that edge may not produce the usual scroll event.
 		if (direction) {
-			const chatId = this.deps.sessions.selectedChatId;
+			const chatId = this.deps.getChatId();
 			queueMicrotask(() => {
 				if (
 					this.#userScrollIntent.epoch !== intentEpoch ||
 					this.#userScrollIntent.direction !== direction ||
-					this.deps.sessions.selectedChatId !== chatId
+					this.deps.getChatId() !== chatId
 				) {
 					return;
 				}
@@ -174,6 +239,7 @@ export class ConversationScrollController {
 		// The next chat's paint gate must not be completed by a deferred end restore
 		// that still belongs to the prior virtual surface.
 		this.deps.getViewport()?.cancelPendingLayoutMutation();
+		this.cancelNativeScroll();
 		this.#cancelViewportOperations();
 		this.#resetPagingContext();
 		this.#initialBottomRestoreChatId = chatId;
@@ -181,14 +247,14 @@ export class ConversationScrollController {
 	}
 
 	completeInitialBottomRestore(): void {
-		if (this.#initialBottomRestoreChatId !== this.deps.sessions.selectedChatId) return;
+		if (this.#initialBottomRestoreChatId !== this.deps.getChatId()) return;
 		if (this.deps.chatState.displayMessageCount === 0) return;
 		this.#initialBottomPaintChatId = null;
 		this.#initialBottomRestoreChatId = null;
 	}
 
 	reconcileInitialBottomRestore(autoScrollToBottom: boolean): void {
-		if (this.#initialBottomRestoreChatId !== this.deps.sessions.selectedChatId) return;
+		if (this.#initialBottomRestoreChatId !== this.deps.getChatId()) return;
 		if (this.#isAutoFillingViewport || this.#activeTargetNavigations > 0) return;
 		if (
 			!autoScrollToBottom ||
@@ -208,9 +274,10 @@ export class ConversationScrollController {
 	}
 
 	async scrollToTop(): Promise<void> {
-		const chatId = this.deps.sessions.selectedChatId;
-		if (!chatId) return;
+		const chatId = this.deps.getChatId();
+		if (!chatId || this.isScrollingToTop) return;
 
+		this.cancelNativeScroll();
 		this.isScrollingToTop = true;
 		try {
 			const result = await this.#navigateToWindow(chatId, 'initial', () =>
@@ -219,6 +286,7 @@ export class ConversationScrollController {
 			if (result === 'invalidated') return;
 			this.noteUserScrollIntent('earlier');
 			this.deps.getViewport()?.scrollToStart();
+			this.#isViewportAtStart = true;
 			await this.fillUnderfilledViewport();
 		} finally {
 			this.isScrollingToTop = false;
@@ -228,12 +296,49 @@ export class ConversationScrollController {
 	handleScroll(): void {
 		const node = this.deps.getScrollContainer();
 		if (!node || !this.#isViewportVisible || node.clientHeight <= 0) return;
-		const inferredDirection = this.#inferScrollDirection(node.scrollTop);
+		this.#nativeScrollSettlement.noteScroll();
+		const viewport = this.deps.getViewport();
+		const position = viewport?.viewportPosition() ?? null;
+		if (viewport?.ownsScrollPosition()) {
+			const ownedDirection = inferConversationScrollDirection(
+				this.#previousLogicalOffset,
+				position,
+			);
+			if (position) this.#previousLogicalOffset = position.logicalOffset;
+			this.#resumeNativeScrollHandoff(ownedDirection, viewport);
+			const chatId = this.deps.getChatId();
+			if (
+				chatId &&
+				!this.deps.chatState.hasLaterMessages &&
+				this.#userScrollIntent.direction === 'later' &&
+				this.#userScrollIntent.epoch > this.#followLiveRequiresIntentAfter &&
+				this.#hasRecentUserScrollIntent() &&
+				this.isNearBottom()
+			) {
+				this.#deferredLiveEdgeIntent = { chatId, epoch: this.#userScrollIntent.epoch };
+			}
+			return;
+		}
+		const inferredDirection = inferConversationScrollDirection(
+			this.#previousLogicalOffset,
+			position,
+		);
+		if (position) this.#previousLogicalOffset = position.logicalOffset;
+		const resumedNativeScroll = this.#resumeNativeScrollHandoff(inferredDirection, viewport);
 		if (this.#isPageMutationInProgress) {
+			this.#applyInferredIntentDirection(inferredDirection, resumedNativeScroll);
 			this.#preserveHistoryBrowsing();
 			return;
 		}
-		if (this.deps.getViewport()?.ownsScrollPosition()) return;
+		this.#syncViewportStart(position);
+		this.#deferredLiveEdgeIntent = null;
+		this.#reconcileUserScroll(inferredDirection, position);
+	}
+
+	#reconcileUserScroll(
+		inferredDirection: TranscriptPageDirection | null,
+		position?: ConversationViewportPosition | null,
+	): void {
 		this.#applyInferredIntentDirection(inferredDirection);
 		const nearBottom = this.isNearBottom();
 		const hasRecentUserScrollIntent = this.#hasRecentUserScrollIntent();
@@ -247,25 +352,25 @@ export class ConversationScrollController {
 			if (hasFreshFollowIntent) {
 				this.deps.chatState.isUserScrolledUp = false;
 				this.setPinnedToBottom(true);
-				this.#userScrollIntent = { ...this.#userScrollIntent, receivedAt: 0 };
+				this.#expireUserScrollIntent();
 				this.deps.getViewport()?.scrollToEnd();
-				void this.#compactAtLiveEdge(this.deps.sessions.selectedChatId);
 			} else if (!nearBottom || this.#userScrollIntent.direction === 'earlier') {
 				this.#preserveHistoryBrowsing();
 			}
 		} else if (!nearBottom && (this.isPinnedToBottom || !this.deps.chatState.isUserScrolledUp)) {
+			// Resize observers correct layout drift; scroll events preserve explicit positioning.
 			return;
 		}
 
-		this.#handleBoundaryProximity('earlier', this.#isNearPageBoundary('earlier'));
-		this.#handleBoundaryProximity('later', this.#isNearPageBoundary('later'));
+		this.#handleBoundaryProximity('earlier', this.#isNearPageBoundary('earlier', position));
+		this.#handleBoundaryProximity('later', this.#isNearPageBoundary('later', position));
 	}
 
 	async requestPage(
 		direction: TranscriptPageDirection,
 		reason: PageRequestReason,
 	): Promise<TranscriptPageLoadResult> {
-		const chatId = this.deps.sessions.selectedChatId;
+		const chatId = this.deps.getChatId();
 		if (!chatId || !this.#canRequestPage(direction, reason === 'button')) return 'invalidated';
 		const requestIntentEpoch = this.#userScrollIntent.epoch;
 		const requestBoundarySignature =
@@ -287,14 +392,19 @@ export class ConversationScrollController {
 		let result: TranscriptPageLoadResult;
 		let continuedPageIntent: boolean;
 		try {
-			result = await this.#mutatePage(direction, () => {
-				if (direction === 'earlier' && this.deps.chatState.revealEarlierLoadedRows()) {
-					return 'loaded';
-				}
-				return direction === 'earlier'
-					? this.deps.chatState.loadEarlierPage(chatId)
-					: this.deps.chatState.loadLaterPage(chatId);
-			});
+			result = await this.#mutatePage(
+				direction,
+				async (applicationGate) => {
+					if (direction === 'earlier' && this.deps.chatState.hasEarlierRowsToReveal) {
+						if (applicationGate && (await applicationGate()) !== 'apply') return 'invalidated';
+						if (this.deps.chatState.revealEarlierLoadedRows()) return 'loaded';
+					}
+					return direction === 'earlier'
+						? this.deps.chatState.loadEarlierPage(chatId, applicationGate)
+						: this.deps.chatState.loadLaterPage(chatId, applicationGate);
+				},
+				reason === 'scroll' ? 'after-native-scroll' : 'immediate',
+			);
 		} finally {
 			const latestIntentEpoch = this.#userScrollIntent.epoch;
 			continuedPageIntent =
@@ -316,8 +426,9 @@ export class ConversationScrollController {
 				),
 			};
 			this.#isPageMutationInProgress = false;
+			if (this.deps.getChatId() === chatId) this.#syncViewportStart();
 		}
-		if (this.deps.sessions.selectedChatId !== chatId) return 'invalidated';
+		if (this.deps.getChatId() !== chatId) return 'invalidated';
 		if (
 			direction === 'earlier' &&
 			result === 'invalidated' &&
@@ -327,19 +438,7 @@ export class ConversationScrollController {
 		}
 		this.#syncBoundaryLatch(direction);
 		if (reason === 'button') this.#preserveHistoryBrowsing();
-		const earlierBoundaryAdvanced =
-			direction === 'earlier' &&
-			requestBoundarySignature !== null &&
-			this.#earlierBoundarySignature() !== requestBoundarySignature;
-		const shouldContinueEarlierPrefetch =
-			direction === 'earlier' &&
-			earlierBoundaryAdvanced &&
-			this.#userScrollIntent.direction === 'earlier';
-		if (
-			(continuedPageIntent || shouldContinueEarlierPrefetch) &&
-			this.#isNearPageBoundary(direction) &&
-			(result === 'loaded' || earlierBoundaryAdvanced)
-		) {
+		if (continuedPageIntent && this.#isNearPageBoundary(direction) && result === 'loaded') {
 			if (direction === 'later') this.#laterBoundaryArmed = true;
 			this.#handleBoundaryProximity(direction, true);
 		}
@@ -348,7 +447,7 @@ export class ConversationScrollController {
 
 	async loadEarlierPageForNavigator(chatId: string): Promise<TranscriptPageLoadResult> {
 		const viewport = this.deps.getViewport();
-		if (!viewport || this.deps.sessions.selectedChatId !== chatId) return 'invalidated';
+		if (!viewport || this.deps.getChatId() !== chatId) return 'invalidated';
 		const operationEpoch = this.#beginViewportOperation();
 		const shouldRemainPinned = this.isPinnedToBottom || !this.deps.chatState.isUserScrolledUp;
 		const result = await this.deps.chatState.loadEarlierPage(chatId);
@@ -373,10 +472,11 @@ export class ConversationScrollController {
 
 	async jumpToMessageRow(
 		target: UserMessageNavigatorTarget,
+		options: { viewportOffset?: number } = {},
 	): Promise<UserMessageNavigatorSelectionResult> {
 		if (
-			this.deps.sessions.selectedChatId !== target.chatId ||
-			this.deps.chatState.generationId !== target.generationId
+			this.deps.getChatId() !== target.chatId ||
+			this.deps.chatState.transcriptViewId !== target.transcriptViewId
 		) {
 			return 'unavailable';
 		}
@@ -387,8 +487,8 @@ export class ConversationScrollController {
 			this.deps.chatState.invalidatePendingHistoryLoad();
 			await tick();
 			if (
-				this.deps.sessions.selectedChatId !== target.chatId ||
-				this.deps.chatState.generationId !== target.generationId
+				this.deps.getChatId() !== target.chatId ||
+				this.deps.chatState.transcriptViewId !== target.transcriptViewId
 			) {
 				return 'cancelled';
 			}
@@ -398,7 +498,9 @@ export class ConversationScrollController {
 			this.#preserveHistoryBrowsing();
 			const result = await viewport.scrollToTarget(
 				{ kind: 'row', id: target.rowId },
-				{ align: 'center' },
+				options.viewportOffset === undefined
+					? { align: 'center' }
+					: { viewportOffset: options.viewportOffset },
 			);
 			if (!this.#isCurrentViewportOperation(target.chatId, operationEpoch)) return 'cancelled';
 			if (result === 'cancelled') return 'cancelled';
@@ -419,7 +521,7 @@ export class ConversationScrollController {
 	}
 
 	async jumpToDomAnchor(anchorId: string): Promise<boolean> {
-		const chatId = this.deps.sessions.selectedChatId;
+		const chatId = this.deps.getChatId();
 		const viewport = this.deps.getViewport();
 		if (!chatId || !viewport) return false;
 		let shouldResumeAutoFill = false;
@@ -442,7 +544,7 @@ export class ConversationScrollController {
 	}
 
 	async fillUnderfilledViewport(): Promise<void> {
-		const chatId = this.deps.sessions.selectedChatId;
+		const chatId = this.deps.getChatId();
 		if (
 			!chatId ||
 			!this.#isViewportVisible ||
@@ -463,7 +565,7 @@ export class ConversationScrollController {
 		try {
 			// Deliberately chains pages only while the visible viewport remains underfilled.
 			// This is the sole geometry-driven paging path.
-			while (this.deps.sessions.selectedChatId === chatId && this.#isViewportVisible) {
+			while (this.deps.getChatId() === chatId && this.#isViewportVisible) {
 				if (this.#activeTargetNavigations > 0) return;
 				const layout = await viewport.waitForLayout({
 					minimumDataRevision: this.deps.chatState.feedMutationClock.dataRevision,
@@ -476,7 +578,7 @@ export class ConversationScrollController {
 				if (this.deps.chatState.hasLaterMessages) {
 					if (!this.#canRequestPage('later')) return;
 					result = await this.#mutatePage('later', () => this.deps.chatState.loadLaterPage(chatId));
-				} else if (this.deps.chatState.canAutoFillEarlier) {
+				} else if (this.deps.chatState.canLoadEarlier) {
 					if (!this.#canRequestPage('earlier')) return;
 					if (this.deps.chatState.revealEarlierLoadedRows()) {
 						result = await this.#waitForCurrentLayout('loaded');
@@ -511,7 +613,7 @@ export class ConversationScrollController {
 			if (!this.#isViewportVisible || this.#activeTargetNavigations > 0 || delta === 0) return;
 			const viewport = this.deps.getViewport();
 			if (!viewport) return;
-			if (this.isPinnedToBottom) viewport.scrollToEnd();
+			if (this.isPinnedToBottom) this.scrollToBottom();
 			else viewport.scrollBy(delta);
 		});
 		observer.observe(host);
@@ -527,7 +629,7 @@ export class ConversationScrollController {
 			if (nextHeight <= 0 || nextHeight === previousHeight) return;
 			previousHeight = nextHeight;
 			if (this.#isViewportVisible && this.#activeTargetNavigations === 0 && this.isPinnedToBottom) {
-				this.deps.getViewport()?.scrollToEnd();
+				this.scrollToBottom();
 			}
 		});
 		observer.observe(scroller);
@@ -537,35 +639,40 @@ export class ConversationScrollController {
 	setViewportVisible(isVisible: boolean): void {
 		if (isVisible === this.#isViewportVisible) return;
 		this.#isViewportVisible = isVisible;
+		if (!isVisible) this.cancelNativeScroll();
 		this.#cancelViewportOperations();
-		this.#previousScrollTop = this.deps.getScrollContainer()?.scrollTop ?? null;
+		this.#previousLogicalOffset =
+			this.deps.getViewport()?.viewportPosition()?.logicalOffset ?? null;
 		if (!isVisible) return;
 		void this.#restoreVisibleViewport();
 	}
 
-	handleHalfPageScroll(event: KeyboardEvent): void {
+	// Scrolls the feed through its virtual viewport and reconciles pinning state.
+	scrollFeedHalfPage(direction: TranscriptPageDirection): void {
 		const scrollContainer = this.deps.getScrollContainer();
-		if (!scrollContainer || !event.ctrlKey || event.key !== 'u') return;
-		const active = document.activeElement;
-		const inTextarea = active?.tagName === 'TEXTAREA';
-		const inContainer = scrollContainer.contains(active) || active === scrollContainer;
-		if (!inTextarea && !inContainer) return;
-		event.preventDefault();
-		this.noteUserScrollIntent('earlier');
-		this.deps.getViewport()?.scrollBy(-scrollContainer.clientHeight / 2);
+		if (!scrollContainer) return;
+		this.noteUserScrollIntent(direction);
+		const half = scrollContainer.clientHeight / 2;
+		const viewport = this.deps.getViewport();
+		viewport?.scrollBy(direction === 'later' ? half : -half);
+		if (viewport) this.#reconcileUserScroll(direction);
 	}
 
 	async #mutatePage(
 		direction: TranscriptPageDirection,
-		mutate: () => Promise<TranscriptPageLoadResult> | TranscriptPageLoadResult,
+		mutate: (
+			applicationGate: TranscriptPageApplicationGate | undefined,
+		) => Promise<TranscriptPageLoadResult> | TranscriptPageLoadResult,
+		applicationPolicy: PageApplicationPolicy = 'immediate',
 	): Promise<TranscriptPageLoadResult> {
-		const chatId = this.deps.sessions.selectedChatId;
+		const chatId = this.deps.getChatId();
 		const viewport = this.deps.getViewport();
 		if (!chatId || !viewport) return 'invalidated';
 		const operationEpoch = this.#beginViewportOperation();
 		const userIntentEpoch = this.#userScrollIntent.epoch;
 		const windowRevision = this.deps.chatState.windowRevision;
-		const result = await mutate();
+		const applicationGate = this.#pageApplicationGate(chatId, operationEpoch, applicationPolicy);
+		const result = await mutate(applicationGate);
 		if (
 			result === 'invalidated' ||
 			this.deps.chatState.windowRevision !== windowRevision ||
@@ -590,6 +697,26 @@ export class ConversationScrollController {
 			: 'invalidated';
 	}
 
+	#pageApplicationGate(
+		chatId: string,
+		operationEpoch: number,
+		policy: PageApplicationPolicy,
+	): TranscriptPageApplicationGate | undefined {
+		if (policy === 'immediate') return undefined;
+		let decision: ReturnType<TranscriptPageApplicationGate> | null = null;
+		return () => {
+			decision ??= (async () => {
+				const settlement = await this.#nativeScrollSettlement.waitUntilIdle();
+				return settlement === 'settled' &&
+					this.#isViewportVisible &&
+					this.#isCurrentViewportOperation(chatId, operationEpoch)
+					? 'apply'
+					: 'invalidated';
+			})();
+			return decision;
+		};
+	}
+
 	async #waitForCurrentLayout(result: TranscriptPageLoadResult): Promise<TranscriptPageLoadResult> {
 		const layout = await this.deps.getViewport()?.waitForLayout({
 			minimumDataRevision: this.deps.chatState.feedMutationClock.dataRevision,
@@ -597,17 +724,24 @@ export class ConversationScrollController {
 		return layout === 'settled' ? result : 'invalidated';
 	}
 
-	#inferScrollDirection(scrollTop: number): TranscriptPageDirection | null {
-		const previousTop = this.#previousScrollTop;
-		this.#previousScrollTop = scrollTop;
-		if (previousTop === null || previousTop === scrollTop) return null;
-		return scrollTop < previousTop ? 'earlier' : 'later';
+	#syncViewportStart(position?: ConversationViewportPosition | null): void {
+		const isViewportAtStart = isConversationViewportAtStart(
+			position === undefined ? (this.deps.getViewport()?.viewportPosition() ?? null) : position,
+			FEED_START_THRESHOLD_PX,
+		);
+		if (isViewportAtStart === null) return;
+		if (this.#isViewportAtStart !== isViewportAtStart) {
+			this.#isViewportAtStart = isViewportAtStart;
+		}
 	}
 
-	#applyInferredIntentDirection(direction: TranscriptPageDirection | null): void {
+	#applyInferredIntentDirection(
+		direction: TranscriptPageDirection | null,
+		cancellationAlreadyApplied = false,
+	): void {
 		if (!direction || !this.#hasRecentUserScrollIntent()) return;
 		if (this.#userScrollIntent.direction === null) {
-			this.deps.getViewport()?.cancelForUserIntent(direction);
+			if (!cancellationAlreadyApplied) this.deps.getViewport()?.cancelForUserIntent(direction);
 			this.#userScrollIntent = { ...this.#userScrollIntent, direction };
 		}
 		if (this.#userScrollIntent.direction === direction) {
@@ -627,19 +761,11 @@ export class ConversationScrollController {
 		} else if (!this.#laterBoundaryArmed) {
 			return;
 		}
-		// Earlier browsing remains armed across a slow drag or momentum scroll and
-		// advances only with the cursor. Later paging still requires fresh input.
 		const intent = this.#userScrollIntent;
 		const hasEligibleIntent =
-			direction === 'earlier'
-				? intent.direction === 'earlier' &&
-					((intent.epoch > this.#consumedIntentEpoch.earlier &&
-						this.#hasRecentUserScrollIntent()) ||
-						(this.#earlierBoundaryRequestSignature !== null &&
-							this.#earlierBoundaryRequestSignature !== this.#earlierBoundarySignature()))
-				: intent.epoch > this.#consumedIntentEpoch.later &&
-					intent.direction === 'later' &&
-					this.#hasRecentUserScrollIntent();
+			intent.epoch > this.#consumedIntentEpoch[direction] &&
+			intent.direction === direction &&
+			this.#hasRecentUserScrollIntent();
 		if (!hasEligibleIntent) {
 			return;
 		}
@@ -659,7 +785,7 @@ export class ConversationScrollController {
 		}
 		return direction === 'earlier'
 			? this.deps.chatState.canLoadEarlier
-			: this.deps.chatState.canLoadLater;
+			: this.deps.chatState.hasLaterMessages;
 	}
 
 	#syncBoundaryLatch(direction: TranscriptPageDirection): void {
@@ -668,19 +794,27 @@ export class ConversationScrollController {
 		else this.#laterBoundaryArmed = true;
 	}
 
-	#isNearPageBoundary(direction: TranscriptPageDirection): boolean {
+	#isNearPageBoundary(
+		direction: TranscriptPageDirection,
+		position?: ConversationViewportPosition | null,
+	): boolean {
 		const scroller = this.deps.getScrollContainer();
 		if (!scroller || scroller.clientHeight <= 0) return false;
-		const distance = pagePrefetchDistance(direction, scroller.clientHeight);
-		return direction === 'earlier'
-			? scroller.scrollTop <= distance
-			: (this.deps.getViewport()?.isAtEnd(distance) ?? false);
+		const viewport = this.deps.getViewport();
+		return isNearConversationPageBoundary({
+			direction,
+			position: position === undefined ? (viewport?.viewportPosition() ?? null) : position,
+			viewportHeight: scroller.clientHeight,
+			minimumDistance: MIN_PAGE_PREFETCH_DISTANCE_PX,
+			earlierViewportCount: EARLIER_PAGE_PREFETCH_VIEWPORTS,
+			isAtEnd: (distance) => viewport?.isAtEnd(distance) ?? false,
+		});
 	}
 
 	#earlierBoundarySignature(): string {
 		return [
-			this.deps.sessions.selectedChatId ?? '',
-			this.deps.chatState.generationId,
+			this.deps.getChatId() ?? '',
+			this.deps.chatState.transcriptViewId,
 			this.deps.chatState.windowRevision,
 			this.deps.chatState.feedMutationClock.lastRevisionByKind['history-earlier'],
 		].join(':');
@@ -688,17 +822,19 @@ export class ConversationScrollController {
 
 	#isCurrentViewportOperation(chatId: string, operationEpoch: number): boolean {
 		return (
-			this.deps.sessions.selectedChatId === chatId &&
+			this.deps.getChatId() === chatId &&
 			this.#viewportOperationEpoch === operationEpoch
 		);
 	}
 
 	#beginViewportOperation(): number {
-		this.deps.chatState.invalidatePendingWindowNavigation();
-		return ++this.#viewportOperationEpoch;
+		this.#cancelViewportOperations();
+		return this.#viewportOperationEpoch;
 	}
 
 	#cancelViewportOperations(): void {
+		this.#deferredLiveEdgeIntent = null;
+		this.#nativeScrollHandoff = null;
 		this.deps.chatState.invalidatePendingWindowNavigation();
 		this.#viewportOperationEpoch += 1;
 	}
@@ -715,20 +851,12 @@ export class ConversationScrollController {
 		}
 	}
 
-	async #compactAtLiveEdge(chatId: string | null): Promise<void> {
-		if (!chatId || !this.deps.chatState.compactToRecentMessages()) return;
-		await tick();
-		if (this.deps.sessions.selectedChatId !== chatId || this.deps.chatState.isUserScrolledUp)
-			return;
-		this.scrollToBottom();
-	}
-
 	async #navigateToWindow(
 		chatId: string,
 		target: TranscriptWindowTarget,
 		onCommitted: () => void,
 	): Promise<WindowNavigationResult> {
-		if (this.deps.sessions.selectedChatId !== chatId) return 'invalidated';
+		if (this.deps.getChatId() !== chatId) return 'invalidated';
 		const operationEpoch = this.#beginViewportOperation();
 		const result = await this.deps.chatState.navigateToWindow(chatId, target);
 		if (result !== 'loaded' || !this.#isCurrentViewportOperation(chatId, operationEpoch)) {
@@ -744,26 +872,28 @@ export class ConversationScrollController {
 	}
 
 	#resetPagingContext(): void {
+		this.#nativeScrollHandoff = null;
 		const epoch = this.#userScrollIntent.epoch;
 		this.#consumedIntentEpoch = { earlier: epoch, later: epoch };
 		this.#laterBoundaryArmed = true;
 		this.#earlierBoundaryRequestSignature = null;
 		this.#followLiveRequiresIntentAfter = epoch;
-		this.#previousScrollTop = this.deps.getScrollContainer()?.scrollTop ?? null;
+		this.#previousLogicalOffset =
+			this.deps.getViewport()?.viewportPosition()?.logicalOffset ?? null;
 	}
-
 	#preserveHistoryBrowsing(): void {
 		this.deps.chatState.isUserScrolledUp = true;
 		this.setPinnedToBottom(false);
 	}
-
+	#expireUserScrollIntent(): void {
+		this.#userScrollIntent = { ...this.#userScrollIntent, receivedAt: 0 };
+	}
 	#hasRecentUserScrollIntent(): boolean {
 		return (
 			this.#userScrollIntent.receivedAt > 0 &&
 			performance.now() - this.#userScrollIntent.receivedAt <= USER_SCROLL_INTENT_WINDOW_MS
 		);
 	}
-
 	#hasContinuedPageIntent(direction: TranscriptPageDirection, requestIntentEpoch: number): boolean {
 		return (
 			this.#userScrollIntent.epoch > requestIntentEpoch &&
@@ -771,7 +901,39 @@ export class ConversationScrollController {
 			this.#hasRecentUserScrollIntent()
 		);
 	}
-
+	#recordNativeScrollHandoff(
+		cancellation: ConversationViewportIntentCancellationResult | undefined,
+		epoch: number,
+		direction: TranscriptPageDirection | null,
+	): void {
+		const chatId = this.deps.getChatId();
+		if (cancellation !== 'preserved-earlier-prepend' || !chatId) return;
+		this.#nativeScrollHandoff = { chatId, epoch, direction };
+	}
+	#resumeNativeScrollHandoff(
+		direction: TranscriptPageDirection | null,
+		viewport: ConversationViewportPort | null,
+	): boolean {
+		const handoff = this.#nativeScrollHandoff;
+		if (!handoff) return false;
+		if (
+			handoff.chatId !== this.deps.getChatId() ||
+			handoff.epoch !== this.#userScrollIntent.epoch
+		) {
+			this.#nativeScrollHandoff = null;
+			return false;
+		}
+		if (!direction) return false;
+		this.#nativeScrollHandoff = null;
+		if (
+			(handoff.direction !== null && handoff.direction !== direction) ||
+			!viewport?.ownsScrollPosition()
+		) {
+			return false;
+		}
+		viewport.cancelForUserIntent(direction);
+		return true;
+	}
 	async #restoreVisibleViewport(): Promise<void> {
 		const operationEpoch = this.#viewportOperationEpoch;
 		await tick();

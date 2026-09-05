@@ -8,17 +8,21 @@ import type {
 } from '../../common/chat-command-contracts.js';
 import type { ChatRegistryEntry } from '../chats/store.js';
 import { isStopSatisfied, type ChatStopOutcome } from '../../common/chat-types.js';
+import { prepareAgentHandoffCommand } from '../agents/agent-handoff-command.js';
+import { runOptionsForCommand } from '../agents/agent-run-command-input.js';
 import { runProjectPathUpdateTransaction } from '../agents/project-path-update-transaction.js';
+import type { StartedAgentSession } from '../agents/session-types.js';
 import {
+  hasPendingTurnInput,
   toClientChatExecutionControlState,
 } from '../chat-execution/control-state.ts';
 import { createLogger } from '../lib/log.js';
+import { withCurrentExecutionControl } from '../lib/command-execution-control-error.js';
 import { assertRealWithinProjectBase, isProjectBoundaryError } from '../lib/path-boundary.js';
 import {
   CommandSupport,
   CommandValidationError,
   commandResultFromRecord,
-  runOptionsForCommand,
   type CompactInput,
   type DeleteChatInput,
   type PermissionDecisionInput,
@@ -27,6 +31,8 @@ import {
   type UpdateProjectPathInput,
 } from './command-support.js';
 import type { CommandLedgerRecord } from './command-ledger.js';
+import { TransientControlActionError } from '../chats/chat-transient-feed.js';
+import { PermissionNotActionableError } from '../ledger/errors.js';
 
 const logger = createLogger('commands:session');
 
@@ -44,16 +50,25 @@ export class SessionCommands {
   }
 
   private async submitRunLocked(input: SubmitRunInput): Promise<CommandAcceptedResponse> {
+    await this.support.assertCurrentTranscriptView(input.chatId, input.transcriptViewId);
     const normalizedInput = {
       chatId: input.chatId,
+      transcriptViewId: input.transcriptViewId,
       command: input.command,
       images: input.images,
       clientRequestId: input.clientRequestId,
       clientMessageId: input.clientMessageId,
-      options: runOptionsForCommand(input),
+      options: {
+        ...(input.handoff ? {} : runOptionsForCommand(input)),
+        ...(input.excludedResendOrdinals?.length
+          ? { excludedResendOrdinals: input.excludedResendOrdinals }
+          : {}),
+      },
       expectedAgentId: input.expectedAgentId,
       tagsToAdd: input.tagsToAdd,
       permissionFallbackPolicy: input.permissionFallbackPolicy,
+      handoff: input.handoff,
+      userMessagePresentation: input.userMessagePresentation,
     };
     const replay = await this.support.replayHttpRun(normalizedInput);
     if (replay) {
@@ -72,6 +87,33 @@ export class SessionCommands {
         409,
       );
     }
+    if (input.handoff) {
+      const handoffCommand = await prepareAgentHandoffCommand({
+        chatId: input.chatId,
+        clientRequestId: input.clientRequestId,
+        handoff: input.handoff,
+        command: input.command,
+        source: chat,
+        permissionFallbackPolicy: input.permissionFallbackPolicy,
+        service: this.deps.handoffs,
+        execution: this.deps.queue,
+      });
+      await this.support.assertAttachmentsSupported({
+        ...handoffCommand.target, attachments: input.images ?? [],
+      });
+      normalizedInput.options = {
+        ...handoffCommand.options,
+        ...(input.excludedResendOrdinals?.length
+          ? { excludedResendOrdinals: input.excludedResendOrdinals }
+          : {}),
+      };
+      const result = await this.support.submitHttpRun(
+        normalizedInput,
+        handoffCommand.preparation,
+      );
+      if (input.tagsToAdd?.length) this.deps.chats.addTags(input.chatId, input.tagsToAdd);
+      return result;
+    }
     if (!input.model && !chat.model) {
       throw new CommandValidationError(
         'INCOMPLETE_EXECUTION_CONFIG',
@@ -79,6 +121,13 @@ export class SessionCommands {
         422,
       );
     }
+    await this.support.assertAttachmentsSupported({
+      agentId: chat.agentId,
+      model: input.model ?? chat.model!,
+      apiProviderId: input.apiProviderId === undefined ? chat.apiProviderId : input.apiProviderId,
+      modelEndpointId: input.modelEndpointId === undefined ? chat.modelEndpointId : input.modelEndpointId,
+      attachments: input.images ?? [],
+    });
     const effectivePermissionMode = input.permissionMode ?? chat.permissionMode;
     if (
       input.permissionFallbackPolicy === 'require-explicit-bypass'
@@ -107,34 +156,10 @@ export class SessionCommands {
       );
     }
     if (input.permissionMode !== undefined || input.thinkingMode !== undefined) {
-      const catalog = await this.deps.agents.getAgentCatalogEntry(chat.agentId);
-      if (!catalog) {
-        throw new CommandValidationError(
-          'UNSUPPORTED_AGENT',
-          `Unsupported agent: ${chat.agentId}`,
-          422,
-        );
-      }
-      if (
-        input.permissionMode !== undefined
-        && !catalog.supportedPermissionModes.includes(input.permissionMode)
-      ) {
-        throw new CommandValidationError(
-          'VALIDATION_FAILED',
-          `Permission mode ${input.permissionMode} is not supported by ${chat.agentId}`,
-          422,
-        );
-      }
-      if (
-        input.thinkingMode !== undefined
-        && !catalog.supportedThinkingModes.includes(input.thinkingMode)
-      ) {
-        throw new CommandValidationError(
-          'VALIDATION_FAILED',
-          `Thinking mode ${input.thinkingMode} is not supported by ${chat.agentId}`,
-          422,
-        );
-      }
+      this.deps.agents.assertExecutionModeSelectionSupported(chat.agentId, {
+        permissionMode: input.permissionMode,
+        thinkingMode: input.thinkingMode,
+      });
     }
 
     const result = await this.support.submitHttpRun(normalizedInput);
@@ -144,13 +169,19 @@ export class SessionCommands {
 
   async deleteChat(input: DeleteChatInput): Promise<{ success: true; chatId: string }> {
     const chatId = input.chatId.trim();
-    if (!chatId) {
-      throw new CommandValidationError('VALIDATION_FAILED', 'chatId is required');
-    }
+    if (!chatId) throw new CommandValidationError('VALIDATION_FAILED', 'chatId is required');
+    this.support.requireChat(chatId);
+    this.deps.handoffs.cancelPreparation(chatId);
     return this.support.withChatMutationLock(chatId, () => this.deleteChatLocked(chatId));
   }
 
   async submitPermissionDecision(input: PermissionDecisionInput): Promise<CommandAcceptedResponse> {
+    return this.support.withChatMutationLock(input.chatId, () => this.submitPermissionDecisionLocked(input));
+  }
+
+  private async submitPermissionDecisionLocked(
+    input: PermissionDecisionInput,
+  ): Promise<CommandAcceptedResponse> {
     this.support.requireChat(input.chatId);
     const ledger = await this.deps.ledger.accept({
       commandType: 'permission-decision',
@@ -158,25 +189,38 @@ export class SessionCommands {
       clientRequestId: this.support.requireClientRequestId(input.clientRequestId),
       payload: {
         chatId: input.chatId,
-        permissionRequestId: input.permissionRequestId,
+        permissionOccurrenceId: input.permissionOccurrenceId,
         allow: input.allow,
         alwaysAllow: input.alwaysAllow,
+        control: input.control,
         ...(input.response ? { response: input.response } : {}),
       },
     });
     this.support.throwOnConflict(ledger, 'Conflicting permission decision retry');
     if (ledger.kind !== 'duplicate') {
       try {
-        this.deps.agents.resolvePermission(input.chatId, input.permissionRequestId, {
+        this.deps.transientFeeds.validateAction(input.control);
+        await this.deps.agents.resolvePermission(input.chatId, input.permissionOccurrenceId, {
           allow: input.allow,
           alwaysAllow: input.alwaysAllow,
           response: input.response,
-        });
+        }, input.control);
         await this.deps.ledger.settleTerminal(ledger.record.key, 'finished');
       } catch (error) {
         await this.deps.ledger.settleTerminal(ledger.record.key, 'failed', {
           error: error instanceof Error ? error.message : String(error),
         });
+        if (
+          error instanceof TransientControlActionError
+          || error instanceof PermissionNotActionableError
+        ) {
+          throw new CommandValidationError(
+            'VALIDATION_FAILED',
+            'This permission request is no longer actionable',
+            409,
+            false,
+          );
+        }
         throw error;
       }
     }
@@ -185,11 +229,15 @@ export class SessionCommands {
 
   async submitStop(input: StopInput): Promise<AgentStopResponse> {
     this.support.requireChat(input.chatId);
+    this.support.requireClientRequestId(input.clientRequestId);
+    this.deps.handoffs.cancelPreparation(input.chatId);
     return this.support.withChatMutationLock(input.chatId, () => this.submitStopLocked(input));
   }
 
   async submitInterruptAndSend(input: StopInput): Promise<AgentInterruptAndSendResponse> {
     this.support.requireChat(input.chatId);
+    this.support.requireClientRequestId(input.clientRequestId);
+    this.deps.handoffs.cancelPreparation(input.chatId);
     return this.support.withChatMutationLock(input.chatId, () => this.submitInterruptAndSendLocked(input));
   }
 
@@ -255,8 +303,6 @@ export class SessionCommands {
         error instanceof Error ? error.message : String(error),
       );
     }
-    this.deps.pendingInputs.clearChat(chatId, 'chat-removed');
-
     await Promise.all([
       this.deps.queue.deleteChatQueueFile(chatId).catch(() => {
         // Queue file may not exist.
@@ -387,7 +433,12 @@ export class SessionCommands {
           }),
         });
       } catch (error) {
-        throw await this.support.withCurrentExecutionControl(input.chatId, error);
+        throw await withCurrentExecutionControl({
+          chatId: input.chatId,
+          error,
+          handoff: false,
+          readControl: (chatId) => this.deps.queue.readChatExecutionControl(chatId),
+        });
       }
       return commandResultFromRecord(ledger.record);
     }
@@ -396,7 +447,7 @@ export class SessionCommands {
   }
 
   private async updateProjectPathLocked(input: UpdateProjectPathInput): Promise<ProjectPathPatchResponse> {
-    const chat = this.deps.chats.getChat(input.chatId);
+    let chat = this.deps.chats.getChat(input.chatId);
     if (!chat) {
       throw new CommandValidationError('SESSION_NOT_FOUND', 'Session not found', 404);
     }
@@ -423,6 +474,12 @@ export class SessionCommands {
     }
 
     await this.assertChatIdleForProjectPathUpdate(input.chatId, chat);
+    await this.deps.agents.currentTranscriptViewId(input.chatId);
+    const refreshedChat = this.deps.chats.getChat(input.chatId);
+    if (!refreshedChat) {
+      throw new CommandValidationError('SESSION_NOT_FOUND', 'Session not found', 404);
+    }
+    chat = refreshedChat;
     const nativeSession = await this.nativeSessionForProjectPathUpdate(input.chatId, chat);
 
     const event = {
@@ -432,6 +489,7 @@ export class SessionCommands {
       previousProjectPath: chat.projectPath,
       previousEffectiveProjectKey: previousStatus.effectiveProjectKey,
     };
+    let relocatedSession: StartedAgentSession | null = null;
     const updated = await runProjectPathUpdateTransaction({
       chatId: input.chatId,
       agentId: chat.agentId,
@@ -444,22 +502,34 @@ export class SessionCommands {
         nextProjectPath,
         nativeSession,
       }),
-      persist: (nextNativeSession) => this.deps.chats.updateProjectPath(
-        input.chatId,
-        {
-          ...event,
-          ...(nextNativeSession !== undefined
-            ? { nativeSession: nextNativeSession }
-            : {}),
-        },
-        { flush: true },
-      ),
+      persist: async (nextNativeSession) => {
+        const persisted = await this.deps.chats.updateProjectPath(
+          input.chatId,
+          {
+            ...event,
+            ...(nextNativeSession !== undefined
+              ? { nativeSession: nextNativeSession }
+              : {}),
+          },
+          { flush: true },
+        );
+        if (persisted?.agentSessionId && nextNativeSession !== undefined) {
+          relocatedSession = {
+            agentSessionId: persisted.agentSessionId,
+            nativeSession: nextNativeSession,
+            nativeSeedReceipt: persisted.nativeSeedReceipt ?? null,
+          };
+        }
+        return persisted;
+      },
       logger,
     });
     if (!updated) {
       throw new CommandValidationError('SESSION_NOT_FOUND', 'Session not found', 404);
     }
-
+    if (relocatedSession) {
+      this.deps.agents.publishSessionFact(input.chatId, relocatedSession);
+    }
     return {
       success: true,
       chatId: input.chatId,
@@ -523,29 +593,10 @@ export class SessionCommands {
     }
 
     const queue = await this.deps.queue.readChatExecutionControl(chatId);
-    const sendingEntry = queue.entries.find((entry) => entry.status === 'sending');
-    if (sendingEntry) {
+    if (hasPendingTurnInput(queue)) {
       throw new CommandValidationError(
         'CHAT_NOT_IDLE',
-        'Cannot update project path while a queued turn is dispatching',
-        409,
-        true,
-      );
-    }
-    const steeringEntry = queue.entries.find((entry) => entry.status === 'steering');
-    if (steeringEntry) {
-      throw new CommandValidationError(
-        'CHAT_NOT_IDLE',
-        'Cannot update project path while a queued message is being steered',
-        409,
-        true,
-      );
-    }
-    const queuedEntry = queue.entries.find((entry) => entry.status === 'queued');
-    if (queuedEntry) {
-      throw new CommandValidationError(
-        'CHAT_NOT_IDLE',
-        'Clear or run queued messages before updating the project path',
+        'Clear or run pending messages before updating the project path',
         409,
         true,
       );
@@ -560,15 +611,6 @@ export class SessionCommands {
       );
     }
 
-    await this.deps.pendingInputs.reconcileRetainedHistory(chatId);
-    if (this.deps.pendingInputs.hasInFlightForChat(chatId)) {
-      throw new CommandValidationError(
-        'CHAT_NOT_IDLE',
-        'Cannot update project path while a submitted message is still pending',
-        409,
-        true,
-      );
-    }
   }
 
   private async nativeSessionForProjectPathUpdate(

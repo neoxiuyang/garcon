@@ -9,6 +9,7 @@ import { gitProjectInvalidations } from '$lib/git/surface/git-project-invalidati
 import { GitMutationCoordinator } from '$lib/git/surface/git-mutations.svelte.js';
 import { GitBranchSelectorState } from '$lib/git/targets/git-branch-selector-state.svelte.js';
 import { GitReviewDisplaySettingsStore } from '$lib/git/review/git-review-display-settings.svelte.js';
+import { LocalGitComparisonPreferences } from '$lib/git/review/git-comparison-preferences.js';
 import { GitViewLauncher } from '$lib/git/surface/git-view-launcher.svelte.js';
 import type {
 	FileOpenPlacementPreference,
@@ -24,7 +25,7 @@ import { TerminalRegistry } from '$lib/terminal/sessions/terminal-registry.svelt
 import type { PrimaryWsConnectionPort } from '$lib/ws/connection.svelte.js';
 import { createWorkspaceLayoutStore } from './workspace-layout.svelte.js';
 import { getLocalStorageItem, LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence.js';
-import { ChatInteractionGate } from './chat-interaction-gate.svelte.js';
+import { WorkspaceInteractionGate } from './workspace-interaction-gate.svelte.js';
 import { parsePersistedWorkspaceLayout } from './layout-schema.js';
 import { SurfaceFrameRegistry } from './surface-frame-registry.svelte.js';
 import { TransientLayerRegistry } from './transient-layers.svelte.js';
@@ -35,9 +36,11 @@ import { TerminalLayoutBinding } from './terminal-layout-binding.js';
 import { WorkspaceLayoutPersistence } from './workspace-layout-persistence.js';
 import { WorkspaceShortcutDispatcher } from './workspace-shortcuts.js';
 import { WorkspaceTransitionArbiter } from './workspace-transition-arbiter.js';
+import { WorkspaceWindowDndController } from './window-dnd.svelte.js';
 import {
 	singletonSurfaceId,
 	type DesktopPlacement,
+	type WorkspaceWindowId,
 	type PresentationHostId,
 	type WorkspaceLayoutReader,
 } from './surface-types.js';
@@ -46,6 +49,7 @@ export function resolveConfiguredFilePlacement(
 	settings: LocalSettingsStore,
 	mode: FileRendererMode,
 	origin: PresentationHostId,
+	defaultWindowId: WorkspaceWindowId,
 ): DesktopPlacement {
 	const preference: FileOpenPlacementPreference = (() => {
 		switch (mode) {
@@ -58,9 +62,13 @@ export function resolveConfiguredFilePlacement(
 		}
 	})();
 
-	if (preference === 'source') return origin === 'mobile' ? 'main' : origin;
-	if (preference === 'other') return origin === 'main' ? 'sidebar' : 'main';
-	return preference;
+	const originWindowId: WorkspaceWindowId | null =
+		origin === 'mobile' || origin === 'dialog' ? null : origin;
+	if (preference === 'dialog') return { type: 'dialog' };
+	if (preference === 'new-window') {
+		return { type: 'new-window', anchorWindowId: originWindowId ?? defaultWindowId };
+	}
+	return { type: 'window', windowId: originWindowId ?? defaultWindowId };
 }
 
 export interface WorkspaceRootDependencies {
@@ -84,7 +92,7 @@ export interface WorkspaceServices {
 	layout: WorkspaceLayoutReader;
 	context: ReturnType<typeof createWorkspaceContextStore>;
 	terminals: TerminalRegistry;
-	chatInteractionGate: ChatInteractionGate;
+	workspaceInteractionGate: WorkspaceInteractionGate;
 	transientLayers: TransientLayerRegistry;
 	surfaceFrames: SurfaceFrameRegistry;
 	gitQuickSummary: GitQuickSummaryStore;
@@ -95,6 +103,7 @@ export interface WorkspaceServices {
 	singletonSurfaces: SingletonSurfaceRegistry;
 	files: FileSessionRegistry;
 	coordinator: WorkspaceCoordinator;
+	windowDnd: WorkspaceWindowDndController;
 	shortcuts: WorkspaceShortcutDispatcher;
 	destroy(): void;
 }
@@ -106,6 +115,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			: deps.workspaceLayoutRaw;
 	const restore = parsePersistedWorkspaceLayout(workspaceLayoutRaw);
 	const layout = createWorkspaceLayoutStore(restore.snapshot);
+	const windowDnd = new WorkspaceWindowDndController(layout);
 	const persistence = new WorkspaceLayoutPersistence({
 		onError: (_error, retry) => {
 			deps.notifications.error(m.workspace_layout_persistence_failed(), {
@@ -135,16 +145,17 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		},
 		onSuccessfulList: (terminalIds) => terminalLayoutBinding?.handleSuccessfulList(terminalIds),
 	});
-	const chatInteractionGate = new ChatInteractionGate();
-	const transientLayers = new TransientLayerRegistry(chatInteractionGate);
+	const workspaceInteractionGate = new WorkspaceInteractionGate();
+	const unregisterWorkspaceInteraction = workspaceInteractionGate.register({
+		cancelApplicationDrag: () => windowDnd.endDrag(),
+	});
+	const transientLayers = new TransientLayerRegistry(workspaceInteractionGate);
 	const surfaceFrames = new SurfaceFrameRegistry();
 	const gitQuickSummary = new GitQuickSummaryStore();
 	const gitMutations = new GitMutationCoordinator({
-		onChanged: async (effectiveProjectKey) => {
+		onChanged: async (effectiveProjectKey, projectPath) => {
 			gitProjectInvalidations.markChanged(effectiveProjectKey);
-			if (context.currentProject?.effectiveProjectKey === effectiveProjectKey) {
-				await gitQuickSummary.refresh('invalidation');
-			}
+			await gitQuickSummary.refreshFor(projectPath, 'invalidation');
 		},
 		onInvalidationError: (error, _effectiveProjectKey, projectPath) => {
 			deps.notifications.error(
@@ -157,18 +168,19 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 	});
 	const createGitBranchSelector = () =>
 		new GitBranchSelectorState({
-		openMainInert: (commitOpen) => transientLayers.open('main-inert', commitOpen),
-		runMutation: (surfaceId, projectPath, effectiveProjectKey, execute) =>
-			gitMutations.run({
-				surfaceId,
-				effectiveProjectKey,
-				projectPath,
-				execute,
-				didMutate: (result) => result.success,
-			}),
+			openMainInert: (commitOpen) => transientLayers.open('main-inert', commitOpen),
+			runMutation: (surfaceId, projectPath, effectiveProjectKey, execute) =>
+				gitMutations.run({
+					surfaceId,
+					effectiveProjectKey,
+					projectPath,
+					execute,
+					didMutate: (result) => result.success,
+				}),
 		});
 	const gitBranchActions = createGitBranchSelector();
 	const gitReviewDisplay = new GitReviewDisplaySettingsStore();
+	const comparisonPreferences = new LocalGitComparisonPreferences();
 	const singletonSurfaces = new SingletonSurfaceRegistry({
 		createCommit: () =>
 			new CommitController({
@@ -192,10 +204,10 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		invalidationVersion: (effectiveProjectKey) =>
 			gitProjectInvalidations.version(effectiveProjectKey),
 		reviewDisplay: gitReviewDisplay,
+		comparisonPreferences,
 	});
 	const domainBindings = new WorkspaceDomainBindings({
 		workspaceContext: context,
-		chatSessions: deps.chatSessions,
 		ghCapability: deps.ghCapability,
 		localSettings: deps.localSettings,
 		singletons: singletonSurfaces,
@@ -206,7 +218,12 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 	const files: FileSessionRegistry = new FileSessionRegistry({
 		getIsMobile: () => deps.appShell.isMobile,
 		getDefaultPlacement: (mode, origin) =>
-			resolveConfiguredFilePlacement(deps.localSettings, mode, origin),
+			resolveConfiguredFilePlacement(
+				deps.localSettings,
+				mode,
+				origin,
+				placement?.defaultWindowId ?? 'window-main',
+			),
 		getEditorSettings: () => ({
 			get wordWrap() {
 				return deps.localSettings.codeEditorWordWrap;
@@ -238,7 +255,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		terminals,
 		workspaceContext: context,
 		appShell: deps.appShell,
-		chatInteractionGate,
+		workspaceInteractionGate,
 		transientLayers,
 		files,
 		singletons: singletonSurfaces,
@@ -275,7 +292,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		layout,
 		context,
 		terminals,
-		chatInteractionGate,
+		workspaceInteractionGate,
 		transientLayers,
 		surfaceFrames,
 		gitQuickSummary,
@@ -286,8 +303,11 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		singletonSurfaces,
 		files,
 		coordinator,
+		windowDnd,
 		shortcuts,
 		destroy() {
+			windowDnd.endDrag();
+			unregisterWorkspaceInteraction();
 			domainBindings.destroy();
 			terminalLayoutBinding?.destroy();
 			terminals.destroy();

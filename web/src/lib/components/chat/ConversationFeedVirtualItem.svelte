@@ -9,10 +9,9 @@
 	import { PermissionRequestMessage } from '$shared/chat-types';
 	import type { PermissionDecisionPayload } from '$shared/chat-command-contracts';
 	import type { PendingPermissionRequest } from '$lib/types/chat';
-	import type { SessionAgentId } from '$lib/types/app';
 	import type { ConversationMessageChatContext } from '$lib/chat/transcript/conversation-message-context.js';
-	import type { TranscriptPageState } from '$lib/chat/transcript/active-transcript-state.svelte.js';
-	import type { ReconciledConversationFeedRenderModel } from '$lib/chat/transcript/conversation-feed-render-model.js';
+	import type { TranscriptPageState } from '$lib/chat/transcript/transcript-page-progress.js';
+	import type { ConversationFeedRenderModel } from '$lib/chat/transcript/conversation-feed-items.js';
 	import type { ConversationVirtualFeedItem } from './conversation-feed-virtual-items.js';
 	import type { ConversationFeedItemState } from './ConversationFeedItemState.svelte.js';
 
@@ -25,11 +24,9 @@
 
 	interface Props {
 		item: ConversationVirtualFeedItem;
-		renderModel: ReconciledConversationFeedRenderModel;
-		agentId: SessionAgentId | string;
+		renderModel: ConversationFeedRenderModel;
 		showThinking: boolean;
-		textScale: number;
-		pendingPermissionRequests: PendingPermissionRequest[];
+		pendingPermissionRequests: readonly PendingPermissionRequest[];
 		chatContext?: ConversationMessageChatContext | null;
 		earlierPageState: TranscriptPageState;
 		laterPageState: TranscriptPageState;
@@ -37,9 +34,10 @@
 		onRetry?: () => void;
 		onLoadEarlier: () => void;
 		onLoadLater: () => void;
-		onPermissionDecision?: (permissionRequestId: string, decision: PermissionDecision) => void;
-		onExitPlanMode?: (permissionRequestId: string, choice: string, plan: string) => void;
+		onPermissionDecision?: (permissionOccurrenceId: string, decision: PermissionDecision) => void;
+		onExitPlanMode?: (permissionOccurrenceId: string, choice: string, plan: string) => void;
 		onForkChat?: (upToSeq?: number) => void;
+		onAppendToDraft?: (block: string) => void;
 		onGenerateTitleFromMessage?: (message: string, messageSeq?: number) => void | Promise<void>;
 		canForkAtMessageNow: boolean;
 		itemState: ConversationFeedItemState;
@@ -49,9 +47,7 @@
 	let {
 		item,
 		renderModel,
-		agentId,
 		showThinking,
-		textScale,
 		pendingPermissionRequests,
 		chatContext = null,
 		earlierPageState,
@@ -63,6 +59,7 @@
 		onPermissionDecision,
 		onExitPlanMode,
 		onForkChat,
+		onAppendToDraft,
 		onGenerateTitleFromMessage,
 		canForkAtMessageNow,
 		itemState,
@@ -73,7 +70,7 @@
 		const timestamp = request.receivedAt?.toISOString() ?? request.requestedTool.timestamp;
 		return new PermissionRequestMessage(
 			timestamp,
-			request.permissionRequestId,
+			request.permissionOccurrenceId,
 			request.requestedTool,
 		);
 	}
@@ -86,12 +83,6 @@
 		aria-hidden="true"
 		class={item.reserveComposerTraySpace ? 'h-14' : 'h-3 sm:h-4'}
 		data-chat-feed-viewport-end-spacer
-	></div>
-{:else if item.kind === 'top-toolbar-spacer'}
-	<div
-		aria-hidden="true"
-		class="h-[var(--workspace-floating-taskbar-inset)] shrink-0"
-		data-chat-feed-top-floating-toolbar-spacer
 	></div>
 {:else if item.kind === 'refresh-error'}
 	<div
@@ -125,10 +116,10 @@
 			<PermissionRequestRow
 				request={permissionRequestMessage(item.request)}
 				onDecision={onPermissionDecision}
-				draft={itemState.permissionDraft(item.request.permissionRequestId)}
+				draft={itemState.permissionDraft(item.request.permissionOccurrenceId)}
 				{acquireTransientActivity}
 				onDraftChange={(draft) =>
-					itemState.setPermissionDraft(item.request.permissionRequestId, draft)}
+					itemState.setPermissionDraft(item.request.permissionOccurrenceId, draft)}
 			/>
 		{/if}
 		{#if item.spacingAfter === 'responsive-feed'}
@@ -136,23 +127,23 @@
 		{/if}
 	</div>
 {:else}
-	<div class="flow-root" style:zoom={textScale}>
+	<div class="flow-root">
 		<ConversationTranscriptItem
 			item={item.item}
 			{renderModel}
-			{agentId}
 			{showThinking}
 			{pendingPermissionRequests}
 			{chatContext}
 			{onPermissionDecision}
 			{onExitPlanMode}
 			{onForkChat}
+			{onAppendToDraft}
 			{onGenerateTitleFromMessage}
 			{canForkAtMessageNow}
 			{itemState}
 			{acquireTransientActivity}
 		/>
-		{#if item.spacingAfter === 'scaled-transcript'}
+		{#if item.spacingAfter === 'transcript'}
 			<div aria-hidden="true" class="h-2 sm:h-3"></div>
 		{/if}
 	</div>

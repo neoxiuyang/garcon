@@ -45,9 +45,12 @@ function makeChat(overrides: Partial<ChatSessionRecord> = {}): ChatSessionRecord
 		isProcessing: false,
 		processingPhase: null,
 		isUnread: false,
+		canReloadFromNativeHistory: false,
 		status: 'draft',
 		tags: [],
 		...overrides,
+		parentChat: overrides.parentChat ?? null,
+		agentOwnershipEpoch: overrides.agentOwnershipEpoch ?? null,
 	};
 }
 
@@ -72,7 +75,10 @@ function makeServerChat(overrides: Partial<ChatListEntry> = {}): ChatListEntry {
 		isProcessing: false,
 		processingPhase: null,
 		isUnread: false,
+		canReloadFromNativeHistory: false,
 		...overrides,
+		parentChat: overrides.parentChat ?? null,
+		agentOwnershipEpoch: overrides.agentOwnershipEpoch ?? 'epoch-1',
 	};
 }
 
@@ -220,6 +226,11 @@ describe('ChatActionController', () => {
 			lastActivityAt: null,
 			agentSessionId: 'session-1',
 			transcriptSource: null,
+			carryOver: {
+				revision: 'carry-v1:0',
+				archivedMessageCount: 0,
+				segments: [],
+			},
 		});
 
 		await controller.loadDetails('chat-1', dialogs);

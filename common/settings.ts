@@ -15,6 +15,11 @@ import { parseAgentSettingsById, type AgentSettingsEnvelope } from './agent-inte
 import type { AgentId } from './agents';
 import { isAgentId } from './agents';
 import type { ApiProtocol } from './api-providers';
+import { GENERATION_PROMPT_TEMPLATE_MAX_LENGTH } from './generation-prompts';
+import {
+  parseAgentSwitchContextWindowTokens,
+  type AgentSwitchContextWindowTokens,
+} from './handoff-sizing';
 
 export type PinnedInsertPosition = 'top' | 'bottom';
 export const DEFAULT_APP_TITLE = 'Garcon';
@@ -33,9 +38,21 @@ export interface ChatTitleUiSettings extends GenerationSelectionUiSettings {
   enabled?: boolean;
 }
 
-export interface CommitMessageUiSettings extends GenerationSelectionUiSettings {
+export interface PromptGenerationUiSettings extends GenerationSelectionUiSettings {
   customPrompt?: string;
+}
+
+export interface CommitMessageUiSettings extends PromptGenerationUiSettings {
   useCommonDirPrefix?: boolean;
+}
+
+export type PromptRefinementUiSettings = PromptGenerationUiSettings;
+
+// Names the model that compacts a carried-over transcript when a chat hands off
+// to another agent, or continues in a new chat through `/handoff`.
+export interface AgentSwitchCompactionUiSettings extends GenerationSelectionUiSettings {
+  enabled?: boolean;
+  contextWindowTokens?: AgentSwitchContextWindowTokens;
 }
 
 export interface TelegramNotificationSettings {
@@ -60,12 +77,21 @@ export interface RemoteTelegramStatus {
 export interface RemoteUiSettings {
   pinnedInsertPosition?: PinnedInsertPosition;
   chatTitle?: ChatTitleUiSettings;
+  agentSwitchCompaction?: AgentSwitchCompactionUiSettings;
   commitMessage?: CommitMessageUiSettings;
+  promptRefinement?: PromptRefinementUiSettings;
   appIdentity?: AppIdentityUiSettings;
   notifications?: {
     telegram?: TelegramNotificationSettings;
   };
 }
+
+export const GENERATION_UI_SETTING_KEYS = [
+  'chatTitle',
+  'agentSwitchCompaction',
+  'commitMessage',
+  'promptRefinement',
+] as const satisfies readonly (keyof RemoteUiSettings)[];
 
 type EffectiveGenerationSelection = {
   apiProviderId?: string | null;
@@ -73,16 +99,28 @@ type EffectiveGenerationSelection = {
   modelProtocol?: ApiProtocol | null;
 };
 
-type EffectiveCommitMessageExtras = EffectiveGenerationSelection & {
+type EffectivePromptGenerationExtras = EffectiveGenerationSelection & {
   customPrompt?: string;
+};
+
+type EffectiveCommitMessageExtras = EffectivePromptGenerationExtras & {
   useCommonDirPrefix?: boolean;
 };
 
 export interface RemoteUiEffectiveSettings {
   chatTitle?: Required<Pick<ChatTitleUiSettings, 'enabled' | 'agentId' | 'model' | 'thinkingMode'>> &
     EffectiveGenerationSelection;
+  agentSwitchCompaction?: Required<
+    Pick<
+      AgentSwitchCompactionUiSettings,
+      'enabled' | 'agentId' | 'model' | 'thinkingMode' | 'contextWindowTokens'
+    >
+  > & EffectiveGenerationSelection;
   commitMessage?: Required<Pick<CommitMessageUiSettings, 'agentId' | 'model' | 'thinkingMode'>> &
     EffectiveCommitMessageExtras;
+  promptRefinement?: Required<
+    Pick<PromptRefinementUiSettings, 'agentId' | 'model' | 'thinkingMode'>
+  > & EffectivePromptGenerationExtras;
 }
 
 export interface RemotePathSettings {
@@ -95,12 +133,27 @@ export interface TranscriptSearchFeatureSettings {
   enabled: boolean;
 }
 
+export const AGENT_COMMAND_SETTING_KEYS = [
+  'enabled',
+  'chatIdDiscovery',
+  'sendMessage',
+] as const;
+
+export type AgentCommandSettingKey = typeof AGENT_COMMAND_SETTING_KEYS[number];
+export type AgentCommandsFeatureSettings = Record<AgentCommandSettingKey, boolean>;
+
 export interface RemoteFeatureSettings {
   transcriptSearch: TranscriptSearchFeatureSettings;
+  agentCommands: AgentCommandsFeatureSettings;
 }
 
 export const DEFAULT_REMOTE_FEATURE_SETTINGS: RemoteFeatureSettings = {
   transcriptSearch: { enabled: false },
+  agentCommands: {
+    enabled: true,
+    chatIdDiscovery: true,
+    sendMessage: true,
+  },
 };
 
 export interface RecentAgentSetting {
@@ -138,6 +191,7 @@ export interface RemoteSettingsSnapshot {
 export interface UpdateRemoteSettingsInput {
   features?: {
     transcriptSearch?: Partial<TranscriptSearchFeatureSettings>;
+    agentCommands?: Partial<AgentCommandsFeatureSettings>;
   };
   ui?: Partial<RemoteUiSettings>;
   paths?: Partial<RemotePathSettings>;
@@ -198,6 +252,31 @@ export function normalizeChatTitleUiSettings(value: unknown): ChatTitleUiSetting
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
+export function normalizeAgentSwitchCompactionUiSettings(
+  value: unknown,
+): AgentSwitchCompactionUiSettings | undefined {
+  const raw = asRecord(value);
+  if (!raw) return undefined;
+
+  const normalized: AgentSwitchCompactionUiSettings = {
+    ...normalizeGenerationSelection(raw),
+  };
+  if (typeof raw.enabled === 'boolean') normalized.enabled = raw.enabled;
+  const contextWindowTokens = parseAgentSwitchContextWindowTokens(raw.contextWindowTokens);
+  if (contextWindowTokens !== null) normalized.contextWindowTokens = contextWindowTokens;
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function normalizeGenerationPromptTemplate(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string'
+    || value.length > GENERATION_PROMPT_TEMPLATE_MAX_LENGTH
+  ) {
+    return undefined;
+  }
+  return value;
+}
+
 export function normalizeCommitMessageUiSettings(
   value: unknown,
 ): CommitMessageUiSettings | undefined {
@@ -207,10 +286,25 @@ export function normalizeCommitMessageUiSettings(
   const normalized: CommitMessageUiSettings = {
     ...normalizeGenerationSelection(raw),
   };
-  if (typeof raw.customPrompt === 'string') normalized.customPrompt = raw.customPrompt;
+  const customPrompt = normalizeGenerationPromptTemplate(raw.customPrompt);
+  if (customPrompt !== undefined) normalized.customPrompt = customPrompt;
   if (typeof raw.useCommonDirPrefix === 'boolean') {
     normalized.useCommonDirPrefix = raw.useCommonDirPrefix;
   }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+export function normalizePromptRefinementUiSettings(
+  value: unknown,
+): PromptRefinementUiSettings | undefined {
+  const raw = asRecord(value);
+  if (!raw) return undefined;
+
+  const normalized: PromptRefinementUiSettings = {
+    ...normalizeGenerationSelection(raw),
+  };
+  const customPrompt = normalizeGenerationPromptTemplate(raw.customPrompt);
+  if (customPrompt !== undefined) normalized.customPrompt = customPrompt;
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
@@ -232,15 +326,40 @@ function normalizeEffectiveGenerationSelection(
   if (raw.modelProtocol !== undefined) normalized.modelProtocol = safeOptionalProtocol(raw.modelProtocol);
 }
 
+function normalizeEffectivePromptGenerationExtras(
+  raw: Record<string, unknown>,
+  normalized: EffectivePromptGenerationExtras,
+): void {
+  normalizeEffectiveGenerationSelection(raw, normalized);
+  const customPrompt = normalizeGenerationPromptTemplate(raw.customPrompt);
+  if (customPrompt !== undefined) normalized.customPrompt = customPrompt;
+}
+
 function normalizeEffectiveCommitMessageExtras(
   raw: Record<string, unknown>,
   normalized: EffectiveCommitMessageExtras,
 ): void {
-  normalizeEffectiveGenerationSelection(raw, normalized);
-  if (typeof raw.customPrompt === 'string') normalized.customPrompt = raw.customPrompt;
+  normalizeEffectivePromptGenerationExtras(raw, normalized);
   if (typeof raw.useCommonDirPrefix === 'boolean') {
     normalized.useCommonDirPrefix = raw.useCommonDirPrefix;
   }
+}
+
+function normalizePromptRefinementUiEffectiveSettings(
+  value: unknown,
+): RemoteUiEffectiveSettings['promptRefinement'] | undefined {
+  const raw = asRecord(value);
+  if (!raw) return undefined;
+  if (!isAgentId(raw.agentId)) return undefined;
+  if (typeof raw.model !== 'string') return undefined;
+
+  const normalized: NonNullable<RemoteUiEffectiveSettings['promptRefinement']> = {
+    agentId: raw.agentId,
+    model: raw.model,
+    thinkingMode: normalizeThinkingMode(raw.thinkingMode),
+  };
+  normalizeEffectivePromptGenerationExtras(raw, normalized);
+  return normalized;
 }
 
 function normalizeChatTitleUiEffectiveSettings(
@@ -257,6 +376,28 @@ function normalizeChatTitleUiEffectiveSettings(
     agentId: raw.agentId,
     model: raw.model,
     thinkingMode: normalizeThinkingMode(raw.thinkingMode),
+  };
+  normalizeEffectiveGenerationSelection(raw, normalized);
+  return normalized;
+}
+
+function normalizeAgentSwitchCompactionUiEffectiveSettings(
+  value: unknown,
+): RemoteUiEffectiveSettings['agentSwitchCompaction'] | undefined {
+  const raw = asRecord(value);
+  if (!raw) return undefined;
+  if (typeof raw.enabled !== 'boolean') return undefined;
+  if (!isAgentId(raw.agentId)) return undefined;
+  if (typeof raw.model !== 'string') return undefined;
+  const contextWindowTokens = parseAgentSwitchContextWindowTokens(raw.contextWindowTokens);
+  if (contextWindowTokens === null) return undefined;
+
+  const normalized: NonNullable<RemoteUiEffectiveSettings['agentSwitchCompaction']> = {
+    enabled: raw.enabled,
+    agentId: raw.agentId,
+    model: raw.model,
+    thinkingMode: normalizeThinkingMode(raw.thinkingMode),
+    contextWindowTokens,
   };
   normalizeEffectiveGenerationSelection(raw, normalized);
   return normalized;
@@ -291,8 +432,14 @@ function normalizeRemoteUiSettings(value: unknown): RemoteUiSettings | null {
   const chatTitle = normalizeChatTitleUiSettings(raw.chatTitle);
   if (chatTitle) normalized.chatTitle = chatTitle;
 
+  const agentSwitchCompaction = normalizeAgentSwitchCompactionUiSettings(raw.agentSwitchCompaction);
+  if (agentSwitchCompaction) normalized.agentSwitchCompaction = agentSwitchCompaction;
+
   const commitMessage = normalizeCommitMessageUiSettings(raw.commitMessage);
   if (commitMessage) normalized.commitMessage = commitMessage;
+
+  const promptRefinement = normalizePromptRefinementUiSettings(raw.promptRefinement);
+  if (promptRefinement) normalized.promptRefinement = promptRefinement;
 
   const appIdentity = normalizeAppIdentityUiSettings(raw.appIdentity);
   if (appIdentity) normalized.appIdentity = appIdentity;
@@ -322,8 +469,14 @@ function normalizeRemoteUiEffectiveSettings(value: unknown): RemoteUiEffectiveSe
   const chatTitle = normalizeChatTitleUiEffectiveSettings(raw.chatTitle);
   if (chatTitle) normalized.chatTitle = chatTitle;
 
+  const compaction = normalizeAgentSwitchCompactionUiEffectiveSettings(raw.agentSwitchCompaction);
+  if (compaction) normalized.agentSwitchCompaction = compaction;
+
   const commitMessage = normalizeCommitMessageUiEffectiveSettings(raw.commitMessage);
   if (commitMessage) normalized.commitMessage = commitMessage;
+
+  const promptRefinement = normalizePromptRefinementUiEffectiveSettings(raw.promptRefinement);
+  if (promptRefinement) normalized.promptRefinement = promptRefinement;
 
   return normalized;
 }
@@ -341,11 +494,27 @@ function normalizeRemotePathSettings(value: unknown): RemotePathSettings | null 
 export function normalizeRemoteFeatureSettings(value: unknown): RemoteFeatureSettings {
   const raw = asRecord(value);
   const transcriptSearch = asRecord(raw?.transcriptSearch);
+  const agentCommands = asRecord(raw?.agentCommands);
+  const legacyChatIdDiscovery = asRecord(raw?.chatIdDiscovery);
+  const chatIdDiscoveryEnabled = agentCommands
+    ? agentCommands.chatIdDiscovery
+    : legacyChatIdDiscovery?.enabled;
   return {
     transcriptSearch: {
       enabled: typeof transcriptSearch?.enabled === 'boolean'
         ? transcriptSearch.enabled
         : false,
+    },
+    agentCommands: {
+      enabled: typeof agentCommands?.enabled === 'boolean'
+        ? agentCommands.enabled
+        : true,
+      chatIdDiscovery: typeof chatIdDiscoveryEnabled === 'boolean'
+        ? chatIdDiscoveryEnabled
+        : true,
+      sendMessage: typeof agentCommands?.sendMessage === 'boolean'
+        ? agentCommands.sendMessage
+        : true,
     },
   };
 }

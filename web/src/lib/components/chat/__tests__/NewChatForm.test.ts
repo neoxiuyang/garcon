@@ -5,6 +5,12 @@ import * as settingsApi from '$lib/api/settings';
 import * as gitApi from '$lib/api/git';
 import type { RemoteSettingsSnapshot } from '$shared/settings';
 import * as snippetsApi from '$lib/api/snippets';
+import * as clientChatId from '$shared/client-chat-id';
+import { parseChatId } from '$shared/chat-id';
+import { DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID } from '$shared/agents';
+
+const PROSPECTIVE_CHAT_ID = parseChatId('1787471053739199');
+const RESEEDED_CHAT_ID = parseChatId('1787471053739200');
 
 vi.mock('$lib/api/chats', () => ({
 	validateStart: vi.fn(),
@@ -23,6 +29,10 @@ vi.mock('$lib/api/snippets', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/api/snippets')>();
 	return { ...actual, expandSnippet: vi.fn() };
 });
+
+vi.mock('$shared/client-chat-id', () => ({
+	createClientChatId: vi.fn(() => '1787471053739199'),
+}));
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -43,7 +53,10 @@ type SnapshotOverrides = Partial<Omit<RemoteSettingsSnapshot, 'paths' | 'executi
 function makeSnapshot(overrides: SnapshotOverrides = {}): RemoteSettingsSnapshot {
 	const snapshot: RemoteSettingsSnapshot = {
 		version: 1,
-		features: { transcriptSearch: { enabled: false } },
+		features: {
+			transcriptSearch: { enabled: false },
+			agentCommands: { enabled: true, chatIdDiscovery: true, sendMessage: true },
+		},
 		ui: {},
 		uiEffective: {},
 		paths: { pinnedProjectPaths: [], browseStartPath: '', recentProjectPaths: [] },
@@ -112,7 +125,12 @@ function stubMatchMedia(matches: boolean): void {
 
 async function renderSubmittableForm(
 	onStartChat: () => void,
-	props: { snippetTrigger?: string; snippetTemplate?: string } = {},
+	props: {
+		supportsImages?: boolean;
+		snippetTrigger?: string;
+		snippetTemplate?: string;
+		snippetDefaultArguments?: string;
+	} = {},
 ): Promise<HTMLTextAreaElement> {
 	const chatsApi = await import('$lib/api/chats');
 	vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
@@ -155,6 +173,25 @@ describe('NewChatForm', () => {
 	afterEach(() => {
 		vi.unstubAllGlobals();
 		vi.mocked(snippetsApi.expandSnippet).mockReset();
+		vi.mocked(clientChatId.createClientChatId).mockReset();
+		vi.mocked(clientChatId.createClientChatId).mockReturnValue(PROSPECTIVE_CHAT_ID);
+	});
+
+	it('cancels pending reseed focus when unmounted', () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockReturnValue(new Promise(() => {}));
+		const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+		const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+		const view = render(NewChatFormTestHost, { props: { onStartChat: vi.fn() } });
+		const focusTimerIndex = setTimeoutSpy.mock.calls.findIndex(([, delay]) => delay === 50);
+
+		expect(focusTimerIndex).toBeGreaterThanOrEqual(0);
+		const focusTimer = setTimeoutSpy.mock.results[focusTimerIndex]?.value;
+		view.unmount();
+
+		expect(clearTimeoutSpy).toHaveBeenCalledWith(focusTimer);
+		setTimeoutSpy.mockRestore();
+		clearTimeoutSpy.mockRestore();
 	});
 
 	it('does not submit on Enter on mobile (Enter inserts a newline)', async () => {
@@ -178,6 +215,58 @@ describe('NewChatForm', () => {
 		await fireEvent.keyDown(messageInput, { key: 'Enter' });
 
 		expect(onStartChat).toHaveBeenCalledTimes(1);
+		expect(onStartChat.mock.calls[0]?.[1]).toBe(PROSPECTIVE_CHAT_ID);
+	});
+
+	it('blocks click and Enter after the selected endpoint disappears', async () => {
+		stubMatchMedia(false);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({
+				paths: { recentProjectPaths: ['/workspace/project'] },
+				recentAgentSettings: [
+					{
+						agentId: DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID,
+						model: 'chat-model',
+						apiProviderId: 'test-provider',
+						modelEndpointId: 'test_openai',
+						modelProtocol: 'openai-compatible',
+					},
+				],
+			}),
+		);
+		const onStartChat = vi.fn();
+		const view = render(NewChatFormTestHost, {
+			props: {
+				allowDirectChats: true,
+				endpointBackedDirectModel: true,
+				modelsAvailable: true,
+				onStartChat,
+			},
+		});
+
+		await waitFor(() => {
+			expect(screen.queryByRole('status', { name: 'Loading chat defaults...' })).toBeNull();
+		});
+		const messageInput = screen.getByPlaceholderText('How can I help you today?');
+		await fireEvent.input(messageInput, { target: { value: 'first line' } });
+		await waitFor(() => {
+			expect((screen.getByRole('button', { name: 'Start session' }) as HTMLButtonElement).disabled).toBe(
+				false,
+			);
+		});
+
+		await view.rerender({ catalogVersion: 1, modelsAvailable: false });
+
+		const submit = screen.getByRole('button', { name: 'Start session' }) as HTMLButtonElement;
+		await waitFor(() => {
+			expect(screen.getByText('Model unavailable')).toBeTruthy();
+			expect(submit.disabled).toBe(true);
+		});
+		await fireEvent.click(submit);
+		await fireEvent.keyDown(messageInput, { key: 'Enter' });
+		expect(onStartChat).not.toHaveBeenCalled();
 	});
 
 	it('shows a centered spinner and hides the composer until settings load', async () => {
@@ -526,21 +615,167 @@ describe('NewChatForm', () => {
 		const messageInput = await renderSubmittableForm(onStartChat);
 		await fireEvent.input(messageInput, { target: { value: '/snippet review the API' } });
 
-		await fireEvent.keyDown(messageInput, { key: 'Enter' });
+		const start = screen.getByRole('button', { name: 'Start session' });
+		start.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		expect(document.activeElement).toBe(messageInput);
 
 		await waitFor(() => expect(messageInput.value).toBe('Review the API in /workspace/project'));
 		expect(onStartChat).not.toHaveBeenCalled();
 		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
 			{
 				shortName: 'review',
-				arguments: 'the API',
-				context: { type: 'project', projectPath: '/workspace/project' },
+				arguments: { type: 'value', value: 'the API' },
+				context: {
+					type: 'new-chat',
+					chatId: PROSPECTIVE_CHAT_ID,
+					projectPath: '/workspace/project',
+				},
 			},
 			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
 
 		await fireEvent.keyDown(messageInput, { key: 'Enter' });
 		expect(onStartChat).toHaveBeenCalledTimes(1);
+		expect(onStartChat).toHaveBeenCalledWith(
+			expect.objectContaining({ firstMessage: 'Review the API in /workspace/project' }),
+			PROSPECTIVE_CHAT_ID,
+		);
+	});
+
+	it('mints the prospective ID lazily and clears it on reseed', async () => {
+		stubMatchMedia(false);
+		vi.mocked(clientChatId.createClientChatId)
+			.mockReset()
+			.mockReturnValueOnce(PROSPECTIVE_CHAT_ID)
+			.mockReturnValueOnce(RESEEDED_CHAT_ID);
+		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'expanded prompt',
+		});
+		const onStartChat = vi.fn();
+		const messageInput = await renderSubmittableForm(onStartChat);
+
+		await fireEvent.input(messageInput, { target: { value: '/snippet review first' } });
+		expect(clientChatId.createClientChatId).not.toHaveBeenCalled();
+		await fireEvent.keyDown(messageInput, { key: 'Enter' });
+		await waitFor(() => expect(messageInput.value).toBe('expanded prompt'));
+		expect(clientChatId.createClientChatId).toHaveBeenCalledTimes(1);
+		await fireEvent.input(messageInput, { target: { value: 'edited prompt' } });
+		expect(clientChatId.createClientChatId).toHaveBeenCalledTimes(1);
+
+		await fireEvent.click(screen.getByTestId('reseed-new-chat'));
+		expect(clientChatId.createClientChatId).toHaveBeenCalledTimes(1);
+		await fireEvent.input(messageInput, { target: { value: 'after reseed' } });
+		await waitFor(() => {
+			expect(
+				(screen.getByRole('button', { name: 'Start session' }) as HTMLButtonElement).disabled,
+			).toBe(false);
+		});
+		await fireEvent.keyDown(messageInput, { key: 'Enter' });
+
+		expect(clientChatId.createClientChatId).toHaveBeenCalledTimes(2);
+		expect(onStartChat).toHaveBeenCalledWith(
+			expect.objectContaining({ firstMessage: 'after reseed' }),
+			RESEEDED_CHAT_ID,
+		);
+	});
+
+	it('cancels an in-flight expansion on reseed', async () => {
+		stubMatchMedia(false);
+		vi.mocked(clientChatId.createClientChatId)
+			.mockReset()
+			.mockReturnValueOnce(PROSPECTIVE_CHAT_ID)
+			.mockReturnValueOnce(RESEEDED_CHAT_ID);
+		const pending = deferred<Awaited<ReturnType<typeof snippetsApi.expandSnippet>>>();
+		vi.mocked(snippetsApi.expandSnippet).mockReturnValueOnce(pending.promise);
+		const onStartChat = vi.fn();
+		const messageInput = await renderSubmittableForm(onStartChat);
+		await fireEvent.input(messageInput, { target: { value: '/snippet review stale ID' } });
+		await fireEvent.keyDown(messageInput, { key: 'Enter' });
+		await screen.findByRole('button', { name: 'Expanding snippet' });
+
+		await fireEvent.click(screen.getByTestId('reseed-new-chat'));
+		await fireEvent.input(messageInput, { target: { value: 'after reseed' } });
+		pending.resolve({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'must not apply',
+		});
+
+		await pending.promise;
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(messageInput.value).toBe('after reseed');
+		await waitFor(() => {
+			expect(
+				(screen.getByRole('button', { name: 'Start session' }) as HTMLButtonElement).disabled,
+			).toBe(false);
+		});
+		await fireEvent.keyDown(messageInput, { key: 'Enter' });
+
+		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
+			expect.objectContaining({
+				context: expect.objectContaining({ chatId: PROSPECTIVE_CHAT_ID }),
+			}),
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+		expect(onStartChat).toHaveBeenCalledWith(
+			expect.objectContaining({ firstMessage: 'after reseed' }),
+			RESEEDED_CHAT_ID,
+		);
+	});
+
+	it('distinguishes omitted slash arguments from an explicit empty value', async () => {
+		stubMatchMedia(false);
+		vi.mocked(snippetsApi.expandSnippet).mockResolvedValue({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'expanded',
+		});
+		const messageInput = await renderSubmittableForm(vi.fn());
+
+		await fireEvent.input(messageInput, { target: { value: '/s review' } });
+		await fireEvent.keyDown(messageInput, { key: 'Enter' });
+		await waitFor(() => expect(messageInput.value).toBe('expanded'));
+		await fireEvent.input(messageInput, { target: { value: '/s review ' } });
+		await fireEvent.keyDown(messageInput, { key: 'Enter' });
+		await waitFor(() => expect(messageInput.value).toBe('expanded'));
+
+		expect(snippetsApi.expandSnippet).toHaveBeenNthCalledWith(
+			1,
+			{
+				shortName: 'review',
+				arguments: { type: 'default' },
+				context: {
+					type: 'new-chat',
+					chatId: PROSPECTIVE_CHAT_ID,
+					projectPath: '/workspace/project',
+				},
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+		expect(snippetsApi.expandSnippet).toHaveBeenNthCalledWith(
+			2,
+			{
+				shortName: 'review',
+				arguments: { type: 'value', value: '' },
+				context: {
+					type: 'new-chat',
+					chatId: PROSPECTIVE_CHAT_ID,
+					projectPath: '/workspace/project',
+				},
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
 	});
 
 	it('opens from an inline trigger and replaces the captured span in the first message', async () => {
@@ -572,8 +807,51 @@ describe('NewChatForm', () => {
 		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
 			{
 				shortName: 'review',
-				arguments: '',
-				context: { type: 'project', projectPath: '/workspace/project' },
+				arguments: { type: 'value', value: '' },
+				context: {
+					type: 'new-chat',
+					chatId: PROSPECTIVE_CHAT_ID,
+					projectPath: '/workspace/project',
+				},
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+	});
+
+	it('inserts an unchanged saved default as an explicit palette value', async () => {
+		stubMatchMedia(false);
+		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'EXPANDED',
+		});
+		const messageInput = await renderSubmittableForm(vi.fn(), {
+			snippetDefaultArguments: 'saved default',
+		});
+		await fireEvent.input(messageInput, { target: { value: 'Before replace after' } });
+		messageInput.setSelectionRange(7, 14);
+		await fireEvent.click(screen.getByRole('button', { name: 'Add to prompt' }));
+		await fireEvent.click(await screen.findByRole('menuitem', { name: /Snippets/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: /^review/ }));
+		const argumentsInput = (await screen.findByRole('textbox', {
+			name: 'Arguments',
+		})) as HTMLTextAreaElement;
+		expect(argumentsInput.value).toBe('saved default');
+		await fireEvent.keyDown(argumentsInput, { key: 'Enter' });
+
+		await waitFor(() => expect(messageInput.value).toBe('Before EXPANDED after'));
+		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
+			{
+				shortName: 'review',
+				arguments: { type: 'value', value: 'saved default' },
+				context: {
+					type: 'new-chat',
+					chatId: PROSPECTIVE_CHAT_ID,
+					projectPath: '/workspace/project',
+				},
 			},
 			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
@@ -720,7 +998,7 @@ describe('NewChatForm', () => {
 		expect(onStartChat).not.toHaveBeenCalled();
 	});
 
-	it('lets Escape cancel a pending expansion without changing the draft', async () => {
+	it('keeps the composer editable and cancels a pending expansion when the user types', async () => {
 		stubMatchMedia(false);
 		const pending = deferred<Awaited<ReturnType<typeof snippetsApi.expandSnippet>>>();
 		vi.mocked(snippetsApi.expandSnippet).mockReturnValueOnce(pending.promise);
@@ -735,9 +1013,17 @@ describe('NewChatForm', () => {
 		await fireEvent.keyDown(argumentsInput, { key: 'Enter' });
 		await screen.findByRole('button', { name: 'Expanding snippet' });
 		expect(document.activeElement).toBe(messageInput);
+		expect(messageInput.readOnly).toBe(false);
+		const pendingEnter = new KeyboardEvent('keydown', {
+			key: 'Enter',
+			bubbles: true,
+			cancelable: true,
+		});
+		messageInput.dispatchEvent(pendingEnter);
+		expect(pendingEnter.defaultPrevented).toBe(true);
 
-		await fireEvent.keyDown(messageInput, { key: 'Escape' });
-		expect(messageInput.value).toBe('Keep this draft');
+		await fireEvent.input(messageInput, { target: { value: 'User edit wins' } });
+		expect(messageInput.value).toBe('User edit wins');
 		expect(messageInput.readOnly).toBe(false);
 		expect(onStartChat).not.toHaveBeenCalled();
 		pending.resolve({
@@ -751,7 +1037,86 @@ describe('NewChatForm', () => {
 
 		await pending.promise;
 		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(messageInput.value).toBe('User edit wins');
+	});
+
+	it('accepts a pasted image and cancels a pending expansion', async () => {
+		stubMatchMedia(false);
+		const pending = deferred<Awaited<ReturnType<typeof snippetsApi.expandSnippet>>>();
+		vi.mocked(snippetsApi.expandSnippet).mockReturnValueOnce(pending.promise);
+		const onStartChat = vi.fn();
+		const messageInput = await renderSubmittableForm(onStartChat);
+		await fireEvent.input(messageInput, { target: { value: 'Keep this draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add to prompt' }));
+		await fireEvent.click(await screen.findByRole('menuitem', { name: /Snippets/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: /^review/ }));
+		const argumentsInput = await screen.findByRole('textbox', { name: 'Arguments' });
+		await fireEvent.input(argumentsInput, { target: { value: 'cancellable' } });
+		await fireEvent.keyDown(argumentsInput, { key: 'Enter' });
+		await screen.findByRole('button', { name: 'Expanding snippet' });
+
+		const attachment = new File(['image'], 'pasted.png', { type: 'image/png' });
+		await fireEvent.paste(messageInput, {
+			clipboardData: {
+				items: [{ type: 'image/png', getAsFile: () => attachment }],
+			},
+		});
+
+		expect(screen.getByRole('button', { name: 'Remove attachment pasted.png' })).toBeTruthy();
+		const expansionOptions = vi.mocked(snippetsApi.expandSnippet).mock.calls[0]?.[1];
+		expect(expansionOptions?.signal?.aborted).toBe(true);
+		pending.resolve({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'must not apply',
+		});
+
+		await pending.promise;
+		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(messageInput.value).toBe('Keep this draft');
+		expect(onStartChat).not.toHaveBeenCalled();
+	});
+
+	it('ignores an unsupported pasted image without cancelling a pending expansion', async () => {
+		stubMatchMedia(false);
+		const pending = deferred<Awaited<ReturnType<typeof snippetsApi.expandSnippet>>>();
+		vi.mocked(snippetsApi.expandSnippet).mockReturnValueOnce(pending.promise);
+		const onStartChat = vi.fn();
+		const messageInput = await renderSubmittableForm(onStartChat, { supportsImages: false });
+		await fireEvent.input(messageInput, { target: { value: 'Keep this draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add to prompt' }));
+		await fireEvent.click(await screen.findByRole('menuitem', { name: /Snippets/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: /^review/ }));
+		const argumentsInput = await screen.findByRole('textbox', { name: 'Arguments' });
+		await fireEvent.input(argumentsInput, { target: { value: 'still running' } });
+		await fireEvent.keyDown(argumentsInput, { key: 'Enter' });
+		await screen.findByRole('button', { name: 'Expanding snippet' });
+
+		const attachment = new File(['image'], 'unsupported.png', { type: 'image/png' });
+		await fireEvent.paste(messageInput, {
+			clipboardData: {
+				items: [{ type: 'image/png', getAsFile: () => attachment }],
+			},
+		});
+
+		expect(screen.queryByRole('button', { name: 'Remove attachment unsupported.png' })).toBeNull();
+		const expansionOptions = vi.mocked(snippetsApi.expandSnippet).mock.calls[0]?.[1];
+		expect(expansionOptions?.signal?.aborted).toBe(false);
+		pending.resolve({
+			success: true,
+			snippetId: 'snippet-review',
+			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'expansion still applies',
+		});
+
+		await pending.promise;
+		await waitFor(() => expect(messageInput.value).toContain('expansion still applies'));
+		expect(onStartChat).not.toHaveBeenCalled();
 	});
 
 	it('lets another form control cancel a pending expansion with Escape', async () => {

@@ -1,18 +1,14 @@
 import { describe, expect, it, mock } from 'bun:test';
 
-mock.module('../../chats/title-generator.js', () => ({
-  maybeGenerateChatTitle: mock(() => Promise.resolve(undefined)),
-}));
-
-mock.module('../../chats/fork-chat.js', () => ({
-  forkChatFileCopy: mock(() => Promise.resolve({})),
-}));
-
 import createChatRoutes from '../chats.js';
 import { TranscriptSearchUnavailableError } from '../../chats/search/errors.js';
 import { createRouteCommandLedger, createRouteCommandService } from './chat-routes-test-utils.js';
 
-function createRoutesFixture({ unavailableProjectPaths = [], lastActivityAtByChat = {} } = {}) {
+function createRoutesFixture({
+  unavailableProjectPaths = [],
+  lastActivityAtByChat = {},
+  withoutSearchIndex = false,
+} = {}) {
   const sessions = {
     c1: {
       agentId: 'claude',
@@ -33,6 +29,7 @@ function createRoutesFixture({ unavailableProjectPaths = [], lastActivityAtByCha
   };
   const registry = {
     getChat: mock((chatId) => sessions[chatId] ?? null),
+    hasChat: mock((chatId) => chatId in sessions),
     addChat: mock(() => true),
     updateChat: mock(() => null),
     removeChat: mock(() => true),
@@ -72,7 +69,12 @@ function createRoutesFixture({ unavailableProjectPaths = [], lastActivityAtByCha
     runReservedTurn: mock(async () => undefined),
     abortForChatDeletion: mock(async () => true),
     triggerDrain: mock(async () => undefined),
-    readChatExecutionControl: mock(async () => ({ entries: [], pause: null, version: 0 })),
+    readChatExecutionControl: mock(async () => ({
+      entries: [],
+      controlEntries: [],
+      pause: null,
+      version: 0,
+    })),
     enqueueChat: mock(async () => ({ entry: { id: 'entry-1' }, queue: { entries: [], pause: null, version: 1 } })),
     dequeueChat: mock(async () => ({ entries: [], pause: null, version: 2 })),
     clearChatQueue: mock(async () => ({ entries: [], pause: null, version: 2 })),
@@ -94,11 +96,12 @@ function createRoutesFixture({ unavailableProjectPaths = [], lastActivityAtByCha
     addNewChatMetadata: mock(() => undefined),
   };
   const chatViews = {
-    getOrCreatePage: mock(async () => ({
+    page: mock(async () => ({
+      transcriptViewId: 'view-1',
       messages: [],
-      generationId: 'generation-1',
-      lastSeq: 0,
-      pageOldestSeq: 0,
+      lastOrdinal: 0,
+      pageOldestOrdinal: 0,
+      pageNewestOrdinal: 0,
       hasMore: false,
     })),
   };
@@ -114,25 +117,46 @@ function createRoutesFixture({ unavailableProjectPaths = [], lastActivityAtByCha
     resolvePermission: mock(() => undefined),
     updateSessionSettings: mock(async () => undefined),
   };
-  const pendingInputs = {
-    register: mock(async () => undefined),
-    reconcileRetainedHistory: mock(async () => undefined),
-    reconcileNativeHistory: mock(async () => undefined),
-    listForChat: mock(() => []),
-    hasInFlightForChat: mock(() => false),
-    clearChat: mock(() => undefined),
-  };
   const searchIndex = {
+    catalogMayHaveChanged: mock(() => undefined),
+    validateResultView: mock(() => true),
+    status: mock(() => ({
+      version: 1,
+      phase: 'rebuilding',
+      chats: { total: 3, indexed: 1, pending: 1, failed: 0, unindexed: 1 },
+      queuedJobs: 1,
+      resync: { completedChats: 1, totalChats: 2 },
+      backlogRows: 5,
+      activeChat: { position: 3, total: 8 },
+      lastErrorCode: null,
+      updatedAt: '2026-08-19T00:00:00.000Z',
+    })),
+    queryStats: mock(() => ({
+      served: 7,
+      timedOut: 1,
+      rejectedBusy: 2,
+      p50Ms: 10,
+      p95Ms: 30,
+      maxMs: 40,
+    })),
     search: mock((request) => ({
       results: request.allowedChatIds.length > 0 ? [
         {
           chatId: request.allowedChatIds[0],
+          transcriptViewId: 'view-1',
           score: 1,
           matchedMessageCount: 1,
           snippets: [],
         },
       ] : [],
-      index: { indexedChatCount: request.allowedChatIds.length, pendingChatCount: 0 },
+      index: {
+        indexedChatCount: request.allowedChatIds.length,
+        pendingChatCount: 0,
+        failedChatCount: 0,
+        unindexedChatCount: 0,
+        unsupportedChatCount: 0,
+        resultsTruncated: false,
+      },
     })),
   };
   const chatListProjector = {
@@ -155,12 +179,12 @@ function createRoutesFixture({ unavailableProjectPaths = [], lastActivityAtByCha
     registry,
     settings,
     queue,
+    processing: { phase: mock(() => null) },
     pathCache,
     metadata,
     chatViews,
     agents,
-    pendingInputs,
-    searchIndex,
+    searchIndex: withoutSearchIndex ? undefined : searchIndex,
     chatListProjector,
     commandService: createRouteCommandService({
       registry,
@@ -169,24 +193,43 @@ function createRoutesFixture({ unavailableProjectPaths = [], lastActivityAtByCha
       metadata,
       agents,
       commandLedger,
-      pendingInputs,
     }),
   });
 
-  return { routes, searchIndex };
+  return { routes, searchIndex, registry, agents };
 }
 
-async function postSearch(routes, body) {
+async function postSearch(routes, body, signal) {
   const request = new Request('http://localhost/api/v1/chats/search', {
     method: 'POST',
     body: JSON.stringify(body),
     headers: { 'content-type': 'application/json' },
+    signal,
   });
   const url = new URL(request.url);
   return routes['/api/v1/chats/search'].POST(request, url);
 }
 
+async function getStatus(routes) {
+  const request = new Request('http://localhost/api/v1/chats/search/status');
+  const url = new URL(request.url);
+  return routes['/api/v1/chats/search/status'].GET(request, url);
+}
+
 describe('POST /api/v1/chats/search', () => {
+  it('[TLV5-SEARCH.11-ROUTE-01] forwards request cancellation to transcript search', async () => {
+    const { routes, searchIndex } = createRoutesFixture();
+    const abort = new AbortController();
+
+    await postSearch(routes, { query: 'needle' }, abort.signal);
+    const forwarded = searchIndex.search.mock.calls[0][0].signal;
+    expect(forwarded).toBeInstanceOf(AbortSignal);
+    expect(forwarded.aborted).toBe(false);
+
+    abort.abort();
+    expect(forwarded.aborted).toBe(true);
+  });
+
   it('searches only requested chats that still exist in the registry', async () => {
     const { routes, searchIndex } = createRoutesFixture();
 
@@ -208,6 +251,7 @@ describe('POST /api/v1/chats/search', () => {
       textTokens: ['needle'],
       allowedChatIds: ['c2'],
       limit: 5,
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -308,9 +352,9 @@ describe('POST /api/v1/chats/search', () => {
     });
   });
 
-  it('returns retryable unavailable and busy responses', async () => {
+  it('[TLV5-SEARCH.09-ROUTE-02] returns distinct retryable search failures', async () => {
     const { routes, searchIndex } = createRoutesFixture();
-    for (const code of ['SEARCH_INDEX_UNAVAILABLE', 'SEARCH_INDEX_BUSY']) {
+    for (const code of ['SEARCH_TIMEOUT', 'SEARCH_INDEX_UNAVAILABLE', 'SEARCH_INDEX_BUSY']) {
       searchIndex.search.mockImplementationOnce(() => Promise.reject(
         new TranscriptSearchUnavailableError(code, 'Search is not ready', true),
       ));
@@ -318,5 +362,122 @@ describe('POST /api/v1/chats/search', () => {
       expect(response.status).toBe(503);
       await expect(response.json()).resolves.toMatchObject({ errorCode: code, retryable: true });
     }
+  });
+
+  it('[TLV5-SEARCH.09-ROUTE-03] preserves committed-prefix results during indexing', async () => {
+    const { routes, searchIndex } = createRoutesFixture();
+    const result = {
+      results: [{
+        chatId: 'c1', transcriptViewId: 'view-1', score: 3,
+        matchedMessageCount: 1, snippets: [],
+      }],
+      index: {
+        indexedChatCount: 1,
+        pendingChatCount: 1,
+        failedChatCount: 0,
+        unindexedChatCount: 0,
+        unsupportedChatCount: 0,
+        resultsTruncated: false,
+      },
+    };
+    searchIndex.search.mockResolvedValueOnce(result);
+
+    const response = await postSearch(routes, { query: 'needle', chatIds: ['c1', 'c2'] });
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      results: result.results,
+      index: result.index,
+    });
+  });
+});
+
+describe('GET /api/v1/chats/search/status', () => {
+  it('[TLV5-SEARCH.09-ROUTE-01] returns exact status and query statistics', async () => {
+    const { routes, searchIndex } = createRoutesFixture();
+
+    const response = await getStatus(routes);
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      ...searchIndex.status(),
+      queryStats: searchIndex.queryStats(),
+    });
+  });
+
+  it('returns the stable disabled snapshot when search is not configured', async () => {
+    const { routes } = createRoutesFixture({ withoutSearchIndex: true });
+
+    const response = await getStatus(routes);
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      version: 1,
+      phase: 'disabled',
+      chats: { total: 0, indexed: 0, pending: 0, failed: 0, unindexed: 0 },
+      queryStats: { served: 0, timedOut: 0, rejectedBusy: 0 },
+    });
+  });
+});
+
+describe('POST /api/v1/chats/search/navigate', () => {
+  const request = (overrides = {}) => ({
+    chatId: 'c1',
+    transcriptViewId: 'view-1',
+    ordinal: 3,
+    ...overrides,
+  });
+
+  async function navigate(fixture, body) {
+    return fixture.routes['/api/v1/chats/search/navigate'].POST(
+      new Request('http://localhost/api/v1/chats/search/navigate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    );
+  }
+
+  it('resolves a view-qualified ledger row', async () => {
+    const fixture = createRoutesFixture();
+    fixture.registry.getChat.mockImplementation(() => ({
+      agentId: 'claude',
+      agentSessionId: 's1',
+      agentOwnershipEpoch: 'owner-1',
+      carryOverSegments: [],
+      projectPath: '/tmp/project',
+      tags: [],
+      model: 'sonnet',
+    }));
+
+    const response = await navigate(fixture, request());
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ chatId: 'c1', ordinal: 3 });
+    expect(fixture.searchIndex.validateResultView)
+      .toHaveBeenCalledWith('c1', 'view-1');
+  });
+
+  it('rejects a result whose transcript view was replaced', async () => {
+    const fixture = createRoutesFixture();
+    fixture.searchIndex.validateResultView.mockImplementation(() => false);
+
+    const response = await navigate(fixture, request());
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({
+      errorCode: 'SEARCH_RESULT_STALE',
+    });
+  });
+
+  it('validates the navigation payload', async () => {
+    const fixture = createRoutesFixture();
+
+    const response = await navigate(fixture, request({ ordinal: 0 }));
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      errorCode: 'VALIDATION_FAILED',
+    });
   });
 });

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'bun:test';
 import { promises as fs } from 'fs';
 import path from 'path';
 import os from 'os';
+import { CorruptStateFileError, QUARANTINE_INFIX } from '../../lib/json-file-store.ts';
 import { SettingsStore } from '../store.js';
 
 let tmpDir;
@@ -64,6 +65,14 @@ describe('settings store', () => {
 
       const loaded = await store.loadSettings();
       expect(loaded.chatNames.a).toBe('title a');
+    });
+
+    it('writes owner-only settings files', async () => {
+      if (process.platform === 'win32') return;
+
+      await store.saveSettings({ ui: {}, paths: {}, chatNames: {} });
+
+      expect((await fs.stat(settingsFile())).mode & 0o777).toBe(0o600);
     });
 
     it('strips unknown top-level fields during load', async () => {
@@ -611,7 +620,14 @@ describe('settings store', () => {
     it('returns empty settings for missing file', async () => {
       const settings = await store.loadSettings();
       expect(settings).toEqual({
-        features: { transcriptSearch: { enabled: false } },
+        features: {
+          transcriptSearch: { enabled: false },
+          agentCommands: {
+            enabled: true,
+            chatIdDiscovery: true,
+            sendMessage: true,
+          },
+        },
         ui: {}, paths: {}, chatNames: {}, remoteSettingsVersion: 0,
         pinnedChatIds: [], normalChatIds: [], archivedChatIds: [],
         ...startupSettings(),
@@ -620,17 +636,17 @@ describe('settings store', () => {
       });
     });
 
-    it('returns empty settings for malformed JSON', async () => {
-      await fs.writeFile(settingsFile(), 'not json{{{', 'utf8');
-      const settings = await store.loadSettings();
-      expect(settings).toEqual({
-        features: { transcriptSearch: { enabled: false } },
-        ui: {}, paths: {}, chatNames: {}, remoteSettingsVersion: 0,
-        pinnedChatIds: [], normalChatIds: [], archivedChatIds: [],
-        ...startupSettings(),
-        chatFolders: [],
-        savedChatSearches: [],
-      });
+    it('quarantines non-object settings and remains fail-closed', async () => {
+      const corruptBytes = 'null';
+      await fs.writeFile(settingsFile(), corruptBytes, 'utf8');
+
+      await expect(store.loadSettings()).rejects.toBeInstanceOf(CorruptStateFileError);
+
+      const [quarantineName] = (await fs.readdir(tmpDir)).filter((entry) =>
+        entry.startsWith(`project-settings.json${QUARANTINE_INFIX}`));
+      expect(await fs.readFile(path.join(tmpDir, quarantineName), 'utf8')).toBe(corruptBytes);
+      await expect(fs.stat(settingsFile())).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(store.loadSettings()).rejects.toBeInstanceOf(CorruptStateFileError);
     });
 
     it('normalizes invalid execution defaults on load', async () => {
@@ -676,6 +692,7 @@ describe('settings store', () => {
     it('adds missing chat IDs to normalChatIds', async () => {
       const mockRegistry = {
         listAllChats: () => ({ 'a': {}, 'b': {}, 'c': {} }),
+        listChatIds: () => ['a', 'b', 'c'],
       };
       await store.saveSettings({
         ui: {}, paths: {}, chatNames: {},
@@ -696,6 +713,7 @@ describe('settings store', () => {
     it('removes unknown IDs from ordering lists', async () => {
       const mockRegistry = {
         listAllChats: () => ({ 'a': {} }),
+        listChatIds: () => ['a'],
       };
       await store.saveSettings({
         ui: {}, paths: {}, chatNames: {},
@@ -715,6 +733,7 @@ describe('settings store', () => {
     it('resolves cross-list duplicates by precedence', async () => {
       const mockRegistry = {
         listAllChats: () => ({ 'a': {}, 'b': {} }),
+        listChatIds: () => ['a', 'b'],
       };
       await store.saveSettings({
         ui: {}, paths: {}, chatNames: {},
@@ -975,6 +994,40 @@ describe('settings store', () => {
       }]);
     });
 
+    it('maps a chat start agentSettings envelope into per-agent execution defaults', async () => {
+      const envelope = { ownerId: 'codex', schemaVersion: 1, values: { effort: 'high' } };
+      await store.recordChatStartup({
+        origin: 'interactive',
+        agentId: 'codex',
+        projectPath: '/workspace/project-a',
+        model: 'gpt-5.4',
+        permissionMode: 'bypassPermissions',
+        thinkingMode: 'medium',
+        agentSettings: envelope,
+      });
+
+      expect(store.getExecutionDefaults().byAgent.codex).toEqual({
+        permissionMode: 'bypassPermissions',
+        thinkingMode: 'medium',
+        agentSettingsById: { codex: envelope },
+      });
+    });
+
+    it('keeps recordChatStartup best-effort when persistence fails', async () => {
+      await fs.mkdir(settingsFile());
+      try {
+        await store.recordChatStartup({
+          agentId: 'codex',
+          projectPath: '/workspace/project-a',
+          model: 'gpt-5.4',
+        });
+      } finally {
+        await fs.rm(settingsFile(), { recursive: true });
+      }
+
+      expect(store.getRecentAgentSettings()).toEqual([]);
+    });
+
     it('moves duplicate recent targets to the front and caps the list', async () => {
       for (let index = 0; index < 21; index += 1) {
         await store.recordChatStartup({
@@ -1031,25 +1084,135 @@ describe('settings store', () => {
     });
   });
 
-  describe('transcript search feature settings', () => {
-    it('defaults missing and malformed persisted values to disabled', async () => {
-      await writeRaw({ features: { transcriptSearch: { enabled: 'yes' } } });
-      expect(store.getFeatureSettings()).toEqual({ transcriptSearch: { enabled: false } });
+  describe('feature settings', () => {
+    it('removes unknown fields from persisted command settings', async () => {
+      await writeRaw({
+        features: {
+          transcriptSearch: { enabled: false },
+          agentCommands: {
+            enabled: true,
+            chatIdDiscovery: true,
+            sendMessage: true,
+            removedCommand: true,
+          },
+        },
+      });
+
+      expect(store.getFeatureSettings().agentCommands).toEqual({
+        enabled: true,
+        chatIdDiscovery: true,
+        sendMessage: true,
+      });
       const persisted = JSON.parse(await fs.readFile(settingsFile(), 'utf8'));
-      expect(persisted.features).toEqual({ transcriptSearch: { enabled: false } });
+      expect(persisted.features.agentCommands).toEqual(
+        store.getFeatureSettings().agentCommands,
+      );
+    });
+
+    it('normalizes malformed feature settings and persists the complete command object', async () => {
+      await writeRaw({
+        features: {
+          transcriptSearch: { enabled: 'yes' },
+          agentCommands: { enabled: false, chatIdDiscovery: 'no' },
+        },
+      });
+      expect(store.getFeatureSettings()).toEqual({
+        transcriptSearch: { enabled: false },
+        agentCommands: {
+          enabled: false,
+          chatIdDiscovery: true,
+          sendMessage: true,
+        },
+      });
+      const persisted = JSON.parse(await fs.readFile(settingsFile(), 'utf8'));
+      expect(persisted.features).toEqual({
+        transcriptSearch: { enabled: false },
+        agentCommands: {
+          enabled: false,
+          chatIdDiscovery: true,
+          sendMessage: true,
+        },
+      });
+    });
+
+    it('migrates legacy chat ID discovery without disabling other commands', async () => {
+      await writeRaw({
+        features: {
+          transcriptSearch: { enabled: false },
+          chatIdDiscovery: { enabled: false },
+        },
+      });
+
+      expect(store.getFeatureSettings().agentCommands).toEqual({
+        enabled: true,
+        chatIdDiscovery: false,
+        sendMessage: true,
+      });
+      const persisted = JSON.parse(await fs.readFile(settingsFile(), 'utf8'));
+      expect(persisted.features.agentCommands).toEqual({
+        enabled: true,
+        chatIdDiscovery: false,
+        sendMessage: true,
+      });
+      expect(persisted.features.chatIdDiscovery).toBeUndefined();
     });
 
     it('persists enabled and increments the remote settings version once', async () => {
       const events = [];
       store.onRemoteSettingsChanged(() => events.push('changed'));
-      await store.setTranscriptSearchEnabled(true);
-      expect(store.getFeatureSettings()).toEqual({ transcriptSearch: { enabled: true } });
+      await store.setFeatureSettings({ transcriptSearch: { enabled: true } });
+      expect(store.getFeatureSettings()).toEqual({
+        transcriptSearch: { enabled: true },
+        agentCommands: {
+          enabled: true,
+          chatIdDiscovery: true,
+          sendMessage: true,
+        },
+      });
       expect(store.getRemoteSettingsVersion()).toBe(1);
       expect(events).toEqual(['changed']);
 
       const reloaded = new SettingsStore(tmpDir);
       await reloaded.init();
-      expect(reloaded.getFeatureSettings()).toEqual({ transcriptSearch: { enabled: true } });
+      expect(reloaded.getFeatureSettings()).toEqual({
+        transcriptSearch: { enabled: true },
+        agentCommands: {
+          enabled: true,
+          chatIdDiscovery: true,
+          sendMessage: true,
+        },
+      });
+    });
+
+    it('persists the complete agent command settings and emits one remote change', async () => {
+      const events = [];
+      store.onRemoteSettingsChanged(() => events.push('changed'));
+      await store.setFeatureSettings({
+        agentCommands: {
+          enabled: true,
+          chatIdDiscovery: false,
+          sendMessage: false,
+        },
+      });
+
+      expect(store.getFeatureSettings()).toEqual({
+        transcriptSearch: { enabled: false },
+        agentCommands: {
+          enabled: true,
+          chatIdDiscovery: false,
+          sendMessage: false,
+        },
+      });
+      expect(store.getRemoteSettingsVersion()).toBe(1);
+      expect(events).toEqual(['changed']);
+
+      const reloaded = new SettingsStore(tmpDir);
+      await reloaded.init();
+      expect(reloaded.getFeatureSettings().agentCommands).toEqual({
+        enabled: true,
+        chatIdDiscovery: false,
+        sendMessage: false,
+      });
     });
   });
 });

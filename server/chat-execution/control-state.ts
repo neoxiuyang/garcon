@@ -5,18 +5,33 @@ import type {
   RecentlyDispatchedQueueEntry,
 } from '../../common/queue-state.ts';
 import { MAX_RECENTLY_DISPATCHED_QUEUE_ENTRIES } from '../../common/queue-state.ts';
+import type { ServerControlReceiptDetail } from '../../common/transcript-notice-details.ts';
 
 export { MAX_RECENTLY_DISPATCHED_QUEUE_ENTRIES } from '../../common/queue-state.ts';
 
-export interface StoredQueueDeliveryIdentity {
-  clientRequestId: string;
+export interface StoredQueueSubmissionIdentity {
   clientMessageId: string;
-  turnId: string;
+  transcriptViewId: string;
+  excludedResendOrdinals?: readonly number[];
 }
 
 export interface StoredQueueEntry extends QueueEntry {
-  status: 'queued' | 'sending' | 'steering';
-  delivery?: StoredQueueDeliveryIdentity;
+  status: 'queued' | 'steering';
+  submission?: StoredQueueSubmissionIdentity;
+}
+
+export const MAX_CONTROL_INPUT_ENTRIES = 64;
+
+export interface StoredControlInputEntry {
+  readonly id: string;
+  readonly content: string;
+  readonly transcriptViewId: string;
+  readonly createdAt: string;
+  readonly receipt: {
+    readonly title: string;
+    readonly content: string;
+    readonly detail: ServerControlReceiptDetail;
+  };
 }
 
 export type StoredQueueCommandOperation = 'create' | 'replace' | 'delete' | 'move';
@@ -31,6 +46,7 @@ export interface StoredAppliedQueueCommand {
 export interface StoredChatExecutionControlState {
   serverInstanceId: string;
   entries: StoredQueueEntry[];
+  controlEntries: StoredControlInputEntry[];
   recentlyDispatched: RecentlyDispatchedQueueEntry[];
   appliedCommands: StoredAppliedQueueCommand[];
   pause: QueuePause | null;
@@ -48,6 +64,7 @@ export function emptyStoredChatExecutionControl(
   return {
     serverInstanceId,
     entries: [],
+    controlEntries: [],
     recentlyDispatched: [],
     appliedCommands: [],
     pause: null,
@@ -64,7 +81,21 @@ export function cloneStoredChatExecutionControl(
     ...control,
     entries: control.entries.map((entry) => ({
       ...entry,
-      ...(entry.delivery ? { delivery: { ...entry.delivery } } : {}),
+      ...(entry.submission ? {
+        submission: {
+          ...entry.submission,
+          ...(entry.submission.excludedResendOrdinals
+            ? { excludedResendOrdinals: [...entry.submission.excludedResendOrdinals] }
+            : {}),
+        },
+      } : {}),
+    })),
+    controlEntries: control.controlEntries.map((entry) => ({
+      ...entry,
+      receipt: {
+        ...entry.receipt,
+        detail: { ...entry.receipt.detail },
+      },
     })),
     recentlyDispatched: control.recentlyDispatched.map((entry) => ({ ...entry })),
     appliedCommands: control.appliedCommands.map((command) => ({ ...command })),
@@ -78,6 +109,10 @@ export function cloneStoredChatExecutionControl(
   return clone;
 }
 
+export function hasPendingTurnInput(control: StoredChatExecutionControlState): boolean {
+  return control.controlEntries.length > 0 || control.entries.length > 0;
+}
+
 export function toClientChatExecutionControlState(
   control: StoredChatExecutionControlState,
 ): ChatExecutionControlState {
@@ -85,9 +120,7 @@ export function toClientChatExecutionControlState(
     serverInstanceId: control.serverInstanceId,
     queue: {
       entries: control.entries
-        .filter((entry) => entry.status === 'queued' || entry.status === 'steering')
-        .map(({ status: _status, delivery: _delivery, ...entry }) => ({ ...entry })),
-      dispatchingEntryId: control.entries.find((entry) => entry.status === 'sending')?.id ?? null,
+        .map(({ status: _status, submission: _submission, ...entry }) => ({ ...entry })),
       steeringEntryId: control.entries.find((entry) => entry.status === 'steering')?.id ?? null,
       recentlyDispatched: control.recentlyDispatched
         .slice(-MAX_RECENTLY_DISPATCHED_QUEUE_ENTRIES)

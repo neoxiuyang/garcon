@@ -7,6 +7,7 @@ import CurrentChatMenu from '../CurrentChatMenu.svelte';
 function chat(): ChatSessionRecord {
 	return {
 		id: 'chat-1',
+		parentChat: null,
 		projectPath: '/workspace/project',
 		effectiveProjectKey: '/workspace/project',
 		projectIdentityState: 'available',
@@ -24,8 +25,10 @@ function chat(): ChatSessionRecord {
 		isArchived: false,
 		isProcessing: false,
 		processingPhase: null,
+		canReloadFromNativeHistory: false,
 		isUnread: false,
 		status: 'draft',
+		agentOwnershipEpoch: null,
 		tags: [],
 	};
 }
@@ -116,7 +119,6 @@ describe('CurrentChatMenu', () => {
 
 		expect(items.indexOf(history)).toBeLessThan(items.indexOf(compare));
 		expect(items.indexOf(compare)).toBeLessThan(items.indexOf(share));
-		expect(screen.queryByRole('menuitem', { name: m.workspace_split_view() })).toBeNull();
 		expect(screen.queryByRole('menuitem', { name: m.workspace_fullscreen() })).toBeNull();
 		await fireEvent.click(history);
 		expect(openHistory).toHaveBeenCalledOnce();

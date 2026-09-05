@@ -52,6 +52,8 @@ function validSnapshot(overrides: Record<string, unknown> = {}): Record<string, 
       id: runRequest.chatId,
       title: 'Review',
       agentId: 'codex',
+      agentOwnershipEpoch: 'epoch-1',
+      carryOverRevision: 'carry-v1:0',
       model: 'gpt-5.4',
       apiProviderId: null,
       modelEndpointId: null,
@@ -60,6 +62,7 @@ function validSnapshot(overrides: Record<string, unknown> = {}): Record<string, 
       thinkingMode: 'high',
       projectPath: '/project',
       tags: ['cli'],
+      canReloadFromNativeHistory: false,
       activity: { createdAt: null, lastActivityAt: null },
     },
     processingPhase: null,
@@ -67,7 +70,6 @@ function validSnapshot(overrides: Record<string, unknown> = {}): Record<string, 
       serverInstanceId: connection.instanceId,
       queue: {
         entries: [],
-        dispatchingEntryId: null,
         steeringEntryId: null,
         recentlyDispatched: [],
         pause: null,
@@ -76,20 +78,133 @@ function validSnapshot(overrides: Record<string, unknown> = {}): Record<string, 
       version: 0,
       updatedAt: null,
     },
-    pendingUserInputs: [],
     transcript: {
       availability: 'available',
-      generationId: 'generation-1',
+      transcriptViewId: 'view-1',
       messages: [],
-      lastSeq: 0,
-      pageOldestSeq: 0,
+      lastOrdinal: 0,
+      pageOldestOrdinal: 0,
+      pageNewestOrdinal: 0,
+      nextBeforeOrdinal: null,
       hasMore: false,
+    },
+    transientFeed: {
+      serverInstanceId: connection.instanceId,
+      chatId: runRequest.chatId,
+      transcriptViewId: 'view-1',
+      transientRevision: 0,
+      rows: [],
     },
     ...overrides,
   };
 }
 
 describe('GarconClient', () => {
+  test('fetches and validates a correlated transcript export', async () => {
+    let requestedUrl = '';
+    const client = new GarconClient({
+      ...connection,
+      fetch: async (input) => {
+        requestedUrl = String(input);
+        return Response.json(validExport());
+      },
+    });
+
+    await expect(client.getTranscriptExport({
+      chatId: runRequest.chatId,
+      format: 'xml',
+      exclusions: ['tool-calls', 'reasoning'],
+    })).resolves.toMatchObject({ format: 'xml', entryCount: 1 });
+    expect(requestedUrl).toBe(
+      `${connection.baseUrl}/api/v1/chats/export?chatId=${runRequest.chatId}&format=xml&exclude=tool-calls&exclude=reasoning`,
+    );
+  });
+
+  test('rejects malformed and uncorrelated transcript exports', async () => {
+    for (const response of [
+      { ...validExport(), document: 'missing newline' },
+      { ...validExport(), chatId: '1785337200123457' },
+      { ...validExport(), exclusions: [], omitted: [] },
+    ]) {
+      const client = new GarconClient({ ...connection, fetch: async () => Response.json(response) });
+      await expect(client.getTranscriptExport({
+        chatId: runRequest.chatId,
+        format: 'xml',
+        exclusions: ['tool-calls', 'reasoning'],
+      })).rejects.toBeInstanceOf(Error);
+    }
+  });
+
+  test('maps export validation failures to an argument-level exit', async () => {
+    const client = new GarconClient({
+      ...connection,
+      fetch: async () => Response.json({
+        success: false,
+        error: 'Invalid filter',
+        errorCode: 'VALIDATION_FAILED',
+        retryable: false,
+      }, { status: 400 }),
+    });
+    await expect(client.getTranscriptExport({
+      chatId: runRequest.chatId,
+      format: 'markdown',
+      exclusions: [],
+    })).rejects.toMatchObject({ phase: 'export', exitCode: 2 });
+  });
+
+  test('fetches and validates a correlated handoff artifact', async () => {
+    let requestedUrl = '';
+    const client = new GarconClient({
+      ...connection,
+      fetch: async (input) => {
+        requestedUrl = String(input);
+        return Response.json(validHandoffArtifact());
+      },
+    });
+
+    await expect(client.getChatHandoffArtifact({
+      chatId: runRequest.chatId,
+      contextWindowTokens: 131_072,
+    })).resolves.toMatchObject({
+      chatId: runRequest.chatId,
+      contextWindowTokens: 131_072,
+      usableTokenBudget: 98_304,
+    });
+    expect(requestedUrl).toBe(
+      `${connection.baseUrl}/api/v1/chats/handoff-artifact?chatId=${runRequest.chatId}&contextWindowTokens=131072`,
+    );
+  });
+
+  test('rejects malformed and uncorrelated handoff artifacts', async () => {
+    for (const response of [
+      { ...validHandoffArtifact(), document: 'missing newline' },
+      { ...validHandoffArtifact(), chatId: '1785337200123457' },
+      { ...validHandoffArtifact(), contextWindowTokens: 200_000, usableTokenBudget: 150_000 },
+    ]) {
+      const client = new GarconClient({ ...connection, fetch: async () => Response.json(response) });
+      await expect(client.getChatHandoffArtifact({
+        chatId: runRequest.chatId,
+        contextWindowTokens: 131_072,
+      })).rejects.toMatchObject({ phase: 'handoff artifact', exitCode: 3 });
+    }
+  });
+
+  test('maps handoff validation failures to an argument-level exit', async () => {
+    const client = new GarconClient({
+      ...connection,
+      fetch: async () => Response.json({
+        success: false,
+        error: 'Invalid context window',
+        errorCode: 'VALIDATION_FAILED',
+        retryable: false,
+      }, { status: 400 }),
+    });
+    await expect(client.getChatHandoffArtifact({
+      chatId: runRequest.chatId,
+      contextWindowTokens: 131_072,
+    })).rejects.toMatchObject({ phase: 'handoff artifact', exitCode: 2 });
+  });
+
   test('fetches and validates a correlated chat snapshot', async () => {
     let request: { url: string; method: string | undefined; authorization: string | null } | undefined;
     const client = new GarconClient({
@@ -118,6 +233,10 @@ describe('GarconClient', () => {
   test.each([
     ['chat ID', () => validSnapshot({
       chat: { ...validSnapshot().chat as object, id: '1785337200123457' },
+      transientFeed: {
+        ...validSnapshot().transientFeed as object,
+        chatId: '1785337200123457',
+      },
     })],
     ['message limit', () => validSnapshot({ messageLimit: 9 })],
     ['server instance', () => validSnapshot({
@@ -545,7 +664,6 @@ describe('GarconClient', () => {
     serverInstanceId: 'instance',
     queue: {
       entries: [],
-      dispatchingEntryId: null,
       steeringEntryId: null,
       recentlyDispatched: [],
       pause: null,
@@ -664,5 +782,192 @@ describe('GarconClient', () => {
       `chat ${stopRequest.chatId} may have been accepted`,
     );
     expect(submissions).toBe(1);
+  });
+});
+
+function validExport(): Record<string, unknown> {
+  return {
+    success: true,
+    chatId: runRequest.chatId,
+    format: 'xml',
+    transcriptViewId: 'view-1',
+    lastOrdinal: 3,
+    generatedAt: '2026-08-23T00:00:00.000Z',
+    entryCount: 1,
+    totalEntryCount: 3,
+    exclusions: ['tool-calls', 'reasoning'],
+    omitted: [
+      { category: 'tool-calls', count: 1 },
+      { category: 'reasoning', count: 1 },
+    ],
+    document: '<?xml version="1.0"?>\n',
+  };
+}
+
+function validHandoffArtifact(): Record<string, unknown> {
+  const document = '<handoff-artifact/>\n';
+  return {
+    success: true,
+    chatId: runRequest.chatId,
+    transcriptViewId: 'view-1',
+    lastOrdinal: 3,
+    generatedAt: '2026-08-23T00:00:00.000Z',
+    contextWindowTokens: 131_072,
+    usableTokenBudget: 98_304,
+    estimatedTokens: 10,
+    fold: 'handoff-v1',
+    gapUnit: 'eligible-entry',
+    sourceEntryCount: 2,
+    eligibleEntryCount: 2,
+    excludedEntryCounts: [],
+    includedEntryCount: 2,
+    budgetOmittedEntryCount: 0,
+    abridgedEntryCount: 0,
+    gapCount: 0,
+    projectionTruncated: false,
+    documentCodeUnits: document.length,
+    document,
+  };
+}
+
+describe('GarconClient add-row', () => {
+  const addRequest = {
+    clientRequestId: 'row-request',
+    clientMessageId: 'row-message',
+    chatId: runRequest.chatId,
+    transcriptViewId: 'view-1',
+    presentation: { style: 'error' as const },
+    format: 'plain' as const,
+    disclosure: 'collapsed' as const,
+    title: 'Release validation',
+    content: 'durable error',
+  };
+
+  test('validates the target and correlates every mutation identity', async () => {
+    const seen: Array<{ url: string; body: string | null }> = [];
+    const client = new GarconClient({
+      ...connection,
+      fetch: async (input, init) => {
+        const url = String(input);
+        seen.push({ url, body: init?.body ? String(init.body) : null });
+        if (url.includes('?chatId=')) {
+          return Response.json({
+            success: true,
+            chatId: runRequest.chatId,
+            transcriptViewId: 'view-1',
+          });
+        }
+        const body = JSON.parse(String(init?.body));
+        return Response.json({
+          success: true,
+          commandType: 'chat-row-add',
+          ...body,
+          ordinal: 3,
+          status: 'appended',
+          timestamp: '2026-08-18T00:00:00.000Z',
+        });
+      },
+    });
+
+    await expect(client.getChatRowTarget(runRequest.chatId)).resolves.toMatchObject({
+      transcriptViewId: 'view-1',
+    });
+    await expect(client.addChatRow(addRequest)).resolves.toMatchObject({
+      ordinal: 3,
+      status: 'appended',
+    });
+    expect(seen[1]?.body).toBe(JSON.stringify(addRequest));
+  });
+
+  test('correlates custom presentation independently of object key order', async () => {
+    const customRequest = {
+      ...addRequest,
+      presentation: {
+        style: 'custom' as const,
+        customStyle: {
+          lightAccent: '#7c3aed' as const,
+          darkAccent: '#c4b5fd' as const,
+        },
+      },
+      format: 'markdown' as const,
+      content: '**complete**',
+    };
+    const client = new GarconClient({
+      ...connection,
+      fetch: async () => Response.json({
+        success: true,
+        commandType: 'chat-row-add',
+        clientRequestId: customRequest.clientRequestId,
+        clientMessageId: customRequest.clientMessageId,
+        chatId: customRequest.chatId,
+        transcriptViewId: customRequest.transcriptViewId,
+        ordinal: 4,
+        presentation: {
+          style: 'custom',
+          customStyle: {
+            darkAccent: '#c4b5fd',
+            lightAccent: '#7c3aed',
+          },
+        },
+        format: customRequest.format,
+        disclosure: customRequest.disclosure,
+        status: 'appended',
+        timestamp: '2026-08-23T00:00:00.000Z',
+      }),
+    });
+
+    await expect(client.addChatRow(customRequest)).resolves.toMatchObject({
+      ordinal: 4,
+      presentation: customRequest.presentation,
+    });
+  });
+
+  test('retries an ambiguous mutation with the byte-identical request body', async () => {
+    const bodies: string[] = [];
+    let postAttempts = 0;
+    const client = new GarconClient({
+      ...connection,
+      submissionDelay: async () => undefined,
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (url.includes('/api/v1/runtime?')) return runtimeResponse(input);
+        bodies.push(String(init?.body));
+        postAttempts += 1;
+        if (postAttempts === 1) throw new TypeError('connection reset');
+        return Response.json({
+          success: true,
+          commandType: 'chat-row-add',
+          ...addRequest,
+          ordinal: 3,
+          status: 'duplicate',
+          timestamp: '2026-08-18T00:00:00.000Z',
+        });
+      },
+    });
+
+    await expect(client.addChatRow(addRequest)).resolves.toMatchObject({ status: 'duplicate' });
+    expect(bodies).toEqual([JSON.stringify(addRequest), JSON.stringify(addRequest)]);
+  });
+
+  test('does not retry or refresh a definitive stale-view response', async () => {
+    let calls = 0;
+    const client = new GarconClient({
+      ...connection,
+      submissionDelay: async () => undefined,
+      fetch: async () => {
+        calls += 1;
+        return Response.json({
+          success: false,
+          error: 'The transcript changed before the row was added.',
+          errorCode: 'STALE_TRANSCRIPT_VIEW',
+          retryable: false,
+        }, { status: 409 });
+      },
+    });
+
+    await expect(client.addChatRow(addRequest)).rejects.toMatchObject({
+      errorCode: 'STALE_TRANSCRIPT_VIEW',
+    });
+    expect(calls).toBe(1);
   });
 });

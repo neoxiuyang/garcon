@@ -21,11 +21,8 @@ import {
 import { GitHistoryComparisonSelectionState } from '$lib/git/history/git-history-comparison-selection.svelte.js';
 import { createGitPatchIndex } from '$lib/git/review/git-patch-index.js';
 import { LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence';
+import { installGitVirtualDiffTestLayout } from './git-virtual-diff-test-layout.js';
 import GitHistoryView from '../GitHistoryView.svelte';
-
-vi.mock('$lib/components/workspace/WorkspaceFullscreenButton.svelte', async () => ({
-	default: (await import('./WorkspaceFullscreenButtonStub.svelte')).default,
-}));
 
 vi.mock('$lib/api/git.js', () => ({
 	getGitHistoryCommits: vi.fn(),
@@ -224,6 +221,7 @@ describe('GitHistoryView', () => {
 
 	afterEach(() => {
 		restoreResizeObserver();
+		vi.restoreAllMocks();
 		localStorage.removeItem(LOCAL_STORAGE_KEYS.gitTreePaneWidthPx);
 		localStorage.removeItem(LOCAL_STORAGE_KEYS.gitDiffDocumentFileTreeVisible);
 	});
@@ -237,7 +235,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -246,7 +244,8 @@ describe('GitHistoryView', () => {
 		});
 
 		await screen.findByText('List commit');
-		const list = container.querySelector('[data-git-history-commit-list]');
+		const list = container.querySelector<HTMLElement>('[data-git-history-commit-list]');
+		expect(list?.dataset.workspaceScrollRegion).toBe('primary');
 		expect(list?.contains(screen.getByRole('button', { name: 'Select commits' }))).toBe(false);
 		const commitRow = screen.getByRole('button', { name: 'Open commit List commit' });
 		expect(commitRow.hasAttribute('data-git-history-commit-row')).toBe(true);
@@ -294,7 +293,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -367,7 +366,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -407,7 +406,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -430,9 +429,7 @@ describe('GitHistoryView', () => {
 		const fileTreeToggle = screen.getByRole('button', { name: 'Hide file tree' });
 		const resizer = screen.getByRole('slider', { name: 'Resize file tree, 300 pixels' });
 		expect(primaryHeader?.contains(fileTreeToggle)).toBe(true);
-		expect(
-			fileTreeToggle.nextElementSibling?.getAttribute('data-workspace-fullscreen-toggle'),
-		).toBe('main');
+		expect(container.querySelector('[data-workspace-fullscreen-toggle]')).toBeNull();
 		expect(panes?.style.gridTemplateColumns).toContain('300px 6px');
 
 		await fireEvent.keyDown(resizer, { key: 'ArrowRight' });
@@ -517,7 +514,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -577,6 +574,7 @@ describe('GitHistoryView', () => {
 	});
 
 	it('loads the initially visible narrow diff without a scroll event', async () => {
+		const layout = installGitVirtualDiffTestLayout({ viewportHeight: 720 });
 		const files = Array.from({ length: 9 }, (_, index) =>
 			commitFile(`file-${index}.ts`, `fp-file-${index}.ts`),
 		);
@@ -599,7 +597,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -621,6 +619,7 @@ describe('GitHistoryView', () => {
 		await waitFor(() => expect(details.dataset.gitHistoryLayout).toBe('narrow'));
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Diff' }));
+		layout.setViewportHeight(3_000);
 		ResizeObserverHarness.emit(diffRoot, 480, 3_000);
 		await waitFor(() => {
 			const requestedNinthFile = vi
@@ -642,6 +641,7 @@ describe('GitHistoryView', () => {
 	});
 
 	it('loads a selected file outside the initial body candidates in a narrow layout', async () => {
+		installGitVirtualDiffTestLayout({ viewportHeight: 720 });
 		const { container } = render(GitHistoryView, {
 			props: {
 				history: createHistory(),
@@ -649,7 +649,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -709,7 +709,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -763,7 +763,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -790,7 +790,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -816,7 +816,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison,
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -870,7 +870,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison,
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'main',
+				presentation: 'window-main',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -882,7 +882,8 @@ describe('GitHistoryView', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
 
 		expect(onOpenSelectedComparison).toHaveBeenCalledOnce();
-		expect(await screen.findByText('Compare revisions')).toBeTruthy();
+		expect(await screen.findByText('newer')).toBeTruthy();
+		expect(screen.queryByText('Compare revisions')).toBeNull();
 		expect(getGitComparisonSnapshot).toHaveBeenCalledWith(
 			'/project',
 			{ kind: 'revision', revision: 'older' },
@@ -890,17 +891,13 @@ describe('GitHistoryView', () => {
 			'direct',
 			expect.objectContaining({ context: 5 }),
 		);
-		expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+		expect(screen.queryByRole('button', { name: /Edit comparison/ })).toBeNull();
 		const comparison = container.querySelector<HTMLElement>('[data-git-diff-document]');
 		expect(comparison).toBeTruthy();
 		if (!comparison) return;
 		ResizeObserverHarness.emit(comparison, 1_100);
 		await waitFor(() => expect(comparison.dataset.gitHistoryLayout).toBe('wide'));
-		expect(
-			screen
-				.getByRole('button', { name: 'Hide file tree' })
-				.nextElementSibling?.getAttribute('data-workspace-fullscreen-toggle'),
-		).toBe('main');
+		expect(container.querySelector('[data-workspace-fullscreen-toggle]')).toBeNull();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Back to commit selection' }));
 
@@ -916,7 +913,7 @@ describe('GitHistoryView', () => {
 		});
 	});
 
-	it('targets the sidebar host from commit details and omits the control from the list', async () => {
+	it('omits duplicate window chrome from commit details and the list', async () => {
 		const { container } = render(GitHistoryView, {
 			props: {
 				history: createHistory(),
@@ -924,7 +921,7 @@ describe('GitHistoryView', () => {
 				onOpenSelectedComparison: vi.fn(),
 				onOpenChat: vi.fn(),
 				projectPath: '/project',
-				presentation: 'sidebar',
+				presentation: 'window-sidebar',
 				diffMode: 'unified',
 				contextLines: 5,
 				diffFontSize: 12,
@@ -941,10 +938,6 @@ describe('GitHistoryView', () => {
 		if (!details) return;
 		ResizeObserverHarness.emit(details, 1_100);
 		await waitFor(() => expect(details.dataset.gitHistoryLayout).toBe('wide'));
-		expect(
-			screen
-				.getByRole('button', { name: 'Hide file tree' })
-				.nextElementSibling?.getAttribute('data-workspace-fullscreen-toggle'),
-		).toBe('sidebar');
+		expect(container.querySelector('[data-workspace-fullscreen-toggle]')).toBeNull();
 	});
 });

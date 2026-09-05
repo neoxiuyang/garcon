@@ -8,6 +8,7 @@ vi.mock('$lib/api/chats.js', () => ({
 	toggleArchive: vi.fn(),
 	deleteChat: vi.fn(),
 	reorderChat: vi.fn(),
+	sortChatOrder: vi.fn(),
 	getChatDetails: vi.fn(),
 	forkChat: vi.fn(),
 	setChatTags: vi.fn(),
@@ -17,6 +18,7 @@ import {
 	togglePinned,
 	toggleArchive,
 	reorderChat,
+	sortChatOrder,
 	getChatDetails,
 	forkChat,
 } from '$lib/api/chats.js';
@@ -24,6 +26,7 @@ import {
 const mockTogglePinned = vi.mocked(togglePinned);
 const mockToggleArchive = vi.mocked(toggleArchive);
 const mockReorderChat = vi.mocked(reorderChat);
+const mockSortChatOrder = vi.mocked(sortChatOrder);
 const mockGetChatDetails = vi.mocked(getChatDetails);
 const mockForkChat = vi.mocked(forkChat);
 
@@ -48,9 +51,12 @@ function makeChat(overrides: Partial<ChatSessionRecord>): ChatSessionRecord {
 		isProcessing: false,
 		processingPhase: null,
 		isUnread: false,
+		canReloadFromNativeHistory: false,
 		status: 'draft',
 		tags: [],
 		...overrides,
+		parentChat: overrides.parentChat ?? null,
+		agentOwnershipEpoch: overrides.agentOwnershipEpoch ?? null,
 	};
 }
 
@@ -123,11 +129,37 @@ describe('SidebarController', () => {
 		it('does not refresh after a mutation failure', async () => {
 			mockReorderChat.mockRejectedValue(new Error('reorder failed'));
 
-			await expect(controller.reorderChat('c-2', {
-				kind: 'relative',
-				referenceChatId: 'c-3',
-				position: 'before',
-			})).rejects.toThrow('reorder failed');
+			await expect(
+				controller.reorderChat('c-2', {
+					kind: 'relative',
+					referenceChatId: 'c-3',
+					position: 'before',
+				}),
+			).rejects.toThrow('reorder failed');
+
+			expect(quietRefresh).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('sortChatOrder', () => {
+		it('returns the typed response after refreshing', async () => {
+			const response = {
+				success: true as const,
+				sortKey: 'created' as const,
+				changed: true,
+			};
+			mockSortChatOrder.mockResolvedValue(response);
+
+			await expect(controller.sortChatOrder('created')).resolves.toEqual(response);
+
+			expect(mockSortChatOrder).toHaveBeenCalledWith({ sortKey: 'created' });
+			expect(quietRefresh).toHaveBeenCalledOnce();
+		});
+
+		it('does not refresh after an API failure', async () => {
+			mockSortChatOrder.mockRejectedValue(new Error('sort failed'));
+
+			await expect(controller.sortChatOrder('activity')).rejects.toThrow('sort failed');
 
 			expect(quietRefresh).not.toHaveBeenCalled();
 		});
@@ -142,6 +174,11 @@ describe('SidebarController', () => {
 				lastActivityAt: '2025-01-02',
 				agentSessionId: 'agent-session-1',
 				transcriptSource: null,
+				carryOver: {
+					revision: 'carry-v1:0',
+					archivedMessageCount: 0,
+					segments: [],
+				},
 			};
 			mockGetChatDetails.mockResolvedValue(details);
 
@@ -158,7 +195,9 @@ describe('SidebarController', () => {
 				success: true,
 				chat: {
 					id: 'c-fork',
+					parentChat: null,
 					agentId: 'claude',
+					agentOwnershipEpoch: 'epoch-fork',
 					model: 'sonnet',
 					permissionMode: 'default',
 					thinkingMode: 'none',
@@ -176,6 +215,7 @@ describe('SidebarController', () => {
 					isProcessing: false,
 					processingPhase: null,
 					isUnread: false,
+					canReloadFromNativeHistory: false,
 				},
 			});
 

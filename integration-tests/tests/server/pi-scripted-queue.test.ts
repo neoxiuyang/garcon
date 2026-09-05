@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import type { PendingUserInputUpdatedMessage } from '../../../common/ws-events.js';
-import { assistantContents } from '../../support/chat-assertions.js';
-import { chatCompletionsText } from '../../support/fake-chat-completions-model.js';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { ChatMessagesMessage } from '../../../common/ws-events.js';
+import { assistantContents, messagesOfType, userContents } from '../../support/chat-assertions.js';
+import {
+  chatCompletionsText,
+  chatCompletionsToolUse,
+} from '../../support/fake-chat-completions-model.js';
 import { withIntegrationFixture } from '../../support/integration-fixture.js';
 import {
   expectFinished,
   LIVE_TURN_TIMEOUT_MS,
+  reloadUntilNativeContains,
 } from '../../support/live-agent.js';
 import {
   scriptedPiStartRequest,
@@ -63,33 +69,27 @@ describe('scripted Pi queue lifecycle', () => {
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
       })).type);
 
-      const secondInput = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === secondPrompt
-          && typeof event.input.turnId === 'string',
-        'scripted Pi second queued turn identity',
+      const secondInput = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        secondPrompt,
         { afterIndex: queueCursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
       );
-      expectFinished((await fixture.client.waitForTurnTerminal(chatId, secondInput.input.turnId, {
-        afterIndex: queueCursor,
+      const secondTerminal = await fixture.client.waitForTurnTerminal(chatId, undefined, {
+        afterIndex: fixture.client.events().lastIndexOf(secondInput) + 1,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
-      })).type);
-      const thirdInput = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === thirdPrompt
-          && typeof event.input.turnId === 'string',
-        'scripted Pi third queued turn identity',
+      });
+      expectFinished(secondTerminal.type);
+      const thirdInput = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        thirdPrompt,
         { afterIndex: queueCursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
       );
-      expectFinished((await fixture.client.waitForTurnTerminal(chatId, thirdInput.input.turnId, {
-        afterIndex: queueCursor,
+      const thirdTerminal = await fixture.client.waitForTurnTerminal(chatId, undefined, {
+        afterIndex: fixture.client.events().lastIndexOf(thirdInput) + 1,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
-      })).type);
-      expect(secondInput.input.turnId).not.toBe(thirdInput.input.turnId);
+      });
+      expectFinished(thirdTerminal.type);
+      expect(secondTerminal.turnId).not.toBe(thirdTerminal.turnId);
       await fixture.client.waitForProcessing(chatId, false, {
         afterIndex: queueCursor,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
@@ -105,6 +105,78 @@ describe('scripted Pi queue lifecycle', () => {
       expect((await fixture.client.getExecutionControl(chatId)).queue.entries).toEqual([]);
       testEnvironment.model.assertSettled();
     }, withScriptedPi());
+  }, 120_000);
+
+  test('[TLV5-CHAT-ID-DISCOVERY.05-PI-SCRIPTED-01] immediately steers a requested chat ID without creating user input', async () => {
+    const testEnvironment = requireEnvironment();
+    const firstPrompt = marker('CHAT_ID_FIRST_PROMPT');
+    const receivedReply = marker('CHAT_ID_RECEIVED');
+    let releasePath = '';
+    testEnvironment.model.scriptTurn(() => [
+      chatCompletionsText(`<garcon-get-chat-id />${marker('CHAT_ID_REQUEST')}`),
+      chatCompletionsToolUse('call_pi_chat_id', 'bash', {
+        command: `while [ ! -f "${releasePath}" ]; do sleep 0.05; done`,
+      }),
+    ]);
+    const steeredHeld = testEnvironment.model.scriptHeldTurn([
+      chatCompletionsText(receivedReply),
+    ]);
+
+    try {
+      await withIntegrationFixture('pi-scripted-chat-id-discovery', async (fixture) => {
+        const chatId = fixture.newChatId();
+        releasePath = path.join(fixture.dirs.project, 'release-chat-id-tool');
+        const cursor = fixture.client.markEvents();
+        const active = await fixture.client.startChat(scriptedPiStartRequest({
+          chatId,
+          projectPath: fixture.dirs.project,
+          command: firstPrompt,
+        }));
+
+        await fixture.client.waitForEvent(
+          (event): event is ChatMessagesMessage => event.type === 'chat-messages'
+            && event.chatId === chatId
+            && event.messages.some((entry) => (
+              entry.message.type === 'transcript-notice'
+              && entry.message.detail?.type === 'chat-id-disclosure'
+            )),
+          `Pi chat ID disclosure for ${chatId}`,
+          { afterIndex: cursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
+        );
+        await writeFile(releasePath, 'release', 'utf8');
+
+        const steeredRequest = await steeredHeld.requested;
+        expect(steeredRequest.userTexts.join('\n')).toContain(
+          `<garcon-chat-id>${chatId}</garcon-chat-id>`,
+        );
+        steeredHeld.release();
+        expectFinished((await fixture.client.waitForTurnTerminal(chatId, active.turnId, {
+          afterIndex: cursor,
+          timeoutMs: LIVE_TURN_TIMEOUT_MS,
+        })).type);
+
+        const page = await fixture.client.getMessages(chatId);
+        expect(userContents(page.messages)).toEqual([firstPrompt]);
+        expect(JSON.stringify(page.messages)).not.toContain('<garcon-get-chat-id />');
+        expect(JSON.stringify(page.messages)).not.toContain('<garcon-chat-id>');
+        expect(messagesOfType(page.messages, 'transcript-notice')
+          .filter((message) => message.detail?.type.startsWith('chat-id-')))
+          .toEqual([expect.objectContaining({
+            title: 'Chat ID auto-discovery',
+            content: `Sent chat ID ${chatId} to agent.`,
+            detail: { type: 'chat-id-disclosure' },
+          })]);
+
+        await reloadUntilNativeContains(fixture, chatId, receivedReply);
+        const reloaded = await fixture.client.getMessages(chatId);
+        expect(userContents(reloaded.messages)).toEqual([firstPrompt]);
+        expect(JSON.stringify(reloaded.messages)).not.toContain('<garcon-chat-id>');
+        testEnvironment.model.assertSettled();
+      }, withScriptedPi());
+    } finally {
+      if (releasePath) await writeFile(releasePath, 'release', 'utf8').catch(() => undefined);
+      steeredHeld.release();
+    }
   }, 120_000);
 
   test('holds queued entries while paused and dispatches on resume', async () => {
@@ -147,17 +219,13 @@ describe('scripted Pi queue lifecycle', () => {
 
       const resumeCursor = fixture.client.markEvents();
       await fixture.client.resumeQueue(chatId, paused.control.queue.pause!.id);
-      const queuedInput = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === queuedPrompt
-          && typeof event.input.turnId === 'string',
-        'scripted Pi paused queued turn identity',
+      const queuedInput = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        queuedPrompt,
         { afterIndex: resumeCursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
       );
-      expectFinished((await fixture.client.waitForTurnTerminal(chatId, queuedInput.input.turnId, {
-        afterIndex: resumeCursor,
+      expectFinished((await fixture.client.waitForTurnTerminal(chatId, undefined, {
+        afterIndex: fixture.client.events().lastIndexOf(queuedInput) + 1,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
       })).type);
 
@@ -191,14 +259,17 @@ describe('scripted Pi queue lifecycle', () => {
 
       const queueCursor = fixture.client.markEvents();
       const clientRequestId = crypto.randomUUID();
+      const clientMessageId = crypto.randomUUID();
       const queued = await fixture.client.enqueue({
         clientRequestId,
+        clientMessageId,
         chatId,
         content: queuedPrompt,
       });
       expect(queued.status).toBe('accepted');
       const duplicate = await fixture.client.enqueue({
         clientRequestId,
+        clientMessageId,
         chatId,
         content: queuedPrompt,
       });
@@ -211,17 +282,13 @@ describe('scripted Pi queue lifecycle', () => {
         afterIndex: firstCursor,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
       })).type);
-      const queuedInput = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === queuedPrompt
-          && typeof event.input.turnId === 'string',
-        'scripted Pi duplicate queued turn identity',
+      const queuedInput = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        queuedPrompt,
         { afterIndex: queueCursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
       );
-      expectFinished((await fixture.client.waitForTurnTerminal(chatId, queuedInput.input.turnId, {
-        afterIndex: queueCursor,
+      expectFinished((await fixture.client.waitForTurnTerminal(chatId, undefined, {
+        afterIndex: fixture.client.events().lastIndexOf(queuedInput) + 1,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
       })).type);
 
@@ -271,17 +338,13 @@ describe('scripted Pi queue lifecycle', () => {
         afterIndex: firstCursor,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
       })).type);
-      const survivorInput = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === survivorPrompt
-          && typeof event.input.turnId === 'string',
-        'scripted Pi surviving queued turn identity',
+      const survivorInput = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        survivorPrompt,
         { afterIndex: queueCursor, timeoutMs: LIVE_TURN_TIMEOUT_MS },
       );
-      expectFinished((await fixture.client.waitForTurnTerminal(chatId, survivorInput.input.turnId, {
-        afterIndex: queueCursor,
+      expectFinished((await fixture.client.waitForTurnTerminal(chatId, undefined, {
+        afterIndex: fixture.client.events().lastIndexOf(survivorInput) + 1,
         timeoutMs: LIVE_TURN_TIMEOUT_MS,
       })).type);
 

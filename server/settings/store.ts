@@ -6,7 +6,7 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
-import { writeJsonFileAtomic } from '../lib/json-file-store.ts';
+import { readJsonStateFile, writeJsonFileAtomic } from '../lib/json-file-store.ts';
 import { KeyedPromiseLock } from '../lib/keyed-lock.ts';
 import {
   ChatNameStore,
@@ -18,6 +18,7 @@ import {
   UiSettingsStore,
 } from './domain-stores.js';
 import {
+  AGENT_COMMAND_SETTING_KEYS,
   DEFAULT_REMOTE_FEATURE_SETTINGS,
   normalizeRemoteFeatureSettings,
 } from '../../common/settings.js';
@@ -37,15 +38,14 @@ import {
   sanitizeRecentAgentSettings,
 } from './startup-recents.js';
 import type { IChatRegistry } from '../chats/store.js';
-import { createLogger } from '../lib/log.js';
-import { errorMessage, hasNodeErrorCode } from '../lib/errors.js';
 import { isRecord } from '../../common/json.js';
 import type { ReorderChatRequest } from '../../common/chat-order-contracts.js';
+import type { ChatOrderIdComparator } from '../../common/chat-order-sort.js';
 
-const logger = createLogger('settings:store');
 import type {
   ChatFolder,
   ChatReorderResult,
+  ChatStartupPreferences,
   ProjectSettings,
   ReorderResult,
   SavedChatSearch,
@@ -163,6 +163,18 @@ function sanitizeProjectSettings(parsed: unknown): SanitizedSettingsResult {
     ? rawFeatures.transcriptSearch
     : null;
   if (typeof rawTranscriptSearch?.enabled !== 'boolean') migrated = true;
+  const rawAgentCommands = isRecord(rawFeatures?.agentCommands)
+    ? rawFeatures.agentCommands
+    : null;
+  if (
+    !rawAgentCommands
+    || AGENT_COMMAND_SETTING_KEYS.some((key) => typeof rawAgentCommands[key] !== 'boolean')
+    || Object.keys(rawAgentCommands).some((key) =>
+      !AGENT_COMMAND_SETTING_KEYS.some((settingKey) => settingKey === key))
+    || Boolean(rawFeatures && 'chatIdDiscovery' in rawFeatures)
+  ) {
+    migrated = true;
+  }
   const features = normalizeRemoteFeatureSettings(raw.features);
   const chatFolders = Array.isArray(raw.chatFolders)
     ? raw.chatFolders.map(sanitizeFolder).filter((folder): folder is ChatFolder => Boolean(folder))
@@ -287,21 +299,18 @@ export class SettingsStore extends EventEmitter<SettingsStoreEvents> {
   }
 
   async #writeToDisk(settings: ProjectSettings): Promise<void> {
-    await writeJsonFileAtomic(this.#settingsPath(), settings);
+    await writeJsonFileAtomic(this.#settingsPath(), settings, { mode: 0o600 });
   }
 
   async #readFromDiskWithMigration(): Promise<SanitizedSettingsResult> {
-    try {
-      const raw = await fs.readFile(this.#settingsPath(), 'utf8');
-      const parsed = JSON.parse(raw);
-      return sanitizeProjectSettings(parsed);
-    } catch (error) {
-      if (hasNodeErrorCode(error, 'ENOENT')) {
-        return { settings: createEmpty(), migrated: false };
-      }
-      logger.warn('settings: invalid project-settings.json, using empty settings:', errorMessage(error));
-      return { settings: createEmpty(), migrated: true };
-    }
+    return readJsonStateFile({
+      filePath: this.#settingsPath(),
+      empty: () => ({ settings: createEmpty(), migrated: false }),
+      normalize: (value) => {
+        if (!isRecord(value)) throw new TypeError('Project settings state must be a JSON object');
+        return sanitizeProjectSettings(value);
+      },
+    });
   }
 
   async init(): Promise<ProjectSettings> {
@@ -375,8 +384,10 @@ export class SettingsStore extends EventEmitter<SettingsStoreEvents> {
     return this.#featureSettings.getFeatureSettings();
   }
 
-  async setTranscriptSearchEnabled(enabled: boolean): Promise<ProjectSettings['features']> {
-    return this.#featureSettings.setTranscriptSearchEnabled(enabled);
+  async setFeatureSettings(
+    patch: Partial<ProjectSettings['features']>,
+  ): Promise<ProjectSettings['features']> {
+    return this.#featureSettings.setFeatureSettings(patch);
   }
 
   async setUiSettings(patch: Record<string, unknown>): Promise<ProjectSettings['ui']> {
@@ -430,7 +441,7 @@ export class SettingsStore extends EventEmitter<SettingsStoreEvents> {
     return this.#startupDefaults.getExecutionDefaults();
   }
 
-  async recordChatStartup(defaults: Record<string, unknown> | null | undefined): Promise<void> {
+  async recordChatStartup(defaults: ChatStartupPreferences | null | undefined): Promise<void> {
     return this.#startupDefaults.recordChatStartup(defaults);
   }
 
@@ -470,6 +481,12 @@ export class SettingsStore extends EventEmitter<SettingsStoreEvents> {
     isKnownChat: (chatId: string) => boolean,
   ): Promise<ChatReorderResult> {
     return this.#chatOrder.reorderChat(request, isKnownChat);
+  }
+
+  async sortChatOrder(
+    compareChatIds: ChatOrderIdComparator,
+  ): Promise<{ changed: boolean }> {
+    return this.#chatOrder.sortChatOrder(compareChatIds);
   }
 
   getSavedSearches(): SavedChatSearch[] {

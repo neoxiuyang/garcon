@@ -10,7 +10,7 @@
 		getTransientLayers,
 		getWorkspaceCoordinator,
 	} from '$lib/context';
-	import { singletonSurfaceId } from '$lib/workspace/surface-types.js';
+	import { singletonSurfaceId, type WorkspaceWindowId } from '$lib/workspace/surface-types.js';
 	import { startGitFreshnessPolling } from './git-freshness-polling';
 	import GitCompareToolbar from './GitCompareToolbar.svelte';
 	import GitComparisonDialog from './GitComparisonDialog.svelte';
@@ -23,7 +23,7 @@
 		onAppendToChatDraft,
 	}: {
 		controller: GitCompareSurfaceController;
-		presentation: 'main' | 'sidebar' | 'mobile';
+		presentation: WorkspaceWindowId | 'mobile';
 		visible?: boolean;
 		onAppendToChatDraft?: ChatDraftAppend;
 	} = $props();
@@ -62,9 +62,7 @@
 	});
 
 	function editComparison(): void {
-		if (projectPath && controller.target.branches.refs.length === 0) {
-			void controller.target.branches.fetchRefs(projectPath);
-		}
+		if (projectPath) void controller.target.branches.fetchRefs(projectPath);
 		transientLayers.open('main-inert', () => comparison.editComparison());
 	}
 
@@ -93,7 +91,6 @@
 	<GitCompareToolbar
 		{controller}
 		{presentation}
-		onEdit={editComparison}
 		onRefresh={refreshComparison}
 		onClose={() => void workspace.closeSurface(singletonSurfaceId('git-compare'))}
 		{closeDisabled}
@@ -120,10 +117,8 @@
 			onSearchRefs={(query) => {
 				if (projectPath) return controller.target.branches.fetchRefs(projectPath, query);
 			}}
-			onCompare={() => {
-				if (projectPath) void comparison.compare(projectPath);
-			}}
-			onClose={() => comparison.closeDialog()}
+			onCompare={() => void controller.compareCurrentSpecification()}
+			onClose={() => controller.closeComparisonDialog()}
 		/>
 	{/if}
 </div>

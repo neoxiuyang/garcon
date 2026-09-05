@@ -4,7 +4,6 @@ import { describe, expect, test } from 'bun:test';
 import type {
   AgentRunFailedMessage,
   ChatMessagesMessage,
-  PendingUserInputUpdatedMessage,
 } from '../../../common/ws-events.js';
 import { withIntegrationFixture } from '../../support/integration-fixture.js';
 
@@ -450,6 +449,7 @@ describe('Claude turn correlation', () => {
       const clientRequestId = crypto.randomUUID();
       const cursor = fixture.client.markEvents();
       const accepted = await fixture.client.startChat({
+        origin: 'interactive',
         clientRequestId,
         clientMessageId: crypto.randomUUID(),
         chatId,
@@ -517,6 +517,7 @@ describe('Claude turn correlation', () => {
       const chatId = fixture.newChatId();
       const firstCursor = fixture.client.markEvents();
       const first = await fixture.client.startChat({
+        origin: 'interactive',
         clientRequestId: crypto.randomUUID(),
         clientMessageId: crypto.randomUUID(),
         chatId,
@@ -554,16 +555,13 @@ describe('Claude turn correlation', () => {
       expect((await fixture.client.waitForTurnTerminal(chatId, first.turnId, {
         afterIndex: firstCursor,
       })).type).toBe('agent-run-finished');
-      const pending = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === 'queue-second',
-        'queued Claude follow-up identity',
+      const committed = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        'queue-second',
         { afterIndex: queueCursor },
       );
-      expect((await fixture.client.waitForTurnTerminal(chatId, pending.input.turnId!, {
-        afterIndex: queueCursor,
+      expect((await fixture.client.waitForTurnTerminal(chatId, undefined, {
+        afterIndex: fixture.client.events().lastIndexOf(committed) + 1,
       })).type).toBe('agent-run-finished');
 
       const receivedAfterRelease = (await readFile(receivedPath, 'utf8'))
@@ -600,6 +598,7 @@ describe('Claude turn correlation', () => {
       const chatId = fixture.newChatId();
       const firstCursor = fixture.client.markEvents();
       const first = await fixture.client.startChat({
+        origin: 'interactive',
         clientRequestId: crypto.randomUUID(),
         clientMessageId: crypto.randomUUID(),
         chatId,
@@ -642,16 +641,13 @@ describe('Claude turn correlation', () => {
       expect((await fixture.client.waitForTurnTerminal(chatId, first.turnId, {
         afterIndex: firstCursor,
       })).type).toBe('agent-run-finished');
-      const pending = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === 'after-background',
-        'queued input after Claude background continuation',
+      const committed = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        'after-background',
         { afterIndex: queueCursor },
       );
-      expect((await fixture.client.waitForTurnTerminal(chatId, pending.input.turnId!, {
-        afterIndex: queueCursor,
+      expect((await fixture.client.waitForTurnTerminal(chatId, undefined, {
+        afterIndex: fixture.client.events().lastIndexOf(committed) + 1,
       })).type).toBe('agent-run-finished');
 
       const forkChatId = fixture.newChatId();
@@ -695,6 +691,7 @@ describe('Claude turn correlation', () => {
     await withIntegrationFixture('claude-pre-start-cancellation', async (fixture) => {
       const chatId = fixture.newChatId();
       const accepted = await fixture.client.startChat({
+        origin: 'interactive',
         clientRequestId: crypto.randomUUID(),
         clientMessageId: crypto.randomUUID(),
         chatId,
@@ -748,6 +745,7 @@ describe('Claude turn correlation', () => {
     await withIntegrationFixture('claude-active-cancellation', async (fixture) => {
       const chatId = fixture.newChatId();
       const accepted = await fixture.client.startChat({
+        origin: 'interactive',
         clientRequestId: crypto.randomUUID(),
         clientMessageId: crypto.randomUUID(),
         chatId,
@@ -800,6 +798,7 @@ describe('Claude turn correlation', () => {
       const clientRequestId = crypto.randomUUID();
       const cursor = fixture.client.markEvents();
       const accepted = await fixture.client.startChat({
+        origin: 'interactive',
         clientRequestId,
         clientMessageId: crypto.randomUUID(),
         chatId,
@@ -857,6 +856,7 @@ describe('Claude turn correlation', () => {
         const chatId = fixture.newChatId();
         const cursor = fixture.client.markEvents();
         const accepted = await fixture.client.startChat({
+          origin: 'interactive',
           clientRequestId: crypto.randomUUID(),
           clientMessageId: crypto.randomUUID(),
           chatId,

@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
-import {
-	ConversationScrollController,
-	type ConversationScrollState,
-} from '../conversation-scroll-controller.svelte';
+import type { ConversationScrollState } from '../conversation-scroll-controller-contract.js';
+import { ConversationScrollController } from '../conversation-scroll-controller.svelte';
 import type { ConversationFeedMutationClock } from '../conversation-feed-mutations';
 import type { ConversationViewportPort } from '../conversation-viewport-port';
+import { ActiveTranscriptState } from '../active-transcript-state.svelte.js';
+import { NATIVE_SCROLL_SETTLE_DELAY_MS } from '../conversation-native-scroll-settlement.js';
+import { AssistantMessage } from '$shared/chat-types';
+import type { TranscriptMessage } from '$shared/chat-view';
 import { mountInitialBottomRestoreEffect } from './conversation-scroll-controller-effect-harness.svelte';
+
+const RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS = 180_000;
 
 function mutationClock(
 	dataRevision = 0,
@@ -34,14 +38,12 @@ function scrollState(
 	overrides: Partial<ConversationScrollState> = {},
 ): MutableConversationScrollState {
 	return {
-		compactToRecentMessages: vi.fn(() => false),
-		canAutoFillEarlier: false,
 		canLoadEarlier: false,
-		canLoadLater: false,
 		displayMessageCount: 1,
 		feedMutationClock: mutationClock(),
-		generationId: 'generation-1',
+		transcriptViewId: 'generation-1',
 		hasLaterMessages: false,
+		hasEarlierRowsToReveal: false,
 		isLoadingMessages: false,
 		isUserScrolledUp: false,
 		invalidatePendingHistoryLoad: vi.fn(),
@@ -60,9 +62,32 @@ function scrollState(
 	};
 }
 
+function expandedTranscriptState(): ActiveTranscriptState {
+	const chat = new ActiveTranscriptState();
+	const messages = (firstOrdinal: number, lastOrdinal: number): TranscriptMessage[] =>
+		Array.from({ length: lastOrdinal - firstOrdinal + 1 }, (_, index) => {
+			const ordinal = firstOrdinal + index;
+			return {
+				ordinal,
+				message: new AssistantMessage('2026-08-16T00:00:00.000Z', `message-${ordinal}`),
+			};
+		});
+	chat.replaceGeneration('chat-1', 'generation-1', messages(1, 200), {
+		lastOrdinal: 200,
+		pageOldestOrdinal: 1,
+		nextBeforeOrdinal: null,
+		hasMore: false,
+	});
+	chat.applyMessages('chat-1', 'generation-1', messages(201, 250), 201, 250);
+	chat.visibleMessageCount = 250;
+	chat.isUserScrolledUp = true;
+	return chat;
+}
+
 interface FakeViewport extends ConversationViewportPort {
 	isReady: ReturnType<typeof vi.fn<() => boolean>>;
 	isAtEnd: ReturnType<typeof vi.fn<(threshold?: number) => boolean>>;
+	viewportPosition: ReturnType<typeof vi.fn<ConversationViewportPort['viewportPosition']>>;
 	scrollToStart: ReturnType<typeof vi.fn<() => void>>;
 	scrollToEnd: ReturnType<typeof vi.fn<ConversationViewportPort['scrollToEnd']>>;
 	restoreInitialEnd: ReturnType<typeof vi.fn<() => void>>;
@@ -74,6 +99,9 @@ interface FakeViewport extends ConversationViewportPort {
 	>;
 	cancelPendingLayoutMutation: ReturnType<typeof vi.fn<() => void>>;
 	cancelForUserIntent: ReturnType<typeof vi.fn<ConversationViewportPort['cancelForUserIntent']>>;
+	setNativeScrollActivity: ReturnType<
+		typeof vi.fn<ConversationViewportPort['setNativeScrollActivity']>
+	>;
 	scrollToTarget: ReturnType<typeof vi.fn<ConversationViewportPort['scrollToTarget']>>;
 }
 
@@ -82,6 +110,7 @@ function fakeViewport(overrides: Partial<ConversationViewportPort> = {}): FakeVi
 		isReady: vi.fn(() => true),
 		isAtEnd: vi.fn(() => false),
 		ownsScrollPosition: vi.fn(() => false),
+		viewportPosition: vi.fn(),
 		scrollToStart: vi.fn(),
 		scrollToEnd: vi.fn(),
 		restoreInitialEnd: vi.fn(),
@@ -90,7 +119,8 @@ function fakeViewport(overrides: Partial<ConversationViewportPort> = {}): FakeVi
 		measureViewportFill: vi.fn(async () => 'overflow'),
 		restoreHiddenReadingPosition: vi.fn(async () => 'restored'),
 		cancelPendingLayoutMutation: vi.fn(),
-		cancelForUserIntent: vi.fn(),
+		cancelForUserIntent: vi.fn(() => 'cancelled'),
+		setNativeScrollActivity: vi.fn(),
 		scrollToTarget: vi.fn(async () => 'completed'),
 		...overrides,
 	} as FakeViewport;
@@ -126,6 +156,7 @@ class ResizeObserverStub {
 function controllerFixture(
 	options: {
 		state?: Partial<ConversationScrollState>;
+		chatState?: ConversationScrollState;
 		viewport?: FakeViewport;
 		scroller?: Partial<HTMLDivElement>;
 		queue?: Partial<HTMLDivElement>;
@@ -133,7 +164,7 @@ function controllerFixture(
 	} = {},
 ) {
 	const viewport = options.viewport ?? fakeViewport();
-	const state = scrollState(options.state);
+	const state = (options.chatState ?? scrollState(options.state)) as MutableConversationScrollState;
 	const scroller =
 		options.scroller instanceof HTMLDivElement
 			? options.scroller
@@ -144,13 +175,20 @@ function controllerFixture(
 					...options.scroller,
 				} as HTMLDivElement);
 	const queue = options.queue ? ({ ...options.queue } as HTMLDivElement) : undefined;
+	if (viewport.viewportPosition.getMockImplementation() === undefined) {
+		viewport.viewportPosition.mockImplementation(() => ({
+			logicalOffset: scroller.scrollTop,
+			distanceFromStart: Math.max(0, scroller.scrollTop),
+			leadingContentReachable: true,
+		}));
+	}
 	const sessions = { selectedChatId: options.chatId === undefined ? 'chat-1' : options.chatId };
 	const controller = new ConversationScrollController({
 		getScrollContainer: () => scroller,
 		getViewport: () => viewport,
 		getQueueContainer: () => queue,
 		chatState: state,
-		sessions,
+		getChatId: () => sessions.selectedChatId,
 	});
 	return { controller, viewport, state, scroller, sessions };
 }
@@ -165,6 +203,7 @@ describe('ConversationScrollController', () => {
 
 	afterEach(() => {
 		globalThis.ResizeObserver = originalResizeObserver;
+		vi.useRealTimers();
 	});
 
 	it('delegates physical end checks and end scrolling to the viewport', () => {
@@ -184,6 +223,33 @@ describe('ConversationScrollController', () => {
 		const { controller, viewport } = controllerFixture();
 		controller.noteUserScrollIntent('earlier');
 		expect(viewport.cancelForUserIntent).toHaveBeenCalledWith('earlier');
+	});
+
+	it('does not treat layout movement after an unscrolled press as user scrolling', () => {
+		const viewport = fakeViewport({ isAtEnd: vi.fn(() => false) });
+		const fixture = controllerFixture({ viewport });
+		fixture.controller.noteUserScrollIntent();
+		fixture.controller.finishDirectionlessUserScrollIntent();
+		fixture.scroller.scrollTop = 100;
+
+		fixture.controller.handleScroll();
+
+		expect(fixture.controller.isPinnedToBottom).toBe(true);
+		expect(fixture.state.isUserScrolledUp).toBe(false);
+		expect(viewport.scrollToEnd).not.toHaveBeenCalled();
+	});
+
+	it('retains directional intent after a press ends', () => {
+		const viewport = fakeViewport({ isAtEnd: vi.fn(() => false) });
+		const fixture = controllerFixture({ viewport });
+		fixture.controller.noteUserScrollIntent();
+		fixture.scroller.scrollTop = 100;
+		fixture.controller.handleScroll();
+		fixture.controller.finishDirectionlessUserScrollIntent();
+
+		expect(fixture.controller.isPinnedToBottom).toBe(false);
+		expect(fixture.state.isUserScrolledUp).toBe(true);
+		expect(viewport.scrollToEnd).not.toHaveBeenCalled();
 	});
 
 	it('requires fresh downward intent to repin inside the later threshold', () => {
@@ -207,6 +273,95 @@ describe('ConversationScrollController', () => {
 		expect(controller.isPinnedToBottom).toBe(true);
 	});
 
+	it('[TLV5-UX.17-WEB-UNIT-01] retains both loaded edges while an earlier page request is active', async () => {
+		vi.useFakeTimers();
+		await vi.advanceTimersByTimeAsync(1);
+		const chatState = expandedTranscriptState();
+		chatState.hasEarlierMessages = true;
+		const expectedEntries = chatState.entries.map((entry) => [
+			entry.ordinal,
+			(entry.message as AssistantMessage).content,
+		]);
+		let resolvePage!: () => void;
+		vi.spyOn(chatState, 'loadEarlierPage').mockImplementation(
+			() =>
+				new Promise<'loaded'>((resolve) => {
+					resolvePage = () => resolve('loaded');
+				}),
+		);
+		const fixture = controllerFixture({
+			chatState,
+			viewport: fakeViewport({ isAtEnd: vi.fn(() => true) }),
+		});
+		fixture.controller.setPinnedToBottom(false);
+		fixture.controller.noteUserScrollIntent('later');
+		fixture.controller.handleScroll();
+
+		const pageRequest = fixture.controller.requestPage('earlier', 'button');
+		await vi.advanceTimersByTimeAsync(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
+
+		expect(
+			chatState.entries.map((entry) => [
+				entry.ordinal,
+				(entry.message as AssistantMessage).content,
+			]),
+		).toEqual(expectedEntries);
+		resolvePage();
+		await pageRequest;
+		expect(chatState.entries.map((entry) => entry.ordinal)).toEqual(
+			expectedEntries.map(([ordinal]) => ordinal),
+		);
+	});
+
+	it('[TLV5-UX.17-WEB-UNIT-02] retains both loaded edges while the viewport owns a programmatic scroll', async () => {
+		vi.useFakeTimers();
+		await vi.advanceTimersByTimeAsync(1);
+		const chatState = expandedTranscriptState();
+		const expectedOrdinals = chatState.entries.map((entry) => entry.ordinal);
+		let ownsScrollPosition = false;
+		const fixture = controllerFixture({
+			chatState,
+			viewport: fakeViewport({
+				isAtEnd: vi.fn(() => true),
+				ownsScrollPosition: vi.fn(() => ownsScrollPosition),
+			}),
+		});
+		fixture.controller.setPinnedToBottom(false);
+		fixture.controller.noteUserScrollIntent('later');
+		fixture.controller.handleScroll();
+		ownsScrollPosition = true;
+
+		await vi.advanceTimersByTimeAsync(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
+
+		expect(chatState.entries.map((entry) => entry.ordinal)).toEqual(expectedOrdinals);
+	});
+
+	it('[TLV5-UX.17-WEB-UNIT-03] retains a bottom-pinned expanded interval beyond the retired prune delay', async () => {
+		vi.useFakeTimers();
+		await vi.advanceTimersByTimeAsync(1);
+		const chatState = expandedTranscriptState();
+		const expectedEntries = chatState.entries.map((entry) => [
+			entry.ordinal,
+			(entry.message as AssistantMessage).content,
+		]);
+		const fixture = controllerFixture({
+			chatState,
+			viewport: fakeViewport({ isAtEnd: vi.fn(() => true) }),
+		});
+		fixture.controller.setPinnedToBottom(false);
+		fixture.controller.noteUserScrollIntent('later');
+		fixture.controller.handleScroll();
+
+		await vi.advanceTimersByTimeAsync(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
+
+		expect(
+			chatState.entries.map((entry) => [
+				entry.ordinal,
+				(entry.message as AssistantMessage).content,
+			]),
+		).toEqual(expectedEntries);
+	});
+
 	it('does not repin from proximity without user intent', () => {
 		const viewport = fakeViewport({ isAtEnd: vi.fn(() => true) });
 		const { controller, state } = controllerFixture({
@@ -217,6 +372,15 @@ describe('ConversationScrollController', () => {
 		controller.handleScroll();
 		expect(state.isUserScrolledUp).toBe(true);
 		expect(viewport.scrollToEnd).not.toHaveBeenCalled();
+	});
+
+	it('reads logical viewport position once per scroll event', () => {
+		const fixture = controllerFixture();
+		fixture.viewport.viewportPosition.mockClear();
+
+		fixture.controller.handleScroll();
+
+		expect(fixture.viewport.viewportPosition).toHaveBeenCalledOnce();
 	});
 
 	it('prefetches earlier history two viewports before the top edge', async () => {
@@ -316,7 +480,7 @@ describe('ConversationScrollController', () => {
 		now.mockRestore();
 	});
 
-	it('does not page from a viewport-owned scroll inside the intent window', async () => {
+	it('[TLV5-UX.07-WEB-UNIT-02] does not page from a viewport-owned scroll inside the intent window', async () => {
 		const now = vi.spyOn(performance, 'now').mockReturnValue(100);
 		const loadEarlierPage = vi.fn(async () => 'exhausted' as const);
 		const fixture = controllerFixture({
@@ -333,6 +497,58 @@ describe('ConversationScrollController', () => {
 
 		expect(loadEarlierPage).not.toHaveBeenCalled();
 		now.mockRestore();
+	});
+
+	it('hands a preserved prepend to its first matching native scroll', () => {
+		const cancelForUserIntent = vi
+			.fn<ConversationViewportPort['cancelForUserIntent']>()
+			.mockReturnValueOnce('preserved-earlier-prepend')
+			.mockReturnValue('cancelled');
+		const fixture = controllerFixture({
+			scroller: { clientHeight: 400, scrollTop: 2_000 },
+			viewport: fakeViewport({ cancelForUserIntent, ownsScrollPosition: vi.fn(() => true) }),
+		});
+
+		fixture.controller.noteUserScrollIntent('earlier');
+		fixture.scroller.scrollTop = 1_900;
+		fixture.controller.handleScroll();
+		fixture.scroller.scrollTop = 1_800;
+		fixture.controller.handleScroll();
+
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledTimes(2);
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenLastCalledWith('earlier');
+	});
+
+	it('does not hand ordinary cancellation to a later viewport-owned scroll', () => {
+		const fixture = controllerFixture({
+			scroller: { clientHeight: 400, scrollTop: 2_000 },
+			viewport: fakeViewport({ ownsScrollPosition: vi.fn(() => true) }),
+		});
+
+		fixture.controller.noteUserScrollIntent('earlier');
+		fixture.scroller.scrollTop = 1_900;
+		fixture.controller.handleScroll();
+
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledOnce();
+	});
+
+	it('discards a preserved prepend handoff on opposite native movement', () => {
+		const cancelForUserIntent = vi
+			.fn<ConversationViewportPort['cancelForUserIntent']>()
+			.mockReturnValueOnce('preserved-earlier-prepend')
+			.mockReturnValue('cancelled');
+		const fixture = controllerFixture({
+			scroller: { clientHeight: 400, scrollTop: 2_000 },
+			viewport: fakeViewport({ cancelForUserIntent, ownsScrollPosition: vi.fn(() => true) }),
+		});
+
+		fixture.controller.noteUserScrollIntent('earlier');
+		fixture.scroller.scrollTop = 2_100;
+		fixture.controller.handleScroll();
+		fixture.scroller.scrollTop = 1_900;
+		fixture.controller.handleScroll();
+
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledOnce();
 	});
 
 	it('pages after viewport scroll ownership releases inside the intent window', async () => {
@@ -366,7 +582,6 @@ describe('ConversationScrollController', () => {
 		const { controller, state } = controllerFixture({
 			viewport,
 			state: {
-				canLoadLater: true,
 				hasLaterMessages: true,
 				isUserScrolledUp: true,
 				loadLaterPage,
@@ -386,7 +601,7 @@ describe('ConversationScrollController', () => {
 		expect(state.isUserScrolledUp).toBe(true);
 	});
 
-	it('requires fresh directional intent for viewport-ahead prefetching', () => {
+	it('[TLV5-UX.07-WEB-UNIT-01] requires fresh directional intent for viewport-ahead prefetching', () => {
 		const loadEarlierPage = vi.fn(async () => 'exhausted' as const);
 		const { controller } = controllerFixture({
 			state: { canLoadEarlier: true, isUserScrolledUp: true, loadEarlierPage },
@@ -397,6 +612,97 @@ describe('ConversationScrollController', () => {
 		controller.handleScroll();
 
 		expect(loadEarlierPage).not.toHaveBeenCalled();
+	});
+
+	it('fetches immediately but defers page application through post-touch momentum', async () => {
+		vi.useFakeTimers();
+		let applied = false;
+		const clock = mutationClock();
+		const loadEarlierPage = vi.fn<ConversationScrollState['loadEarlierPage']>(
+			async (_chatId, applicationGate) => {
+				expect(applicationGate).toBeDefined();
+				const application = applicationGate?.();
+				expect(applicationGate?.()).toBe(application);
+				if ((await application) !== 'apply') return 'invalidated';
+				applied = true;
+				clock.dataRevision += 1;
+				return 'loaded';
+			},
+		);
+		const fixture = controllerFixture({
+			state: { canLoadEarlier: true, feedMutationClock: clock, loadEarlierPage },
+			scroller: { clientHeight: 400, scrollTop: 700 },
+		});
+
+		fixture.controller.noteNativeTouchLifecycle('move');
+		fixture.controller.noteUserScrollIntent('earlier', 'native-touch');
+		const request = fixture.controller.requestPage('earlier', 'scroll');
+
+		expect(loadEarlierPage).toHaveBeenCalledOnce();
+		expect(applied).toBe(false);
+		fixture.controller.noteNativeTouchLifecycle('end');
+		await vi.advanceTimersByTimeAsync(NATIVE_SCROLL_SETTLE_DELAY_MS - 1);
+		expect(applied).toBe(false);
+
+		fixture.scroller.scrollTop = 680;
+		fixture.controller.handleScroll();
+		await vi.advanceTimersByTimeAsync(NATIVE_SCROLL_SETTLE_DELAY_MS - 1);
+		expect(applied).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+
+		await expect(request).resolves.toBe('loaded');
+		expect(applied).toBe(true);
+		expect(fixture.viewport.setNativeScrollActivity.mock.calls).toEqual([
+			['dragging'],
+			['coasting'],
+			['idle'],
+		]);
+	});
+
+	it('invalidates a staged page when its viewport is hidden', async () => {
+		let applied = false;
+		const loadEarlierPage = vi.fn<ConversationScrollState['loadEarlierPage']>(
+			async (_chatId, applicationGate) => {
+				if ((await applicationGate?.()) !== 'apply') return 'invalidated';
+				applied = true;
+				return 'loaded';
+			},
+		);
+		const fixture = controllerFixture({
+			state: { canLoadEarlier: true, loadEarlierPage },
+		});
+		fixture.controller.noteNativeTouchLifecycle('move');
+		fixture.controller.noteUserScrollIntent('earlier', 'native-touch');
+		const request = fixture.controller.requestPage('earlier', 'scroll');
+
+		fixture.controller.setViewportVisible(false);
+
+		await expect(request).resolves.toBe('invalidated');
+		expect(applied).toBe(false);
+	});
+
+	it('defers revealing already loaded rows until native scrolling settles', async () => {
+		vi.useFakeTimers();
+		const revealEarlierLoadedRows = vi.fn(() => true);
+		const fixture = controllerFixture({
+			state: {
+				canLoadEarlier: true,
+				hasEarlierRowsToReveal: true,
+				revealEarlierLoadedRows,
+			},
+		});
+		fixture.controller.noteNativeTouchLifecycle('move');
+		fixture.controller.noteUserScrollIntent('earlier', 'native-touch');
+
+		const request = fixture.controller.requestPage('earlier', 'scroll');
+		expect(revealEarlierLoadedRows).not.toHaveBeenCalled();
+
+		fixture.controller.noteNativeTouchLifecycle('end');
+		await vi.advanceTimersByTimeAsync(NATIVE_SCROLL_SETTLE_DELAY_MS);
+
+		await expect(request).resolves.toBe('loaded');
+		expect(revealEarlierLoadedRows).toHaveBeenCalledOnce();
+		expect(fixture.state.loadEarlierPage).not.toHaveBeenCalled();
 	});
 
 	it('does not carry earlier intent across a paging-context reset', async () => {
@@ -512,7 +818,100 @@ describe('ConversationScrollController', () => {
 		await vi.waitFor(() => expect(loadEarlierPage).toHaveBeenCalledTimes(2));
 	});
 
-	it('fills the earlier load-ahead zone after a slow page advances its cursor', async () => {
+	it('reaffirms matching user ownership after an active earlier page publishes geometry', async () => {
+		let resolveLayout!: (result: 'settled') => void;
+		const waitForLayout = vi.fn<ConversationViewportPort['waitForLayout']>(
+			() => new Promise<'settled'>((resolve) => (resolveLayout = resolve)),
+		);
+		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
+		const invalidatePendingWindowNavigation = vi.fn();
+		const cancelForUserIntent = vi.fn<ConversationViewportPort['cancelForUserIntent']>(
+			() => 'cancelled',
+		);
+		const fixture = controllerFixture({
+			viewport: fakeViewport({
+				cancelForUserIntent,
+				ownsScrollPosition: vi.fn(() => true),
+				waitForLayout,
+			}),
+			state: {
+				canLoadEarlier: true,
+				invalidatePendingWindowNavigation,
+				loadEarlierPage,
+			},
+			scroller: { clientHeight: 400, scrollTop: 590 },
+		});
+
+		fixture.controller.noteUserScrollIntent('earlier');
+		const request = fixture.controller.requestPage('earlier', 'scroll');
+		await vi.waitFor(() => expect(waitForLayout).toHaveBeenCalledOnce());
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledOnce();
+
+		fixture.scroller.scrollTop = 8_490;
+		fixture.controller.handleScroll();
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledOnce();
+
+		fixture.viewport.cancelForUserIntent.mockClear();
+		fixture.viewport.cancelForUserIntent
+			.mockReturnValueOnce('preserved-earlier-prepend')
+			.mockReturnValue('cancelled');
+		fixture.controller.noteUserScrollIntent('earlier');
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledOnce();
+		const invalidationCount = invalidatePendingWindowNavigation.mock.calls.length;
+
+		fixture.scroller.scrollTop = 8_484;
+		fixture.controller.handleScroll();
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledTimes(2);
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledWith('earlier');
+		expect(invalidatePendingWindowNavigation).toHaveBeenCalledTimes(invalidationCount);
+		expect(loadEarlierPage).toHaveBeenCalledOnce();
+
+		resolveLayout('settled');
+		await expect(request).resolves.toBe('loaded');
+		expect(loadEarlierPage).toHaveBeenCalledOnce();
+	});
+
+	it('does not reaffirm expired user ownership after an active earlier page publishes geometry', async () => {
+		let now = 100;
+		vi.spyOn(performance, 'now').mockImplementation(() => now);
+		let resolveLayout!: (result: 'settled') => void;
+		const waitForLayout = vi.fn<ConversationViewportPort['waitForLayout']>(
+			() => new Promise<'settled'>((resolve) => (resolveLayout = resolve)),
+		);
+		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
+		const invalidatePendingWindowNavigation = vi.fn();
+		const fixture = controllerFixture({
+			viewport: fakeViewport({ waitForLayout }),
+			state: {
+				canLoadEarlier: true,
+				invalidatePendingWindowNavigation,
+				loadEarlierPage,
+			},
+			scroller: { clientHeight: 400, scrollTop: 590 },
+		});
+
+		fixture.controller.noteUserScrollIntent('earlier');
+		const request = fixture.controller.requestPage('earlier', 'scroll');
+		await vi.waitFor(() => expect(waitForLayout).toHaveBeenCalledOnce());
+		expect(fixture.viewport.cancelForUserIntent).toHaveBeenCalledOnce();
+		fixture.viewport.cancelForUserIntent.mockClear();
+		const invalidationCount = invalidatePendingWindowNavigation.mock.calls.length;
+
+		now = 100 + 2_001;
+		fixture.scroller.scrollTop = 8_490;
+		fixture.controller.handleScroll();
+		fixture.scroller.scrollTop = 8_484;
+		fixture.controller.handleScroll();
+		expect(fixture.viewport.cancelForUserIntent).not.toHaveBeenCalled();
+		expect(invalidatePendingWindowNavigation).toHaveBeenCalledTimes(invalidationCount);
+		expect(loadEarlierPage).toHaveBeenCalledOnce();
+
+		resolveLayout('settled');
+		await expect(request).resolves.toBe('loaded');
+		expect(loadEarlierPage).toHaveBeenCalledOnce();
+	});
+
+	it('does not chain an earlier page after its initiating intent expires', async () => {
 		const now = vi.spyOn(performance, 'now').mockReturnValue(100);
 		let resolveFirstPage!: (result: 'loaded') => void;
 		const firstPage = new Promise<'loaded'>((resolve) => (resolveFirstPage = resolve));
@@ -533,7 +932,8 @@ describe('ConversationScrollController', () => {
 		fixture.state.feedMutationClock = mutationClock(1, 1);
 		resolveFirstPage('loaded');
 
-		await vi.waitFor(() => expect(loadEarlierPage).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(fixture.viewport.waitForLayout).toHaveBeenCalledOnce());
+		expect(loadEarlierPage).toHaveBeenCalledOnce();
 		now.mockRestore();
 	});
 
@@ -578,7 +978,7 @@ describe('ConversationScrollController', () => {
 		expect(state.isUserScrolledUp).toBe(true);
 	});
 
-	it('requires an explicit retry after a directional page failure', async () => {
+	it('[TLV5-UX.07-WEB-UNIT-03] requires an explicit retry after a directional page failure', async () => {
 		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
 		const { controller, scroller } = controllerFixture({
 			state: {
@@ -608,7 +1008,7 @@ describe('ConversationScrollController', () => {
 		const viewport = fakeViewport({ waitForLayout });
 		const { controller } = controllerFixture({
 			viewport,
-			state: { canLoadLater: true, loadLaterPage: vi.fn(async () => 'loaded' as const) },
+			state: { hasLaterMessages: true, loadLaterPage: vi.fn(async () => 'loaded' as const) },
 		});
 		expect(await controller.requestPage('later', 'button')).toBe('invalidated');
 	});
@@ -669,7 +1069,7 @@ describe('ConversationScrollController', () => {
 		expect(
 			await controller.jumpToMessageRow({
 				chatId: 'chat-1',
-				generationId: 'generation-1',
+				transcriptViewId: 'generation-1',
 				rowId: 'generation-1:7',
 			}),
 		).toBe('completed');
@@ -678,9 +1078,24 @@ describe('ConversationScrollController', () => {
 			{ kind: 'row', id: 'generation-1:7' },
 			{ align: 'center' },
 		);
-		expect(await controller.jumpToDomAnchor('tool-input-9')).toBe(true);
+		expect(
+			await controller.jumpToMessageRow(
+				{
+					chatId: 'chat-1',
+					transcriptViewId: 'generation-1',
+					rowId: 'generation-1:7',
+				},
+				{ viewportOffset: -3 },
+			),
+		).toBe('completed');
 		expect(viewport.scrollToTarget).toHaveBeenNthCalledWith(
 			2,
+			{ kind: 'row', id: 'generation-1:7' },
+			{ viewportOffset: -3 },
+		);
+		expect(await controller.jumpToDomAnchor('tool-input-9')).toBe(true);
+		expect(viewport.scrollToTarget).toHaveBeenNthCalledWith(
+			3,
 			{ kind: 'dom-anchor', id: 'tool-input-9' },
 			{ align: 'center' },
 		);
@@ -692,7 +1107,7 @@ describe('ConversationScrollController', () => {
 		expect(
 			await controller.jumpToMessageRow({
 				chatId: 'chat-1',
-				generationId: 'generation-2',
+				transcriptViewId: 'generation-2',
 				rowId: 'generation-2:1',
 			}),
 		).toBe('unavailable');
@@ -708,7 +1123,7 @@ describe('ConversationScrollController', () => {
 		await expect(
 			controller.jumpToMessageRow({
 				chatId: 'chat-1',
-				generationId: 'generation-1',
+				transcriptViewId: 'generation-1',
 				rowId: 'generation-1:7',
 			}),
 		).resolves.toBe('cancelled');
@@ -726,7 +1141,7 @@ describe('ConversationScrollController', () => {
 		await expect(
 			controller.jumpToMessageRow({
 				chatId: 'chat-1',
-				generationId: 'generation-1',
+				transcriptViewId: 'generation-1',
 				rowId: 'generation-1:7',
 			}),
 		).resolves.toBe('unavailable');
@@ -744,7 +1159,7 @@ describe('ConversationScrollController', () => {
 		const viewport = fakeViewport({ measureViewportFill });
 		const { controller } = controllerFixture({
 			viewport,
-			state: { canAutoFillEarlier: true, canLoadEarlier: true, revealEarlierLoadedRows },
+			state: { canLoadEarlier: true, revealEarlierLoadedRows },
 		});
 		await controller.fillUnderfilledViewport();
 		expect(revealEarlierLoadedRows).toHaveBeenCalledOnce();
@@ -756,7 +1171,7 @@ describe('ConversationScrollController', () => {
 			.fn<ConversationViewportPort['measureViewportFill']>()
 			.mockResolvedValueOnce('underfilled')
 			.mockResolvedValueOnce('overflow');
-		const state = { hasLaterMessages: true, canLoadLater: true };
+		const state = { hasLaterMessages: true };
 		const loadLaterPage = vi.fn(async () => {
 			state.hasLaterMessages = false;
 			return 'loaded' as const;
@@ -777,7 +1192,7 @@ describe('ConversationScrollController', () => {
 		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
 		const { controller } = controllerFixture({
 			viewport,
-			state: { canAutoFillEarlier: true, loadEarlierPage },
+			state: { canLoadEarlier: true, loadEarlierPage },
 		});
 		await controller.fillUnderfilledViewport();
 		expect(loadEarlierPage).not.toHaveBeenCalled();
@@ -792,7 +1207,6 @@ describe('ConversationScrollController', () => {
 				),
 			}),
 			state: {
-				canAutoFillEarlier: true,
 				canLoadEarlier: true,
 				loadEarlierPage,
 				pageStates: {
@@ -816,7 +1230,6 @@ describe('ConversationScrollController', () => {
 				),
 			}),
 			state: {
-				canAutoFillEarlier: true,
 				canLoadEarlier: true,
 				loadEarlierPage,
 				pageStates: {
@@ -853,14 +1266,14 @@ describe('ConversationScrollController', () => {
 		});
 		const { controller } = controllerFixture({
 			viewport,
-			state: { canAutoFillEarlier: true, canLoadEarlier: true, loadEarlierPage },
+			state: { canLoadEarlier: true, loadEarlierPage },
 		});
 
 		const fill = controller.fillUnderfilledViewport();
 		await vi.waitFor(() => expect(measureViewportFill).toHaveBeenCalledOnce());
 		const navigation = controller.jumpToMessageRow({
 			chatId: 'chat-1',
-			generationId: 'generation-1',
+			transcriptViewId: 'generation-1',
 			rowId: 'generation-1:7',
 		});
 		await vi.waitFor(() => expect(scrollToTarget).toHaveBeenCalledOnce());
@@ -885,7 +1298,7 @@ describe('ConversationScrollController', () => {
 		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
 		const { controller } = controllerFixture({
 			viewport: fakeViewport({ isAtEnd: vi.fn(() => true), measureViewportFill, scrollToTarget }),
-			state: { canAutoFillEarlier: true, canLoadEarlier: true, loadEarlierPage },
+			state: { canLoadEarlier: true, loadEarlierPage },
 		});
 
 		const navigation = controller.jumpToDomAnchor('tool-input-9');
@@ -909,7 +1322,7 @@ describe('ConversationScrollController', () => {
 		});
 		const { controller, state } = controllerFixture({
 			viewport,
-			state: { canAutoFillEarlier: true, canLoadEarlier: true, loadEarlierPage },
+			state: { canLoadEarlier: true, loadEarlierPage },
 		});
 
 		await expect(controller.jumpToDomAnchor('tool-input-9')).resolves.toBe(true);
@@ -1048,7 +1461,7 @@ describe('ConversationScrollController', () => {
 		await expect(
 			controller.jumpToMessageRow({
 				chatId: 'chat-1',
-				generationId: 'generation-1',
+				transcriptViewId: 'generation-1',
 				rowId: 'generation-1:7',
 			}),
 		).resolves.toBe('completed');
@@ -1064,7 +1477,7 @@ describe('ConversationScrollController', () => {
 		controller.setViewportVisible(false);
 		const navigation = controller.jumpToMessageRow({
 			chatId: 'chat-1',
-			generationId: 'generation-1',
+			transcriptViewId: 'generation-1',
 			rowId: 'generation-1:7',
 		});
 		controller.setViewportVisible(true);
@@ -1157,6 +1570,60 @@ describe('ConversationScrollController', () => {
 		expect(state.isUserScrolledUp).toBe(true);
 	});
 
+	it('stops offering top navigation after reaching the initial viewport start', async () => {
+		let resolveNavigation!: (result: 'loaded') => void;
+		const navigateToWindow = vi.fn(
+			() => new Promise<'loaded'>((resolve) => (resolveNavigation = resolve)),
+		);
+		const fixture = controllerFixture({
+			scroller: { scrollTop: 240 },
+			state: { canLoadEarlier: true, isUserScrolledUp: true, navigateToWindow },
+		});
+		fixture.controller.setPinnedToBottom(false);
+
+		const navigation = fixture.controller.scrollToTop();
+		await vi.waitFor(() => expect(navigateToWindow).toHaveBeenCalledOnce());
+		expect(fixture.controller.canScrollToTop).toBe(true);
+
+		fixture.state.canLoadEarlier = false;
+		resolveNavigation('loaded');
+		await navigation;
+
+		expect(fixture.controller.canScrollToTop).toBe(false);
+		fixture.scroller.scrollTop = 20;
+		fixture.controller.handleScroll();
+		expect(fixture.controller.canScrollToTop).toBe(true);
+	});
+
+	it('publishes feed-start state only after an active page mutation settles', async () => {
+		let resolveLayout!: (result: 'settled') => void;
+		const waitForLayout = vi.fn(
+			() => new Promise<'settled'>((resolve) => (resolveLayout = resolve)),
+		);
+		const fixture = controllerFixture({
+			scroller: { scrollTop: 240 },
+			state: {
+				canLoadEarlier: true,
+				loadEarlierPage: vi.fn(async () => {
+					fixture.state.feedMutationClock = mutationClock(1, 1);
+					return 'loaded' as const;
+				}),
+			},
+			viewport: fakeViewport({ waitForLayout }),
+		});
+
+		const pageRequest = fixture.controller.requestPage('earlier', 'button');
+		await vi.waitFor(() => expect(waitForLayout).toHaveBeenCalledOnce());
+		fixture.state.canLoadEarlier = false;
+		fixture.scroller.scrollTop = 0;
+		fixture.controller.handleScroll();
+		expect(fixture.controller.canScrollToTop).toBe(true);
+
+		resolveLayout('settled');
+		await expect(pageRequest).resolves.toBe('loaded');
+		expect(fixture.controller.canScrollToTop).toBe(false);
+	});
+
 	it('preserves committed initial-window policy when layout settling is superseded', async () => {
 		const observed: {
 			controller: ConversationScrollController | null;
@@ -1184,16 +1651,72 @@ describe('ConversationScrollController', () => {
 		expect(fixture.viewport.scrollToStart).toHaveBeenCalledOnce();
 	});
 
-	it('navigates to latest and compacts expanded history', async () => {
-		const compactToRecentMessages = vi.fn(() => true);
-		const navigateToWindow = vi.fn(async () => 'loaded' as const);
-		const { controller, viewport } = controllerFixture({
-			state: { hasLaterMessages: true, compactToRecentMessages, navigateToWindow },
+	it('navigates to latest without trimming the expanded interval', async () => {
+		const chatState = expandedTranscriptState();
+		chatState.hasLaterMessages = true;
+		const expectedOrdinals = chatState.entries.map((entry) => entry.ordinal);
+		const navigateToWindow = vi
+			.spyOn(chatState, 'navigateToWindow')
+			.mockImplementation(async () => {
+				chatState.hasLaterMessages = false;
+				return 'loaded' as const;
+			});
+		const fixture = controllerFixture({
+			chatState,
+			viewport: fakeViewport({ isAtEnd: vi.fn(() => true) }),
 		});
+		const { controller, viewport } = fixture;
 		await controller.scrollToLatest();
 		expect(navigateToWindow).toHaveBeenCalledWith('chat-1', 'latest');
 		expect(viewport.scrollToEnd).toHaveBeenCalledOnce();
-		expect(compactToRecentMessages).toHaveBeenCalledOnce();
+		expect(chatState.entries.map((entry) => entry.ordinal)).toEqual(expectedOrdinals);
+	});
+
+	it('reports bottom navigation busy until the latest viewport is filled', async () => {
+		let resolveNavigation!: (result: 'loaded') => void;
+		let resolveFill!: (result: 'overflow') => void;
+		const navigateToWindow = vi.fn(
+			() => new Promise<'loaded'>((resolve) => (resolveNavigation = resolve)),
+		);
+		const viewport = fakeViewport({
+			measureViewportFill: vi.fn(
+				() => new Promise<'overflow'>((resolve) => (resolveFill = resolve)),
+			),
+		});
+		const fixture = controllerFixture({
+			viewport,
+			state: { hasLaterMessages: true, isUserScrolledUp: true, navigateToWindow },
+		});
+		fixture.controller.setPinnedToBottom(false);
+
+		const navigation = fixture.controller.scrollToLatestAndFill();
+		await vi.waitFor(() => expect(navigateToWindow).toHaveBeenCalledOnce());
+		expect(fixture.controller.isScrollingToBottom).toBe(true);
+
+		fixture.state.hasLaterMessages = false;
+		resolveNavigation('loaded');
+		await vi.waitFor(() => expect(viewport.measureViewportFill).toHaveBeenCalledOnce());
+		expect(fixture.controller.isScrollingToBottom).toBe(true);
+
+		resolveFill('overflow');
+		await navigation;
+		expect(fixture.controller.isScrollingToBottom).toBe(false);
+	});
+
+	it('scrolls to an already-loaded latest edge without trimming the expanded interval', async () => {
+		const chatState = expandedTranscriptState();
+		const expectedOrdinals = chatState.entries.map((entry) => entry.ordinal);
+		const navigateToWindow = vi.spyOn(chatState, 'navigateToWindow');
+		const { controller, viewport } = controllerFixture({
+			chatState,
+			viewport: fakeViewport({ isAtEnd: vi.fn(() => true) }),
+		});
+
+		await controller.scrollToLatest();
+
+		expect(navigateToWindow).not.toHaveBeenCalled();
+		expect(viewport.scrollToEnd).toHaveBeenCalledOnce();
+		expect(chatState.entries.map((entry) => entry.ordinal)).toEqual(expectedOrdinals);
 	});
 
 	it('finishes committed latest navigation when layout settling is superseded', async () => {
@@ -1263,21 +1786,66 @@ describe('ConversationScrollController', () => {
 		await navigation;
 
 		expect(fixture.viewport.scrollToEnd).not.toHaveBeenCalled();
-		expect(fixture.state.compactToRecentMessages).not.toHaveBeenCalled();
 		expect(fixture.state.invalidatePendingWindowNavigation).toHaveBeenCalledTimes(2);
 	});
 
-	it('keeps Ctrl-U half-page scrolling on the viewport port', () => {
+	it('scrolls the feed half a viewport in either direction', () => {
+		const scroller = document.createElement('div');
+		Object.defineProperty(scroller, 'clientHeight', { value: 600 });
+		const { controller, viewport } = controllerFixture({ scroller });
+
+		controller.scrollFeedHalfPage('earlier');
+		expect(viewport.scrollBy).toHaveBeenCalledWith(-300);
+
+		controller.scrollFeedHalfPage('later');
+		expect(viewport.scrollBy).toHaveBeenLastCalledWith(300);
+	});
+
+	it('reconciles pinned state after a viewport-owned half-page scroll', () => {
 		const scroller = document.createElement('div');
 		Object.defineProperty(scroller, 'clientHeight', { value: 600 });
 		document.body.append(scroller);
 		scroller.tabIndex = -1;
 		scroller.focus();
-		const { controller, viewport } = controllerFixture({ scroller });
-		const event = new KeyboardEvent('keydown', { key: 'u', ctrlKey: true, cancelable: true });
-		controller.handleHalfPageScroll(event);
-		expect(event.defaultPrevented).toBe(true);
-		expect(viewport.scrollBy).toHaveBeenCalledWith(-300);
+		let atEnd = false;
+		const viewport = fakeViewport({
+			isAtEnd: vi.fn(() => atEnd),
+			ownsScrollPosition: vi.fn(() => true),
+		});
+		const { controller, state } = controllerFixture({ scroller, viewport });
+
+		controller.scrollFeedHalfPage('earlier');
+		expect(controller.isPinnedToBottom).toBe(false);
+		expect(state.isUserScrolledUp).toBe(true);
+
+		atEnd = true;
+		controller.scrollFeedHalfPage('later');
+		expect(controller.isPinnedToBottom).toBe(true);
+		expect(state.isUserScrolledUp).toBe(false);
+		expect(viewport.scrollToEnd).toHaveBeenCalledOnce();
+
 		scroller.remove();
+	});
+
+	it('leaves focus policy to the workspace shortcut router', () => {
+		const scroller = document.createElement('div');
+		Object.defineProperty(scroller, 'clientHeight', { value: 600 });
+		document.body.append(scroller);
+		const outside = document.createElement('button');
+		const textarea = document.createElement('textarea');
+		document.body.append(outside, textarea);
+		const { controller, viewport } = controllerFixture({ scroller });
+
+		outside.focus();
+		controller.scrollFeedHalfPage('later');
+
+		textarea.focus();
+		controller.scrollFeedHalfPage('later');
+		expect(viewport.scrollBy).toHaveBeenCalledTimes(2);
+		expect(viewport.scrollBy).toHaveBeenLastCalledWith(300);
+
+		scroller.remove();
+		outside.remove();
+		textarea.remove();
 	});
 });

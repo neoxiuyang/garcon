@@ -10,7 +10,12 @@ import {
 } from '$lib/utils/local-persistence';
 import { isAbortError } from '$lib/utils/is-abort-error.js';
 import type { WorkspaceProjectState } from '$lib/workspace/workspace-context.svelte.js';
-import type { FileTreeBreadcrumb, FileTreeEntry, FileTreeResponse } from '$shared/file-contracts';
+import type {
+	FileTreeBreadcrumb,
+	FileTreeEntry,
+	FileTreeHomeDirectory,
+	FileTreeResponse,
+} from '$shared/file-contracts';
 
 export type SortDirection = 'asc' | 'desc';
 
@@ -52,7 +57,7 @@ export interface FileTreeNavigationError {
 }
 
 export type FileTreeDirectoryTargetReason =
-	'initial' | 'directory-row' | 'parent-row' | 'breadcrumb' | 'chat-project';
+	'initial' | 'directory-row' | 'parent-row' | 'breadcrumb' | 'home' | 'chat-project';
 
 export interface FileTreeDirectoryTarget {
 	path: string;
@@ -251,6 +256,10 @@ export class FileTreeStore {
 		return this.retainedResponse?.fileRootPath ?? null;
 	}
 
+	get homeDirectory(): FileTreeHomeDirectory | null {
+		return this.retainedResponse?.homeDirectory ?? null;
+	}
+
 	get currentDirectoryPath(): string | null {
 		return this.readyResponse?.directory.path ?? null;
 	}
@@ -289,6 +298,11 @@ export class FileTreeStore {
 			this.#canonicalChatProjectPath &&
 			this.currentDirectoryPath === this.#canonicalChatProjectPath,
 		);
+	}
+
+	get isAtHome(): boolean {
+		const homeDirectory = this.homeDirectory;
+		return Boolean(homeDirectory && this.currentDirectoryPath === homeDirectory.path);
 	}
 
 	get visibleColumnKeys(): FileTreeColumnKey[] {
@@ -401,6 +415,18 @@ export class FileTreeStore {
 			breadcrumbs: breadcrumbs.slice(0, index + 1),
 			reason: 'breadcrumb',
 			focusPathOnSuccess: breadcrumbs[index + 1]?.path,
+		});
+	}
+
+	async goToHome(): Promise<void> {
+		const homeDirectory = this.homeDirectory;
+		if (!homeDirectory || this.isAtHome) return;
+		await this.navigateTo({
+			path: homeDirectory.path,
+			label: homeDirectory.breadcrumbs.at(-1)?.name ?? homeDirectory.path,
+			breadcrumbs: [...homeDirectory.breadcrumbs],
+			reason: 'home',
+			focusPathOnSuccess: FILE_TREE_PARENT_ROW_KEY,
 		});
 	}
 

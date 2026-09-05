@@ -4,7 +4,7 @@
 	import { setAppShell, setLocalSettings, setSnippets, setTransientLayers } from '$lib/context';
 	import { AppShellStore } from '$lib/stores/app-shell.svelte.js';
 	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
-	import { ChatInteractionGate } from '$lib/workspace/chat-interaction-gate.svelte.js';
+	import { WorkspaceInteractionGate } from '$lib/workspace/workspace-interaction-gate.svelte.js';
 	import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte.js';
 	import type { Snippet } from '$shared/snippets';
 	import type { SnippetInsertionResult } from '$lib/chat/composer/snippet-insertion.js';
@@ -14,6 +14,8 @@
 		count?: number;
 		failLoads?: boolean;
 		firstTemplate?: string;
+		firstDefaultArguments?: string;
+		refreshedDefaultArguments?: string;
 		initialQuery?: string;
 		contextHint?: string | null;
 		insertionResult?: SnippetInsertionResult;
@@ -25,6 +27,8 @@
 		count = 12,
 		failLoads = false,
 		firstTemplate,
+		firstDefaultArguments = '',
+		refreshedDefaultArguments,
 		initialQuery = '',
 		contextHint = null,
 		insertionResult = 'inserted',
@@ -50,6 +54,7 @@
 				: index % 2 === 0
 					? `Review item ${index}`
 					: `Summarize item ${index}`,
+		defaultArguments: index === 0 ? untrack(() => firstDefaultArguments) : '',
 		createdAt: '2026-01-01T00:00:00.000Z',
 		updatedAt: '2026-01-01T00:00:00.000Z',
 	}));
@@ -57,7 +62,7 @@
 	const appShell = new AppShellStore();
 	appShell.isMobile = untrack(() => mobile);
 	appShell.keyboardHeight = untrack(() => keyboardHeight);
-	const transientLayers = new TransientLayerRegistry(new ChatInteractionGate());
+	const transientLayers = new TransientLayerRegistry(new WorkspaceInteractionGate());
 	const localSettings = new LocalSettingsStore();
 	localSettings.set('snippetTrigger', ';;');
 	setAppShell(appShell);
@@ -72,31 +77,36 @@
 		},
 	});
 	setSnippets(snippetStore);
+	const mainInert = $derived(transientLayers.makesMainInert);
 </script>
 
 <svelte:window onkeydowncapture={(event) => transientLayers.handleEscape(event)} />
-<input bind:this={composerInput} aria-label="Composer prompt" />
+<div inert={mainInert}>
+	<input bind:this={composerInput} aria-label="Composer prompt" />
 
-<ComposerSnippetPalette
-	{open}
-	onOpenChange={(nextOpen) => (open = nextOpen)}
-	{initialQuery}
-	interactionKey={interactionKey}
-	{contextHint}
-	onInsert={(snippet, argumentsText) => {
-		selected = snippet.shortName;
-		selectedArguments = argumentsText;
-		return insertionResult;
-	}}
-	onCancelled={() => {
-		cancelCount += 1;
-		composerInput?.focus();
-	}}
-	onEditSnippets={() => (editCount += 1)}
-/>
+	<ComposerSnippetPalette
+		{open}
+		onOpenChange={(nextOpen) => (open = nextOpen)}
+		{initialQuery}
+		{interactionKey}
+		{contextHint}
+		onInsert={(snippet, argumentsText) => {
+			selected = snippet.shortName;
+			selectedArguments = argumentsText;
+			return insertionResult;
+		}}
+		onCancelled={() => {
+			cancelCount += 1;
+		}}
+		onReturnFocus={() => composerInput?.focus({ preventScroll: true })}
+		onEditSnippets={() => (editCount += 1)}
+	/>
+</div>
 
-<button type="button" data-testid="change-interaction-key" onclick={() => (interactionKey = 'chat-b')}
-	>Change interaction key</button
+<button
+	type="button"
+	data-testid="change-interaction-key"
+	onclick={() => (interactionKey = 'chat-b')}>Change interaction key</button
 >
 <button
 	type="button"
@@ -109,15 +119,21 @@
 					id: 'new-snippet',
 					shortName: 'item-new',
 					template: 'New item',
+					defaultArguments: '',
 					createdAt: '2026-01-01T00:00:00.000Z',
 					updatedAt: '2026-01-01T00:00:00.000Z',
 				},
-				...entries,
+				...entries.map((entry) =>
+					entry.id === 'snippet-0' && refreshedDefaultArguments !== undefined
+						? { ...entry, defaultArguments: refreshedDefaultArguments }
+						: entry,
+				),
 			],
 		})}>Refresh snapshot</button
 >
 
 <output data-testid="palette-open">{String(open)}</output>
+<output data-testid="main-inert">{String(mainInert)}</output>
 <output data-testid="selected-snippet">{selected}</output>
 <output data-testid="selected-arguments">{selectedArguments}</output>
 <output data-testid="cancel-count">{cancelCount}</output>

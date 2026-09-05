@@ -12,14 +12,18 @@ function agentReportedFailure(exitCode: number | undefined): boolean {
 	return exitCode === AGENT_REPORTED_FAILURE_EXIT_CODE;
 }
 
+function agentRunSucceeded(msg: AgentRunFinishedMessage): boolean {
+	return msg.exitCode === 0 && msg.outcome !== 'interrupted';
+}
+
 export interface LifecycleContext {
 	getCurrentChatId: () => string | null;
 	setCurrentChatId: (id: string | null) => void;
-	appendLocalNotice: (noticeType: LocalNoticeType, content: string) => void;
+	appendServerNotice: (chatId: string, noticeType: LocalNoticeType, content: string) => void;
 	setIsSystemChatChange: (v: boolean) => void;
 	conversationUi: Pick<
 		ConversationUiPort,
-		'clearPendingPermissionRequests' | 'clearTurnPermissionRequests'
+		'clearPendingPermissionsForChat' | 'clearTurnPermissionRequestsForChat'
 	>;
 	clearTurnStatus: (chatId?: string | null) => void;
 	isChatProcessing: (chatId?: string | null) => boolean;
@@ -27,6 +31,7 @@ export interface LifecycleContext {
 	getPendingChatId: () => string | null;
 	clearPendingChatId: () => void;
 	markChatTranscriptValidated: (chatId: string) => void;
+	notifyCompletion: () => void;
 }
 
 export function handleAgentComplete(msg: AgentRunFinishedMessage, ctx: LifecycleContext) {
@@ -53,9 +58,11 @@ export function handleAgentComplete(msg: AgentRunFinishedMessage, ctx: Lifecycle
 		ctx.markChatTranscriptValidated(completedChatId);
 	}
 
+	if (agentRunSucceeded(msg) && !successorIsProcessing) ctx.notifyCompletion();
+
 	// Preserve plan-exit permission requests across turn boundaries
-	if (!successorIsProcessing) {
-		ctx.conversationUi.clearTurnPermissionRequests();
+	if (!successorIsProcessing && completedChatId) {
+		ctx.conversationUi.clearTurnPermissionRequestsForChat(completedChatId);
 	}
 }
 
@@ -65,6 +72,8 @@ export function handleAgentError(msg: AgentRunFailedMessage, ctx: LifecycleConte
 
 	if (!successorIsProcessing) ctx.clearTurnStatus(errorChatId);
 
-	ctx.appendLocalNotice('error', msg.error || m.chat_notice_agent_error());
-	if (!successorIsProcessing) ctx.conversationUi.clearPendingPermissionRequests();
+	ctx.appendServerNotice(msg.chatId, 'error', msg.error || m.chat_notice_agent_error());
+	if (!successorIsProcessing && errorChatId) {
+		ctx.conversationUi.clearPendingPermissionsForChat(errorChatId);
+	}
 }

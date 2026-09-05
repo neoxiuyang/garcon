@@ -1,5 +1,6 @@
 import type { IChatRegistry } from '../chats/store.js';
 import { createLogger } from '../lib/log.js';
+import { isRecord } from '../../common/json.js';
 
 const logger = createLogger('settings:domain-stores');
 import {
@@ -11,6 +12,7 @@ import type {
   ReorderChatRequest,
   ReorderChatResponse,
 } from '../../common/chat-order-contracts.js';
+import type { ChatOrderIdComparator } from '../../common/chat-order-sort.js';
 import {
   normalizeRemoteSettingsVersion,
   normalizeUiSettings,
@@ -18,6 +20,7 @@ import {
 import type {
   ChatFolder,
   ChatReorderResult,
+  ChatStartupPreferences,
   ExecutionDefaults,
   ProjectSettings,
   ReorderResult,
@@ -320,12 +323,14 @@ export class FeatureSettingsStore {
     return structuredClone(features);
   }
 
-  async setTranscriptSearchEnabled(enabled: boolean): Promise<ProjectSettings['features']> {
+  async setFeatureSettings(
+    patch: Partial<ProjectSettings['features']>,
+  ): Promise<ProjectSettings['features']> {
     return this.#context.mutate(async () => {
       const settings = this.#context.readSettings();
       settings.features = {
         ...normalizeRemoteFeatureSettings(settings.features),
-        transcriptSearch: { enabled },
+        ...patch,
       };
       bumpRemoteSettingsVersion(settings);
       await this.#context.saveAndMaybeEmitRemote(settings, true);
@@ -359,35 +364,52 @@ export class StartupDefaultsStore {
     return sanitizeExecutionDefaultsSettings(settings.executionDefaults).defaults;
   }
 
-  async recordChatStartup(defaults: Record<string, unknown> | null | undefined): Promise<void> {
-    return this.#context.mutate(async () => {
-      const settings = this.#context.readSettings();
+  // Startup preferences are advisory: recording happens after a chat already
+  // dispatched, so a persistence failure is logged instead of failing the chat.
+  async recordChatStartup(defaults: ChatStartupPreferences | null | undefined): Promise<void> {
+    try {
+      await this.#context.mutate(async () => {
+        const settings = this.#context.readSettings();
 
-      const recent = sanitizeRecentAgentSetting(defaults);
-      if (recent) {
-        settings.recentAgentSettings = dedupeRecentAgentSettings([
-          recent,
-          ...(settings.recentAgentSettings || []),
-        ]);
-      }
+        const recent = sanitizeRecentAgentSetting(defaults);
+        if (recent) {
+          settings.recentAgentSettings = dedupeRecentAgentSettings([
+            recent,
+            ...(settings.recentAgentSettings || []),
+          ]);
+        }
 
-      settings.paths = recordRecentProjectPath(settings.paths || {}, defaults?.projectPath);
+        settings.paths = recordRecentProjectPath(settings.paths || {}, defaults?.projectPath);
 
-      const agentId = typeof defaults?.agentId === 'string' ? defaults.agentId.trim() : recent?.agentId ?? '';
-      if (agentId) {
-        const current = sanitizeExecutionDefaultsSettings(settings.executionDefaults).defaults;
-        settings.executionDefaults = {
-          ...current,
-          byAgent: {
-            ...current.byAgent,
-            [agentId]: sanitizeExecutionDefaults(defaults),
-          },
-        };
-      }
+        const agentId = typeof defaults?.agentId === 'string' ? defaults.agentId.trim() : recent?.agentId ?? '';
+        if (agentId) {
+          const current = sanitizeExecutionDefaultsSettings(settings.executionDefaults).defaults;
+          // Chat starts carry a single agentSettings envelope for the starting
+          // agent rather than a prebuilt agentSettingsById map.
+          const envelope = isRecord(defaults?.agentSettings) ? defaults.agentSettings : null;
+          settings.executionDefaults = {
+            ...current,
+            byAgent: {
+              ...current.byAgent,
+              [agentId]: sanitizeExecutionDefaults({
+                permissionMode: defaults?.permissionMode,
+                thinkingMode: defaults?.thinkingMode,
+                agentSettingsById: defaults?.agentSettingsById
+                  ?? (envelope ? { [agentId]: envelope } : undefined),
+              }),
+            },
+          };
+        }
 
-      bumpRemoteSettingsVersion(settings);
-      await this.#context.saveAndMaybeEmitRemote(settings, true);
-    });
+        bumpRemoteSettingsVersion(settings);
+        await this.#context.saveAndMaybeEmitRemote(settings, true);
+      });
+    } catch (error: unknown) {
+      logger.warn(
+        'settings: failed to record chat startup preferences:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
   }
 
   async updateExecutionDefaultsForAgent(
@@ -428,8 +450,7 @@ export class ChatOrderStore {
 
   async reconcileWithRegistry(registry: IChatRegistry): Promise<void> {
     return this.#context.mutate(async () => {
-      const sessions = registry.listAllChats();
-      const allChatIds = new Set(Object.keys(sessions));
+      const allChatIds = new Set(registry.listChatIds());
       const currentSettings = this.#context.readSettings();
       const beforePinned = dedup(currentSettings.pinnedChatIds || []);
 
@@ -672,6 +693,34 @@ export class ChatOrderStore {
       await this.#context.saveAndMaybeEmitRemote(settings, remoteSettingsChanged);
       this.#context.emitListChanged('chats-reordered', request.chatId);
       return { success: true, response };
+    });
+  }
+
+  async sortChatOrder(
+    compareChatIds: ChatOrderIdComparator,
+  ): Promise<{ changed: boolean }> {
+    return this.#context.mutate(async () => {
+      const settings = this.#context.readSettings();
+      const before = orderSnapshot(settings);
+      let anchorChatId: string | null = null;
+
+      for (const key of ORDER_LIST_KEYS) {
+        const sorted = [...before[key]].sort(compareChatIds);
+        settings[key] = sorted;
+        if (!anchorChatId && !sameOrderedStringArray(before[key], sorted)) {
+          anchorChatId = sorted[0] ?? null;
+        }
+      }
+
+      if (!anchorChatId) return { changed: false };
+
+      const remoteSettingsChanged = bumpRemoteSettingsVersionForPinnedChange(
+        settings,
+        dedup(before.pinnedChatIds),
+      );
+      await this.#context.saveAndMaybeEmitRemote(settings, remoteSettingsChanged);
+      this.#context.emitListChanged('chats-reordered', anchorChatId);
+      return { changed: true };
     });
   }
 }

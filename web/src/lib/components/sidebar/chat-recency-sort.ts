@@ -1,18 +1,17 @@
-// Shared recency ordering for sidebar chat lists. Ranks chats by most recent
-// activity, falling back to creation time so chats without activity still order
-// deterministically.
+// Shared recency ordering for sidebar chat lists. Ranks chats by the newest of
+// their activity and creation timestamps so clock skew or null projections
+// cannot order a chat below its own creation.
 
+import { chatActivityTimeMs } from '$shared/chat-order-sort';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
-
-function recencyValue(chat: ChatSessionRecord): number {
-	if (chat.lastActivityAt) return new Date(chat.lastActivityAt).getTime();
-	if (chat.createdAt) return new Date(chat.createdAt).getTime();
-	return 0;
-}
 
 /** Comparator ordering chats newest-first by activity, then creation time. */
 export function compareChatsByRecencyDesc(a: ChatSessionRecord, b: ChatSessionRecord): number {
-	return recencyValue(b) - recencyValue(a);
+	const aIsDraft = a.status === 'draft';
+	const bIsDraft = b.status === 'draft';
+	// Local drafts have no server timestamps but represent the newest user activity.
+	if (aIsDraft !== bIsDraft) return aIsDraft ? -1 : 1;
+	return chatActivityTimeMs(b) - chatActivityTimeMs(a);
 }
 
 /** Returns a new array of chats ordered newest-first. */

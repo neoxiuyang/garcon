@@ -8,16 +8,15 @@ import {
   type ThinkingMode,
 } from '@garcon/common/chat-modes';
 import type { JsonObject } from '@garcon/common/json';
+import type { NativeSeedReceipt } from '@garcon/common/transcript-seed';
 import type { AgentCommandImage } from '@garcon/common/ws-requests';
 import type { AgentNativeSessionRef } from '@garcon/server-agent-interface';
+import type { CarryOverSegmentRef } from '../chats/store.js';
+import type { TurnCommandType } from '../lib/turn-identity.js';
 
 export type { AgentCommandImage, PermissionMode, ThinkingMode };
 export type AgentName = string;
-export type AgentExecutionCommandType =
-  | 'chat-start'
-  | 'agent-run'
-  | 'fork-run'
-  | 'agent-compact';
+export type AgentExecutionCommandType = TurnCommandType;
 
 export interface PersistedChatExecutionConfig {
   projectPath?: string;
@@ -29,7 +28,7 @@ export interface PersistedChatExecutionConfig {
 
 export interface AgentExecutionAdmission {
   readonly signal: AbortSignal;
-  markStarted(): void;
+  markStarted(): Promise<void>;
 }
 
 export function assertExecutionAdmissionOpen(
@@ -61,6 +60,7 @@ export class UnsupportedAgentSettingError extends Error {
 export interface StartedAgentSession {
   agentSessionId: string;
   nativeSession: AgentNativeSessionRef | null;
+  nativeSeedReceipt: NativeSeedReceipt | null;
 }
 
 // Deliberate mirror of AgentForkOutcome: server core types depend only on
@@ -91,6 +91,9 @@ export interface AgentChatEntry {
   agentSettingsById?: Record<string, AgentSettingsEnvelope>;
   nativeSession?: AgentNativeSessionRef | null;
   agentOwnershipEpoch?: string;
+  nativeSeedReceipt?: NativeSeedReceipt | null;
+  carryOverSegments?: readonly CarryOverSegmentRef[];
+  carryOverMigrationQuarantine?: { artifactId: string; errorCode: string } | null;
 }
 
 export interface RequiredChatExecutionConfig extends PersistedChatExecutionConfig {
@@ -145,6 +148,8 @@ export interface RunAgentTurnRequest {
 export type RunAgentTurnOptions = Omit<RunAgentTurnRequest, 'chatId' | 'command'> & {
   clientRequestId?: string;
   clientMessageId?: string;
+  transcriptViewId?: string;
+  excludedResendOrdinals?: readonly number[];
   turnId?: string;
   commandType?: AgentExecutionCommandType;
   executionAdmission?: AgentExecutionAdmission;
@@ -154,4 +159,5 @@ export type RunAgentTurnOptions = Omit<RunAgentTurnRequest, 'chatId' | 'command'
 export interface AgentSteerOptions {
   readonly clientRequestId: string;
   readonly clientMessageId: string;
+  readonly transcriptViewId: string;
 }

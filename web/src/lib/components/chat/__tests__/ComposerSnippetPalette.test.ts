@@ -159,15 +159,15 @@ describe('ComposerSnippetPalette', () => {
 
 		await screen.findByRole('option', { name: /item-0/ });
 
-		expect(
-			screen.getByLabelText('Uses the {{arguments}} placeholder').textContent,
-		).toBe('{{arguments}}');
-		expect(
-			screen.getByLabelText('Uses the {{project_path}} placeholder').textContent,
-		).toBe('{{project_path}}');
-		expect(
-			screen.getByLabelText('Uses the {{chat_id}} placeholder').textContent,
-		).toBe('{{chat_id}}');
+		expect(screen.getByLabelText('Uses the {{arguments}} placeholder').textContent).toBe(
+			'{{arguments}}',
+		);
+		expect(screen.getByLabelText('Uses the {{project_path}} placeholder').textContent).toBe(
+			'{{project_path}}',
+		);
+		expect(screen.getByLabelText('Uses the {{chat_id}} placeholder').textContent).toBe(
+			'{{chat_id}}',
+		);
 	});
 
 	it('collects arguments before inserting a snippet that uses them', async () => {
@@ -193,6 +193,77 @@ describe('ComposerSnippetPalette', () => {
 		);
 		expect(screen.getByTestId('selected-snippet').textContent).toBe('item-0');
 		expect(screen.getByTestId('selected-arguments').textContent).toBe(rawArguments);
+	});
+
+	it('prefills saved defaults and selects them for replacement', async () => {
+		render(ComposerSnippetPaletteTestHost, {
+			count: 1,
+			firstTemplate: 'Review {{arguments}}',
+			firstDefaultArguments: 'staged changes',
+		});
+		const composer = screen.getByRole('textbox', { name: 'Composer prompt' });
+		const option = await screen.findByRole('option', { name: /item-0/ });
+		expect(screen.getByTestId('main-inert').textContent).toBe('true');
+		option.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		expect(screen.getByTestId('main-inert').textContent).toBe('false');
+		expect(document.activeElement).toBe(composer);
+
+		const input = (await screen.findByRole('textbox', {
+			name: 'Arguments',
+		})) as HTMLTextAreaElement;
+		await waitFor(() => expect(document.activeElement).toBe(input));
+		expect(screen.getByTestId('main-inert').textContent).toBe('true');
+		expect(input.value).toBe('staged changes');
+		expect(input.selectionStart).toBe(0);
+		expect(input.selectionEnd).toBe(input.value.length);
+
+		const insert = screen.getByRole('button', { name: 'Insert snippet' });
+		insert.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		expect(screen.getByTestId('main-inert').textContent).toBe('false');
+		expect(document.activeElement).toBe(composer);
+		await waitFor(() => expect(screen.getByTestId('selected-snippet').textContent).toBe('item-0'));
+		expect(screen.getByTestId('selected-arguments').textContent).toBe('staged changes');
+	});
+
+	it('clears a prefill without losing focus and inserts explicit empty', async () => {
+		render(ComposerSnippetPaletteTestHost, {
+			count: 1,
+			firstTemplate: 'Review {{arguments}}',
+			firstDefaultArguments: 'staged changes',
+		});
+		await fireEvent.click(await screen.findByRole('option', { name: /item-0/ }));
+		const input = (await screen.findByRole('textbox', {
+			name: 'Arguments',
+		})) as HTMLTextAreaElement;
+		const clear = screen.getByRole('button', { name: 'Clear' }) as HTMLButtonElement;
+
+		await fireEvent.click(clear);
+		await waitFor(() => expect(document.activeElement).toBe(input));
+		expect(input.value).toBe('');
+		expect(input.selectionStart).toBe(0);
+		expect(clear.disabled).toBe(true);
+		await fireEvent.click(screen.getByRole('button', { name: 'Insert snippet' }));
+
+		await waitFor(() => expect(screen.getByTestId('selected-snippet').textContent).toBe('item-0'));
+		expect(screen.getByTestId('selected-arguments').textContent).toBe('');
+	});
+
+	it('does not replace an edited draft when the snippet snapshot refreshes', async () => {
+		render(ComposerSnippetPaletteTestHost, {
+			count: 1,
+			firstTemplate: 'Review {{arguments}}',
+			firstDefaultArguments: 'saved default',
+			refreshedDefaultArguments: 'new server default',
+		});
+		await fireEvent.click(await screen.findByRole('option', { name: /item-0/ }));
+		const input = (await screen.findByRole('textbox', {
+			name: 'Arguments',
+		})) as HTMLTextAreaElement;
+		await fireEvent.input(input, { target: { value: 'edited draft' } });
+
+		await fireEvent.click(screen.getByTestId('refresh-snapshot'));
+
+		expect(input.value).toBe('edited draft');
 	});
 
 	it('keeps over-limit arguments visible and prevents insertion', async () => {
@@ -247,6 +318,51 @@ describe('ComposerSnippetPalette', () => {
 			name: 'Arguments',
 		})) as HTMLTextAreaElement;
 		expect(reopened.value).toBe(rawArguments);
+		await waitFor(() => expect(document.activeElement).toBe(reopened));
+		expect(reopened.selectionStart).toBe(rawArguments.length);
+		expect(reopened.selectionEnd).toBe(rawArguments.length);
+	});
+
+	it('keeps the caret at the end when a failed reopen draft equals the default', async () => {
+		render(ComposerSnippetPaletteTestHost, {
+			count: 1,
+			firstTemplate: 'Review {{arguments}}',
+			firstDefaultArguments: 'staged changes',
+			insertionResult: 'failed',
+		});
+		await fireEvent.click(await screen.findByRole('option', { name: /item-0/ }));
+		const input = (await screen.findByRole('textbox', {
+			name: 'Arguments',
+		})) as HTMLTextAreaElement;
+		await waitFor(() => expect(document.activeElement).toBe(input));
+		expect(input.selectionStart).toBe(0);
+		expect(input.selectionEnd).toBe('staged changes'.length);
+		await fireEvent.keyDown(input, { key: 'Enter' });
+
+		const reopened = (await screen.findByRole('textbox', {
+			name: 'Arguments',
+		})) as HTMLTextAreaElement;
+		expect(reopened.value).toBe('staged changes');
+		await waitFor(() => expect(document.activeElement).toBe(reopened));
+		expect(reopened.selectionStart).toBe('staged changes'.length);
+		expect(reopened.selectionEnd).toBe('staged changes'.length);
+	});
+
+	it('reopens a failed cleared insertion without restoring the saved default', async () => {
+		render(ComposerSnippetPaletteTestHost, {
+			count: 1,
+			firstTemplate: 'Review {{arguments}}',
+			firstDefaultArguments: 'saved default',
+			insertionResult: 'failed',
+		});
+		await fireEvent.click(await screen.findByRole('option', { name: /item-0/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Clear' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Insert snippet' }));
+
+		const reopened = (await screen.findByRole('textbox', {
+			name: 'Arguments',
+		})) as HTMLTextAreaElement;
+		expect(reopened.value).toBe('');
 	});
 
 	it('settles an arguments cancel as a chain cancellation', async () => {
@@ -260,22 +376,26 @@ describe('ComposerSnippetPalette', () => {
 		const dialog = await screen.findByRole('dialog', {
 			name: 'Arguments for /snippet item-0',
 		});
-		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		expect(screen.getByTestId('main-inert').textContent).toBe('true');
+		dialog.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+		);
+		expect(screen.getByTestId('main-inert').textContent).toBe('false');
+		expect(document.activeElement).toBe(composer);
 
 		await waitFor(() => expect(screen.getByTestId('cancel-count').textContent).toBe('1'));
 		expect(screen.queryByRole('dialog', { name: 'Arguments for /snippet item-0' })).toBeNull();
 		expect(screen.getByTestId('selected-snippet').textContent).toBe('');
-		await waitFor(() => expect(document.activeElement).toBe(composer));
+		expect(document.activeElement).toBe(composer);
 	});
 
 	it('reports a cancel when dismissed without a selection', async () => {
 		render(ComposerSnippetPaletteTestHost);
 		const composer = screen.getByRole('textbox', { name: 'Composer prompt' });
 
-		await fireEvent.keyDown(
-			await screen.findByRole('dialog', { name: 'Insert Snippet' }),
-			{ key: 'Escape' },
-		);
+		await fireEvent.keyDown(await screen.findByRole('dialog', { name: 'Insert Snippet' }), {
+			key: 'Escape',
+		});
 
 		await waitFor(() => expect(screen.getByTestId('cancel-count').textContent).toBe('1'));
 		expect(screen.getByTestId('palette-open').textContent).toBe('false');
@@ -284,8 +404,13 @@ describe('ComposerSnippetPalette', () => {
 
 	it('does not report a cancel after a selection', async () => {
 		render(ComposerSnippetPaletteTestHost);
+		const composer = screen.getByRole('textbox', { name: 'Composer prompt' });
+		const option = await screen.findByRole('option', { name: /^item-3\b/ });
+		expect(screen.getByTestId('main-inert').textContent).toBe('true');
 
-		await fireEvent.click(await screen.findByRole('option', { name: /^item-3\b/ }));
+		option.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		expect(screen.getByTestId('main-inert').textContent).toBe('false');
+		expect(document.activeElement).toBe(composer);
 
 		await waitFor(() => expect(screen.getByTestId('selected-snippet').textContent).toBe('item-3'));
 		expect(screen.getByTestId('cancel-count').textContent).toBe('0');
@@ -308,9 +433,7 @@ describe('ComposerSnippetPalette', () => {
 		expect(screen.getByTestId('selected-snippet').textContent).toBe('');
 		await waitFor(() => expect(screen.getByTestId('cancel-count').textContent).toBe('1'));
 		await waitFor(() =>
-			expect(document.activeElement).toBe(
-				screen.getByRole('textbox', { name: 'Composer prompt' }),
-			),
+			expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Composer prompt' })),
 		);
 	});
 

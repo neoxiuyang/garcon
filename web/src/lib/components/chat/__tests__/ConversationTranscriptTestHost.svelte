@@ -3,16 +3,25 @@
 	import ConversationTranscript from '../ConversationTranscript.svelte';
 	import { setAppShell, setChatSessions, setFileSessions, setLocalSettings } from '$lib/context';
 	import type { ChatDisplayRow } from '$lib/chat/transcript/active-transcript-state.svelte.js';
+	import type { PendingPermissionRequest } from '$lib/types/chat';
+	import type { PermissionDecisionPayload } from '$shared/chat-command-contracts';
 	import { FileSessionRegistry } from '$lib/files/sessions/file-session-registry.svelte.js';
 	import { createAppShellStore } from '$lib/stores/app-shell.svelte.js';
 	import { createChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 	import { createLocalSettingsStore } from '$lib/stores/local-settings.svelte.js';
+	import { setCanonicalWorkspaceLayout } from './workspace-layout-test-context.js';
 
 	interface Props {
 		rows: ChatDisplayRow[];
+		pendingPermissionRequests?: PendingPermissionRequest[];
+		onPermissionDecision?: (
+			permissionOccurrenceId: string,
+			decision: PermissionDecisionPayload,
+		) => void;
 	}
 
-	let { rows }: Props = $props();
+	let { rows, pendingPermissionRequests = [], onPermissionDecision }: Props = $props();
+	setCanonicalWorkspaceLayout();
 
 	const chatSessions = createChatSessionsStore();
 	chatSessions.createDraft({
@@ -32,7 +41,7 @@
 	setFileSessions(
 		new FileSessionRegistry({
 			getIsMobile: () => false,
-			getDefaultPlacement: () => 'main',
+			getDefaultPlacement: () => ({ type: 'window', windowId: 'window-main' }),
 			getEditorSettings: () => ({ wordWrap: false, showLineNumbers: true, fontSize: 12 }),
 			getPlacement: () => ({
 				async placeFileSession() {
@@ -53,4 +62,8 @@
 	onDestroy(() => localSettings.destroy());
 </script>
 
-<ConversationTranscript {rows} agentId="claude" />
+<ConversationTranscript
+	{rows}
+	{pendingPermissionRequests}
+	{onPermissionDecision}
+/>

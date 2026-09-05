@@ -20,7 +20,7 @@ mock.module('../../chats/fork-chat.js', () => ({
 }));
 
 import createChatRoutes from '../chats.js';
-import { createRouteChatListProjector, createRouteCommandLedger, createRouteCommandService, createRoutePathCache, createRoutePendingInputs } from './chat-routes-test-utils.js';
+import { createRouteChatListProjector, createRouteCommandLedger, createRouteCommandService, createRoutePathCache } from './chat-routes-test-utils.js';
 import { DomainError } from '../../lib/domain-error.js';
 
 const SOURCE_CHAT_ID = '1783725900000300';
@@ -30,6 +30,7 @@ import { forkChatFileCopy } from '../../chats/fork-chat.js';
 
 const registry = {
   getChat: mock(() => undefined),
+  hasChat: mock((chatId) => registry.getChat(chatId) != null),
   addChat: mock(() => undefined),
   updateChat: mock(() => undefined),
   removeChat: mock(() => undefined),
@@ -65,10 +66,19 @@ const metadata = {
   getChatMetadata: mock(() => null),
 };
 const chatViews = {
-  getOrCreatePage: mock(() => Promise.resolve({ messages: [], generationId: 'generation-1', lastSeq: 0, pageOldestSeq: 0, hasMore: false })),
+  page: mock(() => Promise.resolve({
+    transcriptViewId: 'view-1',
+    messages: [],
+    lastOrdinal: 0,
+    pageOldestOrdinal: 0,
+    pageNewestOrdinal: 0,
+    hasMore: false,
+  })),
 };
 const agents = {
   startSession: mock(() => undefined),
+  assertExecutionModeSelectionSupported: mock(() => undefined),
+  normalizeThinkingModeForAgent: mock((_agentId, thinkingMode) => thinkingMode ?? 'none'),
   supportsFork: mock(() => true),
   supportsForkAtMessage: mock(() => true),
   supportsForkWhileRunning: mock(() => false),
@@ -81,18 +91,17 @@ const agents = {
 };
 
 const commandLedger = createRouteCommandLedger('chats-fork');
-const pendingInputs = createRoutePendingInputs();
 const chatListProjector = createRouteChatListProjector({ registry, settings, metadata, agents, pathCache });
 
 const chatsRoutes = createChatRoutes({
   registry,
   settings,
   queue,
+  processing: { phase: mock(() => null) },
   pathCache,
   metadata,
   chatViews,
   agents,
-	pendingInputs,
 	chatListProjector,
   commandService: createRouteCommandService({
     registry,
@@ -101,7 +110,6 @@ const chatsRoutes = createChatRoutes({
     metadata,
     agents,
     commandLedger,
-		pendingInputs,
 		pathCache,
 		chatListProjector,
   }),
@@ -230,6 +238,13 @@ describe('POST /api/v1/chats/fork', () => {
           'test-agent': { ownerId: 'test-agent', schemaVersion: 1, values: {} },
         },
         projectPath: '/proj',
+        tags: [],
+        model: '',
+        permissionMode: 'default',
+        thinkingMode: 'none',
+        carryOverSegments: [],
+        nativeSeedReceipt: null,
+        carryOverMigrationQuarantine: null,
       };
       if (id === TARGET_CHAT_ID) return forkedChat;
       return null;
@@ -254,6 +269,17 @@ describe('POST /api/v1/chats/fork', () => {
         projectPath: '/proj',
         model: '',
         tags: [],
+        permissionMode: 'default',
+        thinkingMode: 'none',
+        carryOverSegments: [],
+        nativeSeedReceipt: null,
+        carryOverMigrationQuarantine: null,
+        parentChat: {
+          chatId: SOURCE_CHAT_ID,
+          relation: 'fork',
+          transcriptViewId: 'view-source',
+          ordinal: 1,
+        },
       });
       return {
         sourceChatId: SOURCE_CHAT_ID,

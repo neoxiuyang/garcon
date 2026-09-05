@@ -7,6 +7,7 @@ import {
 } from '$lib/utils/local-persistence';
 import type { SessionAgentId } from '$lib/types/app';
 import type { ModelCatalogResponse } from '$shared/model-catalog';
+import type { ResolvedModelSelection } from '$shared/start-selection';
 import {
 	isAgentSettingLabelKey,
 	isAgentSettingOptionDescriptionKey,
@@ -48,6 +49,7 @@ export interface AgentMetadata {
 	id: string;
 	label: string;
 	description?: string;
+	supportsCompact: boolean;
 	supportsFork: boolean;
 	supportsForkAtMessage: boolean;
 	supportsForkWhileRunning: boolean;
@@ -55,6 +57,7 @@ export interface AgentMetadata {
 	supportsSteering: boolean;
 	supportsGoals: boolean;
 	supportsImages: boolean;
+	fileAttachmentMimeTypes: string[];
 	acceptsApiProviderEndpoints: boolean;
 	supportedProtocols: ApiProtocol[];
 	authLoginSupported: boolean;
@@ -104,6 +107,11 @@ function normalizeProtocols(value: unknown): ApiProtocol[] {
 	return value.filter(
 		(p): p is ApiProtocol => p === 'openai-compatible' || p === 'anthropic-messages',
 	);
+}
+
+function normalizeMimeTypes(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
+	return value.filter((mimeType): mimeType is string => typeof mimeType === 'string');
 }
 
 function normalizePermissionModes(value: unknown): PermissionMode[] {
@@ -286,6 +294,7 @@ function normalizeAgentMetadataMap(agentMetadata: AgentMetadataMap): AgentMetada
 					id,
 					{
 						...metadata,
+						supportsCompact: metadata.supportsCompact === true,
 						supportsFork: metadata.supportsFork === true,
 						supportsForkAtMessage: metadata.supportsForkAtMessage === true,
 						supportsForkWhileRunning: metadata.supportsForkWhileRunning === true,
@@ -328,6 +337,7 @@ function parseCatalogResponse(data: unknown): {
 			id,
 			label: typeof entry.label === 'string' ? entry.label : id,
 			description: typeof entry.description === 'string' ? entry.description : undefined,
+			supportsCompact: Boolean(entry.supportsCompact),
 			supportsFork: Boolean(entry.supportsFork),
 			supportsForkAtMessage: Boolean(entry.supportsForkAtMessage),
 			supportsForkWhileRunning: Boolean(entry.supportsForkWhileRunning),
@@ -335,6 +345,7 @@ function parseCatalogResponse(data: unknown): {
 			supportsSteering: Boolean(entry.supportsSteering),
 			supportsGoals: Boolean(entry.supportsGoals),
 			supportsImages: Boolean(entry.supportsImages),
+			fileAttachmentMimeTypes: normalizeMimeTypes(entry.fileAttachmentMimeTypes),
 			acceptsApiProviderEndpoints: Boolean(entry.acceptsApiProviderEndpoints),
 			supportedProtocols: normalizeProtocols(entry.supportedProtocols),
 			authLoginSupported: Boolean(entry.authLoginSupported),
@@ -513,21 +524,36 @@ export class ModelCatalogStore {
 		);
 	}
 
+	// Catalog values identify explicit endpoint choices. Raw persisted names
+	// resolve only within their recorded endpoint or the native catalog.
 	getModelForSelection(
 		agentId: SessionAgentId,
 		model: string,
 		modelEndpointId?: string | null,
 	): ModelOption | null {
 		const models = this.getModels(agentId);
-		if (modelEndpointId) {
-			const matchedEndpointModel = models.find(
+		if (modelEndpointId === null) {
+			return models.find(
+				(entry) => !entry.endpointId && (entry.value === model || entry.rawModel === model),
+			) ?? null;
+		}
+		if (modelEndpointId !== undefined) {
+			return models.find(
 				(entry) =>
 					entry.endpointId === modelEndpointId &&
 					(entry.value === model || entry.rawModel === model),
-			);
-			if (matchedEndpointModel) return matchedEndpointModel;
+			) ?? null;
 		}
-		return models.find((entry) => entry.value === model || entry.rawModel === model) ?? null;
+		return (
+			models.find((entry) => entry.value === model) ??
+			models.find((entry) => !entry.endpointId && entry.rawModel === model) ??
+			null
+		);
+	}
+
+	supportsCompact(agentId: SessionAgentId): boolean {
+		if (!isAgentId(agentId)) return false;
+		return this.agentMetadata[agentId]?.supportsCompact ?? false;
 	}
 
 	supportsFork(agentId: SessionAgentId): boolean {
@@ -575,6 +601,11 @@ export class ModelCatalogStore {
 		return this.agentMetadata[agentId]?.supportsImages ?? false;
 	}
 
+	fileAttachmentMimeTypes(agentId: SessionAgentId): readonly string[] {
+		if (!isAgentId(agentId)) return [];
+		return this.agentMetadata[agentId]?.fileAttachmentMimeTypes ?? [];
+	}
+
 	isLocalModel(agentId: SessionAgentId, model: string, modelEndpointId?: string | null): boolean {
 		return this.getModelForSelection(agentId, model, modelEndpointId)?.isLocal === true;
 	}
@@ -582,14 +613,29 @@ export class ModelCatalogStore {
 	selectionFor(
 		agentId: SessionAgentId,
 		model: string,
+	): ResolvedModelSelection;
+	selectionFor(
+		agentId: SessionAgentId,
+		model: string,
+		modelEndpointId: string,
+	): ResolvedModelSelection | null;
+	selectionFor(
+		agentId: SessionAgentId,
+		model: string,
+		modelEndpointId: null | undefined,
+	): ResolvedModelSelection;
+	selectionFor(
+		agentId: SessionAgentId,
+		model: string,
 		modelEndpointId?: string | null,
-	): {
-		model: string;
-		apiProviderId: string | null;
-		modelEndpointId: string | null;
-		modelProtocol: ApiProtocol | null;
-	} {
+	): ResolvedModelSelection | null;
+	selectionFor(
+		agentId: SessionAgentId,
+		model: string,
+		modelEndpointId?: string | null,
+	): ResolvedModelSelection | null {
 		const selected = this.getModelForSelection(agentId, model, modelEndpointId);
+		if (!selected && modelEndpointId) return null;
 		return {
 			model: selected?.rawModel ?? model,
 			apiProviderId: selected?.apiProviderId ?? null,
@@ -628,7 +674,8 @@ export class ModelCatalogStore {
 		this.version += 1;
 	}
 
-	async refreshIfStale(_ttlMs: number = DEFAULT_TTL_MS): Promise<void> {
+	async refreshIfStale(ttlMs: number = DEFAULT_TTL_MS): Promise<void> {
+		if (!this.isStale(ttlMs)) return;
 		await this.syncWithServer();
 	}
 

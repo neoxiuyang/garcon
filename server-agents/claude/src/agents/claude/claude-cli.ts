@@ -1,16 +1,14 @@
 import crypto from 'crypto';
-import { AssistantMessage, PermissionRequestMessage, PermissionResolvedMessage, PermissionCancelledMessage, CompactionMessage, ErrorMessage } from '@garcon/common/chat-types';
-import type { ChatMessage } from '@garcon/common/chat-types';
+import { AssistantMessage, CompactionMessage, ErrorMessage } from '@garcon/common/chat-types';
 import type { PermissionDecisionPayload } from '@garcon/common/chat-command-contracts';
 import { extractCompactionSummary, isCompactionSummaryText, parseCompactMetadata } from "./compaction.js";
+import { attachNativeMessageSource } from '@garcon/server-agent-common/shared/native-message-source';
 import { convertClaudePermissionTool } from "./permission-tool-converter.js";
 import { ClaudeCliVersionProbe } from "./cli-version.js";
 import {
-  AgentEventEmitterRuntime,
-  type RuntimeEventMetadata,
-} from '@garcon/server-agent-common/shared/event-emitter-runtime';
+  type AgentRuntimeOperation,
+} from '@garcon/server-agent-common/execution/runtime-events';
 import type {
-  AgentLogger,
   AgentSteerRequest,
   AgentSteerResult,
   AgentSteerTarget,
@@ -18,7 +16,6 @@ import type {
 import type { ClaudeThinkingMode, PermissionMode, ThinkingMode } from '@garcon/common/chat-modes';
 import {
   assertClaudeExecutionOpen,
-  claudeEventMetadata,
   type ClaudeProjectPathUpdate,
   type ClaudeResumeRequest,
   type ClaudeStartRequest,
@@ -50,7 +47,6 @@ import {
   claudeResultFailureMessage,
   convertCLIMessageToChatMessages,
   type ClaudeCLIMessage,
-  type ClaudeProviderSessionState,
   type ClaudeTurnTerminalState,
 } from './cli-protocol.js';
 import {
@@ -64,67 +60,38 @@ import {
   buildClaudeUserInputFrame,
 } from './user-input.js';
 import { handleClaudeInterruptReceipt } from './interrupt-receipt.js';
+import { ClaudeTurnPublisher } from './turn-publisher.js';
+import { materializeClaudeVideoAttachments } from './video-attachments.js';
 import {
   CLAUDE_STEER_IDLE_FENCE_TIMEOUT_MS,
   CLAUDE_STEER_WRITE_TIMEOUT_MS,
   ClaudeSteeringController,
 } from './steering.js';
+import {
+  INTERRUPT_COMPLETION_TIMEOUT_MS,
+  INTERRUPT_RECEIPT_TIMEOUT_MS,
+  NOOP_LOGGER,
+  type ClaudeRunningSession,
+  type InterruptFallbackStage,
+  type PendingPermission,
+} from './runtime-state.js';
 
-const NOOP_LOGGER: AgentLogger = {
-  debug() {},
-  info() {},
-  warn() {},
-  error() {},
-};
+const CONVERSATION_RESET_FAILURE = 'Claude CLI cleared the conversation mid-turn. The chat transcript is unchanged; send the message again to continue from it.';
 
-const INTERRUPT_RECEIPT_TIMEOUT_MS = 5_000;
-const INTERRUPT_COMPLETION_TIMEOUT_MS = 15_000;
-type InterruptFallbackStage = 'receipt' | 'completion';
-
-interface ClaudeRunningSession {
-  id: string;
-  chatId: string;
-  initialization: Promise<void> | null;
-  completeInitialization: (() => void) | null;
-  lastActivityAt: number;
-  providerState: ClaudeProviderSessionState;
-  backgroundTaskCount: number;
-  unownedProviderActivity: boolean;
-  activeTurn: ClaudeActiveTurn | null;
-  process: ReturnType<typeof Bun.spawn> | null;
-  transport: ClaudeProcessTransport<ClaudeCLIMessage> | null;
-  retirement: Promise<void> | null;
-  options: ClaudeSessionOptions;
-  currentPermissionMode: PermissionMode;
-  currentThinkingMode: ThinkingMode;
-  currentClaudeThinkingMode: ClaudeThinkingMode;
-  currentModel: string;
-  currentEnvOverrides?: Record<string, string>;
-}
-
-interface PendingPermission {
-  cliRequestId: string;
-  agentSessionId: string;
-  chatId: string;
-  toolName: string;
-  toolInput: Record<string, unknown>;
-  toolUseId?: string;
-  eventMetadata: RuntimeEventMetadata;
-}
-
-class ClaudeCliRuntime extends AgentEventEmitterRuntime {
+class ClaudeCliRuntime {
   #runningSessions = new Map<string, ClaudeRunningSession>();
   #processRetirements = new ClaudeProcessRetirementTracker();
-  #pendingPermissions = new Map<string, PendingPermission>();
+  #pendingPermissions = new Set<PendingPermission>();
   #controlBroker: ClaudeControlBroker;
   #steering: ClaudeSteeringController;
+  #turnPublisher: ClaudeTurnPublisher;
   #idlePurger: IdleSessionPurger<ClaudeRunningSession>;
   #shuttingDown = false;
   readonly #dependencies: ClaudeCliDependencies;
 
   constructor(dependencies: ClaudeCliDependencies = defaultClaudeCliDependencies()) {
-    super();
     this.#dependencies = dependencies;
+    this.#turnPublisher = new ClaudeTurnPublisher(dependencies.logger);
     this.#controlBroker = new ClaudeControlBroker(
       (agentSessionId, jsonl) => this.#writeToCLI(agentSessionId, jsonl),
     );
@@ -160,12 +127,12 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
 
   #beginTurn(
     session: ClaudeRunningSession,
-    eventMetadata: ReturnType<typeof claudeEventMetadata>,
+    operation: AgentRuntimeOperation,
   ): ClaudeActiveTurn {
     if (session.activeTurn) {
       throw new Error(`Claude session ${session.id} already has an active turn`);
     }
-    const activeTurn = new ClaudeActiveTurn(eventMetadata, session.backgroundTaskCount);
+    const activeTurn = new ClaudeActiveTurn(session.backgroundTaskCount, operation);
     session.unownedProviderActivity = false;
     session.activeTurn = activeTurn;
     session.lastActivityAt = activeTurn.startedAt;
@@ -189,6 +156,13 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     });
   }
 
+  #controlResponse(requestId: string | undefined, response: Record<string, unknown>): string {
+    return JSON.stringify({
+      type: 'control_response',
+      response: { request_id: requestId, ...response },
+    });
+  }
+
   #routeCLIMessage(
     session: ClaudeRunningSession,
     proc: ReturnType<typeof Bun.spawn>,
@@ -200,7 +174,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     if (inputEvent?.type === 'started') {
       this.#dependencies.logger.debug('Claude CLI user input started', {
         chatId: session.chatId,
-        turnId: activeTurn?.eventMetadata.turnId ?? null,
+        runId: activeTurn?.operation.runId ?? null,
         sessionId: session.id.slice(0, 8),
         processId: session.process?.pid ?? null,
         inputId: activeTurn?.protocol.inputUuid.slice(0, 8) ?? null,
@@ -227,7 +201,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
         if (!turn.protocol.inputStarted) {
           this.#dependencies.logger.info('Claude CLI emitted assistant output for an internal turn', {
             chatId: session.chatId,
-            turnId: turn.eventMetadata.turnId ?? null,
+            runId: turn.operation.runId,
             sessionId: session.id.slice(0, 8),
             processId: session.process?.pid ?? null,
           });
@@ -239,7 +213,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
           chatMessages.some((message) => message.type === 'assistant-message'),
         );
         if (chatMessages.length > 0) {
-          this.emitMessages(session.chatId, chatMessages, turn.eventMetadata);
+          this.#turnPublisher.messages(session, turn, chatMessages);
         }
         break;
       }
@@ -265,6 +239,10 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
         break;
 
       case 'command_lifecycle':
+        break;
+
+      case 'conversation_reset':
+        this.#handleConversationReset(session, msg);
         break;
 
       case 'user':
@@ -297,7 +275,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     if (msg.subtype === 'init') {
       this.#dependencies.logger.info('Claude CLI session initialized', {
         chatId: session.chatId,
-        turnId: activeTurn?.eventMetadata.turnId ?? null,
+        runId: activeTurn?.operation.runId ?? null,
         sessionId: session.id.slice(0, 8),
         processId: session.process?.pid ?? null,
         providerSessionId: msg.session_id ?? '',
@@ -315,7 +293,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       const retry = activeTurn.protocol.recordApiRetry(msg);
       this.#dependencies.logger.warn('Claude API request is retrying', {
         chatId: session.chatId,
-        turnId: activeTurn.eventMetadata.turnId ?? null,
+        runId: activeTurn.operation.runId,
         sessionId: session.id.slice(0, 8),
         processId: session.process?.pid ?? null,
         matchedUserInput: activeTurn.protocol.inputStarted,
@@ -329,10 +307,10 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       activeTurn.pendingCompaction = undefined;
       const reason = msg.compact_error || 'Compaction failed';
       activeTurn.protocol.addOutputMessages(1);
-      this.emitMessages(
-        session.chatId,
+      this.#turnPublisher.messages(
+        session,
+        activeTurn,
         [new ErrorMessage(new Date().toISOString(), reason)],
-        activeTurn.eventMetadata,
       );
       return;
     }
@@ -341,6 +319,28 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       if (!activeTurn?.protocol.inputStarted) return;
       activeTurn.pendingCompaction = parseCompactMetadata(msg.compact_metadata);
     }
+  }
+
+  // A CLI-side flow (for example a forwarded /clear) discarded the conversation; the frame's
+  // new_conversation_id names that fresh conversation, not a session id. Garcon has no durable
+  // context-reset boundary, so the turn fails and the process retires while the chat keeps its
+  // native binding; the retired process's identity guard drops the post-reset re-initialization
+  // that would otherwise misread as a session mismatch.
+  // https://github.com/anthropics/claude-agent-sdk-python/blob/a8b1e285/src/claude_agent_sdk/types.py#L1417-L1440
+  #handleConversationReset(session: ClaudeRunningSession, msg: ClaudeCLIMessage): void {
+    const activeTurn = session.activeTurn;
+    this.#dependencies.logger.warn('Claude CLI discarded the conversation', {
+      chatId: session.chatId,
+      runId: activeTurn?.operation.runId ?? null,
+      sessionId: session.id.slice(0, 8),
+      processId: session.process?.pid ?? null,
+      newConversationId: msg.new_conversation_id ?? null,
+    });
+    if (activeTurn) {
+      activeTurn.protocol.clearRecordedResultFailure();
+      this.#failSession(session, CONVERSATION_RESET_FAILURE);
+    }
+    this.#retireSessionProcessInBackground(session);
   }
 
   #providerStateHandlers(session: ClaudeRunningSession): ClaudeProviderStateHandlers {
@@ -373,7 +373,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     const chatMessages = convertCLIMessageToChatMessages(msg);
     if (chatMessages.length > 0) {
       activeTurn.protocol.addOutputMessages(chatMessages.length);
-      this.emitMessages(session.chatId, chatMessages, activeTurn.eventMetadata);
+      this.#turnPublisher.messages(session, activeTurn, chatMessages);
     }
 
     if (!activeTurn.pendingCompaction) return;
@@ -386,15 +386,19 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     activeTurn.pendingCompaction = undefined;
 
     activeTurn.protocol.addOutputMessages(1);
-    this.emitMessages(session.chatId, [
-      new CompactionMessage(
-        new Date().toISOString(),
-        pending.trigger,
-        extractCompactionSummary(text),
-        pending.preTokens,
-        pending.postTokens,
-      ),
-    ], activeTurn.eventMetadata);
+    // The compaction occurrence's canonical identity is the summary record's
+    // uuid, the same identity the JSONL loader binds to its CompactionMessage,
+    // so the live and imported rows are one occurrence across restart/audit.
+    const compactionMessage = new CompactionMessage(
+      new Date().toISOString(),
+      pending.trigger,
+      extractCompactionSummary(text),
+      pending.preTokens,
+      pending.postTokens,
+    );
+    // Match the JSONL loader's compaction identity: the summary uuid at ordinal 0.
+    if (typeof msg.uuid === 'string' && msg.uuid) attachNativeMessageSource(compactionMessage, { entryId: msg.uuid, withinSourceOrdinal: 0 });
+    this.#turnPublisher.messages(session, activeTurn, [compactionMessage]);
   }
 
   // Cancels the pending force-kill fallback armed by an abort. Safe to call
@@ -413,7 +417,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     const protocol = activeTurn.protocol;
     const resultDetails = {
       chatId: session.chatId,
-      turnId: activeTurn.eventMetadata.turnId ?? null,
+      runId: activeTurn.operation.runId,
       sessionId: session.id.slice(0, 8),
       processId: session.process?.pid ?? null,
       inputId: protocol.inputUuid.slice(0, 8),
@@ -454,10 +458,10 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     const resultText = typeof msg.result === 'string' ? msg.result.trim() : '';
     if (!msg.is_error && !protocol.assistantContentSinceLastResult && resultText) {
       protocol.addOutputMessages(1, true);
-      this.emitMessages(
-        session.chatId,
+      this.#turnPublisher.messages(
+        session,
+        activeTurn,
         [new AssistantMessage(new Date().toISOString(), resultText)],
-        activeTurn.eventMetadata,
       );
     }
     protocol.recordAcceptedResult(msg);
@@ -481,7 +485,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     const abortRequested = activeTurn.protocol.abortRequested;
     const details = {
       chatId: session.chatId,
-      turnId: activeTurn.eventMetadata.turnId ?? null,
+      runId: activeTurn.operation.runId,
       sessionId: session.id.slice(0, 8),
       processId: session.process?.pid ?? null,
       inputId: activeTurn.protocol.inputUuid.slice(0, 8),
@@ -509,22 +513,19 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     this.#failSession(session, failure);
   }
 
-  #emitPermissionMessages(
-    chatId: string,
-    messages: ChatMessage[],
-    eventMetadata?: RuntimeEventMetadata,
-  ): void {
-    if (!messages.length) return;
-    this.emitMessages(chatId, messages, eventMetadata);
-  }
-
   #cancelPendingPermissions(session: ClaudeRunningSession): void {
-    for (const [permissionRequestId, pending] of this.#pendingPermissions) {
+    for (const pending of [...this.#pendingPermissions]) {
       if (pending.agentSessionId !== session.id) continue;
-      this.#pendingPermissions.delete(permissionRequestId);
-      this.#emitPermissionMessages(pending.chatId, [
-        new PermissionCancelledMessage(new Date().toISOString(), permissionRequestId, 'cancelled'),
-      ], pending.eventMetadata);
+      this.#pendingPermissions.delete(pending);
+      this.#turnPublisher.event(session, pending.turn, {
+        type: 'permission',
+        runId: pending.turn.operation.runId,
+        lifecycle: {
+          kind: 'cancelled',
+          permissionOccurrenceId: pending.permissionOccurrenceId,
+          reason: 'cancelled',
+        },
+      });
     }
   }
 
@@ -532,30 +533,27 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     const request = msg.request;
     const subtype = request?.subtype;
     if (!request || subtype !== 'can_use_tool') {
-      this.#trySendToCLI(session.id, JSON.stringify({
-        type: 'control_response',
-        response: {
-          subtype: 'error',
-          request_id: msg.request_id,
-          error: `Unsupported control request subtype: ${subtype || 'missing'}`,
-        },
+      this.#trySendToCLI(session.id, this.#controlResponse(msg.request_id, {
+        subtype: 'error',
+        error: `Unsupported control request subtype: ${subtype || 'missing'}`,
       }));
       return;
     }
     const activeTurn = session.activeTurn;
     if (!activeTurn?.protocol.inputStarted) {
-      this.#trySendToCLI(session.id, JSON.stringify({
-        type: 'control_response',
-        response: {
-          subtype: 'error',
-          request_id: msg.request_id,
-          error: 'Claude tool permission arrived outside the active Garcon turn',
-        },
+      this.#dependencies.logger.warn('Dropped an unnamed Claude permission event', {
+        chatId: session.chatId,
+        eventType: 'permission',
+        reason: 'missing active operation',
+      });
+      this.#trySendToCLI(session.id, this.#controlResponse(msg.request_id, {
+        subtype: 'error',
+        error: 'Claude tool permission arrived outside the active Garcon turn',
       }));
       return;
     }
 
-    const permissionRequestId = `claude-${crypto.randomBytes(8).toString('hex')}`;
+    const permissionOccurrenceId = crypto.randomUUID();
     const toolName = request.tool_name || 'Unknown';
     const toolInput = request.input || {};
     const toolUseId = request.tool_use_id;
@@ -565,49 +563,71 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
         { toolName, toolInput, toolUseId },
         { allow: true, alwaysAllow: false },
       );
-      this.#trySendToCLI(session.id, JSON.stringify({
-        type: 'control_response',
-        response: {
-          subtype: 'success',
-          request_id: msg.request_id,
-          response,
-        },
+      this.#trySendToCLI(session.id, this.#controlResponse(msg.request_id, {
+        subtype: 'success',
+        response,
       }));
       return;
     }
 
-    this.#pendingPermissions.set(permissionRequestId, {
+    const pending: PendingPermission = {
+      permissionOccurrenceId,
       cliRequestId: msg.request_id!,
       agentSessionId: session.id,
-      chatId: session.chatId,
       toolName,
       toolInput,
       toolUseId,
-      eventMetadata: activeTurn.eventMetadata,
-    });
+      turn: activeTurn,
+    };
+    this.#pendingPermissions.add(pending);
 
     const now = new Date().toISOString();
-    this.#emitPermissionMessages(session.chatId, [
-      new PermissionRequestMessage(
-        now,
-        permissionRequestId,
-        convertClaudePermissionTool(now, toolUseId ?? permissionRequestId, toolName, request.input),
-      ),
-    ], activeTurn.eventMetadata);
+    const requestedTool = convertClaudePermissionTool(
+      now,
+      toolUseId ?? permissionOccurrenceId,
+      toolName,
+      request.input,
+    );
+    this.#turnPublisher.event(session, activeTurn, {
+      type: 'permission',
+      runId: activeTurn.operation.runId,
+      lifecycle: {
+        kind: 'requested',
+        permissionOccurrenceId,
+        requestedTool,
+        options: [],
+      },
+      decision: Object.freeze({
+        permissionOccurrenceId,
+        respond: (decision: PermissionDecisionPayload) => (
+          this.#resolvePendingPermission(pending, decision)
+        ),
+      }),
+    });
   }
 
   #handleControlCancelRequest(session: ClaudeRunningSession, msg: ClaudeCLIMessage): void {
-    if (!msg.request_id) return;
-    for (const [permissionRequestId, pending] of this.#pendingPermissions) {
-      if (pending.agentSessionId !== session.id || pending.cliRequestId !== msg.request_id) continue;
-      this.#pendingPermissions.delete(permissionRequestId);
-      this.#emitPermissionMessages(
-        pending.chatId,
-        [new PermissionCancelledMessage(new Date().toISOString(), permissionRequestId, 'cancelled')],
-        pending.eventMetadata,
-      );
-      return;
+    if (msg.request_id) {
+      for (const pending of this.#pendingPermissions) {
+        if (pending.agentSessionId !== session.id || pending.cliRequestId !== msg.request_id) continue;
+        this.#pendingPermissions.delete(pending);
+        this.#turnPublisher.event(session, pending.turn, {
+          type: 'permission',
+          runId: pending.turn.operation.runId,
+          lifecycle: {
+            kind: 'cancelled',
+            permissionOccurrenceId: pending.permissionOccurrenceId,
+            reason: 'cancelled',
+          },
+        });
+        return;
+      }
     }
+    this.#dependencies.logger.warn('Dropped an unnamed Claude permission event', {
+      chatId: session.chatId,
+      eventType: 'permission',
+      reason: 'missing permission occurrence',
+    });
   }
 
   #handleControlResponse(session: ClaudeRunningSession, msg: ClaudeCLIMessage): void {
@@ -649,7 +669,6 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     const activeTurn = session.activeTurn;
     this.#clearAbortTimer(session);
     session.activeTurn = null;
-    if (activeTurn) this.emitProcessing(session.chatId, false);
     activeTurn?.finish();
     this.#completeSessionInitialization(session);
 
@@ -673,8 +692,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     this.#controlBroker.rejectSession(session.id, 'Claude turn settled', 'interrupt');
     this.#cancelPendingPermissions(session);
     session.lastActivityAt = Date.now();
-    this.emitProcessing(session.chatId, false);
-    this.emitFailed(session.chatId, message, activeTurn.eventMetadata);
+    this.#turnPublisher.failed(session, activeTurn, message);
     activeTurn.finish();
   }
 
@@ -688,8 +706,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     }
     this.#cancelPendingPermissions(session);
     session.lastActivityAt = Date.now();
-    this.emitProcessing(session.chatId, false);
-    this.emitFinished(session.chatId, 0, activeTurn.eventMetadata);
+    this.#turnPublisher.finished(session, activeTurn);
     activeTurn.finish();
   }
 
@@ -714,7 +731,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     if (session?.activeTurn) {
       throw new Error('Cannot update project path while Claude is running');
     }
-    for (const pending of this.#pendingPermissions.values()) {
+    for (const pending of this.#pendingPermissions) {
       if (pending.agentSessionId === agentSessionId) {
         throw new Error('Cannot update project path while Claude is waiting for permission');
       }
@@ -770,32 +787,19 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     }
   }
 
-  resolveInternalToolApproval(permissionRequestId: string, decision: PermissionDecisionPayload): void {
-    const pending = this.#pendingPermissions.get(permissionRequestId);
-    if (!pending) {
-      this.#dependencies.logger.warn('Claude permission response has no pending request', {
-        permissionRequestId,
-      });
-      return;
+  async #resolvePendingPermission(
+    pending: PendingPermission,
+    decision: PermissionDecisionPayload,
+  ): Promise<void> {
+    if (!this.#pendingPermissions.has(pending)) {
+      throw new Error('Claude permission occurrence is no longer pending');
     }
-    this.#pendingPermissions.delete(permissionRequestId);
-
     const response = buildClaudePermissionApprovalResponse(pending, decision);
-
-    this.#trySendToCLI(pending.agentSessionId, JSON.stringify({
-      type: 'control_response',
-      response: {
-        subtype: 'success',
-        request_id: pending.cliRequestId,
-        response,
-      },
+    await this.#writeToCLI(pending.agentSessionId, this.#controlResponse(pending.cliRequestId, {
+      subtype: 'success',
+      response,
     }));
-
-    this.#emitPermissionMessages(
-      pending.chatId,
-      [new PermissionResolvedMessage(new Date().toISOString(), permissionRequestId, Boolean(decision.allow))],
-      pending.eventMetadata,
-    );
+    this.#pendingPermissions.delete(pending);
   }
 
   async #sendUserMessage(
@@ -849,7 +853,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     const activeTurn = session.activeTurn;
     this.#dependencies.logger.error('Claude CLI transport failed', {
       chatId: session.chatId,
-      turnId: activeTurn?.eventMetadata.turnId ?? null,
+      runId: activeTurn?.operation.runId ?? null,
       sessionId: session.id.slice(0, 8),
       processId: proc.pid ?? null,
       failureKind: failure.kind,
@@ -874,7 +878,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     if (session.process !== proc || !session.activeTurn) return;
     this.#dependencies.logger.error('Claude CLI stdout ended during an active turn', {
       chatId: session.chatId,
-      turnId: session.activeTurn.eventMetadata.turnId ?? null,
+      runId: session.activeTurn.operation.runId,
       sessionId: session.id.slice(0, 8),
       processId: proc.pid ?? null,
     });
@@ -974,7 +978,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
         const activeTurn = session.activeTurn;
         const details = {
           chatId: session.chatId,
-          turnId: activeTurn?.eventMetadata.turnId ?? null,
+          runId: activeTurn?.operation.runId ?? null,
           sessionId: session.id.slice(0, 8),
           processId: proc.pid ?? null,
           exitCode: exit.exitCode,
@@ -1032,10 +1036,8 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       thinkingMode,
       claudeThinkingMode,
       envOverrides,
-      onAbortable,
-      clientRequestId,
-      turnId,
       executionAdmission,
+      operation,
     } = request;
     const requestAdmission = { executionAdmission };
     if (!chatId) throw new Error('chatId is required when starting a Claude session');
@@ -1045,7 +1047,6 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       agentSessionId,
       sessionId: agentSessionId,
       chatId,
-      images,
       model,
       permissionMode,
       projectPath,
@@ -1078,14 +1079,12 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       currentModel: model || '',
       currentEnvOverrides: envOverrides,
     };
-    const activeTurn = this.#beginTurn(
-      session,
-      claudeEventMetadata({ clientRequestId, turnId }, 'chat-start'),
-    );
+    const activeTurn = this.#beginTurn(session, operation);
 
     const previous = this.#runningSessions.get(agentSessionId);
     if (previous) await this.#retireSession(previous);
     this.#runningSessions.set(agentSessionId, session);
+    request.onSessionActivated?.();
 
     let cliVersion: readonly [number, number, number];
     try {
@@ -1102,15 +1101,15 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
     // Another start may supersede this one while the version probe is pending.
     if (this.#runningSessions.get(agentSessionId) !== session) return agentSessionId;
 
+    let cleanupVideoAttachments = async () => {};
     try {
       assertClaudeExecutionOpen(requestAdmission);
-      this.emitSessionCreated(chatId);
       await this.#spawnCLI(session, allOpts, false, cliVersion);
       assertClaudeExecutionOpen(requestAdmission);
-      await this.#sendUserMessage(session, activeTurn, command, images);
-      executionAdmission?.markStarted();
-      this.emitProcessing(chatId, true);
-      onAbortable?.();
+      const prepared = await materializeClaudeVideoAttachments(command, images);
+      cleanupVideoAttachments = prepared.cleanup;
+      if (executionAdmission) await executionAdmission.markStarted();
+      await this.#sendUserMessage(session, activeTurn, prepared.command, images);
       this.#completeSessionInitialization(session);
       await this.#waitForTurnComplete(activeTurn);
     } catch (error) {
@@ -1121,6 +1120,7 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       throw error;
     } finally {
       this.#completeSessionInitialization(session);
+      await cleanupVideoAttachments();
     }
     return agentSessionId;
   }
@@ -1138,10 +1138,8 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       thinkingMode,
       claudeThinkingMode,
       envOverrides,
-      onAbortable,
-      clientRequestId,
-      turnId,
       executionAdmission,
+      operation,
     } = request;
     const requestAdmission = { executionAdmission };
     if (!agentSessionId) {
@@ -1161,7 +1159,6 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       agentSessionId,
       sessionId: agentSessionId,
       chatId,
-      images,
       model,
       permissionMode,
       projectPath,
@@ -1199,11 +1196,16 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       this.#runningSessions.set(agentSessionId, session);
     }
     if (this.#shuttingDown) throw new Error('Claude runtime is shutting down');
+    if (session.activeTurn?.protocol.abortRequested) {
+      await this.#waitForTurnComplete(session.activeTurn);
+      assertClaudeExecutionOpen(requestAdmission);
+    }
     if (session.activeTurn) {
       throw new Error(`Claude session ${agentSessionId} already has an active turn`);
     }
 
     let ownedTurn: ClaudeActiveTurn | null = null;
+    let cleanupVideoAttachments = async () => {};
     try {
       if (chatId !== session.chatId) {
         throw new Error('Chat ID mismatch');
@@ -1270,21 +1272,20 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
       // A new turn supersedes any prior abort fallback.
       this.#clearAbortTimer(session);
       assertClaudeExecutionOpen(requestAdmission);
-      const activeTurn = this.#beginTurn(
-        session,
-        claudeEventMetadata({ clientRequestId, turnId }),
-      );
+      const activeTurn = this.#beginTurn(session, operation);
       ownedTurn = activeTurn;
-      await this.#sendUserMessage(session, activeTurn, command, images);
-      executionAdmission?.markStarted();
-      this.emitProcessing(chatId, true);
-      onAbortable?.();
+      const prepared = await materializeClaudeVideoAttachments(command, images);
+      cleanupVideoAttachments = prepared.cleanup;
+      if (executionAdmission) await executionAdmission.markStarted();
+      await this.#sendUserMessage(session, activeTurn, prepared.command, images);
       await this.#waitForTurnComplete(activeTurn);
     } catch (error) {
       if (ownedTurn && session.activeTurn === ownedTurn) {
         await this.#retireSession(session);
       }
       throw error;
+    } finally {
+      await cleanupVideoAttachments();
     }
   }
 
@@ -1405,17 +1406,30 @@ class ClaudeCliRuntime extends AgentEventEmitterRuntime {
   failClaudeInternalSession(
     agentSessionId: string,
     chatId: string,
-    errorMessage: string,
-    eventMetadata: RuntimeEventMetadata,
+    message: string,
+    operation: AgentRuntimeOperation,
   ): void {
     const session = this.#runningSessions.get(agentSessionId);
     if (session) {
-      this.#failSession(session, errorMessage);
+      this.#failSession(session, message);
       this.#retireSessionProcessInBackground(session);
       return;
     }
-    this.emitProcessing(chatId, false);
-    this.emitFailed(chatId, errorMessage, eventMetadata);
+    try {
+      operation.publish({
+        type: 'run-ended',
+        runId: operation.runId,
+        outcome: 'failed',
+        error: { code: 'PROVIDER_FAILURE', message },
+      });
+    } catch (error) {
+      this.#dependencies.logger.warn('Claude publisher rejected a failed start event', {
+        agentSessionId,
+        chatId,
+        eventType: 'run-ended',
+        error: errorMessage(error),
+      });
+    }
   }
 
   isClaudeInternalSessionRunning(agentSessionId: string): boolean {

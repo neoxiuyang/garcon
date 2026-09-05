@@ -1,23 +1,35 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import type { HostId } from '$lib/workspace/surface-types';
-	import { setLocalSettings, setTerminalRegistry, setWorkspaceCoordinator } from '$lib/context';
+	import { terminalSurfaceId, type WorkspaceWindowId } from '$lib/workspace/surface-types';
+	import { setLocalSettings } from '$lib/context';
 	import { createLocalSettingsStore } from '$lib/stores/local-settings.svelte';
 	import { setSurfaceFrameBridge, SurfaceFrameBridge } from '$lib/workspace/surface-frame-context';
+	import {
+		createWorkspaceLayoutStore,
+		reduceWorkspaceLayout,
+	} from '$lib/workspace/workspace-layout.svelte.js';
+	import type {
+		TerminalSurfaceRegistryPort,
+		TerminalSurfaceRuntimePort,
+		TerminalSurfaceWorkspacePort,
+	} from '../terminal-surface-ports.js';
+	import type { TerminalClientSession } from '$lib/terminal/sessions/terminal-registry.svelte.js';
 	import TerminalSurface from '../TerminalSurface.svelte';
 
 	interface Props {
-		host: HostId | 'mobile';
+		host: WorkspaceWindowId | 'mobile';
 		onClose?: (surfaceId: string) => void;
 		onModifier?: (modifier: 'ctrl' | 'alt') => void;
 		onToolbarKey?: (key: string) => void;
 		onSwitch?: (currentTerminalId: string, nextTerminalId: string) => void;
 		onCreateReplacing?: (currentTerminalId: string) => void;
 		onTerminate?: (terminalId: string) => void;
+		onRename?: (terminalId: string, title: string | null) => void;
 		onFocus?: () => void;
 		onFontSize?: (fontSize: number) => void;
 		focusRequestToken?: number;
 		createError?: Error | null;
+		closeError?: Error | null;
 	}
 
 	let {
@@ -28,17 +40,20 @@
 		onSwitch = () => undefined,
 		onCreateReplacing = () => undefined,
 		onTerminate = () => undefined,
+		onRename = () => undefined,
 		onFocus = () => undefined,
 		onFontSize = () => undefined,
 		focusRequestToken = 0,
 		createError = null,
+		closeError = null,
 	}: Props = $props();
 	const terminalId = 'terminal-1';
 	const localSettings = createLocalSettingsStore();
-	const session = {
+	const session: TerminalClientSession = {
 		metadata: {
 			terminalId,
 			displaySequence: 1,
+			title: null,
 			initialWorkingDirectory: '/workspace/project',
 			processStatus: 'running',
 			attachmentStatus: 'attached',
@@ -47,13 +62,19 @@
 			latestOutputSequence: 0,
 		},
 		attachmentState: 'attached',
+		lastReceivedSequence: 0,
 		replayTruncatedAt: null,
 	};
 	const secondSession = {
 		...session,
-		metadata: { ...session.metadata, terminalId: 'terminal-2', displaySequence: 2 },
+		metadata: {
+			...session.metadata,
+			terminalId: 'terminal-2',
+			displaySequence: 2,
+			title: 'Build logs',
+		},
 	};
-	const runtime = {
+	const runtime: TerminalSurfaceRuntimePort = {
 		inputControls: {
 			ctrlMode: 'inactive',
 			altMode: 'inactive',
@@ -68,30 +89,35 @@
 		applyFontSize: (fontSize: number) => onFontSize(fontSize),
 	};
 	const frameBridge = new SurfaceFrameBridge();
-
-	$effect(() => {
-		if (focusRequestToken > 0) frameBridge.focusPrimary();
-	});
-
-	setSurfaceFrameBridge(() => frameBridge);
-	setLocalSettings(localSettings);
-	setTerminalRegistry({
+	const layout = createWorkspaceLayoutStore();
+	layout.publish(
+		layout.revision,
+		reduceWorkspaceLayout(layout.snapshot, [
+			{
+				type: 'register-surface',
+				surface: {
+					id: terminalSurfaceId(terminalId),
+					type: 'terminal',
+					terminalId,
+				},
+				windowId: 'window-main',
+			},
+		]),
+	);
+	const terminals = {
 		sessions: { [terminalId]: session, 'terminal-2': secondSession },
 		orderedSessions: [session, secondSession],
 		listStatus: 'ready',
 		listError: null,
 		ensureRuntime: () => runtime,
-		runtimeIfPresent: () => runtime,
 		reattach: () => undefined,
-		list: () => Promise.resolve(),
-	} as never);
-	setWorkspaceCoordinator({
-		layout: {
-			snapshot: {
-				main: { order: ['terminal:terminal-1'] },
-				sidebar: { order: [] },
-			},
+		rename: async (selectedTerminalId: string, title: string | null) => {
+			onRename(selectedTerminalId, title);
 		},
+		list: () => Promise.resolve(),
+	} satisfies TerminalSurfaceRegistryPort;
+	const workspace = {
+		layout,
 		switchTerminalSurface: async (currentTerminalId: string, nextTerminalId: string) => {
 			onSwitch(currentTerminalId, nextTerminalId);
 		},
@@ -105,12 +131,20 @@
 		},
 		closeSurface: async (surfaceId: string) => {
 			onClose(surfaceId);
+			if (closeError) throw closeError;
 			return true;
 		},
 		isSurfaceCloseBlocked: () => false,
-	} as never);
+	} satisfies TerminalSurfaceWorkspacePort;
+
+	$effect(() => {
+		if (focusRequestToken > 0) frameBridge.focusPrimary();
+	});
+
+	setSurfaceFrameBridge(() => frameBridge);
+	setLocalSettings(localSettings);
 
 	onDestroy(() => localSettings.destroy());
 </script>
 
-<TerminalSurface {terminalId} {host} />
+<TerminalSurface {terminalId} {host} {terminals} {workspace} />

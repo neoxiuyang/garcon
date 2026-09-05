@@ -32,12 +32,18 @@ interface RowSegment {
 	splitIndex?: GitSplitPatchIndex;
 }
 
+export interface GitVirtualReviewMeasurements {
+	keys: string[];
+	estimates: number[];
+}
+
 export interface GitVirtualReviewRowSource {
 	readonly rowCount: number;
 	readonly measurementRevision: string;
 	rowAt(index: number): GitVirtualReviewRow | null;
 	rowKey(index: number): string | number;
 	estimateRowHeight(index: number, lineHeight: number): number;
+	buildVirtualMeasurements(lineHeight: number): GitVirtualReviewMeasurements;
 	fileStart(filePath: string): number | undefined;
 	fileState(filePath: string): 'pending' | 'resolved' | 'terminal';
 	filePathAt(index: number): string | null;
@@ -58,6 +64,7 @@ export function emptyGitVirtualReviewRowSource(): GitVirtualReviewRowSource {
 		rowAt: () => null,
 		rowKey: (index) => index,
 		estimateRowHeight: (_index, lineHeight) => lineHeight,
+		buildVirtualMeasurements: () => ({ keys: [], estimates: [] }),
 		fileStart: () => undefined,
 		fileState: () => 'terminal',
 		filePathAt: () => null,
@@ -77,6 +84,10 @@ export function arrayGitVirtualReviewRowSource(
 				row.kind === 'file-header' ? ([[row.filePath, index]] as const) : [],
 			),
 		);
+	const estimateHeight = (row: GitVirtualReviewRow, lineHeight: number): number =>
+		row.kind === 'unified-row' || row.kind === 'split-row'
+			? Math.max(row.estimatedHeight, lineHeight)
+			: row.estimatedHeight;
 	return {
 		rowCount: rows.length,
 		measurementRevision: JSON.stringify(rows.map((row) => [row.id, row.kind, row.estimatedHeight])),
@@ -85,10 +96,12 @@ export function arrayGitVirtualReviewRowSource(
 		estimateRowHeight: (index, lineHeight) => {
 			const row = rows[index];
 			if (!row) return lineHeight;
-			return row.kind === 'unified-row' || row.kind === 'split-row'
-				? Math.max(row.estimatedHeight, lineHeight)
-				: row.estimatedHeight;
+			return estimateHeight(row, lineHeight);
 		},
+		buildVirtualMeasurements: (lineHeight) => ({
+			keys: rows.map((row) => virtualMeasurementKey(row.id)),
+			estimates: rows.map((row) => estimateHeight(row, lineHeight)),
+		}),
 		fileStart: (filePath) => starts.get(filePath),
 		fileState: (filePath) => {
 			const fileRows = rows.filter((row) => row.filePath === filePath);
@@ -249,6 +262,50 @@ class IndexedGitVirtualReviewRowSource implements GitVirtualReviewRowSource {
 		return isHunk ? Math.max(28, lineHeight + 8) : lineHeight;
 	}
 
+	buildVirtualMeasurements(lineHeight: number): GitVirtualReviewMeasurements {
+		const keys = new Array<string>(this.rowCount);
+		const estimates = new Array<number>(this.rowCount);
+		for (const segment of this.segments) {
+			const base = this.fileKeyBases.get(segment.file?.path ?? '') ?? 0;
+			switch (segment.kind) {
+				case 'header':
+					keys[segment.start] = virtualMeasurementKey(base);
+					estimates[segment.start] = 42;
+					break;
+				case 'placeholder':
+					keys[segment.start] = virtualMeasurementKey(base + 1);
+					estimates[segment.start] = Math.max(
+						96,
+						Math.min(720, (segment.file?.estimatedRows ?? 1) * DEFAULT_ROW_HEIGHT),
+					);
+					break;
+				case 'limit':
+					keys[segment.start] = virtualMeasurementKey(base + 1);
+					estimates[segment.start] = 112;
+					break;
+				case 'collection':
+					keys[segment.start] = virtualMeasurementKey(Number.MAX_SAFE_INTEGER);
+					estimates[segment.start] = 112;
+					break;
+				case 'unified':
+				case 'split': {
+					const modeOffset = segment.kind === 'split' ? 100_000 : 100;
+					for (let localIndex = 0; localIndex < segment.count; localIndex += 1) {
+						const index = segment.start + localIndex;
+						keys[index] = virtualMeasurementKey(base + modeOffset + localIndex);
+						const isHunk =
+							segment.kind === 'unified'
+								? segment.body!.patchIndex!.rowKindAt(localIndex) === 'hunk'
+								: splitEntryIsHunk(segment.body!, segment.splitIndex!, localIndex);
+						estimates[index] = isHunk ? Math.max(28, lineHeight + 8) : lineHeight;
+					}
+					break;
+				}
+			}
+		}
+		return { keys, estimates };
+	}
+
 	fileStart(filePath: string): number | undefined {
 		return this.fileStarts.get(filePath);
 	}
@@ -399,6 +456,10 @@ class IndexedGitVirtualReviewRowSource implements GitVirtualReviewRowSource {
 		this.selectableKeys.set(file.path, keys);
 		return keys;
 	}
+}
+
+export function virtualMeasurementKey(value: string | number): string {
+	return `${typeof value}:${String(value)}`;
 }
 
 function buildMeasurementRevision(
@@ -599,6 +660,9 @@ function interactionForFile(options: BuildVirtualRowsOptions, file: GitReviewFil
 		readOnly: !workbench,
 		selectedLineKeys: workbench?.selectedLineKeys ?? new Set<string>(),
 		composerTarget,
+		...(options.syntaxResults?.[file.path]
+			? { syntaxResult: options.syntaxResults[file.path] }
+			: {}),
 	};
 	const actionTarget: GitDiffActionTarget | null = workbench
 		? {

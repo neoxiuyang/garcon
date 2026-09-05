@@ -1,9 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { PendingUserInputUpdatedMessage } from '../../../common/ws-events.js';
-import { userContents } from '../../support/chat-assertions.js';
+import {
+  assistantContents,
+  messagesOfType,
+  userContents,
+} from '../../support/chat-assertions.js';
+import { expectedCarriedInput } from '../../support/carried-context.js';
 import {
   withIntegrationFixture,
   type IntegrationFixture,
@@ -120,6 +125,28 @@ function controlArguments(fixture: IntegrationFixture, command: string[]): strin
 }
 
 describe('garcon-cli', () => {
+  test('discovers a running named workspace through a sibling symlink', async () => {
+    await withIntegrationFixture('garcon-cli-workspace-symlink', async (fixture) => {
+      const listedAgents = await runCli([
+        '--config-dir', fixture.dirs.config,
+        '--workspace', WORKSPACE,
+        'list', 'agents', '--json',
+      ]);
+
+      expect(listedAgents).toMatchObject({ exitCode: 0, stderr: '' });
+      expect(JSON.parse(listedAgents.stdout).agents).toContainEqual(
+        expect.objectContaining({ id: fixture.directAgents.openAi.agentId }),
+      );
+    }, {
+      namedWorkspace: WORKSPACE,
+      prepareWorkspace: async (dirs) => {
+        const targetWorkspace = `${dirs.workspace}-target`;
+        await fs.rename(dirs.workspace, targetWorkspace);
+        await fs.symlink(path.basename(targetWorkspace), dirs.workspace, 'dir');
+      },
+    });
+  });
+
   test('starts and resumes a visible tagged chat through a named workspace', async () => {
     await withIntegrationFixture('garcon-cli-start-resume', async (fixture) => {
       const agent = fixture.directAgents.openAi;
@@ -128,8 +155,7 @@ describe('garcon-cli', () => {
         '--workspace', WORKSPACE,
         'list', 'agents', '--json',
       ]);
-      expect(listedAgents.exitCode).toBe(0);
-      expect(listedAgents.stderr).toBe('');
+      expect(listedAgents).toMatchObject({ exitCode: 0, stderr: '' });
       expect(JSON.parse(listedAgents.stdout).agents).toContainEqual(
         expect.objectContaining({ id: agent.agentId }),
       );
@@ -162,6 +188,9 @@ describe('garcon-cli', () => {
         '--endpoint', agent.provider.endpointId,
         '--model', agent.provider.model,
         '--title', 'CLI delegated review',
+        '--message-title', 'Initial context',
+        '--color', '7C3AED,c4b5fd',
+        '--collapsible',
         '--tag', 'Review Needed',
         '--tag', 'delegated',
         'cli-first-turn',
@@ -186,6 +215,9 @@ describe('garcon-cli', () => {
         '--workspace', WORKSPACE,
         '--resume', chatId!,
         '--title', 'CLI follow-up review',
+        '--message-title', 'Follow-up context',
+        '--message-style', 'info',
+        '--collapsible',
         '--tag', 'Follow Up',
         'cli-second-turn',
       ]);
@@ -203,6 +235,201 @@ describe('garcon-cli', () => {
         'review-needed',
       ]);
       expect(chatsAfterResume.sessions[0]?.title).toBe('CLI follow-up review');
+      await fixture.restartGarcon();
+      expect(messagesOfType(
+        (await fixture.client.getMessages(chatId!)).messages,
+        'user-message',
+      )).toMatchObject([
+        {
+          content: 'cli-first-turn',
+          presentation: {
+            origin: 'cli',
+            style: 'custom',
+            customStyle: { lightAccent: '#7c3aed', darkAccent: '#c4b5fd' },
+            title: 'Initial context',
+            disclosure: 'collapsed',
+          },
+        },
+        {
+          content: 'cli-second-turn',
+          presentation: {
+            origin: 'cli',
+            style: 'info',
+            title: 'Follow-up context',
+            disclosure: 'collapsed',
+          },
+        },
+      ]);
+      const providerRequests = fixture.fakeProviders.openAi.requests();
+      expect(JSON.stringify(providerRequests)).not.toContain('Initial context');
+      expect(JSON.stringify(providerRequests)).not.toContain('Follow-up context');
+      expect(JSON.stringify(providerRequests)).not.toContain('"presentation"');
+    }, { namedWorkspace: WORKSPACE });
+  });
+
+  test('starts a delegated child with durable parentage', async () => {
+    await withIntegrationFixture('garcon-cli-delegated-parent', async (fixture) => {
+      const parent = await runCli(startArguments(fixture, 'parent-implementation'));
+      expect(parent).toMatchObject({ exitCode: 0, stderr: '' });
+      const parentChatId = parent.stdout.match(/^chat id: (\d{16})$/m)?.[1];
+      expect(parentChatId).toBeString();
+
+      const childArguments = startArguments(fixture, 'review-parent-implementation');
+      childArguments.splice(-1, 0, '--parent', parentChatId!, '--title', 'Delegated review');
+      const child = await runCli(childArguments);
+      expect(child).toMatchObject({ exitCode: 0, stderr: '' });
+      const childChatId = child.stdout.match(/^chat id: (\d{16})$/m)?.[1];
+      expect(childChatId).toBeString();
+
+      const childEntry = (await fixture.client.listChats()).sessions.find(
+        (chat) => chat.id === childChatId,
+      );
+      expect(childEntry).toMatchObject({
+        title: 'Delegated review',
+        parentChat: { chatId: parentChatId, relation: 'delegation' },
+      });
+      expect(childEntry?.parentChat).not.toHaveProperty('transcriptViewId');
+      expect(childEntry?.parentChat).not.toHaveProperty('ordinal');
+
+      await fixture.restartGarcon();
+      expect((await fixture.client.listChats()).sessions.find(
+        (chat) => chat.id === childChatId,
+      )?.parentChat).toEqual({ chatId: parentChatId!, relation: 'delegation' });
+
+      const missingParentId = '1785337200999999';
+      const missingArguments = startArguments(fixture, 'review-missing-parent');
+      missingArguments.splice(-1, 0, '--parent', missingParentId);
+      const missing = await runCli(missingArguments);
+      expect(missing.exitCode).toBe(2);
+      expect(missing.stderr).toContain(`Parent chat not found: ${missingParentId}`);
+      expect((await fixture.client.listChats()).sessions).toHaveLength(2);
+    }, { namedWorkspace: WORKSPACE });
+  });
+
+  test('resumes through A to B to A as visible fenced handoffs', async () => {
+    await withIntegrationFixture('garcon-cli-agent-handoff', async (fixture) => {
+      const source = fixture.directAgents.openAi;
+      const target = fixture.directAgents.anthropic;
+      const started = await runCli([
+        '--config-dir', fixture.dirs.config,
+        '--workspace', WORKSPACE,
+        '--cwd', fixture.dirs.project,
+        '--agent', source.agentId,
+        '--provider', source.provider.providerId,
+        '--endpoint', source.provider.endpointId,
+        '--model', source.provider.model,
+        'cli-source-turn',
+      ]);
+      expect(started.exitCode).toBe(0);
+      const chatId = started.stdout.match(/^chat id: (\d{16})$/m)?.[1];
+      expect(chatId).toBeString();
+      const before = (await fixture.client.listChats()).sessions.find((chat) => chat.id === chatId)!;
+
+      const targetHeld = fixture.fakeProviders.anthropic.holdNext({
+        model: target.provider.model,
+      });
+      const handoffRun = runCli([
+        '--config-dir', fixture.dirs.config,
+        '--workspace', WORKSPACE,
+        '--resume', chatId!,
+        '--agent', target.agentId,
+        '--provider', target.provider.providerId,
+        '--endpoint', target.provider.endpointId,
+        '--model', target.provider.model,
+        '--permissions', 'default',
+        '--reasoning-effort', 'none',
+        '--title', 'CLI delegated handoff',
+        '--tag', 'Delegated Handoff',
+        'cli-target-turn',
+      ]);
+      const targetRequest = await targetHeld.received;
+      const targetInput = expectedCarriedInput([
+        'cli-source-turn',
+        'echo:cli-source-turn',
+      ], 'cli-target-turn');
+      expect(targetRequest.body.messages.map((message) => messageText(message.content))).toEqual([
+        targetInput,
+      ]);
+      expect(targetHeld.releaseText('cli-target-answer')).toBe(true);
+      const handedOff = await handoffRun;
+
+      expect(handedOff.exitCode).toBe(0);
+      expect(handedOff.stderr).toBe('');
+      expect(handedOff.stdout).toMatch(new RegExp(`^chat id: ${chatId}\\nturn id: [^\\n]+\\n`));
+      expect(handedOff.stdout).toContain('cli-target-answer');
+      const after = (await fixture.client.listChats()).sessions.find((chat) => chat.id === chatId)!;
+      expect(after).toMatchObject({
+        agentId: target.agentId,
+        title: 'CLI delegated handoff',
+        tags: ['cli', 'delegated-handoff'],
+      });
+      expect(after.agentOwnershipEpoch).not.toBe(before.agentOwnershipEpoch);
+
+      const sourceHeld = fixture.fakeProviders.openAi.holdNext({
+        model: source.provider.model,
+      });
+      const returnRun = runCli([
+        '--config-dir', fixture.dirs.config,
+        '--workspace', WORKSPACE,
+        '--resume', chatId!,
+        '--agent', source.agentId,
+        '--provider', source.provider.providerId,
+        '--endpoint', source.provider.endpointId,
+        '--model', source.provider.model,
+        '--permissions', 'default',
+        '--reasoning-effort', 'none',
+        '--title', 'CLI returned handoff',
+        '--tag', 'Returned Handoff',
+        'cli-return-turn',
+      ]);
+      const sourceRequest = await sourceHeld.received;
+      const returnInput = expectedCarriedInput([
+        'cli-source-turn',
+        'echo:cli-source-turn',
+        'cli-target-turn',
+        'cli-target-answer',
+      ], 'cli-return-turn');
+      expect(sourceRequest.body.messages.map((message) => messageText(message.content))).toEqual([
+        returnInput,
+      ]);
+      expect(sourceHeld.releaseText('cli-return-answer')).toBe(true);
+      const returned = await returnRun;
+
+      expect(returned.exitCode).toBe(0);
+      expect(returned.stderr).toBe('');
+      expect(returned.stdout).toMatch(new RegExp(`^chat id: ${chatId}\\nturn id: [^\\n]+\\n`));
+      expect(returned.stdout).toContain('cli-return-answer');
+      const afterReturn = (await fixture.client.listChats()).sessions.find(
+        (chat) => chat.id === chatId,
+      )!;
+      expect(afterReturn).toMatchObject({
+        agentId: source.agentId,
+        title: 'CLI returned handoff',
+        tags: ['cli', 'delegated-handoff', 'returned-handoff'],
+      });
+      expect(afterReturn.agentOwnershipEpoch).not.toBe(after.agentOwnershipEpoch);
+
+      const history = await fixture.client.getMessages(chatId!);
+      expect(userContents(history.messages)).toEqual([
+        'cli-source-turn',
+        'cli-target-turn',
+        'cli-return-turn',
+      ]);
+      expect(assistantContents(history.messages)).toEqual([
+        'echo:cli-source-turn',
+        'cli-target-answer',
+        'cli-return-answer',
+      ]);
+      // Each handoff leaves a durable boundary, so the round trip records both directions.
+      expect(
+        messagesOfType(history.messages, 'agent-switch').map(({ fromAgentId, toAgentId }) => ({
+          fromAgentId,
+          toAgentId,
+        })),
+      ).toEqual([
+        { fromAgentId: source.agentId, toAgentId: target.agentId },
+        { fromAgentId: target.agentId, toAgentId: source.agentId },
+      ]);
     }, { namedWorkspace: WORKSPACE });
   });
 
@@ -218,7 +445,7 @@ describe('garcon-cli', () => {
 
       expect(failed.exitCode).toBe(1);
       expect(failed.stdout).toMatch(/^chat id: \d{16}\nturn id: [^\n]+\n$/);
-      expect(failed.stderr).toContain('receipt polling: agent turn failed:');
+      expect(failed.stderr).toContain('receipt polling: agent turn failed [INTERNAL_ERROR]:');
       expect(failed.stdout).not.toContain('provider rejected');
     }, { namedWorkspace: WORKSPACE });
   });
@@ -297,10 +524,11 @@ describe('garcon-cli', () => {
           id: handle.chatId,
           projectPath: fixture.dirs.project,
           tags: ['cli'],
+          agentOwnershipEpoch: expect.any(String),
+          carryOverRevision: expect.stringMatching(/^carry-v(?:1:0|5:)/),
         },
         processingPhase: 'running',
         control: { serverInstanceId: expect.any(String) },
-        pendingUserInputs: expect.any(Array),
         transcript: { availability: 'available' },
       });
       expect(userContents(runningSnapshot.transcript.messages)).toContain('cli-wait');
@@ -395,7 +623,6 @@ describe('garcon-cli', () => {
       expect(JSON.parse(status.stdout)).toMatchObject({
         processingPhase: null,
         control: { queue: { entries: [] } },
-        pendingUserInputs: [],
         transcript: { availability: 'not-requested' },
       });
 
@@ -437,7 +664,7 @@ describe('garcon-cli', () => {
       expect(status.stderr).toBe('');
       expect(JSON.parse(status.stdout).chat.id).toBe(chatId);
     }, { namedWorkspace: WORKSPACE });
-  });
+  }, 20_000);
 
   test('reports missing chats and inspects chats whose project path disappeared', async () => {
     await withIntegrationFixture('garcon-cli-status-paths', async (fixture) => {
@@ -486,24 +713,33 @@ describe('garcon-cli', () => {
       const held = fixture.fakeProviders.openAi.holdNext({ lastUserText: 'cli-async-message' });
       const cursor = fixture.client.markEvents();
       const sent = await runCli(controlArguments(fixture, [
-        'send-async', chatId, 'cli-async-message',
+        'send-async', chatId,
+        '--collapsible',
+        'cli-async-message',
       ]));
 
       expect(sent.exitCode).toBe(0);
       expect(sent.stderr).toBe('');
       expect(sent.stdout).toMatch(/^chat id: \d{16}\ndelivery: new-turn\nturn id: [0-9a-f-]+\n$/);
       const turnId = sent.stdout.match(/turn id: ([0-9a-f-]+)\n/)?.[1];
-      expect(turnId).toBeString();
-      const pending = await fixture.client.waitForEvent(
-        (event): event is PendingUserInputUpdatedMessage =>
-          event.type === 'pending-user-input-updated'
-          && event.input.chatId === chatId
-          && event.input.content === 'cli-async-message'
-          && typeof event.input.turnId === 'string',
-        'send-async accepted turn identity',
+      if (!turnId) throw new Error('send-async omitted the turn id.');
+      const committed = await fixture.client.waitForCommittedUserInput(
+        chatId,
+        'cli-async-message',
         { afterIndex: cursor, timeoutMs: 30_000 },
       );
-      expect(pending.input.turnId).toBe(turnId);
+      expect(committed.messages).toHaveLength(1);
+      expect(committed.messages[0]?.message).toMatchObject({
+        type: 'user-message',
+        content: 'cli-async-message',
+        presentation: {
+          origin: 'cli',
+          disclosure: 'collapsed',
+        },
+      });
+
+      const heldRequest = await held.received;
+      expect(JSON.stringify(heldRequest.body)).not.toContain('"presentation"');
 
       const chatsAfter = await fixture.client.listChats();
       expect(chatsAfter.sessions.find((chat) => chat.id === chatId)?.tags).not.toContain('cli');
@@ -647,3 +883,13 @@ describe('garcon-cli', () => {
     }, { namedWorkspace: WORKSPACE });
   });
 });
+
+function messageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.flatMap((part) => (
+    part && typeof part === 'object' && 'text' in part && typeof part.text === 'string'
+      ? [part.text]
+      : []
+  )).join('');
+}

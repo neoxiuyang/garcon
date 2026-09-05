@@ -1,52 +1,94 @@
 import crypto from 'node:crypto';
 import type { PermissionMode } from '@garcon/common/chat-modes';
-import type { RuntimeEventMetadata } from '@garcon/server-agent-common/shared/event-emitter-runtime';
 import type { AgentLogger } from '@garcon/server-agent-interface';
-import type { SSEEvent } from './sse-events.js';
+import type { AgentRuntimeOperation } from '@garcon/server-agent-common/execution/runtime-events';
+import {
+  isOpenCodeCompactionAssistant,
+  type OpenCodeAssistantTerminal,
+  type SSEEvent,
+} from './sse-events.js';
 
 export interface OpenCodeTurnContext {
-  eventMetadata: RuntimeEventMetadata;
+  operation: AgentRuntimeOperation;
+  // A manual compaction turn: the provider's summary assistant settles the turn
+  // and its internals stay out of the transcript.
+  compaction?: boolean;
+  // One boundary row per manual compaction turn; completed timestamps persist
+  // across later message updates.
+  compactionBoundaryPublished?: boolean;
   // OpenCode assigns this ID and Garcon resolves it from the submitted prompt part event.
   providerMessageId: string | null;
   providerPromptPartId: string;
-  providerPromptText: string;
-  providerObservedEventId: string | null;
+  providerPromptRequestCompleted: boolean;
+  providerSteeringDeliveryUnconfirmed: boolean;
+  // Identity of the last surfaced retry notice so stream replays and repeated
+  // status frames for the same scheduled attempt append one row, not many.
+  lastRetryNoticeKey: string | null;
   providerContinuationMessageIds: Set<string>;
+  recentEventIds: Set<string>;
   providerSteeringPartIds: Set<string>;
   pendingSteeringMessageIds: Set<string>;
   observedUserMessageIds: Set<string>;
-  autoCompactionActive: boolean;
-  pendingContextOverflowError: string | null;
   assistantMessageIds: Set<string>;
+  assistantTerminals: Map<string, OpenCodeAssistantTerminal>;
+  publishedPartIds: Set<string>;
   messageRoles: Map<string, string>;
   assistantPartTypes: Map<string, string>;
 }
 
 export interface OpenCodeSession {
   status: 'running' | 'completed' | 'aborted';
-  // Set while a provider abort is in flight so the abort unwind's idle cannot claim the
-  // turn finished before the abort is acknowledged; a rejected abort replays the skip.
+  // Set while a provider abort is in flight so a named completion cannot claim the turn
+  // before the abort is acknowledged; a rejected abort replays the completion.
   aborting?: boolean;
-  skippedIdleEventId?: string | null;
   chatId: string;
   model?: string;
+  // The variant the current turn submitted, so steering joins the same effort.
+  thinkingVariant?: string;
   permissionMode: PermissionMode;
   directory?: string;
   startedAt: string;
   lastActivityAt: number;
-  recentEventIds: Set<string>;
-  // A transport or control-plane failure can retire Garcon's turn while OpenCode still owns
-  // provider work. The next turn aborts that work before submitting another prompt.
+  // Turn-derived uncertainty requires an abort before reuse. Stream loss pins it until process
+  // closure; abort start sets it eagerly, while steering release and settlement may recompute it.
+  // Pending reverts remain purge-fenced.
   providerWorkRequiresQuiescence: boolean;
-  // Terminal session events have no prompt identity. Recovery drops the abort backlog until
-  // OpenCode publishes the exact caller-owned part for the successor prompt.
-  terminalEventsFencedUntilPrompt: boolean;
   activeSteeringDeliveries: number;
-  deferredIdleEventId: string | null;
+  deferredTerminal: OpenCodeAssistantTerminal | null;
   // A stopped turn leaves accepted follow-up messages in OpenCode's transcript. The next
   // prompt reverts the earliest unconsumed one before OpenCode can include it in model input.
   pendingSteeringRevertMessageId: string | null;
   turn: OpenCodeTurnContext;
+}
+
+export function relocateOpenCodeSession(session: OpenCodeSession, directory: string): void {
+  session.directory = directory;
+  session.lastActivityAt = Date.now();
+}
+
+export function activateOpenCodeSessionTurn(
+  session: OpenCodeSession,
+  input: {
+    chatId: string;
+    model: string | undefined;
+    thinkingVariant?: string;
+    permissionMode: PermissionMode;
+    directory: string | undefined;
+    turn: OpenCodeTurnContext;
+  },
+): void {
+  session.status = 'running';
+  session.aborting = false;
+  session.providerWorkRequiresQuiescence = false;
+  session.activeSteeringDeliveries = 0;
+  session.deferredTerminal = null;
+  session.chatId = input.chatId;
+  session.model = input.model;
+  session.thinkingVariant = input.thinkingVariant;
+  session.permissionMode = input.permissionMode;
+  session.directory = input.directory;
+  session.lastActivityAt = Date.now();
+  session.turn = input.turn;
 }
 
 // OpenCode assigns IDs before durable commits, so concurrent publishers can deliver unseen
@@ -56,25 +98,34 @@ export interface OpenCodeSession {
 const RECENT_EVENT_ID_LIMIT = 512;
 
 export function createOpenCodeTurnContext(
-  eventMetadata: RuntimeEventMetadata,
-  promptText: string,
+  operation: AgentRuntimeOperation,
+  options: { compaction?: boolean } = {},
 ): OpenCodeTurnContext {
   return {
-    eventMetadata,
+    operation,
+    compaction: options.compaction === true,
     providerMessageId: null,
     providerPromptPartId: createOpenCodePromptPartId(),
-    providerPromptText: promptText,
-    providerObservedEventId: null,
+    providerPromptRequestCompleted: false,
+    providerSteeringDeliveryUnconfirmed: false,
+    lastRetryNoticeKey: null,
     providerContinuationMessageIds: new Set(),
+    recentEventIds: new Set(),
     providerSteeringPartIds: new Set(),
     pendingSteeringMessageIds: new Set(),
     observedUserMessageIds: new Set(),
-    autoCompactionActive: false,
-    pendingContextOverflowError: null,
     assistantMessageIds: new Set(),
+    assistantTerminals: new Map(),
+    publishedPartIds: new Set(),
     messageRoles: new Map(),
     assistantPartTypes: new Map(),
   };
+}
+
+export function openCodeTurnRequiresProviderQuiescence(turn: OpenCodeTurnContext): boolean {
+  return !turn.providerPromptRequestCompleted
+    || turn.providerSteeringDeliveryUnconfirmed
+    || turn.pendingSteeringMessageIds.size > 0;
 }
 
 export function createOpenCodePromptPartId(): string {
@@ -93,12 +144,11 @@ export function observeOpenCodeSteeringPart(
 
   session.turn.providerContinuationMessageIds.add(messageId);
   session.turn.pendingSteeringMessageIds.add(messageId);
-  session.turn.providerObservedEventId = event.id ?? null;
   return partId;
 }
 
 export function acceptUniqueOpenCodeTurnEvent(
-  session: OpenCodeSession,
+  turn: OpenCodeTurnContext,
   event: SSEEvent,
   logger: AgentLogger,
 ): boolean {
@@ -107,6 +157,7 @@ export function acceptUniqueOpenCodeTurnEvent(
     && event.type !== 'message.part.updated'
     && event.type !== 'message.part.delta'
     && event.type !== 'permission.asked'
+    && event.type !== 'question.asked'
     && event.type !== 'session.status'
     && event.type !== 'session.error'
     && event.type !== 'session.compacted'
@@ -117,34 +168,30 @@ export function acceptUniqueOpenCodeTurnEvent(
     logger.warn('Ignoring OpenCode event without an event ID', { eventType: event.type });
     return false;
   }
-  if (session.recentEventIds.has(event.id)) {
+  if (turn.recentEventIds.has(event.id)) {
     logger.debug('Ignoring replayed OpenCode event', {
       eventType: event.type,
       eventId: event.id,
     });
     return false;
   }
-  session.recentEventIds.add(event.id);
-  if (session.recentEventIds.size > RECENT_EVENT_ID_LIMIT) {
-    const oldestEventId = session.recentEventIds.values().next().value;
-    if (oldestEventId) session.recentEventIds.delete(oldestEventId);
+  turn.recentEventIds.add(event.id);
+  if (turn.recentEventIds.size > RECENT_EVENT_ID_LIMIT) {
+    const oldestEventId = turn.recentEventIds.values().next().value;
+    if (oldestEventId) turn.recentEventIds.delete(oldestEventId);
   }
   return true;
 }
 
 export function openCodeEventBelongsToTurn(
-  session: OpenCodeSession,
+  turn: OpenCodeTurnContext,
   event: SSEEvent,
 ): boolean {
-  const turn = session.turn;
   if (event.type === 'message.updated') {
     const info = event.properties?.info;
     const messageId = typeof info?.id === 'string' ? info.id : '';
     if (info?.role === 'user') {
       if (messageId) turn.observedUserMessageIds.add(messageId);
-      if (turn.providerMessageId && messageId === turn.providerMessageId) {
-        turn.providerObservedEventId = event.id ?? null;
-      }
       return false;
     }
     if (
@@ -158,9 +205,19 @@ export function openCodeEventBelongsToTurn(
     ) {
       return false;
     }
-    turn.providerObservedEventId = event.id ?? null;
+    if (isOpenCodeCompactionAssistant(info)) {
+      // The summary assistant is internal to ordinary turns; a compaction turn
+      // owns it as its terminal message.
+      if (!turn.compaction) return false;
+      turn.assistantMessageIds.add(messageId);
+      return true;
+    }
     turn.assistantMessageIds.add(messageId);
-    turn.pendingSteeringMessageIds.delete(info.parentID);
+    // A batched loop consumes every queued steering message up to its parent;
+    // ids sort lexically, so all pending steers at or below the parent were read.
+    for (const pending of turn.pendingSteeringMessageIds) {
+      if (pending <= info.parentID) turn.pendingSteeringMessageIds.delete(pending);
+    }
     return true;
   }
   if (event.type === 'message.part.updated') {
@@ -174,22 +231,9 @@ export function openCodeEventBelongsToTurn(
         || part?.id !== turn.providerPromptPartId
       ) return false;
       turn.providerMessageId = messageId;
-      turn.providerObservedEventId = event.id ?? null;
-      session.terminalEventsFencedUntilPrompt = false;
       return false;
     }
     if (messageId && turn.observedUserMessageIds.has(messageId)) {
-      if (part?.type === 'compaction' && part.auto === true) {
-        turn.autoCompactionActive = true;
-        return false;
-      }
-      const isSyntheticContinuation = part?.synthetic === true;
-      const isCompactionReplay = turn.autoCompactionActive
-        && part?.type === 'text'
-        && part.text === turn.providerPromptText;
-      if (isSyntheticContinuation || isCompactionReplay) {
-        turn.providerContinuationMessageIds.add(messageId);
-      }
       return false;
     }
     return Boolean(messageId) && turn.assistantMessageIds.has(messageId);
@@ -198,9 +242,23 @@ export function openCodeEventBelongsToTurn(
     const messageId = event.properties?.messageID;
     return typeof messageId === 'string' && turn.assistantMessageIds.has(messageId);
   }
-  if (event.type === 'session.compacted') {
-    turn.autoCompactionActive = false;
-    turn.pendingContextOverflowError = null;
-  }
   return true;
+}
+
+export function shouldWarnForUnroutedOpenCodeEvent(
+  eventType: string,
+  managedSession: boolean,
+): boolean {
+  // Native fork replays are published before OpenCode returns the child session identity.
+  // https://github.com/anomalyco/opencode/blob/47b6b6f5f4f9b42d2bce7af1c4e5bf6efaf22ba7/packages/opencode/src/session/session.ts#L691-L730
+  if (
+    !managedSession
+    && (eventType === 'message.updated' || eventType === 'message.part.updated')
+  ) return false;
+  return eventType === 'message.updated'
+    || eventType === 'message.part.updated'
+    || eventType === 'message.part.delta'
+    || eventType === 'permission.asked'
+    || eventType === 'question.asked'
+    || eventType === 'session.error';
 }

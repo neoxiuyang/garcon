@@ -19,9 +19,10 @@ import type { SettingsStore } from '../settings/store.js';
 import type { ApiProtocol } from '../../common/api-providers.js';
 import { isThinkingMode } from '../../common/chat-modes.js';
 import { isRecord } from '../../common/json.js';
+import { isGitRefKind, parseGitRefSort } from '../../common/git-refs.js';
 import { createGenerationRequestSignal } from '../settings/generation-limits.js';
 import { assertRealWithinProjectBase, isProjectBoundaryError, projectBoundaryErrorResponse } from '../lib/path-boundary.ts';
-import { jsonError } from '../lib/http-error.js';
+import { jsonError, jsonErrorFromUnknown } from '../lib/http-error.js';
 import { asJsonBody, type JsonBody } from './route-helpers.js';
 import { createGitComparisonRoutes } from './git-comparisons.js';
 import { measureGitRoutePhase, traceGitJsonResponse } from './git-route-response.js';
@@ -149,10 +150,6 @@ function validPositiveLimit(value: unknown, fallback: number, max: number): numb
   return limit;
 }
 
-function isGitRefKind(value: unknown): value is GitRefKind {
-  return value === 'local-branch' || value === 'remote-branch' || value === 'tag' || value === 'other';
-}
-
 function validNonNegativeInteger(value: unknown, fallback: number, max: number): number | null {
   const next = value === null || value === undefined ? fallback : Number(value);
   if (!Number.isInteger(next) || next < 0 || next > max) return null;
@@ -205,18 +202,6 @@ export default function createGitRoutes(agents: AgentRegistryServiceContract, se
     return gitJson(git, () => git.getStatus({ projectPath: project }));
   }
 
-  async function getDiff(_request: Request, url: URL): Promise<Response> {
-    const input = requiredQueryStrings(url, ['project', 'file'], 'Missing required parameters: project and file.');
-    if (input instanceof Response) return input;
-    return gitJson(git, () => git.getDiff({ projectPath: input.project, file: input.file }));
-  }
-
-  async function getFileWithDiff(_request: Request, url: URL): Promise<Response> {
-    const input = requiredQueryStrings(url, ['project', 'file'], 'Missing required parameters: project and file.');
-    if (input instanceof Response) return input;
-    return gitJson(git, () => git.getFileWithDiff({ projectPath: input.project, file: input.file }));
-  }
-
   async function postInitialCommit(body: JsonBody): Promise<Response> {
     const project = requiredProjectFromBody(asJsonBody(body));
     if (project instanceof Response) return project;
@@ -246,15 +231,26 @@ export default function createGitRoutes(agents: AgentRegistryServiceContract, se
   async function getRefs(request: Request, url: URL): Promise<Response> {
     const project = requiredProjectFromQuery(url);
     const limit = validPositiveLimit(url.searchParams.get('limit'), GIT_REF_RESULT_LIMITS.default, GIT_REF_RESULT_LIMITS.max);
+    const sort = parseGitRefSort(
+      url.searchParams.get('sort'),
+      url.searchParams.get('direction'),
+    );
     if (project instanceof Response) return project;
     if (limit === null) {
       return gitRouteError(`Invalid limit. Expected an integer between 1 and ${GIT_REF_RESULT_LIMITS.max}.`, 400);
+    }
+    if (!sort) {
+      return gitRouteError(
+        'Invalid ref sort. Expected sort=name|updated and direction=asc|desc together.',
+        400,
+      );
     }
     return gitJson(git, () =>
       git.getRefs({
         projectPath: project,
         query: url.searchParams.get('query') ?? undefined,
         limit,
+        sort,
         signal: request.signal,
       }),
     );
@@ -385,7 +381,22 @@ export default function createGitRoutes(agents: AgentRegistryServiceContract, se
           ? persistedConfig.customPrompt
           : '';
       const useCommonDirPrefix = persistedConfig.useCommonDirPrefix === true;
-      const thinkingMode = hasOwn(input, 'thinkingMode') && isThinkingMode(input.thinkingMode) ? input.thinkingMode : hasGenerationRoutingOverride(input) ? 'none' : persistedConfig.thinkingMode;
+      const selectedThinkingMode = hasOwn(input, 'thinkingMode') && isThinkingMode(input.thinkingMode)
+        ? input.thinkingMode
+        : hasGenerationRoutingOverride(input)
+          ? 'none'
+          : persistedConfig.thinkingMode;
+      let thinkingMode = selectedThinkingMode;
+      if (agentId) {
+        try {
+          if (hasOwn(input, 'thinkingMode')) {
+            agents.assertExecutionModeSelectionSupported(agentId, { thinkingMode: selectedThinkingMode });
+          }
+          thinkingMode = agents.normalizeThinkingModeForAgent(agentId, selectedThinkingMode);
+        } catch (error) {
+          return jsonErrorFromUnknown(error);
+        }
+      }
 
       const result = await git.generateCommitMessageForFiles({
         projectPath: project,
@@ -905,8 +916,6 @@ export default function createGitRoutes(agents: AgentRegistryServiceContract, se
 
   return {
     '/api/v1/git/status': { GET: getStatus },
-    '/api/v1/git/diff': { GET: getDiff },
-    '/api/v1/git/file-with-diff': { GET: getFileWithDiff },
     '/api/v1/git/initial-commit': { POST: withJsonBody(postInitialCommit) },
     '/api/v1/git/commit': { POST: withJsonBody(postCommit) },
     '/api/v1/git/branches': { GET: getBranches },

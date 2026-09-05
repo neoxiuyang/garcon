@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { access, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createJsonlForking } from '@garcon/server-agent-common/forking/jsonl-forking';
+import { UserMessage } from '@garcon/common/chat-types';
+import { createJsonlNativeForking } from '@garcon/server-agent-common/forking/jsonl-forking';
 import { createPathNativeSessionCodec } from '@garcon/server-agent-common/native-session/path-native-session';
-import { computeAgentTranscriptRevision } from '@garcon/server-agent-interface';
 import {
   claudeForkSemanticDigest,
   projectClaudeForkEntry,
@@ -19,6 +19,26 @@ afterEach(async () => {
 });
 
 describe('Claude JSONL forking', () => {
+  it('ignores remapped native user UUIDs without ignoring other message semantics', () => {
+    const message = (content, upstreamRequestId, clientRequestId = 'client-1') => new UserMessage(
+      '2026-07-17T15:20:02.808Z',
+      content,
+      undefined,
+      { upstreamRequestId, clientRequestId },
+    );
+
+    const source = claudeForkSemanticDigest([message('source prompt', 'source-native-uuid')]);
+    expect(claudeForkSemanticDigest([
+      message('source prompt', 'fork-native-uuid'),
+    ])).toBe(source);
+    expect(claudeForkSemanticDigest([
+      message('different prompt', 'fork-native-uuid'),
+    ])).not.toBe(source);
+    expect(claudeForkSemanticDigest([
+      message('source prompt', 'fork-native-uuid', 'client-2'),
+    ])).not.toBe(source);
+  });
+
   it('writes and verifies an independently resumable transcript graph', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'garcon-claude-forking-'));
     roots.push(root);
@@ -80,21 +100,14 @@ describe('Claude JSONL forking', () => {
     await writeFile(sourcePath, sourceContent);
 
     const nativeSessions = createPathNativeSessionCodec('claude');
-    const transcript = {
+    const nativeEvidence = {
       async resolveNativeSession({ chat }) {
         return chat.nativeSession;
       },
       async load({ chat }) {
         const nativePath = nativeSessions.decode(chat.nativeSession).path;
         const messages = await loadClaudeChatMessages(nativePath, undefined, { throwOnError: true });
-        return { messages, revision: computeAgentTranscriptRevision(messages) };
-      },
-    };
-    const host = {
-      carryOver: {
-        async load() {
-          return { revision: '', messages: [] };
-        },
+        return { messages };
       },
     };
     const sourceNativeSession = nativeSessions.encode({
@@ -111,16 +124,9 @@ describe('Claude JSONL forking', () => {
       thinkingMode: 'none',
       settings,
       endpoint: null,
-      operation: {
-        commandType: 'fork-run',
-        clientRequestId: null,
-        clientMessageId: null,
-        turnId: 'turn-1',
-      },
       admission: {
         signal: new AbortController().signal,
         markStarted() {},
-        markAbortable() {},
       },
       source: {
         chatId: 'source-chat',
@@ -132,12 +138,10 @@ describe('Claude JSONL forking', () => {
         carryOverRevision: '',
         settings,
       },
-      point: null,
+      providerMeta: null,
     };
-    const forking = createJsonlForking({
-      host,
-      supportsWhileRunning: true,
-      transcript,
+    const forking = createJsonlNativeForking({
+      nativeEvidence,
       nativeSessions,
       rewriteEntry: projectClaudeForkEntry,
       transformEntries: transformClaudeForkTranscript,
@@ -201,16 +205,8 @@ describe('Claude JSONL forking', () => {
       modelEndpointId: null,
     });
     const settings = { ownerId: 'claude', schemaVersion: 1, values: {} };
-    const forking = createJsonlForking({
-      host: {
-        carryOver: {
-          async load() {
-            return { revision: '', messages: [] };
-          },
-        },
-      },
-      supportsWhileRunning: true,
-      transcript: {
+    const forking = createJsonlNativeForking({
+      nativeEvidence: {
         async resolveNativeSession({ chat }) {
           return chat.nativeSession;
         },
@@ -233,16 +229,9 @@ describe('Claude JSONL forking', () => {
       thinkingMode: 'none',
       settings,
       endpoint: null,
-      operation: {
-        commandType: 'fork-run',
-        clientRequestId: null,
-        clientMessageId: null,
-        turnId: 'turn-1',
-      },
       admission: {
         signal: new AbortController().signal,
         markStarted() {},
-        markAbortable() {},
       },
       source: {
         chatId: 'source-chat',
@@ -254,7 +243,7 @@ describe('Claude JSONL forking', () => {
         carryOverRevision: '',
         settings,
       },
-      point: null,
+      providerMeta: null,
     });
 
     expect(outcome).toEqual({ kind: 'unmaterialized' });

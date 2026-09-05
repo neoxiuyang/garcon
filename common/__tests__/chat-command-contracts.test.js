@@ -22,6 +22,7 @@ import {
 
 const CHAT_ID = '1783725900000000';
 const SOURCE_CHAT_ID = '1783725900000001';
+const TRANSCRIPT_VIEW_ID = 'view-1';
 
 function agentSettings(ownerId = 'claude') {
   return { ownerId, schemaVersion: 1, values: {} };
@@ -42,6 +43,7 @@ describe('chat command request parsers', () => {
 
   it('normalizes start modes and tags once at the wire boundary', () => {
     const parsed = parseStartChatCommandRequest({
+      origin: 'interactive',
       clientRequestId: ' request-1 ',
       clientMessageId: ' message-1 ',
       chatId: CHAT_ID,
@@ -53,6 +55,7 @@ describe('chat command request parsers', () => {
       agentSettings: agentSettings(),
       command: ' hello ',
       tags: ['Review Needed', 'review-needed', ' QA ', 42],
+      parentChatId: SOURCE_CHAT_ID,
     });
 
     expect(parsed).toMatchObject({
@@ -64,7 +67,64 @@ describe('chat command request parsers', () => {
       thinkingMode: 'none',
       command: 'hello',
       tags: ['qa', 'review-needed'],
+      origin: 'interactive',
+      parentChatId: SOURCE_CHAT_ID,
     });
+  });
+
+  it('rejects storage-shaped parentage on start requests', () => {
+    expect(() => parseStartChatCommandRequest({
+      origin: 'cli',
+      clientRequestId: 'request-parent',
+      clientMessageId: 'message-parent',
+      chatId: CHAT_ID,
+      agentId: 'claude',
+      projectPath: '/repo',
+      model: 'opus',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      agentSettings: agentSettings(),
+      command: 'hello',
+      parentChat: { chatId: SOURCE_CHAT_ID, relation: 'delegation' },
+    })).toThrow('parentChat is not supported; use parentChatId');
+
+    expect(() => parseStartChatCommandRequest({
+      origin: 'cli',
+      clientRequestId: 'request-parent-id',
+      clientMessageId: 'message-parent-id',
+      chatId: CHAT_ID,
+      agentId: 'claude',
+      projectPath: '/repo',
+      model: 'opus',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      agentSettings: agentSettings(),
+      command: 'hello',
+      parentChatId: 'invalid',
+    })).toThrow('parentChatId must be a valid 16-digit Unix-microsecond timestamp');
+  });
+
+  it('accepts only public chat start origins', () => {
+    const input = {
+      origin: 'cli',
+      clientRequestId: 'request-origin',
+      clientMessageId: 'message-origin',
+      chatId: CHAT_ID,
+      agentId: 'claude',
+      projectPath: '/repo',
+      model: 'opus',
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      agentSettings: agentSettings(),
+      command: 'hello',
+    };
+
+    expect(parseStartChatCommandRequest(input).origin).toBe('cli');
+    for (const origin of [undefined, 'scheduled', 'other']) {
+      expect(() => parseStartChatCommandRequest({ ...input, origin })).toThrow(
+        'origin must be interactive or cli',
+      );
+    }
   });
 
   it('preserves omitted resume overrides and normalizes additive tags', () => {
@@ -72,6 +132,7 @@ describe('chat command request parsers', () => {
       clientRequestId: 'request-2',
       clientMessageId: 'message-2',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       command: 'continue',
       agentSettings: agentSettings(),
       model: 'opus',
@@ -88,11 +149,105 @@ describe('chat command request parsers', () => {
     expect(parsed.permissionFallbackPolicy).toBe('require-explicit-bypass');
   });
 
+  it('normalizes one-shot resend exclusions at the request boundary', () => {
+    const parsed = parseAgentRunCommandRequest({
+      clientRequestId: 'request-resend',
+      clientMessageId: 'message-resend',
+      chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
+      command: 'continue',
+      excludedResendOrdinals: [3, 1, 3],
+    });
+
+    expect(parsed.excludedResendOrdinals).toEqual([1, 3]);
+    expect(() => parseAgentRunCommandRequest({
+      ...parsed,
+      excludedResendOrdinals: [0],
+    })).toThrow('excludedResendOrdinals must contain positive integers');
+  });
+
+  it('parses one fenced handoff without flattening target execution settings', () => {
+    const parsed = parseAgentRunCommandRequest({
+      clientRequestId: 'request-handoff',
+      clientMessageId: 'message-handoff',
+      chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
+      command: 'continue elsewhere',
+      permissionFallbackPolicy: 'require-explicit-bypass',
+      handoff: {
+        expectedAgentOwnershipEpoch: 'epoch-1',
+        target: {
+          agentId: 'codex',
+          model: 'gpt-5.6-sol',
+          apiProviderId: 'openai',
+          modelEndpointId: 'responses',
+          modelProtocol: 'openai-compatible',
+          permissionMode: 'bypassPermissions',
+          thinkingMode: 'max',
+          agentSettings: agentSettings('codex'),
+        },
+      },
+    });
+
+    expect(parsed).toMatchObject({
+      handoff: {
+        expectedAgentOwnershipEpoch: 'epoch-1',
+        target: {
+          agentId: 'codex',
+          model: 'gpt-5.6-sol',
+          apiProviderId: 'openai',
+          modelEndpointId: 'responses',
+          modelProtocol: 'openai-compatible',
+          permissionMode: 'bypassPermissions',
+          thinkingMode: 'max',
+          agentSettings: agentSettings('codex'),
+        },
+      },
+    });
+    expect(parsed.model).toBeUndefined();
+    expect(parsed.permissionMode).toBeUndefined();
+  });
+
+  it('rejects incomplete or contradictory handoff requests', () => {
+    const base = {
+      clientRequestId: 'request-handoff-invalid',
+      clientMessageId: 'message-handoff-invalid',
+      chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
+      command: 'continue elsewhere',
+      handoff: {
+        expectedAgentOwnershipEpoch: 'epoch-1',
+        target: {
+          agentId: 'codex',
+          model: 'gpt-5.6-sol',
+          agentSettings: agentSettings('codex'),
+        },
+      },
+    };
+
+    expect(() => parseAgentRunCommandRequest({
+      ...base,
+      handoff: { target: base.handoff.target },
+    })).toThrow('expectedAgentOwnershipEpoch is required');
+    expect(() => parseAgentRunCommandRequest({
+      ...base,
+      handoff: {
+        ...base.handoff,
+        target: { ...base.handoff.target, agentSettings: agentSettings('claude') },
+      },
+    })).toThrow('handoff.target.agentSettings must be owned by handoff.target.agentId');
+    expect(() => parseAgentRunCommandRequest({
+      ...base,
+      model: 'flat-model',
+    })).toThrow('handoff cannot be combined with same-agent execution overrides');
+  });
+
   it('rejects partial routing and non-canonical explicit modes', () => {
     const base = {
       clientRequestId: 'request-routing',
       clientMessageId: 'message-routing',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       command: 'continue',
     };
     expect(() => parseAgentRunCommandRequest({ ...base, apiProviderId: 'provider' }))
@@ -110,11 +265,13 @@ describe('chat command request parsers', () => {
       clientRequestId: ' request-steer ',
       clientMessageId: ' message-steer ',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       content: ' focus here ',
     })).toEqual({
       clientRequestId: 'request-steer',
       clientMessageId: 'message-steer',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       content: ' focus here ',
     });
     expect(() => parseSteerCommandRequest({
@@ -124,34 +281,60 @@ describe('chat command request parsers', () => {
     })).toThrow(CommandRequestValidationError);
   });
 
+  it('validates presentation on run and steer requests', () => {
+    const run = parseAgentRunCommandRequest({
+      clientRequestId: 'request-presentation',
+      clientMessageId: 'message-presentation',
+      chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
+      command: 'continue',
+      userMessagePresentation: { origin: 'cli', style: 'notice', title: '  Context  ' },
+    });
+    expect(run.userMessagePresentation).toEqual({
+      origin: 'cli', style: 'notice', title: 'Context',
+    });
+    expect(parseSteerCommandRequest({
+      clientRequestId: 'request-steer-presentation',
+      clientMessageId: 'message-steer-presentation',
+      chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
+      content: 'stop here',
+      userMessagePresentation: { origin: 'cli', style: 'info' },
+    }).userMessagePresentation).toEqual({ origin: 'cli', style: 'info' });
+    expect(() => parseAgentRunCommandRequest({
+      ...run,
+      userMessagePresentation: { origin: 'cli', style: 'notice', extra: true },
+    })).toThrow('unsupported field');
+  });
+
   it('parses queue steering with explicit entry concurrency preconditions', () => {
     expect(parseQueueEntrySteerCommandRequest({
       clientRequestId: ' request-steer-queue ',
-      clientMessageId: ' message-steer-queue ',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       entryId: ' entry-1 ',
       expectedRevision: 2,
       expectedReorderRevision: 4,
     })).toEqual({
       clientRequestId: 'request-steer-queue',
-      clientMessageId: 'message-steer-queue',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       entryId: 'entry-1',
       expectedRevision: 2,
       expectedReorderRevision: 4,
     });
     expect(() => parseQueueEntrySteerCommandRequest({
       clientRequestId: 'request-steer-queue',
-      clientMessageId: 'message-steer-queue',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       entryId: 'entry-1',
       expectedRevision: 0,
       expectedReorderRevision: 0,
     })).toThrow('expectedRevision must be a positive integer');
     expect(() => parseQueueEntrySteerCommandRequest({
       clientRequestId: 'request-steer-queue',
-      clientMessageId: 'message-steer-queue',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       entryId: 'entry-1',
       expectedRevision: 1,
       expectedReorderRevision: -1,
@@ -163,6 +346,7 @@ describe('chat command request parsers', () => {
       clientRequestId: 'request-steer',
       clientMessageId: 'message-steer',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       content: 'focus here',
     };
 
@@ -183,8 +367,8 @@ describe('chat command request parsers', () => {
   it('bounds queue entry identities by UTF-8 byte length', () => {
     const base = {
       clientRequestId: 'request-steer-queue',
-      clientMessageId: 'message-steer-queue',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       expectedRevision: 1,
       expectedReorderRevision: 0,
     };
@@ -203,14 +387,18 @@ describe('chat command request parsers', () => {
     })).toThrow(`entryId must be at most ${QUEUE_ENTRY_ID_MAX_BYTES} bytes`);
   });
 
-  it('keeps goal control on its request-only command identity', () => {
+  it('qualifies goal control with logical message and transcript identities', () => {
     expect(parseGoalControlCommandRequest({
       clientRequestId: 'request-goal',
+      clientMessageId: 'message-goal',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       content: '/goal pause',
     })).toEqual({
       clientRequestId: 'request-goal',
+      clientMessageId: 'message-goal',
       chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
       content: '/goal pause',
     });
   });
@@ -228,23 +416,42 @@ describe('chat command request parsers', () => {
     expect(() => parseForkChatCommandRequest({
       sourceChatId: SOURCE_CHAT_ID,
       chatId: CHAT_ID,
-      upToSeq: '2abc',
-    })).toThrow('upToSeq must be a positive integer');
+      upToOrdinal: '2abc',
+    })).toThrow('upToOrdinal must be a positive integer');
 
     expect(() => parseForkChatCommandRequest({
       sourceChatId: SOURCE_CHAT_ID,
       chatId: CHAT_ID,
-      generationId: 'generation-1',
-    })).toThrow('generationId requires upToSeq');
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
+    })).toThrow('transcriptViewId requires upToOrdinal');
 
-    expect(() => parseForkRunCommandRequest({
-      clientRequestId: 'request-fork',
-      clientMessageId: 'message-fork',
+    expect(() => parseForkChatCommandRequest({
       sourceChatId: SOURCE_CHAT_ID,
       chatId: CHAT_ID,
-      generationId: 'generation-1',
-      command: 'continue',
-    })).toThrow('generationId requires upToSeq');
+      upToOrdinal: 2,
+    })).toThrow('upToOrdinal requires transcriptViewId');
+  });
+
+  it('carries handoff-fork consent on both fork request shapes', () => {
+    const forkRun = {
+      clientRequestId: 'request-fork-run',
+      clientMessageId: 'message-fork-run',
+      sourceChatId: SOURCE_CHAT_ID,
+      chatId: CHAT_ID,
+      command: 'continue in fork',
+    };
+
+    expect(parseForkRunCommandRequest({ ...forkRun, allowHandoffFork: true }))
+      .toMatchObject({ allowHandoffFork: true });
+    expect(parseForkChatCommandRequest({
+      sourceChatId: SOURCE_CHAT_ID,
+      chatId: CHAT_ID,
+      allowHandoffFork: true,
+    })).toMatchObject({ allowHandoffFork: true });
+    expect(parseForkRunCommandRequest({ ...forkRun, allowHandoffFork: false }))
+      .not.toHaveProperty('allowHandoffFork');
+    expect(() => parseForkRunCommandRequest({ ...forkRun, allowHandoffFork: 'yes' }))
+      .toThrow('allowHandoffFork must be a boolean');
   });
 
   it('rejects malformed structured command fields', () => {
@@ -259,10 +466,37 @@ describe('chat command request parsers', () => {
     expect(() => parsePermissionDecisionCommandRequest({
       clientRequestId: 'request-5',
       chatId: CHAT_ID,
-      permissionRequestId: 'permission-1',
+      permissionOccurrenceId: 'occurrence-1',
       allow: 'yes',
       alwaysAllow: false,
     })).toThrow('allow must be a boolean');
+  });
+
+  it('binds permission decisions to the exact transient occurrence', () => {
+    const control = {
+      serverInstanceId: 'server-1',
+      chatId: CHAT_ID,
+      runId: 'run-1',
+      permissionOccurrenceId: 'occurrence-1',
+    };
+    const request = {
+      clientRequestId: 'decision-1',
+      chatId: CHAT_ID,
+      permissionOccurrenceId: 'occurrence-1',
+      allow: true,
+      alwaysAllow: false,
+      control,
+    };
+
+    expect(parsePermissionDecisionCommandRequest(request).control).toEqual(control);
+    expect(() => parsePermissionDecisionCommandRequest({
+      ...request,
+      permissionOccurrenceId: 'occurrence-2',
+    })).toThrow('control does not match');
+    expect(() => parsePermissionDecisionCommandRequest({
+      ...request,
+      control: { ...control, runId: '' },
+    })).toThrow('control is invalid');
   });
 
   it('parses queue entry moves with explicit concurrency preconditions', () => {

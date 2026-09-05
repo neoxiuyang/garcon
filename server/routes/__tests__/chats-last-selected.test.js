@@ -8,6 +8,7 @@ const CHAT_ID = '1783725900000800';
 function createFixture() {
   const registry = {
     getChat: mock(() => undefined),
+    hasChat: mock((chatId) => registry.getChat(chatId) != null),
     addChat: mock(() => undefined),
     updateChat: mock(() => undefined),
     removeChat: mock(() => true),
@@ -51,11 +52,12 @@ function createFixture() {
     getChatMetadata: mock(() => null),
   };
   const chatViews = {
-    getOrCreatePage: mock(() => Promise.resolve({
+    page: mock(() => Promise.resolve({
+      transcriptViewId: 'view-1',
       messages: [],
-      generationId: 'generation-1',
-      lastSeq: 0,
-      pageOldestSeq: 0,
+      lastOrdinal: 0,
+      pageOldestOrdinal: 0,
+      pageNewestOrdinal: 0,
       hasMore: false,
     })),
   };
@@ -63,25 +65,17 @@ function createFixture() {
     startSession: mock(() => undefined),
     isAgentSessionRunning: mock(() => false),
   };
-  const pendingInputs = {
-    register: mock(() => Promise.resolve(undefined)),
-    reconcileRetainedHistory: mock(() => Promise.resolve(undefined)),
-    reconcileNativeHistory: mock(() => Promise.resolve(undefined)),
-    listForChat: mock(() => []),
-    hasInFlightForChat: mock(() => false),
-    clearChat: mock(() => undefined),
-  };
   const lastSelectedChat = new InMemoryLastSelectedChatState();
   const chatListProjector = createRouteChatListProjector({ registry, settings, metadata, agents, pathCache });
   const routes = createChatRoutes({
     registry,
     settings,
     queue,
+    processing: { phase: mock(() => null) },
     pathCache,
     metadata,
     chatViews,
     agents,
-    pendingInputs,
     chatListProjector,
     commandService: {},
     lastSelectedChat,
@@ -100,6 +94,9 @@ function chatEntry(projectPath = '/proj') {
       value: { id: 'test-session' },
     },
     agentOwnershipEpoch: 'epoch-1',
+    carryOverSegments: [],
+    nativeSeedReceipt: null,
+    carryOverMigrationQuarantine: null,
     agentSettingsById: {
       'test-agent': {
         ownerId: 'test-agent',

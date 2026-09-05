@@ -1,7 +1,10 @@
 import crypto from 'crypto';
 import { promises as fs } from 'fs';
-import type { StartChatCommandResponse } from '../../common/chat-command-contracts.js';
-import type { RunAgentTurnOptions } from '../agents/session-types.js';
+import {
+  recordsStartupPreferences,
+  type StartChatCommandResponse,
+} from '../../common/chat-command-contracts.js';
+
 import { maybeGenerateChatTitle } from '../chats/title-generator.js';
 import { createLogger } from '../lib/log.js';
 import { assertRealWithinProjectBase, isProjectBoundaryError } from '../lib/path-boundary.js';
@@ -44,7 +47,7 @@ export class StartCommands {
   async submitScheduledStart(input: ScheduledChatStartInput): Promise<StartChatCommandResponse> {
     return this.submitStart({
       ...input,
-      chatId: this.deps.chatIds.allocate(),
+      origin: 'scheduled',
       images: [],
       agentSettings: input.agentSettingsById[input.agentId],
     });
@@ -60,13 +63,26 @@ export class StartCommands {
     if (!this.deps.agents.hasAgent(input.agentId)) {
       throw new CommandValidationError('UNSUPPORTED_AGENT', `Unsupported agent: ${input.agentId}`);
     }
+    this.deps.agents.assertExecutionModeSelectionSupported(input.agentId, {
+      thinkingMode: input.thinkingMode,
+    });
+    const parentChatId = input.parentChatId === undefined
+      ? null
+      : this.support.requireChatId(input.parentChatId, 'parentChatId');
+    if (parentChatId !== null && !this.deps.chats.getChat(parentChatId)) {
+      throw new CommandValidationError(
+        'SESSION_NOT_FOUND',
+        `Parent chat not found: ${parentChatId}`,
+        404,
+      );
+    }
     this.support.assertContent(input.command, images);
-    await this.assertStartImagesSupported({
+    await this.support.assertAttachmentsSupported({
       agentId: input.agentId,
       model: input.model,
       apiProviderId: input.apiProviderId,
       modelEndpointId: input.modelEndpointId,
-      images,
+      attachments: images,
     });
 
     if (!input.agentSettings || input.agentSettings.ownerId !== input.agentId) {
@@ -74,7 +90,9 @@ export class StartCommands {
     }
 
     return {
+      origin: input.origin,
       chatId,
+      parentChatId,
       clientRequestId: input.clientRequestId,
       clientMessageId: input.clientMessageId,
       agentId: input.agentId,
@@ -89,33 +107,8 @@ export class StartCommands {
       permissionMode: input.permissionMode,
       thinkingMode: input.thinkingMode,
       agentSettings: input.agentSettings,
-      tags: input.tags ?? [],
+      tags: input.tags ?? [], userMessagePresentation: input.userMessagePresentation,
     };
-  }
-
-  private async assertStartImagesSupported(input: {
-    agentId: string;
-    model: string;
-    apiProviderId?: string | null;
-    modelEndpointId?: string | null;
-    images: NonNullable<RunAgentTurnOptions['images']>;
-  }): Promise<void> {
-    if (input.images.length === 0) return;
-
-    let modelSupportsImages = false;
-    try {
-      modelSupportsImages = await this.deps.agents.modelSupportsImages({
-        agentId: input.agentId,
-        model: input.model,
-        apiProviderId: input.apiProviderId,
-        modelEndpointId: input.modelEndpointId,
-      });
-    } catch {}
-    const hasBackendSelection = Boolean(input.apiProviderId && input.modelEndpointId);
-    const supportsImages = hasBackendSelection ? modelSupportsImages : this.deps.agents.supportsImages(input.agentId);
-    if (!supportsImages) {
-      throw new CommandValidationError('UNSUPPORTED_AGENT', `Attachments unsupported for agent: ${input.agentId}`, 422);
-    }
   }
 
   private async submitNormalizedStart(input: NormalizedChatStart): Promise<StartChatCommandResponse> {
@@ -155,6 +148,7 @@ export class StartCommands {
         images: input.images.length > 0 ? input.images : undefined,
         agentSettings: input.agentSettings,
       },
+      userMessagePresentation: input.userMessagePresentation,
       settlement: this.support.settlement,
       preparation: {
         operation: 'chat-start',
@@ -173,24 +167,17 @@ export class StartCommands {
             permissionMode: input.permissionMode,
             thinkingMode: input.thinkingMode,
             agentSettingsById: { [input.agentId]: input.agentSettings },
+            parentChat: input.parentChatId === null
+              ? null
+              : { chatId: input.parentChatId, relation: 'delegation' },
           });
           this.deps.metadata.addNewChatMetadata(input.chatId, input.command);
-          await this.deps.settings.recordChatStartup({
-            agentId: input.agentId,
-            projectPath: input.projectPath,
-            model: input.model,
-            apiProviderId: input.apiProviderId,
-            modelEndpointId: input.modelEndpointId,
-            modelProtocol: input.modelProtocol,
-            permissionMode: input.permissionMode,
-            thinkingMode: input.thinkingMode,
-            agentSettingsById: { [input.agentId]: input.agentSettings },
-          });
           await this.deps.settings.ensureInNormal(input.chatId);
+          await this.deps.chats.flush();
         },
         compensate: async () => {
-          this.deps.pendingInputs.clearChat(input.chatId, 'chat-removed');
           this.deps.chats.removeChat(input.chatId, 'start-compensation');
+          await this.deps.chats.flush();
           try {
             await this.deps.settings.removeFromAllOrderLists(input.chatId);
           } catch (cleanupError: unknown) {
@@ -201,16 +188,25 @@ export class StartCommands {
           }
         },
       },
-      dispatch: (executionAdmission) => this.deps.agents.startSession(input.chatId, input.command, {
-        projectPath: input.projectPath,
-        images: input.images.length > 0 ? input.images : undefined,
-        clientRequestId: input.clientRequestId,
-        clientMessageId: input.clientMessageId,
-        turnId,
-        executionAdmission,
-        agentSettings: input.agentSettings,
-      }),
+      dispatch: (executionAdmission) =>
+        this.deps.agents.startSession(input.chatId, input.command, {
+          projectPath: input.projectPath,
+          images: input.images.length > 0 ? input.images : undefined,
+          clientRequestId: input.clientRequestId,
+          clientMessageId: input.clientMessageId,
+          turnId,
+          executionAdmission,
+          agentSettings: input.agentSettings,
+        }),
     });
+
+    if (recordsStartupPreferences(input.origin)) {
+      try {
+        await this.deps.settings.recordChatStartup(input);
+      } catch (error: unknown) {
+        logger.warn('commands: failed to record startup preferences:', error);
+      }
+    }
 
     void maybeGenerateChatTitle({
       chatId: input.chatId,
@@ -298,7 +294,9 @@ export class StartCommands {
 
 function startPayload(input: NormalizedChatStart): Record<string, unknown> {
   return {
+    origin: input.origin,
     chatId: input.chatId,
+    parentChatId: input.parentChatId,
     clientMessageId: input.clientMessageId,
     agentId: input.agentId,
     projectPath: input.idempotencyProjectPath,
@@ -312,6 +310,7 @@ function startPayload(input: NormalizedChatStart): Record<string, unknown> {
     thinkingMode: input.thinkingMode,
     agentSettings: input.agentSettings,
     tags: input.tags,
+    userMessagePresentation: input.userMessagePresentation ?? null,
   };
 }
 
@@ -320,7 +319,9 @@ function startReplayPayload(
   chatId: NormalizedChatStart['chatId'],
 ): Record<string, unknown> {
   return {
+    origin: input.origin,
     chatId,
+    parentChatId: input.parentChatId ?? null,
     clientMessageId: input.clientMessageId,
     agentId: input.agentId,
     projectPath: String(input.projectPath || '').trim(),
@@ -334,5 +335,6 @@ function startReplayPayload(
     thinkingMode: input.thinkingMode,
     agentSettings: input.agentSettings,
     tags: input.tags ?? [],
+    userMessagePresentation: input.userMessagePresentation ?? null,
   };
 }

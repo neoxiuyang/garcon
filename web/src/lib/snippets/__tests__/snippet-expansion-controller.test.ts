@@ -4,8 +4,8 @@ import type { ExpandSnippetRequest, ExpandSnippetResponse } from '$shared/snippe
 
 const request: ExpandSnippetRequest = {
 	shortName: 'review',
-	arguments: 'the API',
-	context: { type: 'project', projectPath: '/repo' },
+	arguments: { type: 'value', value: 'the API' },
+	context: { type: 'new-chat', chatId: '1787471053739199', projectPath: '/repo' },
 };
 
 const response: ExpandSnippetResponse = {
