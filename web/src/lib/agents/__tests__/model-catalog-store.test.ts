@@ -8,7 +8,7 @@ vi.mock('$lib/api/client', () => ({
 }));
 
 const STORAGE_KEY = LOCAL_STORAGE_KEYS.modelCatalog;
-const LEGACY_STORAGE_KEY = LOCAL_STORAGE_KEYS.modelCatalogLegacy;
+const LEGACY_STORAGE_KEY = 'pref_model_catalog_v3';
 
 function mockResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
 	return {
@@ -136,7 +136,7 @@ describe('ModelCatalogStore', () => {
 		});
 	});
 
-	it('loads the previous catalog schema and validates it against the server', async () => {
+	it('ignores snapshots persisted under retired storage keys', async () => {
 		localStorage.setItem(
 			LEGACY_STORAGE_KEY,
 			JSON.stringify({
@@ -146,6 +146,31 @@ describe('ModelCatalogStore', () => {
 				},
 				apiProviderCatalog: [],
 				lastFetchedAt: Date.now(),
+			}),
+		);
+
+		const store = createModelCatalogStore();
+
+		expect(store.getAgents()).toEqual([]);
+		expect(store.getDefaultModel('sample')).toBe('');
+	});
+
+	it('discards the validation state of snapshots missing mode metadata so a full fetch heals them', async () => {
+		localStorage.setItem(
+			STORAGE_KEY,
+			JSON.stringify({
+				agentModels: { sample: [{ value: 'old-model', label: 'Old Model' }] },
+				agentMetadata: {
+					sample: agentEntry('sample', {
+						defaultModel: 'old-model',
+						supportedPermissionModes: undefined,
+						supportedThinkingModes: undefined,
+					}),
+				},
+				apiProviderCatalog: [],
+				etag: 'W/"catalog:poisoned"',
+				lastFetchedAt: Date.now(),
+				lastValidatedAt: Date.now(),
 			}),
 		);
 		vi.mocked(clientApi.apiFetch).mockResolvedValueOnce(
@@ -162,12 +187,17 @@ describe('ModelCatalogStore', () => {
 		);
 
 		const store = createModelCatalogStore();
-		expect(store.getDefaultModel('sample')).toBe('old-model');
+		expect(store.getPermissionModes('sample')).toEqual([]);
+		expect(store.etag).toBeNull();
+		expect(store.isStale()).toBe(true);
 
 		await store.refreshIfStale();
 
+		// The full fetch must not send If-None-Match, so the poisoned snapshot
+		// cannot be revalidated by a 304.
 		expect(clientApi.apiFetch).toHaveBeenCalledWith('/api/v1/models');
-		expect(store.getDefaultModel('sample')).toBe('new-model');
+		expect(store.getPermissionModes('sample')).toEqual(['default']);
+		expect(store.getThinkingModes('sample')).toEqual(['none']);
 		expect(store.etag).toBe('W/"catalog:new"');
 		expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}').etag).toBe('W/"catalog:new"');
 	});

@@ -397,14 +397,28 @@ function normalizeSnapshot(parsed: Record<string, unknown>): ModelCatalogSnapsho
 
 function readPersisted(): ModelCatalogSnapshot {
 	try {
-		const raw =
-			getLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalog) ??
-			getLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalogLegacy);
+		const raw = getLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalog);
 		if (!raw) return emptySnapshot();
-		return normalizeSnapshot(JSON.parse(raw) as Record<string, unknown>);
+		return invalidateIncompleteSnapshot(
+			normalizeSnapshot(JSON.parse(raw) as Record<string, unknown>),
+		);
 	} catch {
 		return emptySnapshot();
 	}
+}
+
+// Snapshots persisted by builds whose agent metadata predates the
+// permission/thinking mode fields hydrate with empty mode lists, which renders
+// the composer mode selectors blank. Dropping the validation state (etag and
+// timestamps) forces the next sync to full-fetch instead of trusting a 304.
+function invalidateIncompleteSnapshot(snapshot: ModelCatalogSnapshot): ModelCatalogSnapshot {
+	const entries = Object.values(snapshot.agentMetadata);
+	const incomplete = entries.some(
+		(entry) =>
+			entry.supportedPermissionModes.length === 0 || entry.supportedThinkingModes.length === 0,
+	);
+	if (!incomplete) return snapshot;
+	return { ...snapshot, etag: null, lastFetchedAt: null, lastValidatedAt: null };
 }
 
 function persist(snapshot: ModelCatalogSnapshot): void {
