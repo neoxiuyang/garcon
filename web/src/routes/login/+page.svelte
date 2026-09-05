@@ -84,9 +84,6 @@
 					type="text"
 					id="username"
 					name="username"
-					autocomplete="username"
-					autocapitalize="none"
-					spellcheck={false}
 					bind:value={username}
 					placeholder={m.auth_login_placeholders_username()}
 					autocomplete="username"
@@ -106,7 +103,6 @@
 						type={showPassword ? 'text' : 'password'}
 						id="password"
 						name="password"
-						autocomplete="current-password"
 						bind:value={password}
 						placeholder={m.auth_login_placeholders_password()}
 						autocomplete="current-password"
