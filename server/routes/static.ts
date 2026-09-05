@@ -50,6 +50,16 @@ export function cacheHeaders(requestPath: string): HeadersInit {
 export function staticHeaders(requestPath: string, size: number): Headers {
   const headers = new Headers(cacheHeaders(requestPath));
   headers.set('Content-Length', String(size));
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (requestPath.endsWith('.html')) {
+    headers.set(
+      'Content-Security-Policy',
+      "base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
+    );
+    headers.set('X-Frame-Options', 'DENY');
+  }
   return headers;
 }
 

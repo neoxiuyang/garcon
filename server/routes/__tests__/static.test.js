@@ -45,12 +45,21 @@ describe('staticHeaders', () => {
     const headers = staticHeaders('/index.html', 2048);
     expect(headers.get('Cache-Control')).toBe('no-cache, no-store, must-revalidate');
     expect(headers.get('Content-Length')).toBe('2048');
+    expect(headers.get('Content-Security-Policy')).toBe(
+      "base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
+    );
+    expect(headers.get('X-Frame-Options')).toBe('DENY');
+    expect(headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(headers.get('Referrer-Policy')).toBe('strict-origin-when-cross-origin');
+    expect(headers.get('Permissions-Policy')).toBe('camera=(), microphone=(), geolocation=()');
   });
 
   it('adds Content-Length to immutable asset headers', () => {
     const headers = staticHeaders('/_app/immutable/chunk.js', 4096);
     expect(headers.get('Cache-Control')).toBe('public, max-age=31536000, immutable');
     expect(headers.get('Content-Length')).toBe('4096');
+    expect(headers.get('Content-Security-Policy')).toBeNull();
+    expect(headers.get('X-Content-Type-Options')).toBe('nosniff');
   });
 
   it('adds Content-Length to dynamic manifest headers', () => {
