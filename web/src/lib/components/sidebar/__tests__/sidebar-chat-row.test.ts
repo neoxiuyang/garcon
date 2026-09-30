@@ -6,6 +6,10 @@ import SidebarChatItemHost from './SidebarChatItemHost.svelte';
 import SidebarSearchDialogHost from './SidebarSearchDialogHost.svelte';
 
 import type { ChatSessionRecord } from '$lib/types/chat-session';
+import {
+	deniedWorkspaceSplits,
+	workspaceSplitAdmissions,
+} from '$lib/workspace/__tests__/workspace-geometry-test-fixtures.js';
 
 const appCss = readFileSync('src/app.css', 'utf8');
 
@@ -13,8 +17,6 @@ function createChat(overrides: Partial<ChatSessionRecord> = {}): ChatSessionReco
 	return {
 		id: 'chat-1',
 		projectPath: '/very/long/workspace/projects/feature-branch/app',
-		effectiveProjectKey: '/very/long/workspace/projects/feature-branch/app',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: 'Shared row chat',
 		agentId: 'claude',
@@ -49,9 +51,9 @@ describe('shared sidebar chat row', () => {
 			isMobile,
 		});
 
-		expect(screen.getByText('Shared row chat').closest('button')?.getAttribute('aria-current')).toBe(
-			'page',
-		);
+		expect(
+			screen.getByText('Shared row chat').closest('button')?.getAttribute('aria-current'),
+		).toBe('page');
 	});
 
 	it('keeps standalone desktop rows natively draggable by default', () => {
@@ -82,7 +84,7 @@ describe('shared sidebar chat row', () => {
 		render(SidebarChatItemHost, {
 			session: createChat(),
 			isPinned: true,
-			displayOptions: { chatItemLayout: 'default' },
+			displayOptions: { chatItemLayout: 'detailed' },
 			onTagClick,
 			onManageTags,
 		});
@@ -144,7 +146,7 @@ describe('shared sidebar chat row', () => {
 	it('uses independent unread emphasis and activity treatments', async () => {
 		const { rerender } = render(SidebarChatItemHost, {
 			session: createChat({ isUnread: true, isProcessing: true }),
-			displayOptions: { chatItemLayout: 'default' },
+			displayOptions: { chatItemLayout: 'detailed' },
 		});
 
 		const title = screen.getByText('Shared row chat');
@@ -430,7 +432,7 @@ describe('shared sidebar chat row', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -521,6 +523,28 @@ describe('shared sidebar chat row', () => {
 		expect(screen.queryByRole('menuitem', { name: /change project path/i })).toBeNull();
 	});
 
+	it('disables pin and archive toggles while an archive mutation is pending', async () => {
+		const onTogglePinned = vi.fn();
+		const onToggleArchive = vi.fn();
+		render(SidebarChatItemHost, {
+			session: createChat(),
+			isArchiveMutationPending: true,
+			onTogglePinned,
+			onToggleArchive,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Chat actions' }));
+		const pin = await screen.findByRole('menuitem', { name: 'Pin' });
+		const archive = screen.getByRole('menuitem', { name: 'Archive' });
+		expect(pin.hasAttribute('data-disabled')).toBe(true);
+		expect(archive.hasAttribute('data-disabled')).toBe(true);
+
+		await fireEvent.click(pin);
+		await fireEvent.click(archive);
+		expect(onTogglePinned).not.toHaveBeenCalled();
+		expect(onToggleArchive).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		['By creation time', 'created'],
 		['By recent activity', 'activity'],
@@ -564,9 +588,7 @@ describe('shared sidebar chat row', () => {
 		const openSubmenu = screen.getByRole('menuitem', { name: 'Open in new window' });
 		openSubmenu.focus();
 		await fireEvent.keyDown(openSubmenu, { key: 'ArrowRight' });
-		await fireEvent.click(
-			await screen.findByRole('menuitem', { name: 'Open new window right' }),
-		);
+		await fireEvent.click(await screen.findByRole('menuitem', { name: 'Open new window right' }));
 
 		expect(onOpenInNewWindow).toHaveBeenCalledWith('chat-1', 'right');
 		expect(screen.queryByRole('menuitem', { name: 'Open in new window at edge' })).toBeNull();
@@ -576,14 +598,58 @@ describe('shared sidebar chat row', () => {
 		render(SidebarChatItemHost, {
 			session: createChat(),
 			onOpenInNewWindow: vi.fn(),
-			newWindowBlocked: true,
+			newWindowEdges: deniedWorkspaceSplits('resource-ceiling'),
 		});
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Chat actions' }));
 		const openItem = screen.getByRole('menuitem', { name: 'Open in new window' });
 		expect(openItem.getAttribute('aria-disabled')).toBe('true');
-		expect(openItem.getAttribute('title')).toBe('4 windows max');
+		expect(openItem.getAttribute('title')).toBe('Window limit reached (maximum 8)');
 		expect(screen.queryByRole('menuitem', { name: 'Open in new window at edge' })).toBeNull();
+	});
+
+	it('shows an existing Chat instead of applying new-window admission', async () => {
+		const onOpenInNewWindow = vi.fn();
+		render(SidebarChatItemHost, {
+			session: createChat(),
+			onOpenInNewWindow,
+			newWindowEdges: deniedWorkspaceSplits('resource-ceiling'),
+			hasChatPlacement: true,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Chat actions' }));
+		const showItem = screen.getByRole('menuitem', { name: 'Show existing chat' });
+		expect(showItem.getAttribute('aria-disabled')).not.toBe('true');
+		expect(screen.queryByRole('menuitem', { name: 'Open in new window' })).toBeNull();
+
+		await fireEvent.click(showItem);
+		expect(onOpenInNewWindow).toHaveBeenCalledWith('chat-1');
+	});
+
+	it('keeps the new-window submenu available when only one edge fits', async () => {
+		const onOpenInNewWindow = vi.fn();
+		render(SidebarChatItemHost, {
+			session: createChat(),
+			onOpenInNewWindow,
+			newWindowEdges: {
+				...workspaceSplitAdmissions({ allowed: false, reason: 'too-small' }),
+				top: { allowed: true },
+			},
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Chat actions' }));
+		const openSubmenu = screen.getByRole('menuitem', { name: 'Open in new window' });
+		expect(openSubmenu.getAttribute('aria-disabled')).not.toBe('true');
+		openSubmenu.focus();
+		await fireEvent.keyDown(openSubmenu, { key: 'ArrowRight' });
+		const left = await screen.findByRole('menuitem', { name: 'Open new window left' });
+		const top = await screen.findByRole('menuitem', { name: 'Open new window above' });
+		expect(left.getAttribute('aria-disabled')).toBe('true');
+		expect(left.getAttribute('title')).toBe('Not enough space to split this window.');
+		expect(top.getAttribute('aria-disabled')).not.toBe('true');
+
+		await fireEvent.click(top);
+		expect(onOpenInNewWindow).toHaveBeenCalledWith('chat-1', 'top');
 	});
 
 	it('disables sidebar fork while processing when running fork is unsupported', async () => {
@@ -645,7 +711,7 @@ describe('shared sidebar chat row', () => {
 	it('pulses processing only when system and local motion preferences allow it', () => {
 		expect(appCss).toContain('@keyframes sidebar-processing-pulse');
 		expect(appCss).toMatch(
-			/@media \(prefers-reduced-motion: no-preference\)\s*\{[\s\S]*?\.sidebar-processing-indicator,\s*\.workspace-chat-processing-indicator\s*\{[\s\S]*?animation: sidebar-processing-pulse 1\.6s ease-in-out infinite;[\s\S]*?\}/,
+			/@media \(prefers-reduced-motion: no-preference\)\s*\{[\s\S]*?\.sidebar-processing-indicator,\s*\.workspace-chat-processing-indicator\s*\{[\s\S]*?animation: sidebar-processing-pulse var\(--processing-pulse-duration\) ease-in-out infinite;[\s\S]*?\}/,
 		);
 		expect(appCss).toMatch(
 			/\.sidebar-reduce-motion \.sidebar-processing-indicator\s*\{\s*animation: none;\s*\}/,

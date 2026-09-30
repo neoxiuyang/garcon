@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { SEARCH_INGEST_ROW_MAX_BYTES, SEARCH_TIMESTAMP_MAX_BYTES } from '../schema.js';
 import {
+  MAX_FRAME_BYTES,
   MAX_ALLOWLIST_PER_FRAME,
   MAX_ROWS_PER_FRAME,
   isIndexerEvent,
@@ -149,7 +150,16 @@ describe('worker protocol v9', () => {
     };
     const requests = [
       { ...envelope, type: 'open', dbPath: '/tmp/index.sqlite' },
-      { ...envelope, type: 'search-start', query, limit: 20 },
+      {
+        ...envelope,
+        type: 'search-start',
+        query,
+        order: 'relevance',
+        mode: 'page',
+        offset: 0,
+        limit: 20,
+        snippetLimit: 3,
+      },
       {
         ...envelope,
         type: 'search-allowlist-chunk',
@@ -167,6 +177,37 @@ describe('worker protocol v9', () => {
       expect(isReaderRequest(request)).toBe(true);
       expect(isReaderRequest(extra(request))).toBe(false);
     }
+    const searchStart = requests[1];
+    expect(isReaderRequest({ ...searchStart, order: 'activity' })).toBe(false);
+    expect(isReaderRequest({ ...searchStart, offset: -1 })).toBe(false);
+    expect(isReaderRequest({ ...searchStart, offset: 10_000 })).toBe(false);
+    expect(isReaderRequest({ ...searchStart, limit: 0 })).toBe(false);
+    expect(isReaderRequest({ ...searchStart, limit: 101 })).toBe(false);
+    expect(isReaderRequest({
+      ...searchStart,
+      mode: 'prefix',
+      limit: 500,
+      snippetLimit: 1,
+    })).toBe(true);
+    expect(isReaderRequest({
+      ...searchStart,
+      mode: 'prefix',
+      offset: 1,
+      snippetLimit: 1,
+    })).toBe(false);
+    expect(isReaderRequest({
+      ...searchStart,
+      mode: 'prefix',
+      limit: 501,
+      snippetLimit: 1,
+    })).toBe(false);
+    expect(isReaderRequest({ ...searchStart, mode: 'prefix', snippetLimit: 2 })).toBe(false);
+    expect(isReaderRequest({ ...searchStart, snippetLimit: 0 })).toBe(false);
+    expect(isReaderRequest({ ...searchStart, snippetLimit: 4 })).toBe(false);
+    expect(isReaderRequest({ ...searchStart, mode: 'batch' })).toBe(false);
+    const missingOffset: Record<string, unknown> = { ...searchStart };
+    Reflect.deleteProperty(missingOffset, 'offset');
+    expect(isReaderRequest(missingOffset)).toBe(false);
     expect(isReaderRequest({ ...envelope, type: 'search-cancel' })).toBe(false);
     expect(isReaderRequest({
       ...requests[2],
@@ -197,7 +238,10 @@ describe('worker protocol v9', () => {
       {
         ...envelope,
         type: 'search-result',
+        mode: 'page',
+        snippetLimit: 3,
         results: [result],
+        page: { offset: 0, limit: 20, total: 1, hasMore: false, nextOffset: null },
         index: {
           indexedChatCount: 1,
           pendingChatCount: 0,
@@ -205,6 +249,8 @@ describe('worker protocol v9', () => {
           unindexedChatCount: 0,
           unsupportedChatCount: 0,
           resultsTruncated: false,
+          failedChats: [],
+          failedChatsOmittedCount: 0,
         },
       },
       { ...envelope, type: 'error', code: 'READER_INTERNAL', retryable: true },
@@ -216,11 +262,98 @@ describe('worker protocol v9', () => {
     const searchResult = events[2];
     expect(isReaderEvent({
       ...searchResult,
+      page: { offset: 0, limit: 20, total: 2, hasMore: true, nextOffset: 1 },
+    })).toBe(true);
+    expect(isReaderEvent({
+      ...searchResult,
+      page: { offset: 0, limit: 20, total: 2, hasMore: true, nextOffset: 2 },
+    })).toBe(false);
+    expect(isReaderEvent({
+      ...searchResult,
+      page: { offset: 0, limit: 0, total: 1, hasMore: false, nextOffset: null },
+    })).toBe(false);
+    expect(isReaderEvent({
+      ...searchResult,
+      page: { offset: 9_999, limit: 1, total: 10_001, hasMore: true, nextOffset: 10_000 },
+    })).toBe(false);
+    expect(isReaderEvent({
+      ...searchResult,
+      results: [],
+      page: { offset: 2, limit: 20, total: 1, hasMore: false, nextOffset: null },
+    })).toBe(true);
+    expect(isReaderEvent({
+      ...searchResult,
+      results: [result, result],
+      page: { offset: 0, limit: 1, total: 2, hasMore: true, nextOffset: 1 },
+    })).toBe(false);
+    expect(isReaderEvent({
+      ...searchResult,
       index: { ...searchResult.index, resultsTruncated: 1 },
     })).toBe(false);
     const missingCoverage: Record<string, unknown> = { ...searchResult.index };
     Reflect.deleteProperty(missingCoverage, 'unindexedChatCount');
     expect(isReaderEvent({ ...searchResult, index: missingCoverage })).toBe(false);
+    const maximumSnippet = {
+      ordinal: Number.MAX_SAFE_INTEGER,
+      role: 'assistant' as const,
+      timestamp: 't'.repeat(SEARCH_TIMESTAMP_MAX_BYTES),
+      text: '\u0000'.repeat(520),
+    };
+    const maximumResult = {
+      chatId: 'c'.repeat(256),
+      transcriptViewId: 'v'.repeat(256),
+      score: -Number.MAX_VALUE,
+      matchedMessageCount: Number.MAX_SAFE_INTEGER,
+      snippets: [maximumSnippet],
+    };
+    const prefixEvent = {
+      ...envelope,
+      type: 'search-result',
+      mode: 'prefix',
+      snippetLimit: 1,
+      results: Array.from({ length: 500 }, () => maximumResult),
+      page: {
+        offset: 0,
+        limit: 500,
+        total: 501,
+        hasMore: true,
+        nextOffset: 500,
+      },
+      index: searchResult.index,
+    } as const;
+    expect(Buffer.byteLength(JSON.stringify(prefixEvent))).toBeLessThan(MAX_FRAME_BYTES);
+    expect(isReaderEvent(prefixEvent)).toBe(true);
+    expect(isReaderEvent({
+      ...prefixEvent,
+      results: [{
+        ...maximumResult,
+        snippets: [{
+          ...maximumSnippet,
+          timestamp: 't'.repeat(SEARCH_TIMESTAMP_MAX_BYTES + 1),
+        }],
+      }],
+      page: {
+        offset: 0,
+        limit: 500,
+        total: 1,
+        hasMore: false,
+        nextOffset: null,
+      },
+    })).toBe(false);
+    expect(isReaderEvent({
+      ...prefixEvent,
+      results: [{
+        ...maximumResult,
+        snippets: [{ ...maximumSnippet, text: 'x'.repeat(521) }],
+      }],
+      page: {
+        offset: 0,
+        limit: 500,
+        total: 1,
+        hasMore: false,
+        nextOffset: null,
+      },
+    })).toBe(false);
     expect(workerRequestIdentity({ ...envelope, type: 'invalid' })).toEqual(envelope);
     expect(workerRequestIdentity({ requestId: 0, lifecycleEpoch: 'epoch-0001' })).toBeNull();
   });

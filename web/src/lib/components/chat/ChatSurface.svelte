@@ -2,7 +2,11 @@
 	import { untrack } from 'svelte';
 	import {
 		getChatSessions,
+		getConversationPanels,
 		getGitViewLauncher,
+		getGhCapability,
+		getExecutors,
+		getWorkspaceCoordinator,
 		getModelCatalog,
 		type WorkspaceChatActions,
 	} from '$lib/context';
@@ -27,6 +31,7 @@
 		requestDetails() {},
 		requestShare() {},
 		requestProjectPath() {},
+		configurePreambles() {},
 		fork() {},
 		reload() {},
 	};
@@ -41,6 +46,7 @@
 		onRegisterAppendToDraft,
 		onRegisterPanelActions,
 		onComposerHeightChange,
+		onComposerNoticeChange,
 		subagentToolbar,
 		chatActions = noopChatActions,
 		transcriptCache: providedTranscriptCache,
@@ -54,14 +60,19 @@
 		onRegisterAppendToDraft?: (fn: ChatDraftAppend) => void;
 		onRegisterPanelActions?: (actions: ConversationPanelActions | null) => void;
 		onComposerHeightChange?: (height: number) => void;
+		onComposerNoticeChange?: (shown: boolean) => void;
 		subagentToolbar: SubagentToolbarState;
 		chatActions?: WorkspaceChatActions;
 		transcriptCache?: ChatTranscriptCache;
 	} = $props();
 
 	const sessions = getChatSessions();
-	const modelCatalog = getModelCatalog();
+	const conversationPanels = getConversationPanels();
+	const rootModelCatalog = getModelCatalog();
 	const gitViews = getGitViewLauncher();
+	const ghCapabilities = getGhCapability();
+	const executors = getExecutors();
+	const workspace = getWorkspaceCoordinator();
 	const transcriptCache =
 		untrack(() => providedTranscriptCache) ??
 		new ChatTranscriptCache({ limit: INITIAL_VISIBLE_MESSAGES });
@@ -69,13 +80,21 @@
 	let prepareConversationHide: (() => void) | null = $state(null);
 
 	const selectedChat = $derived(sessions.selectedChat);
-	const hasUsableChatContext = $derived(
-		Boolean(
-			selectedChat &&
-			selectedChat.projectIdentityState === 'available' &&
-			selectedChat.effectiveProjectKey,
-		),
-	);
+	const modelCatalog = $derived(rootModelCatalog.forExecutor(selectedChat?.executorId));
+	const gitAvailable = $derived(executors.gitAvailable(selectedChat?.executorId));
+	const ghCapability = $derived(ghCapabilities.forExecutor(selectedChat?.executorId ?? 'local'));
+	$effect(() => {
+		if (
+			!isMobile ||
+			!isVisible ||
+			!executors.ghAvailable(selectedChat?.executorId) ||
+			ghCapability.hasChecked
+		)
+			return;
+		untrack(() => void ghCapability.ensureChecked());
+	});
+	const mobileToolbarChat = $derived(isVisible ? selectedChat : null);
+	const hasUsableChatContext = $derived(Boolean(selectedChat));
 	const chatSurfacePresentation = $derived(
 		resolveChatSurfacePresentation(selectedChat, sessions.isLoadingChats),
 	);
@@ -85,8 +104,9 @@
 	const conversationWorkspaceVisible = $derived(conversationWorkspacePresented);
 	const reserveMobileToolbar = $derived(isMobile && hasUsableChatContext);
 	const canUpdateSelectedProjectPath = $derived(
-		selectedChat
-			? (modelCatalog.supportsUpdateProjectPath?.(selectedChat.agentId) ?? false)
+		selectedChat && executors.isReady(selectedChat.executorId)
+			? selectedChat.status === 'draft' ||
+					(modelCatalog.supportsUpdateProjectPath?.(selectedChat.agentId) ?? false)
 			: false,
 	);
 	const canForkSelectedChat = $derived(
@@ -102,6 +122,10 @@
 			: false,
 	);
 	const canReloadSelectedChat = $derived(selectedChat?.canReloadFromNativeHistory ?? false);
+	const selectedTranscriptViewId = $derived.by(() => {
+		const panel = conversationPanels.composerPanel;
+		return panel && panel.chatId === selectedChat?.id ? panel.transcript.transcriptViewId : '';
+	});
 
 	$effect.pre(() => {
 		if (conversationWorkspaceVisible) return;
@@ -112,40 +136,11 @@
 		openUserMessageNavigator = command;
 		onRegisterUserMessageNavigator?.(command);
 	}
-
 </script>
 
-{#snippet currentChatMenu(shadow: boolean)}
-	{#if selectedChat}
-		<CurrentChatMenu
-			{selectedChat}
-			isMobileLayout={isMobile}
-			canReload={canReloadSelectedChat}
-			canUpdateProjectPath={canUpdateSelectedProjectPath}
-			canFork={canForkSelectedChat}
-			canForkNow={canForkSelectedChatNow}
-			{shadow}
-			onOpenUserMessageNavigator={openUserMessageNavigator ?? undefined}
-			onOpenGitHistory={isMobile
-				? () => void gitViews.openHistory({ presentation: 'mobile' })
-				: undefined}
-			onOpenGitCompare={isMobile
-				? () => void gitViews.openCompare({ presentation: 'mobile' })
-				: undefined}
-			onRename={() => chatActions.requestRename(selectedChat)}
-			onDetails={() => chatActions.requestDetails(selectedChat)}
-			onReload={() => chatActions.reload(selectedChat)}
-			onShare={() => chatActions.requestShare(selectedChat)}
-			onProjectPath={() => chatActions.requestProjectPath(selectedChat)}
-			onFork={() => chatActions.fork(selectedChat)}
-			onDelete={() => chatActions.requestDelete(selectedChat)}
-		/>
-	{/if}
-{/snippet}
-
 <div class="relative flex h-full flex-col" inert={!isInteractive}>
-	{#if isMobile && hasUsableChatContext}
-		{@const toolbarModel = subagentToolbar.model}
+	{#if isMobile}
+		{@const toolbarModel = mobileToolbarChat ? subagentToolbar.model : null}
 		<div
 			data-mobile-chat-toolbar
 			class="pointer-events-none absolute inset-x-3 top-3 z-20 flex min-w-0 items-start justify-between gap-2"
@@ -159,15 +154,49 @@
 				{/if}
 			</div>
 			<div data-mobile-current-chat-menu class="pointer-events-auto shrink-0">
-				{@render currentChatMenu(true)}
+				<CurrentChatMenu
+					selectedChat={mobileToolbarChat}
+					isMobileLayout
+					canReload={canReloadSelectedChat}
+					canUpdateProjectPath={canUpdateSelectedProjectPath}
+					canFork={canForkSelectedChat}
+					canForkNow={canForkSelectedChatNow}
+					shadow
+					onOpenUserMessageNavigator={openUserMessageNavigator ?? undefined}
+					onOpenGitHistory={gitAvailable
+						? () => void gitViews.openHistory({ presentation: 'mobile' })
+						: undefined}
+					onOpenGitCompare={gitAvailable
+						? () => void gitViews.openCompare({ presentation: 'mobile' })
+						: undefined}
+					onOpenTickets={() => void workspace.focusMobileSingleton('tickets')}
+					onOpenChatMap={() => void workspace.focusMobileSingleton('chat-map')}
+					onOpenCanvas={() => void workspace.focusMobileSingleton('chat-canvas')}
+					onOpenPullRequests={gitAvailable && ghCapability.available
+						? () => void workspace.focusMobileSingleton('pull-requests')
+						: undefined}
+					onRename={() => selectedChat && chatActions.requestRename(selectedChat)}
+					onDetails={() => selectedChat && chatActions.requestDetails(selectedChat)}
+					onReload={() => selectedChat && chatActions.reload(selectedChat)}
+					onShare={() => selectedChat && chatActions.requestShare(selectedChat)}
+					onConfigurePreambles={selectedTranscriptViewId
+						? () =>
+								selectedChat &&
+								chatActions.configurePreambles(selectedChat, selectedTranscriptViewId)
+						: undefined}
+					onProjectPath={() => selectedChat && chatActions.requestProjectPath(selectedChat)}
+					onFork={() => selectedChat && chatActions.fork(selectedChat)}
+					onDelete={() => selectedChat && chatActions.requestDelete(selectedChat)}
+				/>
 			</div>
 		</div>
 	{/if}
 
 	<div
 		class="relative min-h-0 flex-1 overflow-hidden"
-		inert={!canRenderConversation || !isInteractive}
-		aria-hidden={!canRenderConversation || !isVisible}
+		class:invisible={!conversationWorkspaceVisible}
+		inert={!conversationWorkspaceVisible || !isInteractive}
+		aria-hidden={!conversationWorkspaceVisible}
 		data-conversation-workspace-layer
 	>
 		<ConversationWorkspace
@@ -180,9 +209,14 @@
 			{onRegisterReload}
 			{onRegisterPanelActions}
 			{onComposerHeightChange}
+			{onComposerNoticeChange}
 			{transcriptCache}
 			{reserveMobileToolbar}
 			isVisible={conversationWorkspaceVisible}
+			onChooseProjectFolder={(chatId) => {
+				const chat = sessions.byId[chatId];
+				if (chat) chatActions.requestProjectPath(chat);
+			}}
 		/>
 	</div>
 </div>

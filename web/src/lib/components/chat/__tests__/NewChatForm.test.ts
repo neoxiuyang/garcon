@@ -6,14 +6,27 @@ import * as gitApi from '$lib/api/git';
 import type { RemoteSettingsSnapshot } from '$shared/settings';
 import * as snippetsApi from '$lib/api/snippets';
 import * as clientChatId from '$shared/client-chat-id';
+import * as preamblesApi from '$lib/api/chat-preambles';
+import type { PreambleSelectionPreviewResponse } from '$lib/api/chat-preambles';
 import { parseChatId } from '$shared/chat-id';
 import { DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID } from '$shared/agents';
+import type { PreamblesSnapshot } from '$shared/preambles';
+import type { PreamblesStore } from '$lib/preambles/preambles-store.svelte.js';
 
 const PROSPECTIVE_CHAT_ID = parseChatId('1787471053739199');
 const RESEEDED_CHAT_ID = parseChatId('1787471053739200');
 
 vi.mock('$lib/api/chats', () => ({
 	validateStart: vi.fn(),
+}));
+
+vi.mock('$lib/api/chat-preambles', () => ({
+	preambleSelectionPreview: vi.fn(async (request: { projectPath: string }) => ({
+		success: true,
+		canonicalProjectPath: request.projectPath,
+		orderedPreambleIds: [],
+		projection: { catalogRevision: 0, eligiblePreambles: [], unavailable: [] },
+	})),
 }));
 
 vi.mock('$lib/api/git', () => ({
@@ -55,7 +68,7 @@ function makeSnapshot(overrides: SnapshotOverrides = {}): RemoteSettingsSnapshot
 		version: 1,
 		features: {
 			transcriptSearch: { enabled: false },
-			agentCommands: { enabled: true, chatIdDiscovery: true, sendMessage: true },
+			agentCommands: { enabled: true, chatIdDiscovery: true, sendMessage: true, startAgent: true, resumeAgent: true, schedule: true, tickets: true },
 		},
 		ui: {},
 		uiEffective: {},
@@ -130,6 +143,7 @@ async function renderSubmittableForm(
 		snippetTrigger?: string;
 		snippetTemplate?: string;
 		snippetDefaultArguments?: string;
+		preambleSnapshot?: PreamblesSnapshot;
 	} = {},
 ): Promise<HTMLTextAreaElement> {
 	const chatsApi = await import('$lib/api/chats');
@@ -169,12 +183,377 @@ async function inputAtCaret(
 	await fireEvent.input(textarea, eventInit);
 }
 
+function previewResponse(
+	catalogRevision: number,
+	id: string,
+	title: string,
+): PreambleSelectionPreviewResponse {
+	return {
+		success: true,
+		canonicalProjectPath: '/workspace/project',
+		orderedPreambleIds: [id],
+		projection: {
+			catalogRevision,
+			eligiblePreambles: [{ id, title }],
+			unavailable: [],
+		},
+	};
+}
+
 describe('NewChatForm', () => {
+	it('retains cached selection and text while catalog failure blocks click and Enter until retry', async () => {
+		stubMatchMedia(false);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }));
+		const onStartChat = vi.fn();
+		const onRetryCatalog = vi.fn(async () => {});
+		const view = render(NewChatFormTestHost, { onStartChat, onRetryCatalog });
+		await waitFor(() => {
+			expect(screen.queryByRole('status', { name: 'Loading chat defaults...' })).toBeNull();
+		});
+		const input = screen.getByPlaceholderText('How can I help you today?');
+		await fireEvent.input(input, { target: { value: 'Synthetic cached-catalog prompt' } });
+		const submit = screen.getByRole('button', { name: 'Start session' }) as HTMLButtonElement;
+		await waitFor(() => expect(submit.disabled).toBe(false));
+
+		await view.rerender({ catalogValidated: false });
+		expect(screen.getByText('Loading models...')).toBeTruthy();
+		expect(submit.disabled).toBe(true);
+		await view.rerender({ catalogValidated: false, catalogError: 'Synthetic catalog failure' });
+		expect(screen.getByText('Synthetic catalog failure')).toBeTruthy();
+		await fireEvent.click(submit);
+		expect(await fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+		expect(onStartChat).not.toHaveBeenCalled();
+		expect((input as HTMLTextAreaElement).value).toBe('Synthetic cached-catalog prompt');
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(onRetryCatalog).toHaveBeenCalledOnce();
+
+		await view.rerender({ catalogValidated: true, catalogError: null });
+		await waitFor(() => expect(submit.disabled).toBe(false));
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(onStartChat).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ firstMessage: 'Synthetic cached-catalog prompt' }), PROSPECTIVE_CHAT_ID);
+	});
+
 	afterEach(() => {
 		vi.unstubAllGlobals();
 		vi.mocked(snippetsApi.expandSnippet).mockReset();
 		vi.mocked(clientChatId.createClientChatId).mockReset();
 		vi.mocked(clientChatId.createClientChatId).mockReturnValue(PROSPECTIVE_CHAT_ID);
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockReset();
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockImplementation(async (request) => ({
+			success: true,
+			canonicalProjectPath: request.projectPath,
+			orderedPreambleIds: request.orderedPreambleIds ?? [],
+			projection: { catalogRevision: 0, eligiblePreambles: [], unavailable: [] },
+		}));
+	});
+
+	it('reveals the form after settings and loads preamble data independently', async () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }),
+		);
+		const chatsApi = await import('$lib/api/chats');
+		const validation = deferred<Awaited<ReturnType<typeof chatsApi.validateStart>>>();
+		vi.mocked(chatsApi.validateStart).mockReturnValue(validation.promise);
+		const catalog = deferred<PreamblesSnapshot>();
+		const preview = deferred<PreambleSelectionPreviewResponse>();
+		const loadPreambles = vi.fn(() => catalog.promise);
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockReturnValueOnce(preview.promise);
+
+		render(NewChatFormTestHost, {
+			props: {
+				preambleSnapshot: null,
+				loadPreambles,
+			},
+		});
+
+		const content = document.querySelector<HTMLElement>('[data-slot="new-chat-form-content"]')!;
+		await waitFor(() => {
+			expect(content.classList.contains('invisible')).toBe(false);
+			expect(content.hasAttribute('inert')).toBe(false);
+			expect(screen.queryByRole('status', { name: 'Loading chat defaults...' })).toBeNull();
+		});
+		expect(screen.getByText('Fetching preambles…')).toBeTruthy();
+		expect(loadPreambles).not.toHaveBeenCalled();
+		expect(preamblesApi.preambleSelectionPreview).not.toHaveBeenCalled();
+
+		await waitFor(() => expect(chatsApi.validateStart).toHaveBeenCalledOnce());
+		validation.resolve({ valid: true, isGitRepo: false });
+		await waitFor(() => expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledOnce());
+		expect(content.classList.contains('invisible')).toBe(false);
+		preview.resolve({
+			success: true,
+			canonicalProjectPath: '/workspace/project',
+			orderedPreambleIds: [],
+			projection: { catalogRevision: 1, eligiblePreambles: [], unavailable: [] },
+		});
+		expect(await screen.findByText('No preambles will be applied')).toBeTruthy();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit preambles' }));
+		await waitFor(() => expect(loadPreambles).toHaveBeenCalledOnce());
+		expect(screen.getByText('Loading preambles...')).toBeTruthy();
+		catalog.resolve({ revision: 1, preambles: [] });
+		await waitFor(() => expect(screen.queryByText('Loading preambles...')).toBeNull());
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledOnce();
+		expect(screen.getByText('No preambles will be applied')).toBeTruthy();
+	});
+
+	it('refreshes previews when the catalog is newer and after later revisions', async () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }),
+		);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		vi.mocked(preamblesApi.preambleSelectionPreview)
+			.mockResolvedValueOnce(previewResponse(1, '3502b645-222b-49d2-ac39-1c91f9fb1174', 'First'))
+			.mockResolvedValueOnce(previewResponse(2, 'e767feba-8cbf-4ec4-9b16-f907bcb40836', 'Second'))
+			.mockResolvedValueOnce(previewResponse(3, 'fe5ff036-59fc-40ad-86ab-e069f96713c8', 'Third'));
+		let preambles!: PreamblesStore;
+
+		render(NewChatFormTestHost, {
+			props: {
+				preambleSnapshot: null,
+				onPreambles: (store) => (preambles = store),
+			},
+		});
+
+		expect(await screen.findByText('First')).toBeTruthy();
+		preambles.applySnapshot({ revision: 2, preambles: [] });
+		expect(await screen.findByText('Second')).toBeTruthy();
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledTimes(2);
+
+		preambles.applySnapshot({ revision: 3, preambles: [] });
+		expect(await screen.findByText('Third')).toBeTruthy();
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledTimes(3);
+	});
+
+	it('refreshes a stale preview that resolves after the catalog loads', async () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }),
+		);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		const firstPreview = deferred<PreambleSelectionPreviewResponse>();
+		vi.mocked(preamblesApi.preambleSelectionPreview)
+			.mockReturnValueOnce(firstPreview.promise)
+			.mockResolvedValueOnce(previewResponse(2, 'e767feba-8cbf-4ec4-9b16-f907bcb40836', 'Current'));
+		let preambles!: PreamblesStore;
+
+		render(NewChatFormTestHost, {
+			props: {
+				preambleSnapshot: null,
+				onPreambles: (store) => (preambles = store),
+			},
+		});
+
+		await waitFor(() => expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledOnce());
+		preambles.applySnapshot({ revision: 2, preambles: [] });
+		firstPreview.resolve(previewResponse(1, '3502b645-222b-49d2-ac39-1c91f9fb1174', 'Stale'));
+
+		expect(await screen.findByText('Current')).toBeTruthy();
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledTimes(2);
+	});
+
+	it('refreshes the preview after an invalidation without loading the catalog', async () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }),
+		);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		const firstId = '3502b645-222b-49d2-ac39-1c91f9fb1174';
+		const secondId = 'e767feba-8cbf-4ec4-9b16-f907bcb40836';
+		vi.mocked(preamblesApi.preambleSelectionPreview)
+			.mockResolvedValueOnce(previewResponse(1, firstId, 'First'))
+			.mockResolvedValueOnce(previewResponse(2, secondId, 'Second'));
+		const loadPreambles = vi.fn();
+		let preambles!: PreamblesStore;
+
+		render(NewChatFormTestHost, {
+			props: {
+				preambleSnapshot: null,
+				loadPreambles,
+				onPreambles: (store) => (preambles = store),
+			},
+		});
+
+		expect(await screen.findByText('First')).toBeTruthy();
+		await preambles.refreshIfLoaded();
+		expect(await screen.findByText('Second')).toBeTruthy();
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledTimes(2);
+		expect(loadPreambles).not.toHaveBeenCalled();
+	});
+
+	it('reveals the form after reseeding while the current path is invalid', async () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }),
+		);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart)
+			.mockResolvedValue({
+				valid: false,
+				error: 'Path does not exist',
+				errorCode: 'path_not_found',
+			})
+			.mockResolvedValueOnce({ valid: true, isGitRepo: false });
+
+		render(NewChatFormTestHost);
+
+		await waitFor(() => {
+			expect(screen.queryByRole('status', { name: 'Loading chat defaults...' })).toBeNull();
+		});
+		await waitFor(() => expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledOnce());
+		const pathInput = screen.getByRole('textbox', { name: 'Project Path' });
+		await fireEvent.input(pathInput, { target: { value: '/workspace/missing' } });
+		await screen.findByText('Path does not exist.');
+		expect(await screen.findByText('Preambles unavailable')).toBeTruthy();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
+
+		await fireEvent.click(screen.getByTestId('reseed-new-chat'));
+
+		await waitFor(() => {
+			expect(screen.queryByRole('status', { name: 'Loading chat defaults...' })).toBeNull();
+			const content = document.querySelector<HTMLElement>('[data-slot="new-chat-form-content"]')!;
+			expect(content.classList.contains('invisible')).toBe(false);
+		});
+	});
+
+	it('summarizes eligible preambles with responsive overflow counts', async () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }),
+		);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		const projectedPreambles = [
+			{
+				id: '3502b645-222b-49d2-ac39-1c91f9fb1174',
+				title: 'Repository conventions for exceptionally narrow workspaces',
+			},
+			{ id: 'e767feba-8cbf-4ec4-9b16-f907bcb40836', title: 'Review checklist' },
+			{ id: 'fe5ff036-59fc-40ad-86ab-e069f96713c8', title: 'Security constraints' },
+			{ id: 'd6ca191b-1f76-43df-982b-1f2487df7346', title: 'Coding conventions' },
+			{ id: 'e6792ec7-b484-420c-bf7b-b4d202b216a5', title: 'Release requirements' },
+		] as const;
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockResolvedValue({
+			success: true,
+			canonicalProjectPath: '/workspace/project',
+			orderedPreambleIds: projectedPreambles.map((preamble) => preamble.id),
+			projection: {
+				catalogRevision: 1,
+				eligiblePreambles: [...projectedPreambles],
+				unavailable: [],
+			},
+		});
+
+		render(NewChatFormTestHost);
+
+		expect(
+			await screen.findByText('Repository conventions for exceptionally narrow workspaces'),
+		).toBeTruthy();
+		expect(screen.getByText('Review checklist')).toBeTruthy();
+		expect(screen.queryByText('Security constraints')).toBeNull();
+		const label = document.querySelector<HTMLElement>('[data-slot="new-chat-preambles-label"]');
+		const pills = document.querySelectorAll<HTMLElement>('[data-slot="new-chat-preamble-pill"]');
+		const narrowOverflow = document.querySelector<HTMLElement>(
+			'[data-slot="new-chat-preambles-overflow-narrow"]',
+		);
+		const wideOverflow = document.querySelector<HTMLElement>(
+			'[data-slot="new-chat-preambles-overflow-wide"]',
+		);
+		expect(label?.textContent?.trim()).toBe('Preambles');
+		expect(pills).toHaveLength(2);
+		expect(narrowOverflow?.textContent?.trim()).toBe('and 4 more');
+		expect(wideOverflow?.textContent?.trim()).toBe('and 3 more');
+	});
+
+	it('clears all preambles immediately without submitting the form', async () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }),
+		);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		const preambleId = '3502b645-222b-49d2-ac39-1c91f9fb1174';
+		const clearedPreview = deferred<PreambleSelectionPreviewResponse>();
+		vi.mocked(preamblesApi.preambleSelectionPreview)
+			.mockResolvedValueOnce(previewResponse(1, preambleId, 'Repository conventions'))
+			.mockReturnValueOnce(clearedPreview.promise);
+		const onStartChat = vi.fn();
+
+		render(NewChatFormTestHost, { props: { onStartChat } });
+
+		expect(await screen.findByText('Repository conventions')).toBeTruthy();
+		const messageInput = screen.getByPlaceholderText('How can I help you today?');
+		await fireEvent.input(messageInput, { target: { value: 'Start without preambles' } });
+		const start = screen.getByRole('button', { name: 'Start session' }) as HTMLButtonElement;
+		await waitFor(() => expect(start.disabled).toBe(false));
+		const edit = screen.getByRole('button', { name: 'Edit preambles' });
+		const clear = screen.getByRole('button', { name: 'Clear preambles' }) as HTMLButtonElement;
+		expect(clear.type).toBe('button');
+		expect(edit.nextElementSibling).toBe(clear);
+
+		await fireEvent.click(clear);
+
+		expect(onStartChat).not.toHaveBeenCalled();
+		await waitFor(() => expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledTimes(2));
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenLastCalledWith(
+			expect.objectContaining({ orderedPreambleIds: [] }),
+		);
+		await fireEvent.click(start);
+		expect(onStartChat).toHaveBeenCalledWith(
+			expect.objectContaining({ orderedPreambleIds: [] }),
+			PROSPECTIVE_CHAT_ID,
+		);
+
+		clearedPreview.resolve({
+			success: true,
+			canonicalProjectPath: '/workspace/project',
+			orderedPreambleIds: [],
+			projection: { catalogRevision: 1, eligiblePreambles: [], unavailable: [] },
+		});
+		expect(await screen.findByText('No preambles will be applied')).toBeTruthy();
+	});
+
+	it('retries a failed automatic preamble preview without opening the picker', async () => {
+		stubMatchMedia(false);
+		vi.mocked(settingsApi.getRemoteSettings).mockResolvedValueOnce(
+			makeSnapshot({ paths: { recentProjectPaths: ['/workspace/project'] } }),
+		);
+		const chatsApi = await import('$lib/api/chats');
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		const preambleId = '3502b645-222b-49d2-ac39-1c91f9fb1174';
+		vi.mocked(preamblesApi.preambleSelectionPreview)
+			.mockRejectedValueOnce(new Error('preview unavailable'))
+			.mockResolvedValueOnce({
+				success: true,
+				canonicalProjectPath: '/workspace/project',
+				orderedPreambleIds: [preambleId],
+				projection: {
+					catalogRevision: 1,
+					eligiblePreambles: [{ id: preambleId, title: 'Recovered default' }],
+					unavailable: [],
+				},
+			});
+
+		render(NewChatFormTestHost);
+
+		expect((await screen.findByRole('alert')).textContent?.trim()).toBe('Preambles unavailable');
+		const retry = screen.getByRole('button', { name: 'Refresh' });
+		const edit = screen.getByRole('button', { name: 'Edit preambles' }) as HTMLButtonElement;
+		expect(edit.disabled).toBe(true);
+
+		await fireEvent.click(retry);
+
+		expect(await screen.findByText('Recovered default')).toBeTruthy();
+		expect(edit.disabled).toBe(false);
+		expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
 	});
 
 	it('cancels pending reseed focus when unmounted', () => {
@@ -252,9 +631,9 @@ describe('NewChatForm', () => {
 		const messageInput = screen.getByPlaceholderText('How can I help you today?');
 		await fireEvent.input(messageInput, { target: { value: 'first line' } });
 		await waitFor(() => {
-			expect((screen.getByRole('button', { name: 'Start session' }) as HTMLButtonElement).disabled).toBe(
-				false,
-			);
+			expect(
+				(screen.getByRole('button', { name: 'Start session' }) as HTMLButtonElement).disabled,
+			).toBe(false);
 		});
 
 		await view.rerender({ catalogVersion: 1, modelsAvailable: false });
@@ -277,7 +656,9 @@ describe('NewChatForm', () => {
 
 		const projectPathInput = screen.getByLabelText('Project Path');
 		const messageInput = screen.getByPlaceholderText('How can I help you today?');
-		const hiddenFormContainer = container.querySelector('.space-y-6[aria-hidden="true"]');
+		const hiddenFormContainer = container.querySelector(
+			'[data-slot="new-chat-form-content"][aria-hidden="true"]',
+		);
 
 		expect(screen.getByRole('status', { name: 'Loading chat defaults...' })).toBeTruthy();
 		expect(hiddenFormContainer).toBeTruthy();
@@ -293,13 +674,19 @@ describe('NewChatForm', () => {
 		await waitFor(() => {
 			expect(screen.queryByRole('status', { name: 'Loading chat defaults...' })).toBeNull();
 		});
-		expect(container.querySelector('.space-y-6[aria-hidden="true"]')).toBeNull();
 		expect(
-			container.querySelector('.space-y-6[aria-hidden="false"]')?.contains(projectPathInput),
+			container.querySelector('[data-slot="new-chat-form-content"][aria-hidden="true"]'),
+		).toBeNull();
+		expect(
+			container
+				.querySelector('[data-slot="new-chat-form-content"][aria-hidden="false"]')
+				?.contains(projectPathInput),
 		).toBe(true);
-		expect(container.querySelector('.space-y-6[aria-hidden="false"]')?.contains(messageInput)).toBe(
-			true,
-		);
+		expect(
+			container
+				.querySelector('[data-slot="new-chat-form-content"][aria-hidden="false"]')
+				?.contains(messageInput),
+		).toBe(true);
 	});
 
 	it('does not add bottom padding outside the shared composer bar', () => {
@@ -605,9 +992,11 @@ describe('NewChatForm', () => {
 		stubMatchMedia(false);
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'Review the API in /workspace/project',
 		});
@@ -627,6 +1016,7 @@ describe('NewChatForm', () => {
 				arguments: { type: 'value', value: 'the API' },
 				context: {
 					type: 'new-chat',
+					executorId: 'local',
 					chatId: PROSPECTIVE_CHAT_ID,
 					projectPath: '/workspace/project',
 				},
@@ -642,6 +1032,46 @@ describe('NewChatForm', () => {
 		);
 	});
 
+	it('inserts a named preamble into a new-chat draft', async () => {
+		stubMatchMedia(false);
+		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
+			success: true,
+			source: 'preamble',
+			sourceId: '00000000-0000-4000-8000-000000000001',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'manual',
+			contextExecutorId: 'local',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'PREAMBLE',
+		});
+		const onStartChat = vi.fn();
+		const messageInput = await renderSubmittableForm(onStartChat, {
+			preambleSnapshot: {
+				revision: 1,
+				preambles: [
+					{
+						id: '00000000-0000-4000-8000-000000000001',
+						enabled: false,
+						title: 'Manual',
+						snippetShortName: 'manual',
+						content: 'Literal {{arguments}} for {{chat_id}}',
+						scope: { type: 'global' },
+						agentIds: [],
+						tagFilter: { mode: 'any', tags: [] },
+						createdAt: '2026-01-01T00:00:00.000Z',
+						updatedAt: '2026-01-01T00:00:00.000Z',
+					},
+				],
+			},
+		});
+		await inputAtCaret(messageInput, 'Before ;;manual after', 'Before ;;manual'.length);
+		await fireEvent.click(await screen.findByRole('option', { name: /^manual\b/ }));
+
+		await waitFor(() => expect(messageInput.value).toBe('Before PREAMBLE after'));
+		expect(screen.queryByRole('textbox', { name: 'Arguments' })).toBeNull();
+		expect(onStartChat).not.toHaveBeenCalled();
+	});
+
 	it('mints the prospective ID lazily and clears it on reseed', async () => {
 		stubMatchMedia(false);
 		vi.mocked(clientChatId.createClientChatId)
@@ -650,9 +1080,11 @@ describe('NewChatForm', () => {
 			.mockReturnValueOnce(RESEEDED_CHAT_ID);
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'expanded prompt',
 		});
@@ -702,9 +1134,11 @@ describe('NewChatForm', () => {
 		await fireEvent.input(messageInput, { target: { value: 'after reseed' } });
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -735,9 +1169,11 @@ describe('NewChatForm', () => {
 		stubMatchMedia(false);
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValue({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'expanded',
 		});
@@ -757,6 +1193,7 @@ describe('NewChatForm', () => {
 				arguments: { type: 'default' },
 				context: {
 					type: 'new-chat',
+					executorId: 'local',
 					chatId: PROSPECTIVE_CHAT_ID,
 					projectPath: '/workspace/project',
 				},
@@ -770,6 +1207,7 @@ describe('NewChatForm', () => {
 				arguments: { type: 'value', value: '' },
 				context: {
 					type: 'new-chat',
+					executorId: 'local',
 					chatId: PROSPECTIVE_CHAT_ID,
 					projectPath: '/workspace/project',
 				},
@@ -782,9 +1220,11 @@ describe('NewChatForm', () => {
 		stubMatchMedia(false);
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'EXPANDED',
 		});
@@ -810,6 +1250,7 @@ describe('NewChatForm', () => {
 				arguments: { type: 'value', value: '' },
 				context: {
 					type: 'new-chat',
+					executorId: 'local',
 					chatId: PROSPECTIVE_CHAT_ID,
 					projectPath: '/workspace/project',
 				},
@@ -822,9 +1263,11 @@ describe('NewChatForm', () => {
 		stubMatchMedia(false);
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'EXPANDED',
 		});
@@ -849,6 +1292,7 @@ describe('NewChatForm', () => {
 				arguments: { type: 'value', value: 'saved default' },
 				context: {
 					type: 'new-chat',
+					executorId: 'local',
 					chatId: PROSPECTIVE_CHAT_ID,
 					projectPath: '/workspace/project',
 				},
@@ -872,13 +1316,17 @@ describe('NewChatForm', () => {
 		expect(onStartChat).not.toHaveBeenCalled();
 	});
 
-	it('rejects a menu expansion when the selected snippet identity changed', async () => {
+	it.each([
+		['source', { source: 'preamble' as const, sourceId: 'snippet-review' }],
+		['ID', { source: 'snippet' as const, sourceId: 'replacement-review' }],
+	])('rejects a menu expansion when the selected snippet %s changed', async (_change, identity) => {
 		stubMatchMedia(false);
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'replacement-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			...identity,
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -902,9 +1350,11 @@ describe('NewChatForm', () => {
 		stubMatchMedia(false);
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-02T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-02T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -985,9 +1435,11 @@ describe('NewChatForm', () => {
 		await fireEvent.input(pathInput, { target: { value: '/workspace/other' } });
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -1028,9 +1480,11 @@ describe('NewChatForm', () => {
 		expect(onStartChat).not.toHaveBeenCalled();
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -1067,9 +1521,11 @@ describe('NewChatForm', () => {
 		expect(expansionOptions?.signal?.aborted).toBe(true);
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -1107,9 +1563,11 @@ describe('NewChatForm', () => {
 		expect(expansionOptions?.signal?.aborted).toBe(false);
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'expansion still applies',
 		});
@@ -1140,9 +1598,11 @@ describe('NewChatForm', () => {
 		expect(onStartChat).not.toHaveBeenCalled();
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});

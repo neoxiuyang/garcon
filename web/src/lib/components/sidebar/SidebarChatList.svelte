@@ -7,7 +7,7 @@
 	import {
 		SidebarChatReorderState,
 		type SidebarChatReorderRequest,
-	} from './sidebar-chat-reorder-state.svelte';
+	} from './sidebar-chat-reorder-state.svelte.ts';
 	import {
 		buildSidebarChatOrderMap,
 		buildSidebarRowModel,
@@ -17,9 +17,10 @@
 		DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
 		type SidebarDisplayOptions,
 	} from './sidebar-display-options';
-	import { sortChatsByRecencyDesc } from './chat-recency-sort';
+	import { prioritizeOptimisticArchives, sortSidebarChatsByRecency } from './chat-recency-sort';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
 	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy.js';
 	import type {
 		PersistedChatOrderGroup,
 		RelativeChatOrderPlacement,
@@ -48,13 +49,15 @@
 		onStartRenameChat: (chat: ChatSessionRecord) => void;
 		onTogglePinned: (chatId: string) => void;
 		onToggleArchive: (chatId: string) => void;
+		isArchiveMutationPending?: (chatId: string) => boolean;
+		isChatOptimisticallyArchived?: (chatId: string) => boolean;
 		onShowDetails: (chat: ChatSessionRecord) => void;
 		onForkChat: (sourceChatId: string) => void;
 		onShareChat: (chat: ChatSessionRecord) => void;
 		onTagClick?: (tag: string) => void;
 		onManageTags?: (chat: ChatSessionRecord) => void;
 		onOpenInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
-		newWindowBlocked?: boolean;
+		newWindowEdges: WorkspaceSplitAdmissions;
 		onQuickMove: (
 			list: PersistedChatOrderGroup,
 			chatId: string,
@@ -87,25 +90,29 @@
 		onStartRenameChat,
 		onTogglePinned,
 		onToggleArchive,
+		isArchiveMutationPending = () => false,
+		isChatOptimisticallyArchived = () => false,
 		onShowDetails,
 		onForkChat,
 		onShareChat,
 		onTagClick,
 		onManageTags,
 		onOpenInNewWindow,
-		newWindowBlocked = false,
+		newWindowEdges,
 		onQuickMove,
 		onSortChatOrder,
 	}: SidebarChatListProps = $props();
 
 	let isFiltered = $derived(searchFilter.trim().length > 0);
 	let sortByRecent = $derived(displayOptions.sortMode === 'recent');
-	// Recent-activity sort ranks every chat newest-first within its pin/archive
-	// group; manual order defers to the server-persisted drag order. Filtered
-	// results are already recency-ordered upstream, so re-sorting is idempotent.
+	// Filtered results arrive recency-ordered upstream; re-sorting only applies
+	// the pinned placement policy.
 	let displayedChats = $derived.by(() => {
 		const source = isFiltered ? filteredChats : chats;
-		return sortByRecent ? sortChatsByRecencyDesc(source) : source;
+		const sorted = sortByRecent
+			? sortSidebarChatsByRecency(source, displayOptions.pinnedInsertPosition)
+			: source;
+		return prioritizeOptimisticArchives(sorted, chats, isChatOptimisticallyArchived);
 	});
 	let showChats = $derived(!isLoading && chats.length > 0 && displayedChats.length > 0);
 	let hasPinnedChats = $derived(partitionSidebarChats(chats).hasPinned);
@@ -128,8 +135,9 @@
 		},
 	});
 
-	let virtualRowModel = $derived.by(() =>
-		buildSidebarRowModel({
+	let virtualRowModel = $derived.by(() => {
+		if (!reorder.hasOverrides) return baseRowModel;
+		return buildSidebarRowModel({
 			displayedChats,
 			orders: {
 				pinned: reorder.orderFor('pinned'),
@@ -141,8 +149,8 @@
 			inactivityDuration: displayOptions.inactivityDuration,
 			groupNestedProjectPaths: displayOptions.groupNestedProjectPaths,
 			collapsedProjectKeys,
-		}),
-	);
+		});
+	});
 
 	$effect(() => {
 		reorder.reconcile();
@@ -223,13 +231,14 @@
 		{onStartRenameChat}
 		{onTogglePinned}
 		{onToggleArchive}
+		{isArchiveMutationPending}
 		{onShowDetails}
 		{onForkChat}
 		{onShareChat}
 		{onTagClick}
 		{onManageTags}
 		{onOpenInNewWindow}
-		{newWindowBlocked}
+		{newWindowEdges}
 		{onSortChatOrder}
 		{onEnterMultiSelect}
 		{onMultiSelectToggle}

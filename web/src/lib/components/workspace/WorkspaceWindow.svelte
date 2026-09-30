@@ -25,6 +25,7 @@
 	import type { ChatDraftAppend } from '$lib/chat/composer/chat-draft-append.js';
 	import PortableSurfaceFrame from './PortableSurfaceFrame.svelte';
 	import WorkspaceWindowTitleBar from './WorkspaceWindowTitleBar.svelte';
+	import type { WorkspaceWindowTitlebarMetrics } from './workspace-window-chrome.js';
 	import type { WorkspaceWindowSurfaceMenuItems } from './workspace-window-menu-contract.js';
 	import { cn } from '$lib/utils/cn';
 	import * as m from '$lib/paraglide/messages.js';
@@ -40,7 +41,9 @@
 		labelFor,
 		panelActions,
 		composerInsetPx,
+		composerNoticeShown,
 		subagentToolbar,
+		titlebarMetrics,
 		surfaceMenuItems,
 		frameBridge,
 		surfaceStyle,
@@ -57,7 +60,9 @@
 		labelFor: (surfaceId: string) => string;
 		panelActions: ConversationPanelActions | null;
 		composerInsetPx: number;
+		composerNoticeShown: boolean;
 		subagentToolbar: SubagentToolbarState;
+		titlebarMetrics: WorkspaceWindowTitlebarMetrics;
 		surfaceMenuItems?: WorkspaceWindowSurfaceMenuItems;
 		frameBridge(surfaceId: string): SurfaceFrameBridge;
 		surfaceStyle: string;
@@ -118,8 +123,11 @@
 	);
 	const dropLayerInsetClass = $derived.by(() => {
 		if (dnd.payload?.kind === 'chat') return 'inset-0';
-		return 'inset-x-0 bottom-0 top-10';
+		return 'inset-x-0 bottom-0';
 	});
+	const dropLayerTopPx = $derived(
+		dnd.payload?.kind === 'chat' ? undefined : titlebarMetrics.heightPx,
+	);
 
 	function dropZoneLabel(zone: WorkspaceWindowDropZonePresentation): string {
 		switch (zone.zone) {
@@ -138,11 +146,18 @@
 
 	function resultLabel(): string {
 		if (!activeDropTarget) return '';
-		if (activeDropTarget.blockedReason === 'max-windows') {
-			return m.workspace_drop_zone_max_windows();
+		switch (activeDropTarget.blockedReason) {
+			case 'same-window':
+				return m.workspace_drop_zone_same_window();
+			case 'too-small':
+				return m.workspace_drop_zone_too_small();
+			case 'resource-ceiling':
+				return m.workspace_drop_zone_window_limit();
+			case 'fullscreen':
+				return m.workspace_drop_zone_exit_fullscreen();
 		}
-		if (activeDropTarget.blockedReason === 'same-window') {
-			return m.workspace_drop_zone_same_window();
+		if (dnd.payload?.kind === 'chat' && dnd.hasChatPlacement(dnd.payload.chatId)) {
+			return m.workspace_show_existing_chat();
 		}
 		if (
 			activeDropTarget.zone === 'center' &&
@@ -257,11 +272,23 @@
 	ondragleave={(event) => dnd.handleWindowDragLeave(event)}
 	ondrop={(event) => void handleDrop(event)}
 >
-	<WorkspaceWindowTitleBar {workspaceWindow} {labelFor} {dnd} {isCurrent} {surfaceMenuItems}>
+	<WorkspaceWindowTitleBar
+		{workspaceWindow}
+		{labelFor}
+		{dnd}
+		{isCurrent}
+		{surfaceMenuItems}
+		{titlebarMetrics}
+	>
 		{#snippet auxiliaryActions()}
 			{#if activeChatIsLive && subagentToolbar.model}
 				<SubagentManagementControl
 					model={subagentToolbar.model}
+					sizing={{
+						controlHeightPx: titlebarMetrics.controlSizePx + 4,
+						iconSizePx: titlebarMetrics.iconSizePx,
+						fontSizePx: titlebarMetrics.labelFontSizePx + 2,
+					}}
 					onJumpToTool={(anchorId) => subagentToolbar.jumpToTool(anchorId)}
 				/>
 			{/if}
@@ -270,8 +297,8 @@
 	<div
 		class={cn(
 			'relative min-h-0 flex-1 overflow-hidden',
-			hasLeftSeparator && 'ml-3',
-			hasRightSeparator && 'mr-3',
+			hasLeftSeparator && 'any-pointer-coarse:ml-3',
+			hasRightSeparator && 'any-pointer-coarse:mr-3',
 		)}
 		data-workspace-window-content={workspaceWindow.id}
 	>
@@ -305,6 +332,7 @@
 							isVisible={isVisible && chatIsActive}
 							actions={panelActions}
 							composerInsetPx={activeChatOwnsComposer ? composerInsetPx : 0}
+							composerNoticeShown={activeChatOwnsComposer && composerNoticeShown}
 						/>
 					{/key}
 				{:else if isVisible && chatIsActive && (activeChatPresentation === 'loading' || (activeChat && !activePanel))}
@@ -333,9 +361,10 @@
 			{/if}
 		{/each}
 	</div>
-	{#if dnd.isDragging}
+	{#if dnd.isDragging && (!dnd.hasChatDropTarget(workspaceWindow.id) || activeDropTarget)}
 		<div
 			class={cn('pointer-events-auto absolute z-50', dropLayerInsetClass)}
+			style:top={dropLayerTopPx === undefined ? undefined : `${dropLayerTopPx}px`}
 			data-workspace-window-drop-layer={workspaceWindow.id}
 			role="status"
 			aria-label={m.workspace_window_drop_target()}

@@ -1,12 +1,8 @@
 <script lang="ts">
-	import { onMount, untrack } from 'svelte';
+	import { untrack } from 'svelte';
 	import SidebarContent from './SidebarContent.svelte';
 	import SidebarSearchDock from './SidebarSearchDock.svelte';
 	import SidebarSelectionBar from './SidebarSelectionBar.svelte';
-	import SidebarSearchDialog from './SidebarSearchDialog.svelte';
-	import { searchResultNavigation } from '$lib/chat/actions/search-result-navigation.svelte.js';
-	import SavedSearchManagerDialog from './SavedSearchManagerDialog.svelte';
-	import SavedSearchEditorDialog from './SavedSearchEditorDialog.svelte';
 	import {
 		getAppShell,
 		getMinuteClock,
@@ -17,6 +13,7 @@
 		getSidebarSearch,
 		getRemoteSettings,
 	} from '$lib/context';
+	import type { ChatArchiveMutation } from '$lib/chat/sessions/chat-sessions-contract';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
 	import type {
 		PersistedChatOrderGroup,
@@ -27,24 +24,24 @@
 	import { SidebarController, type SidebarBulkAction } from './sidebar-controller.svelte';
 	import { SidebarBulkDeleteState } from './sidebar-bulk-delete-state.svelte';
 	import { SidebarChatSelectionState } from '$lib/components/sidebar/sidebar-chat-selection-state.svelte.js';
-	import { addTagToQuery } from '$lib/sidebar/search/sidebar-search.js';
-	import { transcriptSearchFacetSignature } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
+	import { addTagToQuery } from '$shared/chat-filter-query';
 	import { buildSidebarDisplayChatIds, buildSidebarProjectKeys } from './sidebar-row-model';
-	import { SIDEBAR_SECTION_COLLAPSE_KEYS } from './sidebar-virtual-chat-list';
+	import {
+		SIDEBAR_SECTION_COLLAPSE_KEYS,
+		sidebarSectionProjectKey,
+	} from './sidebar-virtual-chat-list';
 	import {
 		sidebarGroupingUsesProjects,
 		type SidebarDisplayOptions,
 	} from './sidebar-display-options';
-	import type {
-		SidebarChatGrouping,
-		SidebarChatItemLayout,
-		SidebarSortMode,
-	} from '$lib/stores/local-settings.svelte';
-	import type { SavedChatSearch } from '$lib/api/settings';
+	import type { SidebarChatGrouping, SidebarSortMode } from '$lib/stores/local-settings.svelte';
+	import type { ChatItemLayout } from '$lib/layout/chat-item-layout.js';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import { Button } from '$lib/components/ui/button';
 	import * as m from '$lib/paraglide/messages.js';
 	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy.js';
+	import type { SavedChatSearch } from '$lib/api/settings';
 
 	interface QuickMoveWrite {
 		list: PersistedChatOrderGroup;
@@ -70,6 +67,10 @@
 		onRequestRenameChat: (chat: ChatSessionRecord) => void;
 		onTogglePinned: (chatId: string) => Promise<void> | void;
 		onToggleArchive: (chatId: string) => Promise<void> | void;
+		isArchiveMutationPending?: (chatId: string) => boolean;
+		isChatOptimisticallyArchived?: (chatId: string) => boolean;
+		startArchivingChats?: (chatIds: readonly string[]) => ChatArchiveMutation;
+		startUnarchivingChats?: (chatIds: readonly string[]) => ChatArchiveMutation;
 		onShowDetails: (chat: ChatSessionRecord) => void;
 		onForkChat: (sourceChatId: string) => Promise<void> | void;
 		onShareChat: (chat: ChatSessionRecord) => void;
@@ -78,8 +79,10 @@
 		chatListAutohideAvailable?: boolean;
 		onChatListAutohideChange?: (enabled: boolean) => void;
 		onShowScheduledPrompts: () => void;
+		onShowPreambles: () => void;
+		onShowSnippets: () => void;
 		onShowSettings: () => void;
-		newWindowBlocked: boolean;
+		newWindowEdges: WorkspaceSplitAdmissions;
 	}
 
 	let {
@@ -95,6 +98,10 @@
 		onRequestRenameChat,
 		onTogglePinned,
 		onToggleArchive,
+		isArchiveMutationPending = () => false,
+		isChatOptimisticallyArchived = () => false,
+		startArchivingChats = () => ({ chatIds: [], completion: Promise.resolve() }),
+		startUnarchivingChats = () => ({ chatIds: [], completion: Promise.resolve() }),
 		onShowDetails,
 		onForkChat,
 		onShareChat,
@@ -103,8 +110,10 @@
 		chatListAutohideAvailable = false,
 		onChatListAutohideChange,
 		onShowScheduledPrompts,
+		onShowPreambles,
+		onShowSnippets,
 		onShowSettings,
-		newWindowBlocked,
+		newWindowEdges,
 	}: SidebarProps = $props();
 	const appShell = getAppShell();
 	const notifications = getNotifications();
@@ -117,6 +126,15 @@
 		get onQuietRefresh() {
 			return onQuietRefresh;
 		},
+		get isArchiveMutationPending() {
+			return isArchiveMutationPending;
+		},
+		get startArchivingChats() {
+			return startArchivingChats;
+		},
+		get startUnarchivingChats() {
+			return startUnarchivingChats;
+		},
 	});
 
 	const selection = new SidebarChatSelectionState();
@@ -127,22 +145,14 @@
 	let isBulkOperating = $state(false);
 	let currentTime = $derived(minuteClock.currentTime);
 	let isMarkingAllRead = $state(false);
-	let transcriptSearchRetryVersion = $state(0);
 	let displayOptions = $derived<SidebarDisplayOptions>({
 		grouping: localSettings.sidebarGrouping,
 		inactivityDuration: localSettings.sidebarInactivityDuration,
 		groupNestedProjectPaths: localSettings.sidebarGroupNestedProjectPaths,
 		chatItemLayout: localSettings.sidebarChatItemLayout,
 		sortMode: localSettings.sidebarSortMode,
+		pinnedInsertPosition: remoteSettings.snapshot?.ui?.pinnedInsertPosition ?? 'top',
 	});
-	let transcriptSearchTarget = $derived(
-		sidebarSearch.searchDialogOpen ? sidebarSearch.draftQuery : sidebarSearch.activeQuery,
-	);
-	let transcriptSearchChatSignature = $derived(transcriptSearchFacetSignature(chats));
-	let transcriptSearchEnabled = $derived(
-		remoteSettings.snapshot?.features?.transcriptSearch.enabled === true,
-	);
-
 	let visibleUnreadChatIds = $derived.by(() =>
 		sidebarSearch.filteredChats
 			.filter((chat) => chat.isUnread && Boolean(chat.lastActivityAt))
@@ -155,6 +165,9 @@
 			currentTime,
 			inactivityDuration: displayOptions.inactivityDuration,
 			sortMode: displayOptions.sortMode,
+			pinnedInsertPosition: displayOptions.pinnedInsertPosition,
+			isChatOptimisticallyArchived,
+			optimisticArchiveOrder: chats,
 			groupNestedProjectPaths: displayOptions.groupNestedProjectPaths,
 			collapsedProjectKeys: projectCollapse.collapsedProjectKeys,
 		}),
@@ -165,32 +178,14 @@
 			displayedChats: chats,
 			groupNestedProjectPaths: displayOptions.groupNestedProjectPaths,
 		});
-		// Activity sections collapse through the same store; their keys stay in
+		projectKeys.push(
+			...projectKeys.map((projectKey) => sidebarSectionProjectKey('inactive', projectKey)),
+		);
+		// Cross-project sections collapse through the same store; their keys stay in
 		// the pruning allowlist regardless of mode so section collapse
 		// preferences survive grouping-mode switches, like project keys do.
 		projectKeys.push(...SIDEBAR_SECTION_COLLAPSE_KEYS);
 		return projectKeys;
-	});
-
-	$effect(() => {
-		const query = transcriptSearchTarget;
-		const enabled = transcriptSearchEnabled;
-		transcriptSearchChatSignature;
-		transcriptSearchRetryVersion;
-		if (!enabled || !query.trim()) {
-			sidebarSearch.clearTranscriptSearch();
-			return;
-		}
-
-		const controller = new AbortController();
-		const timeoutId = setTimeout(() => {
-			void sidebarSearch.refreshTranscriptSearch(query, { signal: controller.signal });
-		}, 150);
-
-		return () => {
-			clearTimeout(timeoutId);
-			controller.abort();
-		};
 	});
 
 	function handleChatClick(chatId: string) {
@@ -237,10 +232,9 @@
 	async function handleSortChatOrder(sortKey: ChatOrderSortKey): Promise<void> {
 		try {
 			const response = await controller.sortChatOrder(sortKey);
-			if (response.changed) {
-				notifications.info(m.notifications_reorder_chats_applied());
-				appShell.requestSidebarRecenterToSelected();
-			}
+			if (!response.changed) return;
+			notifications.info(m.notifications_reorder_chats_applied());
+			appShell.requestSidebarRecenterToSelected();
 		} catch (error) {
 			reportActionFailure(
 				'Failed to sort manual chat order:',
@@ -306,17 +300,19 @@
 		userMessage: string,
 	) {
 		isBulkOperating = true;
+		const operation = controller.startBulkOperation(action, {
+			selectedChats,
+			allChats: chats,
+			displayedChatIds,
+			selectedChatId,
+		});
+		if (operation.nextSelectedChatId) {
+			onChatSelect(operation.nextSelectedChatId);
+		} else if (operation.shouldCreateNewChat) {
+			onNewChat();
+		}
 		try {
-			const result = await controller.runBulkOperation(action, {
-				selectedChats,
-				allChats: chats,
-				selectedChatId,
-			});
-			if (result.nextSelectedChatId) {
-				onChatSelect(result.nextSelectedChatId);
-			} else if (result.shouldCreateNewChat) {
-				onNewChat();
-			}
+			await operation.completion;
 		} catch (error) {
 			reportActionFailure(logMessage, userMessage, error);
 		} finally {
@@ -392,7 +388,7 @@
 		localSettings.toggle('sidebarGroupNestedProjectPaths');
 	}
 
-	function handleSetChatItemLayout(layout: SidebarChatItemLayout): void {
+	function handleSetChatItemLayout(layout: ChatItemLayout): void {
 		localSettings.set('sidebarChatItemLayout', layout);
 	}
 
@@ -411,20 +407,6 @@
 		localSettings.set('chatListDock', enabled ? 'right' : 'left');
 	}
 
-	// Search dialog actions.
-
-	function handleSearchSelectChat(chatId: string) {
-		sidebarSearch.confirmSearchDialog();
-		void sidebarSearch.openTranscriptResult(chatId, (id, seq) => {
-			if (seq !== null) searchResultNavigation.set(id, seq);
-			onChatSelect(id);
-		});
-	}
-
-	function handleApplySavedSearch(search: SavedChatSearch) {
-		sidebarSearch.updateDraftQuery(search.query);
-	}
-
 	function handleApplySidebarMenuSearch(query: string) {
 		sidebarSearch.applyQuery(query);
 	}
@@ -436,14 +418,6 @@
 	function handleClearActiveQuery() {
 		sidebarSearch.applyQuery('');
 	}
-
-	// Lifecycle.
-
-	onMount(() =>
-		appShell.onSidebarSearchRequested(() => {
-			sidebarSearch.toggleSearchDialog();
-		}),
-	);
 </script>
 
 <!-- The container delegates bubbled Escape handling for the sidebar subtree. Follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register. -->
@@ -485,6 +459,8 @@
 			onApplyPillSearch={handleApplySidebarPillSearch}
 			onClearActiveQuery={handleClearActiveQuery}
 			{onShowScheduledPrompts}
+			{onShowPreambles}
+			{onShowSnippets}
 			{onShowSettings}
 		/>
 	</div>
@@ -515,6 +491,8 @@
 			onToggleArchive={(id) => {
 				void onToggleArchive(id);
 			}}
+			{isArchiveMutationPending}
+			{isChatOptimisticallyArchived}
 			{onShowDetails}
 			onForkChat={(id) => {
 				void onForkChat(id);
@@ -523,7 +501,7 @@
 			onTagClick={handleTagClick}
 			{onManageTags}
 			onOpenInNewWindow={onOpenChatInNewWindow}
-			{newWindowBlocked}
+			{newWindowEdges}
 			onQuickMove={handleQuickMove}
 			onSortChatOrder={handleSortChatOrder}
 		/>
@@ -613,88 +591,6 @@
 				onclick={() => {
 					void confirmBulkDelete();
 				}}>{m.sidebar_actions_delete()}</Button
-			>
-		</Dialog.Footer>
-	</Dialog.Content>
-</Dialog.Root>
-
-<SidebarSearchDialog
-	open={sidebarSearch.searchDialogOpen}
-	query={sidebarSearch.draftQuery}
-	filteredChats={sidebarSearch.dialogDisplayChats}
-	savedSearches={sidebarSearch.searchDialogSavedSearches}
-	transcriptMatchesByChatId={sidebarSearch.transcriptSearchResultsByChatId}
-	{transcriptSearchEnabled}
-	transcriptSearchLoading={sidebarSearch.transcriptSearchLoading}
-	transcriptSearchIndexing={sidebarSearch.transcriptSearchIndexing}
-	transcriptSearchIndex={sidebarSearch.transcriptSearchIndex}
-	transcriptSearchStatus={sidebarSearch.transcriptSearchStatus}
-	transcriptSearchError={sidebarSearch.transcriptSearchError}
-	{currentTime}
-	highlightedIndex={sidebarSearch.highlightedResultIndex}
-	onQueryChange={(q) => sidebarSearch.updateDraftQuery(q)}
-	onSelectChat={handleSearchSelectChat}
-	onApplySavedSearch={handleApplySavedSearch}
-	onOpenManager={() => sidebarSearch.openManagerFromSearchDialog()}
-	onCreateSavedSearch={() => sidebarSearch.openEditorForCreateFromSearchDialog()}
-	onHighlightChange={(i) => {
-		sidebarSearch.highlightedResultIndex = i;
-	}}
-	onRetryTranscriptSearch={() => {
-		transcriptSearchRetryVersion += 1;
-	}}
-	reduceMotion={localSettings.reduceMotion}
-	onClose={() => sidebarSearch.closeSearchDialog()}
-/>
-
-<SavedSearchManagerDialog
-	open={sidebarSearch.managerOpen}
-	searches={sidebarSearch.savedSearches}
-	onClose={() => sidebarSearch.closeManager()}
-	onAdd={() => sidebarSearch.openEditorForCreate()}
-	onEdit={(search) => sidebarSearch.openEditorForEdit(search)}
-	onDelete={(id) => sidebarSearch.requestDelete(id)}
-	onReorder={(oldOrder, newOrder) => {
-		void sidebarSearch.reorder(oldOrder, newOrder);
-	}}
-/>
-
-<SavedSearchEditorDialog
-	editorState={sidebarSearch.editorState}
-	onClose={() => {
-		sidebarSearch.closeEditor();
-	}}
-	onSave={(data, searchId) => sidebarSearch.saveEditor(data, searchId)}
-/>
-
-<Dialog.Root
-	open={sidebarSearch.deleteConfirmation !== null}
-	onOpenChange={(open) => {
-		if (!open) sidebarSearch.clearDeleteConfirmation();
-	}}
->
-	<Dialog.Content
-		onOpenAutoFocus={(e) => {
-			e.preventDefault();
-			sidebarSearch.deleteButtonRef?.focus();
-		}}
-	>
-		<Dialog.Header>
-			<Dialog.Title>{m.sidebar_saved_searches_confirm_delete()}</Dialog.Title>
-			<Dialog.Description
-				>{m.sidebar_saved_searches_confirm_delete_description()}</Dialog.Description
-			>
-		</Dialog.Header>
-		<Dialog.Footer>
-			<Button variant="outline" onclick={() => sidebarSearch.clearDeleteConfirmation()}
-				>{m.sidebar_actions_cancel()}</Button
-			>
-			<Button
-				variant="destructive"
-				onclick={() => {
-					void sidebarSearch.confirmDelete();
-				}}
-				bind:ref={sidebarSearch.deleteButtonRef}>{m.sidebar_actions_delete()}</Button
 			>
 		</Dialog.Footer>
 	</Dialog.Content>

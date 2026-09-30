@@ -4,16 +4,22 @@ import type { NewChatFormState } from '$lib/chat/new-chat/new-chat-form-state.sv
 import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
 import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 import type { SessionAgentId } from '$lib/types/app';
+import type { AppShellStore } from '$lib/stores/app-shell.svelte';
 
 vi.mock(
 	'$lib/components/model-selector/ComposerModelSelector.svelte',
 	async () => import('./ComposerModelSelectorTestStub.svelte'),
 );
 
-const ScheduledNewChatComposer = (await import('../ScheduledNewChatComposer.svelte')).default;
+const ScheduledNewChatComposerTestHost = (await import('./ScheduledNewChatComposerTestHost.svelte'))
+	.default;
 
-function makeStartup(modelSelectionError: string | null = null): NewChatFormState {
+function makeStartup(modelSelectionError: string | null = null, executorId = 'local'): NewChatFormState {
 	return {
+		executorId,
+		localMachine: executorId === 'local',
+		gitAvailable: true,
+		filesAvailable: true,
 		agentId: 'claude',
 		modelValue: 'opus',
 		modelSelectionTarget: null,
@@ -60,20 +66,36 @@ function makeStartup(modelSelectionError: string | null = null): NewChatFormStat
 		setAgentSetting: vi.fn(),
 		selectAgent: vi.fn(),
 		selectModel: vi.fn(),
+		preambles: {
+			choice: { mode: 'defaults' },
+			preview: { catalogRevision: 0, eligiblePreambles: [], unavailable: [] },
+			previewLoading: false,
+			configurable: true,
+			canLoadAutomaticPreview: true,
+			canonicalProjectPath: '/workspace/project',
+			catalogChanged: vi.fn(),
+			refreshPreview: vi.fn(),
+			setExplicit: vi.fn(),
+			resetToDefaults: vi.fn(),
+			loadAutomaticPreview: vi.fn(),
+		},
 	} as unknown as NewChatFormState;
 }
 
 function renderComposer(
-	overrides: {
+		overrides: {
+		executorId?: string;
 		prompt?: string;
 		promptError?: string | null;
 		modelSelectionError?: string | null;
 		selectableAgentIds?: readonly SessionAgentId[];
+		isMobile?: boolean;
+		onAppShell?: (appShell: AppShellStore) => void;
 	} = {},
 ) {
 	const onPromptChange = vi.fn();
 	const onPromptKeydown = vi.fn();
-	const startup = makeStartup(overrides.modelSelectionError);
+	const startup = makeStartup(overrides.modelSelectionError, overrides.executorId);
 	const modelCatalog = {
 		getSelectableAgents: () => [],
 	} as unknown as ModelCatalogStore;
@@ -81,7 +103,7 @@ function renderComposer(
 		snapshot: { recentAgentSettings: [] },
 	} as unknown as RemoteSettingsStore;
 
-	const result = render(ScheduledNewChatComposer, {
+	const result = render(ScheduledNewChatComposerTestHost, {
 		startup,
 		modelCatalog,
 		remoteSettings,
@@ -89,15 +111,21 @@ function renderComposer(
 		prompt: overrides.prompt ?? '',
 		promptError: overrides.promptError ?? null,
 		knownTags: ['qa', 'review-needed'],
-		isMobile: false,
+		isMobile: overrides.isMobile ?? false,
 		onPromptChange,
 		onPromptKeydown,
+		onAppShell: overrides.onAppShell,
 	});
 
 	return { ...result, startup, onPromptChange, onPromptKeydown };
 }
 
 describe('ScheduledNewChatComposer', () => {
+	it('uses Files capability for remote Tab completion instead of a Local-only guard', async () => {
+		const { startup } = renderComposer({ executorId: '22222222-2222-4222-8222-222222222222' });
+		await fireEvent.keyDown(screen.getByLabelText('Project Path'), { key: 'Tab' });
+		expect(startup.handleTabCompletion).toHaveBeenCalledOnce();
+	});
 	it('keeps the prompt and new-chat controls in one composer surface', async () => {
 		const { container, startup } = renderComposer();
 		const configuration = container.querySelector('[data-slot="scheduled-new-chat-configuration"]');
@@ -107,6 +135,7 @@ describe('ScheduledNewChatComposer', () => {
 		const projectPath = screen.getByRole('textbox', { name: 'Project Path' });
 		const selectWorktree = screen.getByRole('button', { name: 'Select a different worktree' });
 		const addTags = screen.getByRole('button', { name: 'Add tags' });
+		const preambles = container.querySelector('[data-slot="scheduled-new-chat-preambles"]');
 
 		expect(configuration).toBeTruthy();
 		expect(composer).toBeTruthy();
@@ -117,11 +146,34 @@ describe('ScheduledNewChatComposer', () => {
 		expect(controls?.contains(modelSelector)).toBe(true);
 		expect(modelSelector.dataset.selectableAgentIds).toBe('claude,codex');
 		expect(composer?.contains(projectPath)).toBe(false);
+		expect(preambles).toBeTruthy();
+		expect(
+			screen.getByText('Defaults are evaluated when each scheduled chat is created.'),
+		).toBeTruthy();
+		expect(screen.getByText('No preambles currently apply')).toBeTruthy();
 
 		await fireEvent.click(selectWorktree);
 		expect(startup.openWorktreeModal).toHaveBeenCalledOnce();
 		await fireEvent.click(addTags);
 		expect(startup.toggleTagInput).toHaveBeenCalledOnce();
+	});
+
+	it('opens the shared picker and preserves the scheduled editor while managing the catalog', async () => {
+		let appShell!: AppShellStore;
+		renderComposer({ onAppShell: (value) => (appShell = value) });
+		appShell.openScheduledPrompts();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit preambles' }));
+		expect(screen.getByRole('dialog', { name: 'Chat preambles' })).toBeTruthy();
+		expect(
+			screen.getByText(
+				'Choose the preambles for chats created by this task. Defaults are evaluated at each run.',
+			),
+		).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Manage preambles' }));
+
+		expect(appShell.showScheduledPrompts).toBe(true);
+		expect(appShell.showPreambles).toBe(true);
 	});
 
 	it('forwards prompt input and keyboard events and renders validation feedback', async () => {
@@ -138,6 +190,16 @@ describe('ScheduledNewChatComposer', () => {
 
 		expect(onPromptChange).toHaveBeenCalledWith('Review the build');
 		expect(onPromptKeydown).toHaveBeenCalledOnce();
+	});
+
+	it('releases input focus before opening the directory browser on mobile', async () => {
+		const { startup } = renderComposer({ isMobile: true });
+		const projectPath = screen.getByRole('textbox', { name: 'Project Path' });
+
+		projectPath.focus();
+
+		expect(document.activeElement).not.toBe(projectPath);
+		expect(startup.handlePathFocus).toHaveBeenCalledOnce();
 	});
 
 	it('renders unavailable scheduled model feedback', () => {

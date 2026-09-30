@@ -142,24 +142,63 @@ describe('AppShellStore', () => {
 	});
 
 	describe('settings tabs', () => {
-		it('defaults unknown section requests to providers', () => {
+		it('defaults unknown sections to interface', () => {
 			const store = new AppShellStore();
 
 			store.openSettings('display');
-			expect(store.settingsTab).toBe('providers');
+			expect(store.settingsTab).toBe('interface');
 
-			store.openSettings('remote');
-			expect(store.settingsTab).toBe('remote');
+			store.openSettings('shortcuts');
+			expect(store.settingsTab).toBe('shortcuts');
+
+			store.openSettings('general');
+			expect(store.settingsTab).toBe('general');
 
 			store.setSettingsTab('other-agents');
 			expect(store.settingsTab).toBe('other-agents');
+
+			store.setSettingsTab('automation');
+			expect(store.settingsTab).toBe('automation');
+
+			store.setSettingsTab('notifications');
+			expect(store.settingsTab).toBe('notifications');
+		});
+
+		it('opens app and server tabs in one settings dialog', () => {
+			const store = new AppShellStore();
+			store.openSettings('github');
+			expect(store.showSettings).toBe(true);
+			expect(store.settingsTab).toBe('github');
+			store.setSettingsTab('shortcuts');
+			expect(store.settingsTab).toBe('shortcuts');
+			store.openSettings();
+			expect(store.settingsTab).toBe('interface');
+			store.closeSettings();
+			expect(store.showSettings).toBe(false);
+		});
+
+		it.each([
+			'openScheduledPrompts',
+			'openOnboardingWizard',
+			'openPreambles',
+			'openSnippets',
+		] as const)('%s closes settings', (open) => {
+			const store = new AppShellStore();
+			store.openSettings();
+			store[open]();
+			expect(store.showSettings).toBe(false);
+			store.openSettings();
+			expect(store.showScheduledPrompts).toBe(false);
+			expect(store.showOnboardingWizard).toBe(false);
+			expect(store.showPreambles).toBe(false);
+			expect(store.showSnippets).toBe(false);
 		});
 	});
 
 	describe('scheduled prompts dialog', () => {
 		it('opens independently and closes settings', () => {
 			const store = new AppShellStore();
-			store.openSettings('remote');
+			store.openSettings('general');
 
 			store.openScheduledPrompts();
 
@@ -173,13 +212,13 @@ describe('AppShellStore', () => {
 
 		it('closes without changing settings tab state', () => {
 			const store = new AppShellStore();
-			store.setSettingsTab('remote');
+			store.setSettingsTab('general');
 			store.openScheduledPrompts();
 
 			store.closeScheduledPrompts();
 
 			expect(store.showScheduledPrompts).toBe(false);
-			expect(store.settingsTab).toBe('remote');
+			expect(store.settingsTab).toBe('general');
 		});
 	});
 
@@ -187,7 +226,7 @@ describe('AppShellStore', () => {
 		it('opens exclusively and returns focus after a user close', async () => {
 			const store = new AppShellStore();
 			const returnFocus = vi.fn();
-			store.openSettings('remote');
+			store.openSettings('general');
 
 			store.openSnippets(returnFocus);
 
@@ -220,7 +259,7 @@ describe('AppShellStore', () => {
 		it('opens exclusively and closes other shell dialogs', async () => {
 			const store = new AppShellStore();
 			const returnFocus = vi.fn();
-			store.openSettings('remote');
+			store.openSettings('general');
 			store.openSnippets(returnFocus);
 
 			store.openOnboardingWizard();
@@ -237,7 +276,7 @@ describe('AppShellStore', () => {
 			const store = new AppShellStore();
 			store.openOnboardingWizard();
 
-			store.openSettings('local');
+			store.openSettings();
 
 			expect(store.showOnboardingWizard).toBe(false);
 			expect(store.showSettings).toBe(true);
@@ -261,13 +300,87 @@ describe('AppShellStore', () => {
 
 		it('closes without touching settings tab state', () => {
 			const store = new AppShellStore();
-			store.setSettingsTab('remote');
+			store.setSettingsTab('general');
 			store.openOnboardingWizard();
 
 			store.closeOnboardingWizard();
 
 			expect(store.showOnboardingWizard).toBe(false);
-			expect(store.settingsTab).toBe('remote');
+			expect(store.settingsTab).toBe('general');
+		});
+	});
+
+	describe('preambles dialog', () => {
+		it('opens exclusively with the other shell dialogs', () => {
+			const store = new AppShellStore();
+			store.openSettings('general');
+
+			store.openPreambles();
+
+			expect(store.showPreambles).toBe(true);
+			expect(store.showOnboardingWizard).toBe(false);
+			expect(store.showSettings).toBe(false);
+			expect(store.showScheduledPrompts).toBe(false);
+			expect(store.showSnippets).toBe(false);
+
+			store.openSnippets();
+			expect(store.showPreambles).toBe(false);
+			expect(store.showSnippets).toBe(true);
+
+			store.openOnboardingWizard();
+			store.openPreambles();
+			expect(store.showOnboardingWizard).toBe(false);
+			expect(store.showPreambles).toBe(true);
+
+			store.openScheduledPrompts();
+			expect(store.showPreambles).toBe(false);
+			expect(store.showScheduledPrompts).toBe(true);
+		});
+
+		it('closes without changing settings tab state', () => {
+			const store = new AppShellStore();
+			store.setSettingsTab('general');
+			store.openPreambles();
+
+			store.closePreambles();
+
+			expect(store.showPreambles).toBe(false);
+			expect(store.settingsTab).toBe('general');
+		});
+
+		it('restores the captured opener after catalog management closes', async () => {
+			const store = new AppShellStore();
+			const restore = vi.fn();
+			store.openPreambles(restore);
+
+			store.closePreambles();
+			await Promise.resolve();
+
+			expect(restore).toHaveBeenCalledOnce();
+		});
+
+		it('keeps the scheduled editor mounted during nested catalog management', async () => {
+			const store = new AppShellStore();
+			const restore = vi.fn();
+			store.openScheduledPrompts();
+
+			store.openPreamblesOverScheduledPrompts(restore);
+
+			expect(store.showScheduledPrompts).toBe(true);
+			expect(store.showPreambles).toBe(true);
+			store.closePreambles();
+			await Promise.resolve();
+			expect(store.showScheduledPrompts).toBe(true);
+			expect(restore).toHaveBeenCalledOnce();
+		});
+
+		it('captures both chat and transcript view for selection editing', () => {
+			const store = new AppShellStore();
+			store.openChatPreambleSelection('1783725900000200', '12345678-1234-4123-8123-123456789abc');
+			expect(store.chatPreambleSelectionTarget).toEqual({
+				chatId: '1783725900000200',
+				transcriptViewId: '12345678-1234-4123-8123-123456789abc',
+			});
 		});
 	});
 });

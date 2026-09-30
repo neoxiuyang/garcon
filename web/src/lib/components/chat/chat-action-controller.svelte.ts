@@ -1,43 +1,78 @@
 import * as m from '$lib/paraglide/messages.js';
+import { resolveArchiveReplacementChatId } from '$lib/chat/actions/archive-navigation';
+import { forkFailureNotice, requestChatFork } from '$lib/chat/actions/fork-chat-request.js';
+import { errorDetail } from '$lib/chat/conversation/conversation-submission-helpers.js';
+import { HandoffForkConfirmationState } from '$lib/chat/conversation/handoff-fork-confirmation.svelte.js';
+import { createClientChatId } from '$shared/client-chat-id';
 import { SidebarController } from '$lib/components/sidebar/sidebar-controller.svelte';
+import type { ChatArchiveMutation } from '$lib/chat/sessions/chat-sessions-contract';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
-import type { ChatActionDialogsState } from './chat-action-dialogs-state.svelte';
+import type {
+	ChatActionDialogsState,
+	ChatProjectPathDialog,
+} from './chat-action-dialogs-state.svelte';
+import { updateChatProjectPath } from '$lib/api/chats.js';
+import { resolveProject } from '$lib/api/project-resolution.js';
+import { effectiveExecutorId } from '$shared/executors';
 import type { ChatListEntry } from '$shared/chat-list';
+import type { ChatTagsMutationResponse } from '$shared/chat-tag-mutations';
 
 export interface ChatActionControllerDeps {
 	get chats(): ChatSessionRecord[];
+	get displayedChatIds(): readonly string[];
 	get selectedChatId(): string | null;
+	projectPathRevision: (chatId: string) => number;
 	onQuietRefresh: () => Promise<void> | void;
+	isArchiveMutationPending: (chatId: string) => boolean;
+	startArchivingChats: (chatIds: readonly string[]) => ChatArchiveMutation;
+	startUnarchivingChats: (chatIds: readonly string[]) => ChatArchiveMutation;
 	onSelectChat: (chatId: string) => void;
 	onNewChat: () => void;
 	onDeleteChat: (chatId: string) => Promise<void> | void;
 	onRenameChat: (chatId: string, newTitle: string) => Promise<void> | void;
-	onProjectPathUpdated: (
-		chatId: string,
-		patch: { projectPath: string; effectiveProjectKey: string },
-	) => void;
+	onProjectPathUpdated: (chatId: string, patch: { projectPath: string }) => void;
 	onUpsertServerChat: (entry: ChatListEntry) => void;
+	replaceChatTags: (input: {
+		chatId: string;
+		expectedTags: readonly string[];
+		tags: readonly string[];
+	}) => Promise<ChatTagsMutationResponse>;
 	onReloadChat?: (chatId: string) => Promise<void> | void;
 	notifyError: (message: string) => void;
+	/** Shows a notice until the returned function dismisses it. */
+	showProgress: (key: string, message: string) => () => void;
 	requestComposerFocus: () => void;
 	requestSidebarRecenter: () => void;
 }
 
 export class ChatActionController {
 	#sidebarController: SidebarController;
+	#projectPathRequestGeneration = new Map<string, symbol>();
+	readonly #pendingForks = new Set<string>();
+	readonly handoffForkConfirmation = new HandoffForkConfirmationState();
 
 	constructor(private readonly deps: ChatActionControllerDeps) {
 		this.#sidebarController = new SidebarController({
 			get onQuietRefresh() {
 				return deps.onQuietRefresh;
 			},
+			get isArchiveMutationPending() {
+				return deps.isArchiveMutationPending;
+			},
+			get startArchivingChats() {
+				return deps.startArchivingChats;
+			},
+			get startUnarchivingChats() {
+				return deps.startUnarchivingChats;
+			},
 		});
 	}
 
 	async togglePinned(chatId: string): Promise<void> {
+		if (this.deps.isArchiveMutationPending(chatId)) return;
 		const chat = this.deps.chats.find((entry) => entry.id === chatId);
 		const wasPinned = chat?.isPinned === true;
-		await this.run('Failed to toggle pinned:', m.notifications_pin_chat_failed(), async () => {
+		await this.run('Failed to toggle pinned:', (detail) => m.notifications_pin_chat_failed({ detail }), async () => {
 			await this.#sidebarController.togglePinned(chatId);
 			if (!wasPinned && this.deps.selectedChatId === chatId) {
 				this.deps.requestSidebarRecenter();
@@ -47,23 +82,31 @@ export class ChatActionController {
 
 	async toggleArchive(chatId: string): Promise<void> {
 		const chat = this.deps.chats.find((entry) => entry.id === chatId);
-		const wasArchived = chat?.isArchived === true;
-		const isSelectedChat = this.deps.selectedChatId === chatId;
-		const isArchivingSelectedChat = !wasArchived && isSelectedChat;
-		const chatIndex = this.deps.chats.findIndex((entry) => entry.id === chatId);
-		const neighborId =
-			isArchivingSelectedChat && chatIndex >= 0
-				? (this.deps.chats[chatIndex + 1]?.id ?? this.deps.chats[chatIndex - 1]?.id ?? null)
-				: null;
+		if (!chat || this.deps.isArchiveMutationPending(chatId)) return;
+		const wasArchived = chat.isArchived;
+		const isArchivingSelectedChat = !wasArchived && this.deps.selectedChatId === chatId;
+		let replacementChatId: string | null = null;
+		if (isArchivingSelectedChat) {
+			replacementChatId = resolveArchiveReplacementChatId({
+				archivingChatId: chatId,
+				displayedChatIds: this.deps.displayedChatIds,
+				isSelectableChat: (candidateId) => !this.deps.isArchiveMutationPending(candidateId),
+			});
+		}
 
-		await this.run('Failed to toggle archive:', m.notifications_archive_chat_failed(), async () => {
-			await this.#sidebarController.toggleArchive(chatId);
-			if (isArchivingSelectedChat) {
-				if (neighborId) this.deps.onSelectChat(neighborId);
-				else this.deps.onNewChat();
-				return;
-			}
-			if (wasArchived && isSelectedChat) {
+		const mutation = wasArchived
+			? this.deps.startUnarchivingChats([chatId])
+			: this.deps.startArchivingChats([chatId]);
+		if (!mutation.chatIds.includes(chatId)) return;
+
+		if (isArchivingSelectedChat) {
+			if (replacementChatId) this.deps.onSelectChat(replacementChatId);
+			else this.deps.onNewChat();
+		}
+
+		await this.run('Failed to toggle archive:', (detail) => m.notifications_archive_chat_failed({ detail }), async () => {
+			await mutation.completion;
+			if (wasArchived && this.deps.selectedChatId === chatId) {
 				this.deps.requestSidebarRecenter();
 			}
 		});
@@ -103,31 +146,97 @@ export class ChatActionController {
 		}
 	}
 
-	async updateTags(chatId: string, tags: string[]): Promise<void> {
-		await this.#sidebarController.updateTags(chatId, tags);
+	async updateTags(
+		chatId: string,
+		baseTags: readonly string[],
+		tags: readonly string[],
+	): Promise<void> {
+		await this.deps.replaceChatTags({ chatId, expectedTags: baseTags, tags });
 	}
 
-	async updateProjectPath(chatId: string, projectPath: string): Promise<void> {
-		const result = await this.#sidebarController.updateProjectPath(chatId, projectPath);
+	async updateProjectPath(target: ChatProjectPathDialog, projectPath: string): Promise<void> {
+		const { chatId, currentProjectPath: expectedProjectPath } = target;
+		const executorId = effectiveExecutorId(target.executorId);
+		const matchesOwner = (chat: ChatSessionRecord | undefined) =>
+			chat?.status === target.status &&
+			chat.agentOwnershipEpoch === target.agentOwnershipEpoch &&
+			effectiveExecutorId(chat.executorId) === executorId;
+		const chat = this.deps.chats.find((entry) => entry.id === chatId);
+		if (!matchesOwner(chat) || chat?.projectPath !== expectedProjectPath) {
+			throw new Error(m.sidebar_project_path_errors_target_changed());
+		}
+		const expectedRevision = this.deps.projectPathRevision(chatId);
+		const generation = Symbol();
+		this.#projectPathRequestGeneration.set(chatId, generation);
+		let nextPath: string;
+		try {
+			if (target.status === 'draft') {
+				const result = await resolveProject(
+					{ kind: 'path', executorId, projectPath: projectPath.trim() },
+					new AbortController().signal,
+				);
+				if (result.resolution.kind !== 'available')
+					throw new Error(m.workspace_project_unavailable());
+				nextPath = result.resolution.effectiveProjectKey;
+			} else {
+				if (!target.agentOwnershipEpoch)
+					throw new Error(m.sidebar_project_path_errors_target_changed());
+				const result = await updateChatProjectPath({
+					chatId,
+					projectPath,
+					expectedProjectPath,
+					expectedExecutorId: executorId,
+					expectedAgentOwnershipEpoch: target.agentOwnershipEpoch,
+				});
+				nextPath = result.projectPath;
+			}
+			if (this.#projectPathRequestGeneration.get(chatId) !== generation) return;
+		} finally {
+			if (this.#projectPathRequestGeneration.get(chatId) === generation) {
+				this.#projectPathRequestGeneration.delete(chatId);
+			}
+		}
+		const current = this.deps.chats.find((entry) => entry.id === chatId);
+		if (!matchesOwner(current)) return;
+		const currentProjectPath = current?.projectPath;
+		if (
+			currentProjectPath !== nextPath &&
+			(currentProjectPath !== expectedProjectPath ||
+				this.deps.projectPathRevision(chatId) !== expectedRevision)
+		)
+			return;
 		this.deps.onProjectPathUpdated(chatId, {
-			projectPath: result.projectPath,
-			effectiveProjectKey: result.effectiveProjectKey,
+			projectPath: nextPath,
 		});
 	}
 
 	async forkChat(sourceChatId: string): Promise<void> {
-		await this.run('Failed to fork chat:', m.notifications_fork_chat_failed(), async () => {
-			const entry = await this.#sidebarController.forkChat(sourceChatId);
-			this.deps.onUpsertServerChat(entry);
-			this.deps.onSelectChat(entry.id);
-		});
+		// A long fork would otherwise look idle and invite a duplicate fork.
+		if (this.#pendingForks.has(sourceChatId)) return;
+		this.#pendingForks.add(sourceChatId);
+		const dismiss = this.deps.showProgress(`fork:${sourceChatId}`, m.chat_notice_forking_chat());
+		try {
+			const result = await requestChatFork(
+				{ sourceChatId, chatId: createClientChatId() },
+				() => this.handoffForkConfirmation.ask(),
+			);
+			if (!result) return;
+			this.deps.onUpsertServerChat(result.chat);
+			this.deps.onSelectChat(result.chat.id);
+		} catch (error) {
+			console.error('Failed to fork chat:', error);
+			this.deps.notifyError(forkFailureNotice(error));
+		} finally {
+			dismiss();
+			this.#pendingForks.delete(sourceChatId);
+		}
 	}
 
 	async reloadChat(chatId: string): Promise<void> {
 		if (!this.deps.onReloadChat) return;
 		await this.run(
 			'Failed to reload chat from native history:',
-			m.sidebar_chats_reload_failed(),
+			(detail) => m.sidebar_chats_reload_failed({ detail }),
 			async () => {
 				await this.deps.onReloadChat?.(chatId);
 			},
@@ -136,14 +245,14 @@ export class ChatActionController {
 
 	private async run(
 		logMessage: string,
-		userMessage: string,
+		failureMessage: (detail: string) => string,
 		fn: () => Promise<void>,
 	): Promise<void> {
 		try {
 			await fn();
 		} catch (error) {
 			console.error(logMessage, error);
-			this.deps.notifyError(userMessage);
+			this.deps.notifyError(failureMessage(errorDetail(error)));
 		}
 	}
 }

@@ -25,13 +25,19 @@
 		getAppShell,
 		getChatSessions,
 		getFileSessions,
+		getExecutors,
 		getLocalSettings,
+		getNotifications,
 		getWorkspaceCoordinator,
 	} from '$lib/context';
 	import Markdown from './Markdown.svelte';
 	import type { MarkdownLinkNavigateEvent } from './Markdown.svelte';
 	import { resolveFileOpenTarget } from '$lib/chat/file-links/file-open-target.js';
 	import { resolveFileLinkTarget } from '$lib/chat/file-links/file-link-resolver.js';
+	import {
+		resolveChatReferenceTarget,
+		type ResolveChatReference,
+	} from '$lib/chat/transcript/chat-reference.js';
 	import PermissionRequestRow from './PermissionRequestRow.svelte';
 	import CompactionRow from './CompactionRow.svelte';
 	import AgentSwitchRow from './AgentSwitchRow.svelte';
@@ -126,21 +132,36 @@
 
 	const sessions = getChatSessions();
 	const fileSessions = getFileSessions();
+	const executors = getExecutors();
 	const appShell = getAppShell();
 	const workspace = getWorkspaceCoordinator();
+	const notifications = getNotifications();
 	const localSettings = getLocalSettings();
-	function resolveChatTitle(chatId: string): string | undefined {
-		return sessions.byId[chatId]?.title?.trim() || undefined;
-	}
 
-	const projectBasePath = $derived(appShell.projectBasePath);
 	const activeChatContext = $derived.by((): ConversationMessageChatContext | null => {
 		if (chatContext?.chatId) return chatContext;
 		const selected = sessions.selectedChat;
 		if (!selected?.id) return null;
-		return { chatId: selected.id, projectPath: selected.projectPath ?? null };
+		return {
+			chatId: selected.id,
+			executorId: selected.executorId,
+			projectPath: selected.projectPath ?? null,
+		};
 	});
-	const chatProjectPath = $derived(activeChatContext?.projectPath ?? null);
+	const executorId = $derived(
+		activeChatContext?.executorId ??
+			(activeChatContext ? sessions.byId[activeChatContext.chatId]?.executorId : null) ??
+			'local',
+	);
+	const filesAvailable = $derived(executors.filesAvailable(executorId));
+	const projectBasePath = $derived(
+		executorId === 'local' ? appShell.projectBasePath : (executors.get(executorId)?.projectBasePath ?? ''),
+	);
+	const chatProjectPath = $derived(
+		filesAvailable ? (activeChatContext?.projectPath ?? null) : null,
+	);
+	const resolveChatReference: ResolveChatReference = (chatId) =>
+		resolveChatReferenceTarget(chatId, activeChatContext?.chatId, sessions.byId[chatId]);
 
 	const shouldHideThinking = $derived(message instanceof ThinkingMessage && !showThinking);
 
@@ -438,6 +459,10 @@
 	/** Routes a file-like markdown link to the viewer overlay. */
 	function handleLinkNavigate(link: MarkdownLinkNavigateEvent): boolean | void {
 		if (link.kind !== 'file') return;
+		if (!filesAvailable) {
+			notifications.error(m.file_command_executor_unavailable(), { key: 'file-executor-unavailable' });
+			return true;
+		}
 		const chat = activeChatContext;
 		if (!chat?.projectPath) return;
 		const resolved = resolveFileLinkTarget(link.rawHref, {
@@ -446,6 +471,7 @@
 		});
 		if (!resolved) return;
 		void fileSessions.open({
+			executorId,
 			fileRootPath: resolved.fileRootPath,
 			relativePath: resolved.relativePath,
 			mode: 'auto',
@@ -459,6 +485,7 @@
 
 	/** Routes a tool file-open action to the viewer overlay. */
 	function handleToolFileOpen(filePath: string): void {
+		if (!filesAvailable) return;
 		const chat = activeChatContext;
 		if (!chat?.projectPath) return;
 		const resolved = resolveFileOpenTarget(filePath, {
@@ -467,6 +494,7 @@
 		});
 		if (!resolved) return;
 		void fileSessions.open({
+			executorId,
 			fileRootPath: resolved.fileRootPath,
 			relativePath: resolved.relativePath,
 			mode: 'auto',
@@ -558,6 +586,8 @@
 										variant={userMessagePresentation?.style ? 'presented' : 'user'}
 										fileLinkBasePath={projectBasePath}
 										onLinkNavigate={handleLinkNavigate}
+										{resolveChatReference}
+										chatReferencePolicy={userMessagePresentation ? 'explicit' : 'explicit-and-bare'}
 										{acquireTransientActivity}
 									/>
 								</div>
@@ -675,9 +705,10 @@
 							mode="input"
 							resultAnchorId={toolResultRowId ? `tool-result-${toolResultRowId}` : undefined}
 							autoExpandTools={localSettings.autoExpandTools}
-							onFileOpen={handleToolFileOpen}
+							onFileOpen={filesAvailable ? handleToolFileOpen : undefined}
 							{projectBasePath}
 							{chatProjectPath}
+							{resolveChatReference}
 							{disclosureState}
 							{acquireTransientActivity}
 						/>
@@ -688,9 +719,10 @@
 							mode="result"
 							resultAnchorId={rowId ? `tool-result-${rowId}` : undefined}
 							autoExpandTools={localSettings.autoExpandTools}
-							onFileOpen={handleToolFileOpen}
+							onFileOpen={filesAvailable ? handleToolFileOpen : undefined}
 							{projectBasePath}
 							{chatProjectPath}
+							{resolveChatReference}
 							{disclosureState}
 							{acquireTransientActivity}
 						/>
@@ -717,6 +749,8 @@
 											variant="thinking"
 											fileLinkBasePath={projectBasePath}
 											onLinkNavigate={handleLinkNavigate}
+											{resolveChatReference}
+											chatReferencePolicy="explicit"
 											{acquireTransientActivity}
 										/>
 									</div>
@@ -737,6 +771,8 @@
 											variant="assistant"
 											fileLinkBasePath={projectBasePath}
 											onLinkNavigate={handleLinkNavigate}
+											{resolveChatReference}
+											chatReferencePolicy="explicit-and-bare"
 											{acquireTransientActivity}
 										/>
 									</div>
@@ -767,6 +803,7 @@
 							message={asCliRow}
 							fileLinkBasePath={projectBasePath}
 							onLinkNavigate={handleLinkNavigate}
+							{resolveChatReference}
 							{acquireTransientActivity}
 							alwaysExpanded={localSettings.alwaysExpandCliMessages}
 							{disclosureState}
@@ -774,11 +811,12 @@
 					{:else if asNotice}
 						<TranscriptNoticeRow
 							message={asNotice}
+							onOpenTicket={(id) => workspace.openTicket(id)}
 							fileLinkBasePath={projectBasePath}
 							onLinkNavigate={handleLinkNavigate}
 							{acquireTransientActivity}
 							{disclosureState}
-							{resolveChatTitle}
+							{resolveChatReference}
 						/>
 					{:else if asError}
 						<ChatEventCard variant="error">
@@ -793,6 +831,7 @@
 							message={asCompaction}
 							{projectBasePath}
 							onLinkNavigate={handleLinkNavigate}
+							{resolveChatReference}
 							{acquireTransientActivity}
 							open={disclosureState?.open('compaction', 'compaction', false)}
 							onOpenChange={disclosureState

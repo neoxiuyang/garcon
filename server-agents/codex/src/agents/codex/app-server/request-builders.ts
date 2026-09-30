@@ -1,18 +1,40 @@
 import { promises as fs } from 'fs';
+import { createHash } from 'node:crypto';
 import os from 'os';
 import path from 'path';
 import type { AgentAttachment } from '@garcon/common/agent-execution';
 import type { PermissionMode, ThinkingMode } from '@garcon/common/chat-modes';
-import { GPT_6_ASTRA_MODEL } from '@garcon/common/models';
+import { codexModelSupportsMaxEffort } from '@garcon/common/models';
 import type { CodexProviderConfig, CodexStartRequest } from '../runtime-types.js';
 import type { CodexSkillRef } from '../slash-command-discovery.js';
-import type { ThreadInjectItemsParams } from './protocol.js';
 import type {
   CodexThreadSettings,
   CodexThreadSettingsSandboxPolicy,
   ThreadSettingsUpdateParams,
 } from './protocol.js';
 import { attachmentMimeType, isImageAttachment, parseAttachmentDataUrl } from '@garcon/server-agent-common/shared/attachments';
+
+export function codexSourceRuntimeIdentity(
+  request: Pick<CodexStartRequest, 'envOverrides' | 'codexConfig'>,
+): string {
+  const source = stableStringify({
+    env: buildCodexEnv(request.envOverrides, request.codexConfig) ?? null,
+    config: request.codexConfig?.config ?? null,
+    modelCatalogPath: request.codexConfig?.modelCatalogPath ?? null,
+  });
+  return createHash('sha256').update(source).digest('hex');
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+    .join(',')}}`;
+}
 
 // Matches a leading "/<name>" skill token with optional trailing arguments,
 // mirroring the composer's slash-command trigger.
@@ -191,11 +213,7 @@ export function mapThinkingModeToCodexEffort(
     case 'medium': return 'medium';
     case 'high': return 'high';
     case 'xhigh': return 'xhigh';
-    case 'max': return model === GPT_6_ASTRA_MODEL
-      || model === 'gpt-5.6'
-      || model?.startsWith('gpt-5.6-')
-      ? 'max'
-      : 'xhigh';
+    case 'max': return codexModelSupportsMaxEffort(model) ? 'max' : 'xhigh';
     case 'ultra': return 'ultra';
     default: return undefined;
   }
@@ -231,16 +249,6 @@ export function buildThreadStartParams(request: CodexStartRequest): Record<strin
     ephemeral: false,
     historyMode: 'paginated',
   }, request);
-}
-
-export function buildInjectedContextItems(context: string): ThreadInjectItemsParams['items'] {
-  // Keeps provider-owned context distinct from user turns while Codex persists it for later model requests.
-  // https://github.com/openai/codex/blob/e363b08c9175ac1cbe5893615dd2cb9ddf95043b/codex-rs/app-server/tests/suite/v2/thread_inject_items.rs#L27-L83
-  return [{
-    type: 'message',
-    role: 'developer',
-    content: [{ type: 'input_text', text: context }],
-  }];
 }
 
 export function buildThreadResumeParams(request: {
@@ -311,19 +319,6 @@ function commandWithAttachmentPaths(command: string, filePaths?: string[]): stri
     'Attached files are available on disk:',
     attachmentList,
   ].filter((part) => part.trim()).join('\n\n');
-}
-
-export function goalObjectiveWithAttachmentPaths(
-  objective: string,
-  imagePaths: string[] = [],
-  filePaths: string[] = [],
-): string {
-  const references = [
-    ...imagePaths.map((filePath) => `- Image: ${filePath}`),
-    ...filePaths.map((filePath) => `- File: ${filePath}`),
-  ];
-  if (!references.length) return objective;
-  return [objective, 'Attached inputs are available on disk:', references.join('\n')].join('\n\n');
 }
 
 // Builds the Codex turn input. When the command opens with "/<name>" and that

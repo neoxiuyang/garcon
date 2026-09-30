@@ -10,11 +10,6 @@ import type {
   JsonRpcSuccess,
   ThreadListResponse,
   ThreadForkResponse,
-  ThreadGoalClearResponse,
-  ThreadGoalGetResponse,
-  ThreadGoalSetResponse,
-  ThreadInjectItemsParams,
-  ThreadInjectItemsResponse,
   ThreadLoadedListResponse,
   ThreadItemsListParams,
   ThreadItemsListResponse,
@@ -23,7 +18,6 @@ import type {
   ThreadResumeResponse,
   ThreadStartResponse,
   ThreadSettingsUpdateParams,
-  CodexThreadGoalStatus,
   ThreadUnsubscribeResponse,
   TurnStartResponse,
   TurnSteerResponse,
@@ -39,7 +33,7 @@ export interface CodexAppServerProcess {
   stdout?: ReadableStream<Uint8Array> | null;
   stderr?: ReadableStream<Uint8Array> | null;
   exited: Promise<number>;
-  kill(): void;
+  kill(signal?: 'SIGTERM' | 'SIGKILL'): void;
 }
 
 export type SpawnCodexAppServer = (
@@ -92,11 +86,14 @@ export const CODEX_STEER_ACKNOWLEDGEMENT_TIMEOUT_MS = 15_000;
 
 export interface CodexAppServerClientOptions {
   env?: Record<string, string>;
+  modelCatalogPath?: string;
   spawn?: SpawnCodexAppServer;
   resolveCli?: () => Promise<ResolvedCodexCli>;
   resolveCommand?: () => Promise<string>;
   clientVersion?: () => string;
   shutdownGraceMs?: number;
+  shutdownTerminateMs?: number;
+  shutdownKillMs?: number;
 }
 
 export interface CodexAppServerMetric {
@@ -113,19 +110,45 @@ function defaultSpawnCodexAppServer(
   args: string[],
   options: { env: Record<string, string> },
 ): CodexAppServerProcess {
-  const process = Bun.spawn([command, ...args], {
+  const detached = process.platform !== 'win32';
+  const child = Bun.spawn([command, ...args], {
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
     env: options.env,
+    detached,
   });
   return {
-    stdin: process.stdin,
-    stdout: process.stdout,
-    stderr: process.stderr,
-    exited: process.exited,
-    kill: () => { process.kill(); },
+    stdin: child.stdin,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    exited: child.exited,
+    kill: (signal = 'SIGTERM') => {
+      if (signal !== 'SIGKILL' || !detached) {
+        child.kill(signal);
+        return;
+      }
+      try {
+        process.kill(-child.pid, signal);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      }
+    },
   };
+}
+
+async function waitForProcessExit(exited: Promise<number>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      exited.then(() => true, () => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function mergedEnv(overrides?: Record<string, string>): Record<string, string> {
@@ -144,9 +167,13 @@ export class CodexAppServerClient extends EventEmitter {
   #spawn: SpawnCodexAppServer;
   #resolveCli: () => Promise<ResolvedCodexCli>;
   #env: Record<string, string>;
+  #modelCatalogPath: string | undefined;
   #clientVersion: () => string;
   #shutdownGraceMs: number;
+  #shutdownTerminateMs: number;
+  #shutdownKillMs: number;
   #shutdownPromise: Promise<void> | null = null;
+  #shutdownRequested = false;
 
   constructor(options: CodexAppServerClientOptions = {}) {
     super();
@@ -157,11 +184,15 @@ export class CodexAppServerClient extends EventEmitter {
         ? async () => ({ command: await resolveCommand(), source: 'path' })
         : resolveCodexCli);
     this.#env = mergedEnv(options.env);
+    this.#modelCatalogPath = options.modelCatalogPath;
     this.#clientVersion = options.clientVersion ?? (() => '0.1.0');
     this.#shutdownGraceMs = options.shutdownGraceMs ?? 2_000;
+    this.#shutdownTerminateMs = options.shutdownTerminateMs ?? 5_000;
+    this.#shutdownKillMs = options.shutdownKillMs ?? 5_000;
   }
 
   async connect(): Promise<InitializeResponse> {
+    if (this.#shutdownRequested) throw new Error('Codex app-server client is shut down');
     if (this.#ready) return this.#ready;
     this.#ready = this.#start().catch((error) => {
       this.#ready = null;
@@ -223,32 +254,6 @@ export class CodexAppServerClient extends EventEmitter {
 
   updateThreadSettings(params: ThreadSettingsUpdateParams): Promise<Record<string, never>> {
     return this.request<Record<string, never>>('thread/settings/update', params);
-  }
-
-  setThreadGoal(
-    threadId: string,
-    params: { objective?: string; status?: CodexThreadGoalStatus; tokenBudget?: number | null },
-  ): Promise<ThreadGoalSetResponse> {
-    return this.request<ThreadGoalSetResponse>('thread/goal/set', {
-      threadId,
-      ...params,
-    });
-  }
-
-  setThreadGoalStatus(threadId: string, status: CodexThreadGoalStatus): Promise<ThreadGoalSetResponse> {
-    return this.setThreadGoal(threadId, { status });
-  }
-
-  getThreadGoal(threadId: string): Promise<ThreadGoalGetResponse> {
-    return this.request<ThreadGoalGetResponse>('thread/goal/get', { threadId });
-  }
-
-  clearThreadGoal(threadId: string): Promise<ThreadGoalClearResponse> {
-    return this.request<ThreadGoalClearResponse>('thread/goal/clear', { threadId });
-  }
-
-  injectThreadItems(params: ThreadInjectItemsParams): Promise<ThreadInjectItemsResponse> {
-    return this.request<ThreadInjectItemsResponse>('thread/inject_items', params);
   }
 
   listThreads(params: Record<string, unknown>): Promise<ThreadListResponse> {
@@ -316,7 +321,13 @@ export class CodexAppServerClient extends EventEmitter {
   async #start(): Promise<InitializeResponse> {
     const startedAt = performance.now();
     const resolved = await this.#resolveCli();
-    this.#proc = this.#spawn(resolved.command, ['app-server', '--listen', 'stdio://'], { env: this.#env });
+    if (this.#shutdownRequested) throw new Error('Codex app-server client is shut down');
+    // Disables persisted goal continuation before any native thread can resume.
+    const args = ['app-server', '--listen', 'stdio://', '--config', 'features.goals=false'];
+    if (this.#modelCatalogPath) {
+      args.push('--config', `model_catalog_json=${JSON.stringify(this.#modelCatalogPath)}`);
+    }
+    this.#proc = this.#spawn(resolved.command, args, { env: this.#env });
 
     void this.#readStdout(this.#proc.stdout ?? null);
     void this.#readStderr(this.#proc.stderr ?? null);
@@ -534,6 +545,7 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   async shutdown(): Promise<void> {
+    this.#shutdownRequested = true;
     if (this.#shutdownPromise) return this.#shutdownPromise;
     const proc = this.#proc;
     this.#proc = null;
@@ -544,17 +556,23 @@ export class CodexAppServerClient extends EventEmitter {
       try {
         // Codex closes its sole stdio connection on EOF, then shuts down loaded
         // threads and their persistence writers before exiting.
-        // https://github.com/openai/codex/blob/5d1fbf26c43abc65a203928b2e31561cb039e06d/codex-rs/app-server-transport/src/transport/stdio.rs#L43-L79
-        // https://github.com/openai/codex/blob/5d1fbf26c43abc65a203928b2e31561cb039e06d/codex-rs/app-server/src/lib.rs#L1156-L1165
-        // https://github.com/openai/codex/blob/5d1fbf26c43abc65a203928b2e31561cb039e06d/codex-rs/core/src/session/handlers.rs#L648-L667
+        // https://github.com/openai/codex/blob/be2951ea34f0d295ed0becf97079f92fa5f6950e/codex-rs/app-server-transport/src/transport/stdio.rs#L125-L181
+        // https://github.com/openai/codex/blob/be2951ea34f0d295ed0becf97079f92fa5f6950e/codex-rs/app-server/src/lib.rs#L1283-L1304
+        // https://github.com/openai/codex/blob/be2951ea34f0d295ed0becf97079f92fa5f6950e/codex-rs/core/src/session/handlers.rs#L454-L485
         proc.stdin?.end?.();
-        await Promise.race([
-          proc.exited.then(() => undefined),
-          Bun.sleep(this.#shutdownGraceMs),
-        ]);
-      } finally {
-        proc.kill();
+      } catch {
+        // Signal escalation remains authoritative when stdin cannot close.
       }
+      if (await waitForProcessExit(proc.exited, this.#shutdownGraceMs)) return;
+
+      proc.kill('SIGTERM');
+      if (await waitForProcessExit(proc.exited, this.#shutdownTerminateMs)) return;
+
+      // The npm launcher owns the native binary, so forced teardown targets its
+      // process group on POSIX rather than orphaning the native child.
+      proc.kill('SIGKILL');
+      if (await waitForProcessExit(proc.exited, this.#shutdownKillMs)) return;
+      throw new Error('Codex app-server did not exit after SIGKILL');
     })();
     this.#shutdownPromise = shutdown;
     try {

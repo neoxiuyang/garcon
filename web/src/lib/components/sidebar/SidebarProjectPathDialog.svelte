@@ -1,19 +1,15 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
+	import { getExecutors } from '$lib/context';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import { Button } from '$lib/components/ui/button';
-	import { Input } from '$lib/components/ui/input';
-	import DirectoryBrowser from '$lib/components/chat/DirectoryBrowser.svelte';
+	import ProjectPathField from '$lib/components/chat/ProjectPathField.svelte';
 	import ProjectPinnedPathList from '$lib/components/chat/ProjectPinnedPathList.svelte';
-	import ProjectPinnedPathToggleButton from '$lib/components/chat/ProjectPinnedPathToggleButton.svelte';
 	import GitWorktreePickerModal from '$lib/components/git/GitWorktreePickerModal.svelte';
-	import { ProjectPathDialogState } from './project-path-dialog-state.svelte';
+	import { ProjectPathDialogState } from '$lib/chat/project-paths/project-path-dialog-state.svelte.js';
 	import { isPinnedProjectPath } from '$lib/chat/project-paths/project-pinned-paths.js';
 	import type { ChatProjectPathDialog } from '$lib/components/chat/chat-action-dialogs-state.svelte.js';
-	import FolderOpen from '@lucide/svelte/icons/folder-open';
 	import Loader2 from '@lucide/svelte/icons/loader-2';
-	import Check from '@lucide/svelte/icons/check';
-	import X from '@lucide/svelte/icons/x';
 	import * as m from '$lib/paraglide/messages.js';
 
 	interface SidebarProjectPathDialogProps {
@@ -22,7 +18,7 @@
 		pinnedProjectPaths?: string[];
 		isMobile: boolean;
 		onClose: () => void;
-		onConfirm: (chatId: string, projectPath: string) => Promise<void> | void;
+		onConfirm: (target: ChatProjectPathDialog, projectPath: string) => Promise<void> | void;
 		onTogglePinnedProjectPath?: (path: string) => void | Promise<void>;
 	}
 
@@ -36,13 +32,20 @@
 		onTogglePinnedProjectPath,
 	}: SidebarProjectPathDialogProps = $props();
 
-	const projectPathDialogState = new ProjectPathDialogState();
+	const executors = getExecutors();
+	const projectPathDialogState = new ProjectPathDialogState(executors);
+	const filesAvailable = $derived(executors.filesAvailable(projectPathDialogState.executorId));
 	let activeDialogKey = $state('');
 	let pathInputRef = $state<HTMLInputElement | null>(null);
 	let isUpdatingPinnedProjectPath = $state(false);
 
 	let isOpen = $derived(projectPathDialog !== null);
-	let activeProjectBasePath = $derived(projectBasePath || '/');
+	const pathContextKey = $derived(executors.pathContextKey(projectPathDialogState.executorId));
+	let activeProjectBasePath = $derived(
+		projectPathDialogState.executorId === 'local'
+			? projectBasePath || '/'
+			: (executors.get(projectPathDialogState.executorId)?.projectBasePath ?? ''),
+	);
 	let validationMessage = $derived(
 		projectPathDialogState.submitError ?? projectPathDialogState.validationError,
 	);
@@ -59,6 +62,11 @@
 	let canOpenWorktreePicker = $derived(
 		projectPathDialogState.canSelectWorktree && !isUpdatingPinnedProjectPath,
 	);
+	const showWorktreeLink = $derived(
+		projectPathDialogState.gitAvailable &&
+			projectPathDialogState.gitRepoStatus === 'git' &&
+			projectPathDialogState.validationStatus === 'valid',
+	);
 
 	$effect(() => {
 		if (!projectPathDialog) {
@@ -67,16 +75,24 @@
 			return;
 		}
 
-		const nextDialogKey = `${projectPathDialog.chatId}:${projectPathDialog.currentProjectPath}`;
+		const nextDialogKey = JSON.stringify([
+			projectPathDialog.chatId,
+			projectPathDialog.executorId,
+			projectPathDialog.agentOwnershipEpoch,
+			projectPathDialog.status,
+			projectPathDialog.currentProjectPath,
+		]);
 		if (activeDialogKey === nextDialogKey) return;
 
 		activeDialogKey = nextDialogKey;
-		projectPathDialogState.open(projectPathDialog.currentProjectPath);
+		projectPathDialogState.open(projectPathDialog.currentProjectPath, projectPathDialog.executorId);
 	});
 
 	$effect(() => {
+		if (!activeDialogKey) return;
 		void projectPathDialogState.trimmedPath;
-		projectPathDialogState.scheduleValidation();
+		const contextKey = pathContextKey;
+		untrack(() => projectPathDialogState.scheduleValidation(contextKey));
 	});
 
 	onDestroy(() => {
@@ -123,7 +139,7 @@
 		projectPathDialogState.isSubmitting = true;
 		projectPathDialogState.submitError = null;
 		try {
-			await onConfirm(projectPathDialog.chatId, projectPathDialogState.trimmedPath);
+			await onConfirm(projectPathDialog, projectPathDialogState.trimmedPath);
 			onClose();
 		} catch (error) {
 			projectPathDialogState.setSubmitFailure(error);
@@ -154,9 +170,7 @@
 			onOpenAutoFocus={handleOpenAutoFocus}
 		>
 			<div class="flex h-full min-w-0 max-w-full flex-col sm:h-auto">
-				<Dialog.Header
-					class="min-w-0 max-w-full overflow-hidden border-b border-border px-5 py-4"
-				>
+				<Dialog.Header class="min-w-0 max-w-full overflow-hidden border-b border-border px-5 py-4">
 					<Dialog.Title>{m.sidebar_project_path_title()}</Dialog.Title>
 					<Dialog.Description class="block w-full min-w-0 max-w-full truncate">
 						{projectPathDialog?.chatTitle || m.sidebar_chats_unnamed()}
@@ -174,6 +188,9 @@
 							<span class="block truncate">{projectPathDialog?.currentProjectPath ?? ''}</span>
 						</div>
 					</div>
+					<p class="text-sm text-muted-foreground">
+						{m.sidebar_project_path_queue_warning()}
+					</p>
 
 					<div class="space-y-1.5">
 						<label
@@ -182,87 +199,59 @@
 						>
 							{m.sidebar_project_path_new_label()}
 						</label>
-						<div class="relative">
-							<div class="flex gap-2">
-								<div class="relative min-w-0 flex-1">
-									<Input
-										id="sidebar-project-path-input"
-										bind:ref={pathInputRef}
-										type="text"
-										bind:value={projectPathDialogState.candidatePath}
-										placeholder={activeProjectBasePath}
-										disabled={projectPathDialogState.isSubmitting}
-										readonly={isUpdatingPinnedProjectPath}
-										aria-invalid={isPathInvalid}
-										aria-describedby="sidebar-project-path-feedback"
-										oninput={() => {
-											projectPathDialogState.submitError = null;
-										}}
-										onkeydown={handlePathKeydown}
-										class="pr-9 font-mono text-base sm:pointer-fine:text-xs"
-									/>
-									<div class="absolute right-2 top-1/2 -translate-y-1/2">
-										{#if !projectPathDialogState.trimmedPath}
-											<span aria-hidden="true"></span>
-										{:else if projectPathDialogState.validationStatus === 'checking'}
-											<Loader2 class="h-4 w-4 animate-spin text-muted-foreground" />
-										{:else if projectPathDialogState.validationStatus === 'valid'}
-											<Check class="h-4 w-4 text-status-success-foreground" />
-										{:else if projectPathDialogState.validationStatus === 'invalid'}
-											<X class="h-4 w-4 text-destructive" />
-										{/if}
-									</div>
-								</div>
-								<ProjectPinnedPathToggleButton
-									isPinned={isCandidatePinned}
-									disabled={!canTogglePinnedProjectPath}
-									loading={isUpdatingPinnedProjectPath}
-									class="h-9 rounded-md border border-border px-3 text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-									onToggle={togglePinnedProjectPath}
-								/>
-								<Button
-									type="button"
-									variant="outline"
-									size="icon"
-									disabled={projectPathDialogState.isSubmitting || isUpdatingPinnedProjectPath}
-									onclick={() => {
-										projectPathDialogState.showBrowser = true;
-									}}
-									title={m.sidebar_project_path_browse()}
-									aria-label={m.sidebar_project_path_browse()}
-								>
-									<FolderOpen class="h-4 w-4" />
-								</Button>
-							</div>
-
-							{#if projectPathDialogState.showBrowser && !isUpdatingPinnedProjectPath}
-								<DirectoryBrowser
-									currentPath={projectPathDialogState.trimmedPath || activeProjectBasePath}
-									basePath={activeProjectBasePath}
-									onSelect={(path) => {
-										if (isUpdatingPinnedProjectPath) return;
-										projectPathDialogState.setCandidatePath(path);
-									}}
-									onClose={() => (projectPathDialogState.showBrowser = false)}
-									{isMobile}
-								/>
-							{/if}
-						</div>
-
-						<div class="min-h-5">
-							{#if projectPathDialogState.gitRepoStatus === 'git' && projectPathDialogState.validationStatus === 'valid'}
-								<button
-									type="button"
-									disabled={!canOpenWorktreePicker}
-									onclick={() => projectPathDialogState.openWorktreePicker()}
-									class="flex items-center gap-1.5 text-xs text-interactive-accent transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:no-underline"
-								>
-									{m.chat_new_chat_select_different_worktree()}
-								</button>
-							{:else}
-								<span aria-hidden="true"></span>
-							{/if}
-						</div>
+						<ProjectPathField
+							id="sidebar-project-path-input"
+							bind:ref={pathInputRef}
+							bind:value={projectPathDialogState.candidatePath}
+							placeholder={activeProjectBasePath}
+							disabled={projectPathDialogState.isSubmitting}
+							readonly={isUpdatingPinnedProjectPath}
+							aria-invalid={isPathInvalid}
+							aria-describedby="sidebar-project-path-feedback"
+							oninput={() => (projectPathDialogState.submitError = null)}
+							onkeydown={handlePathKeydown}
+							class="h-9 font-mono sm:pointer-fine:text-xs"
+							validationStatus={projectPathDialogState.validationStatus}
+							validationError={projectPathDialogState.validationError}
+							pin={{
+								isPinned: isCandidatePinned,
+								disabled: !canTogglePinnedProjectPath,
+								loading: isUpdatingPinnedProjectPath,
+								onToggle: togglePinnedProjectPath,
+							}}
+							browser={{
+								open:
+									filesAvailable &&
+									projectPathDialogState.showBrowser &&
+									!isUpdatingPinnedProjectPath,
+								executorId: projectPathDialogState.executorId,
+								executorContextKey: pathContextKey,
+								currentPath: projectPathDialogState.trimmedPath || activeProjectBasePath,
+								basePath: activeProjectBasePath,
+								isMobile,
+								onSelect: (path) => {
+									if (isUpdatingPinnedProjectPath) return;
+									projectPathDialogState.setCandidatePath(path);
+								},
+								onClose: () => (projectPathDialogState.showBrowser = false),
+								button: {
+									label: m.sidebar_project_path_browse(),
+									disabled:
+										!filesAvailable ||
+										projectPathDialogState.isSubmitting ||
+										isUpdatingPinnedProjectPath,
+									onclick: () => (projectPathDialogState.showBrowser = true),
+								},
+							}}
+							feedback={{
+								worktree: showWorktreeLink
+									? {
+											disabled: !canOpenWorktreePicker,
+											onOpen: () => projectPathDialogState.openWorktreePicker(),
+										}
+									: undefined,
+							}}
+						/>
 					</div>
 
 					<ProjectPinnedPathList

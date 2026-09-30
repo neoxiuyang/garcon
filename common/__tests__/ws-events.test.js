@@ -1,9 +1,108 @@
 import { describe, expect, it } from 'bun:test';
 import {
   ChatOperationalNoticeMessage,
+  ChatListRefreshRequestedMessage,
+  ChatBoardsInvalidatedMessage,
+  ChatPreamblesInvalidatedMessage,
+  ChatReloadProgressMessage,
+  PreamblesInvalidatedMessage,
   parseServerWsMessage,
   TranscriptSearchStatusMessage,
 } from '../ws-events.ts';
+import { ChatReloadCancelRequest, parseClientWsMessage } from '../ws-requests.ts';
+
+it('round-trips execution settings invalidations', () => {
+  const event = new ChatListRefreshRequestedMessage('execution-settings-updated', '1783725900000200');
+  expect(parseServerWsMessage(JSON.parse(JSON.stringify(event)))).toEqual(event);
+});
+
+describe('parseServerWsMessage chat-reload-progress', () => {
+  it('round-trips each phase and rejects malformed progress', () => {
+    for (const phase of ['preparing', 'reading', 'saving']) {
+      const event = new ChatReloadProgressMessage('req-1', '1783725900000200', phase, 42);
+      expect(parseServerWsMessage(JSON.parse(JSON.stringify(event)))).toEqual(event);
+    }
+    const valid = { type: 'chat-reload-progress', clientRequestId: 'req-1', chatId: 'chat-1', phase: 'reading', rows: 0 };
+    expect(parseServerWsMessage({ ...valid, phase: 'cutting-over' })).toBeNull();
+    expect(parseServerWsMessage({ ...valid, rows: -1 })).toBeNull();
+    expect(parseServerWsMessage({ ...valid, rows: 1.5 })).toBeNull();
+    expect(parseServerWsMessage({ ...valid, clientRequestId: '' })).toBeNull();
+  });
+});
+
+describe('parseClientWsMessage chat-reload-cancel', () => {
+  it('parses the reload it cancels', () => {
+    expect(parseClientWsMessage({
+      type: 'chat-reload-cancel',
+      chatId: 'chat-1',
+      reloadRequestId: 'req-1',
+    })).toEqual(new ChatReloadCancelRequest('chat-1', 'req-1'));
+    expect(parseClientWsMessage({ type: 'chat-reload-cancel', chatId: 'chat-1', reloadRequestId: 7 }))
+      .toEqual(new ChatReloadCancelRequest('chat-1', null));
+  });
+});
+
+describe('parseServerWsMessage chat-boards-invalidated', () => {
+  it('round-trips only canonical revisions and closed reasons', () => {
+    expect(parseServerWsMessage({
+      type: 'chat-boards-invalidated',
+      revision: 3,
+      reason: 'updated',
+    })).toEqual(new ChatBoardsInvalidatedMessage(3, 'updated'));
+    expect(parseServerWsMessage({
+      type: 'chat-boards-invalidated',
+      revision: -1,
+      reason: 'updated',
+    })).toBeNull();
+    expect(parseServerWsMessage({
+      type: 'chat-boards-invalidated',
+      revision: 3,
+      reason: 'changed',
+    })).toBeNull();
+    expect(parseServerWsMessage({
+      type: 'chat-boards-invalidated',
+      revision: 3,
+      reason: 'updated',
+      catalog: {},
+    })).toBeNull();
+  });
+});
+
+describe('parseServerWsMessage preambles-invalidated', () => {
+  it('parses only the closed invalidation reasons', () => {
+    expect(parseServerWsMessage({
+      type: 'preambles-invalidated',
+      reason: 'reordered',
+    })).toEqual(new PreamblesInvalidatedMessage('reordered'));
+    expect(parseServerWsMessage({
+      type: 'preambles-invalidated',
+      reason: 'applied',
+    })).toBeNull();
+  });
+
+  it('parses the body-free per-chat selection invalidation strictly', () => {
+    expect(parseServerWsMessage({
+      type: 'chat-preambles-invalidated',
+      chatId: '1783725900000200',
+      revision: 3,
+    })).toEqual(new ChatPreamblesInvalidatedMessage('1783725900000200', 3));
+    expect(parseServerWsMessage({
+      type: 'chat-preambles-invalidated',
+      chatId: '1783725900000200',
+      revision: -1,
+    })).toBeNull();
+    expect(parseServerWsMessage({
+      type: 'chat-preambles-invalidated',
+      chatId: '',
+      revision: 0,
+    })).toBeNull();
+    expect(parseServerWsMessage({
+      type: 'chat-preambles-invalidated',
+      chatId: 'chat-1',
+      revision: 0,
+    })).toBeNull();
+  });
+});
 
 describe('parseServerWsMessage chat-operational-notice', () => {
   it('parses a complete notice payload', () => {
@@ -13,6 +112,7 @@ describe('parseServerWsMessage chat-operational-notice', () => {
       noticeType: 'warning',
       content: 'Carryover context was compacted.',
       timestamp: '2026-06-01T00:00:00.000Z',
+      detail: { type: 'carryover-compaction-started' },
     });
 
     expect(parsed).toBeInstanceOf(ChatOperationalNoticeMessage);
@@ -21,6 +121,7 @@ describe('parseServerWsMessage chat-operational-notice', () => {
       noticeType: 'warning',
       content: 'Carryover context was compacted.',
       timestamp: '2026-06-01T00:00:00.000Z',
+      detail: { type: 'carryover-compaction-started' },
     });
   });
 
@@ -43,6 +144,34 @@ describe('parseServerWsMessage chat-operational-notice', () => {
       chatId: 'chat-1',
       noticeType: 'progress',
       content: 'nope',
+    })).toBeNull();
+  });
+
+  it.each([
+    { type: 'native-transcript-drift' },
+    { type: 'project-unavailable', projectPath: '/workspace/missing', reason: 'not-found' },
+  ])('parses the $type detail', (detail) => {
+    expect(parseServerWsMessage({
+      type: 'chat-operational-notice',
+      chatId: 'chat-1',
+      noticeType: 'warning',
+      content: 'fallback',
+      detail,
+    })).toMatchObject({ detail });
+  });
+
+  it.each([
+    { type: 'unknown' },
+    { type: 'native-transcript-drift', extra: true },
+    { type: 'project-unavailable', projectPath: '', reason: 'not-found' },
+    { type: 'project-unavailable', projectPath: '/workspace/missing', reason: 'unknown' },
+  ])('rejects malformed notice detail %#', (detail) => {
+    expect(parseServerWsMessage({
+      type: 'chat-operational-notice',
+      chatId: 'chat-1',
+      noticeType: 'info',
+      content: 'fallback',
+      detail,
     })).toBeNull();
   });
 

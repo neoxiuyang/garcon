@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { undoDepth } from '@codemirror/commands';
+import { EditorView } from '@codemirror/view';
 import type { CanonicalFileIdentity, FileRevisionResponse } from '$shared/file-contracts';
-import type { FileRendererMode } from '$lib/files/sessions/file-session.svelte.js';
+import type { FileRendererMode } from '$lib/files/sessions/file-view-session.svelte.js';
 import { resolveFileLinkTarget } from '$lib/chat/file-links/file-link-resolver.js';
 import type { DesktopPlacement, PresentationHostId } from '$lib/workspace/surface-types';
 import type {
@@ -10,14 +12,26 @@ import type {
 import {
 	FILE_SESSION_SOFT_LIMIT,
 	FileSessionRegistry,
+	type FileEditorRuntimeModule,
 	type FilePlacementResult,
 } from '$lib/files/sessions/file-session-registry.svelte.js';
 import { SurfaceFrameBridge } from '$lib/workspace/surface-frame-context';
 import { shouldWaitForFileRenderer } from '$lib/components/files/file-renderer-frame';
 import { ApiError } from '$lib/api/client.js';
+import { ModuleImportError } from '$lib/utils/module-import-error.js';
+import { FileDocumentRuntime } from '$lib/files/editor/file-document-runtime.js';
+import {
+	createMemoryFileDraftRepository,
+	fileDraftKey,
+	type FileDraft,
+} from '$lib/files/persistence/file-draft-repository.js';
 
-function identity(path: string): CanonicalFileIdentity {
+const testEditorRuntime: FileEditorRuntimeModule =
+	await import('$lib/files/editor/code-editor-controller.svelte.js');
+
+function identity(path: string, executorId = 'local'): CanonicalFileIdentity {
 	return {
+		executorId,
 		canonicalFileRootPath: '/workspace',
 		normalizedRelativePath: path,
 	};
@@ -43,18 +57,44 @@ function deferred<T>() {
 	return { promise, resolve, reject };
 }
 
+function editorRuntime(): Promise<FileEditorRuntimeModule> {
+	return Promise.resolve(testEditorRuntime);
+}
+
+function storedDraft(content = 'recovered edit', path = 'file.txt'): FileDraft {
+	return {
+		schemaVersion: 1,
+		deploymentId: 'test-deployment',
+		userNamespace: 'test-user',
+		documentId: fileDraftKey('test-user', 'test-deployment', '/workspace', path),
+		canonicalFileRootPath: '/workspace',
+		normalizedRelativePath: path,
+		content,
+		savedAt: 1,
+	};
+}
+
 function createHarness(
 	options: {
 		placementResult?: FilePlacementResult;
 		isMobile?: boolean;
 		placements?: Partial<Record<FileRendererMode, DesktopPlacement>>;
 		onOpenError?: (request: FileOpenRequest, error: unknown) => void;
+		onRecoveryError?: import('$lib/files/sessions/file-session-registry.svelte.js').FileSessionsDeps['onRecoveryError'];
 		onPublish?: (registry: FileSessionRegistry) => void | Promise<void>;
+		loadEditorRuntime?: () => Promise<FileEditorRuntimeModule>;
+		reloadApplication?: () => void;
+		draftRepository?: import('$lib/files/persistence/file-draft-repository.js').FileDraftRepository;
+		saveTimeoutMs?: number;
+		placement?: FilePlacementPort;
+		userNamespace?: string | null;
+		isDocumentVisible?: (documentId: string) => boolean;
+		isExecutorAvailable?: (executorId: string) => boolean;
 	} = {},
 ) {
 	const placementCalls: Array<{ sessionId: string; target: unknown }> = [];
 	const focusCalls: string[] = [];
-	const placement: FilePlacementPort = {
+	const defaultPlacement: FilePlacementPort = {
 		async placeFileSession(sessionId, target, publication) {
 			placementCalls.push({ sessionId, target });
 			if (options.placementResult === 'cancelled') return 'cancelled';
@@ -66,10 +106,13 @@ function createHarness(
 			focusCalls.push(sessionId);
 		},
 	};
-	const resolveFileIdentity = vi.fn(async ({ relativePath }: { relativePath: string }) => ({
-		success: true as const,
-		identity: identity(relativePath.replace(/^alias\//, '')),
-	}));
+	const placement = options.placement ?? defaultPlacement;
+	const resolveFileIdentity = vi.fn(
+		async ({ relativePath, executorId }: { relativePath: string; executorId?: string | null }) => ({
+			success: true as const,
+			identity: identity(relativePath.replace(/^alias\//, ''), executorId ?? 'local'),
+		}),
+	);
 	const readText = vi.fn(async () => ({
 		content: 'initial',
 		path: '/workspace/file.ts',
@@ -95,6 +138,7 @@ function createHarness(
 	);
 	const onOpenError = options.onOpenError ?? vi.fn();
 	const registry = new FileSessionRegistry({
+		isExecutorAvailable: options.isExecutorAvailable,
 		getIsMobile: () => options.isMobile ?? false,
 		getDefaultPlacement,
 		getEditorSettings: () => ({
@@ -109,13 +153,22 @@ function createHarness(
 			},
 		}),
 		getPlacement: () => placement,
+		draftRepository: options.draftRepository ?? createMemoryFileDraftRepository(),
+		deploymentId: 'test-deployment',
 		resolveFileIdentity,
 		getFileRevision,
 		readText,
 		readContent,
 		saveText,
+		loadEditorRuntime: options.loadEditorRuntime,
+		reloadApplication: options.reloadApplication,
+		saveTimeoutMs: options.saveTimeoutMs,
 		onOpenError,
+		onRecoveryError: options.onRecoveryError,
+		isDocumentVisible: options.isDocumentVisible,
 	});
+	const userNamespace = options.userNamespace === undefined ? 'test-user' : options.userNamespace;
+	if (userNamespace) void registry.initializeRecovery(userNamespace);
 	return {
 		registry,
 		placementCalls,
@@ -131,6 +184,402 @@ function createHarness(
 }
 
 describe('FileSessionRegistry', () => {
+	it('isolates same-path documents, IO and recovery by executor across executor loss', async () => {
+		const worker = '22222222-2222-4222-8222-222222222222';
+		let workerReady = true;
+		const repository = createMemoryFileDraftRepository();
+		const harness = createHarness({
+			draftRepository: repository,
+			isExecutorAvailable: (executorId) => executorId === 'local' || workerReady,
+		});
+		const local = (await harness.registry.open(request('same.txt')))!;
+		const remote = (await harness.registry.open({ ...request('same.txt'), executorId: worker }))!;
+		await vi.waitFor(() => expect(local.loading || remote.loading).toBe(false));
+		expect(local.document).not.toBe(remote.document);
+		expect(local.identityKey).not.toBe(remote.identityKey);
+		local.content = 'local edit';
+		remote.content = 'remote edit';
+		await harness.registry.flushRecovery();
+		expect(
+			(await repository.getDrafts('test-user', 'test-deployment'))
+				.map((draft) => draft.executorId)
+				.sort(),
+		).toEqual([worker, 'local'].sort());
+		workerReady = false;
+		await expect(harness.registry.save(remote.id)).resolves.toBe(false);
+		expect(remote.content).toBe('remote edit');
+		expect(remote.dirty).toBe(true);
+		await expect(harness.registry.save(local.id)).resolves.toBe(true);
+		workerReady = true;
+		await expect(harness.registry.save(remote.id)).resolves.toBe(true);
+		expect(harness.saveText).toHaveBeenLastCalledWith(
+			expect.objectContaining({ executorId: worker, filePath: 'same.txt', content: 'remote edit' }),
+			expect.anything(),
+		);
+		await harness.registry.checkFreshness(remote.id);
+		expect(harness.getFileRevision).toHaveBeenLastCalledWith(
+			expect.objectContaining({ executorId: worker }),
+			expect.anything(),
+		);
+		await harness.registry.destroyAll();
+	});
+
+	it('checks only the named executor documents outside the polling cadence', async () => {
+		const worker = '22222222-2222-4222-8222-222222222222';
+		const harness = createHarness();
+		const local = (await harness.registry.open(request('same.txt')))!;
+		const remote = (await harness.registry.open({ ...request('same.txt'), executorId: worker }))!;
+		await vi.waitFor(() => expect(local.loading || remote.loading).toBe(false));
+		await vi.waitFor(() =>
+			expect(local.isCheckingFreshness || remote.isCheckingFreshness).toBe(false),
+		);
+		harness.getFileRevision.mockClear();
+
+		harness.registry.checkExecutorFreshness(worker);
+
+		await vi.waitFor(() => expect(harness.getFileRevision).toHaveBeenCalledOnce());
+		expect(harness.getFileRevision).toHaveBeenCalledWith(
+			expect.objectContaining({ executorId: worker, filePath: 'same.txt' }),
+			expect.anything(),
+		);
+		await harness.registry.destroyAll();
+	});
+
+	it('rejects a canonical identity response from the wrong executor without opening a document', async () => {
+		const harness = createHarness();
+		harness.resolveFileIdentity.mockResolvedValueOnce({
+			success: true,
+			identity: identity('same.txt'),
+		});
+		await expect(
+			harness.registry.open({
+				...request('same.txt'),
+				executorId: '22222222-2222-4222-8222-222222222222',
+			}),
+		).resolves.toBeNull();
+		expect(harness.readText).not.toHaveBeenCalled();
+		expect(harness.onOpenError).toHaveBeenCalled();
+		await harness.registry.destroyAll();
+	});
+
+	it('keeps background polling out of an interactive conflict read', async () => {
+		const harness = createHarness();
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		session.content = 'local';
+		session.isExternallyStale = true;
+		const revision = deferred<FileRevisionResponse>();
+		const disk = deferred<Awaited<ReturnType<typeof harness.readText>>>();
+		harness.getFileRevision.mockReturnValueOnce(revision.promise);
+		const polling = harness.registry.checkFreshness(session.id);
+		harness.readText.mockReturnValueOnce(disk.promise);
+		const saving = harness.registry.save(session.id);
+		const conflictController = session.document.conflictController!;
+		revision.resolve({ status: 'ready', revision: 'v1:changed' });
+		await polling;
+		expect(conflictController.signal.aborted).toBe(false);
+		expect(harness.readText).toHaveBeenCalledTimes(2);
+		disk.resolve({ content: 'disk', path: '/workspace/file.txt', revision: 'v1:changed' });
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.diskContent).toBe('disk'));
+		harness.registry.resolveOverwrite('save-checked');
+		await expect(saving).resolves.toBe(true);
+		await harness.registry.destroyAll();
+	});
+
+	it.each(['close', 'preview'] as const)(
+		'ignores editor-loader completion after source view %s',
+		async (action) => {
+			for (const fails of [false, true]) {
+				const runtime = deferred<FileEditorRuntimeModule>();
+				const harness = createHarness({ loadEditorRuntime: () => runtime.promise });
+				const first = (await harness.registry.open(request('README.md')))!;
+				await vi.waitFor(() => expect(first.loading).toBe(false));
+				const second = (await harness.registry.openToSide(first.id, 'window-main'))!;
+				const source = harness.registry.showSource(second.id);
+				if (action === 'close') await harness.registry.destroy(second.id);
+				else second.rendererMode = 'markdown';
+				if (fails) runtime.reject(new ModuleImportError(new Error('Unavailable chunk')));
+				else runtime.resolve(testEditorRuntime);
+				await expect(source).resolves.toBe(false);
+				expect(second.editor).toBeNull();
+				expect(first.loadError).toBeNull();
+				expect(first.document.editorInitializationFailed).toBe(false);
+				await harness.registry.destroyAll();
+			}
+		},
+	);
+
+	it.each([false, true])(
+		'rejects placement completing after teardown (published: %s)',
+		async (published) => {
+			const started = deferred<void>();
+			const placed = deferred<void>();
+			const harness = createHarness({
+				placement: {
+					async placeFileSession(_id, _target, publication) {
+						if (published) publication.publish();
+						started.resolve();
+						await placed.promise;
+						publication.publish();
+						return 'placed';
+					},
+					async focusFileSession() {},
+				},
+			});
+			const opening = harness.registry.open(request('file.txt'));
+			await started.promise;
+			await harness.registry.destroyAll();
+			placed.resolve();
+			await expect(opening).resolves.toBeNull();
+			expect(harness.registry.all).toEqual([]);
+			expect(harness.registry.documents).toEqual({});
+			expect(harness.readText).not.toHaveBeenCalled();
+			expect(harness.getFileRevision).not.toHaveBeenCalled();
+		},
+	);
+
+	it('cancels threshold and queued opens during teardown', async () => {
+		const harness = createHarness();
+		for (let index = 0; index < FILE_SESSION_SOFT_LIMIT; index++) {
+			await harness.registry.open(request(`file-${index}.md`));
+		}
+		const first = harness.registry.open(request('over-limit.md'));
+		await vi.waitFor(() => expect(harness.registry.thresholdRequest).not.toBeNull());
+		const second = harness.registry.open(request('queued.md'));
+		await harness.registry.destroyAll();
+		expect(harness.registry.thresholdRequest).toBeNull();
+		await expect(first).resolves.toBeNull();
+		await expect(second).resolves.toBeNull();
+	});
+
+	it.each([
+		{ outcome: 'cancelled', published: false },
+		{ outcome: 'cancelled', published: true },
+		{ outcome: 'throw', published: false },
+		{ outcome: 'throw', published: true },
+	] as const)(
+		'tears down the last pending placement on $outcome (published: $published)',
+		async ({ outcome, published }) => {
+			const started = deferred<void>();
+			const finish = deferred<void>();
+			let placements = 0;
+			const repository = createMemoryFileDraftRepository();
+			const harness = createHarness({
+				draftRepository: repository,
+				placement: {
+					async placeFileSession(_id, _target, publication) {
+						if (++placements === 1) {
+							publication.publish();
+							return 'placed';
+						}
+						if (published) publication.publish();
+						started.resolve();
+						await finish.promise;
+						if (outcome === 'throw') throw new Error('Placement failed');
+						return outcome;
+					},
+					async focusFileSession() {},
+				},
+			});
+			const first = (await harness.registry.open(request('file.txt')))!;
+			await vi.waitFor(() => expect(first.loading).toBe(false));
+			first.content = 'unsaved';
+			const disposed = vi.spyOn(first.document, 'dispose');
+			const side = harness.registry.openToSide(first.id, 'window-main');
+			await started.promise;
+			await harness.registry.destroy(first.id);
+			finish.resolve();
+			if (outcome === 'throw') await expect(side).rejects.toThrow('Placement failed');
+			else await expect(side).resolves.toBeNull();
+			expect(first.document.viewIds.size).toBe(0);
+			expect(harness.registry.documents).toEqual({});
+			expect(harness.registry.hasUnloadProtectedSessions).toBe(false);
+			expect(disposed).toHaveBeenCalledOnce();
+			await harness.registry.flushRecovery();
+			expect((await repository.getDrafts('test-user', 'test-deployment'))[0]?.content).toBe(
+				'unsaved',
+			);
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it('replaces a document closed while its side-open recovery prompt is pending', async () => {
+		const repository = createMemoryFileDraftRepository();
+		await repository.putDraft(storedDraft());
+		vi.spyOn(repository, 'getDrafts').mockRejectedValueOnce(new Error('Storage unavailable'));
+		const harness = createHarness({ draftRepository: repository });
+		harness.readText.mockRejectedValueOnce(new Error('Read failed'));
+		const first = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(first.loadError).toBe('Read failed'));
+		await harness.registry.retryRecoveryDiscovery();
+		const side = harness.registry.openToSide(first.id, 'window-main');
+		await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+		await harness.registry.destroy(first.id);
+		harness.registry.resolveDraft('resume');
+		const second = (await side)!;
+		expect(harness.registry.documents[second.documentId]).toBe(second.document);
+		await vi.waitFor(() => expect(second.content).toBe('recovered edit'));
+		expect(harness.registry.hasUnloadProtectedSessions).toBe(true);
+		await expect(harness.registry.open(request('file.txt'))).resolves.toBe(second);
+		await harness.registry.destroyAll();
+	});
+
+	it('checkpoints edits made before authenticated recovery initialization', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const harness = createHarness({ draftRepository: repository, userNamespace: null });
+		const opened = (await harness.registry.open(request('early.txt')))!;
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'early edit';
+		await harness.registry.initializeRecovery('test-user');
+		await harness.registry.flushRecovery();
+		expect((await repository.getDrafts('test-user', 'test-deployment'))[0]?.content).toBe(
+			'early edit',
+		);
+		await harness.registry.destroyAll();
+	});
+
+	it('reports a failed teardown checkpoint outside the disposed file surface', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const onRecoveryError = vi.fn();
+		const harness = createHarness({ draftRepository: repository, onRecoveryError });
+		const opened = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'unsaved edit';
+		const error = new Error('quota exceeded');
+		vi.spyOn(repository, 'putDraft').mockRejectedValue(error);
+		await harness.registry.destroyAll();
+		await harness.registry.flushRecovery();
+		expect(onRecoveryError).toHaveBeenCalledWith(opened.document, error);
+	});
+
+	it('does not offer a previous disk snapshot after a comparison read fails', async () => {
+		const harness = createHarness();
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		session.content = 'local';
+		harness.readText.mockResolvedValueOnce({
+			content: 'disk two',
+			revision: 'v1:two',
+			path: '/workspace/file.txt',
+		});
+		const first = harness.registry.showConflict(session.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.diskRevision).toBe('v1:two'));
+		harness.registry.resolveOverwrite('cancel');
+		await first;
+		harness.readText.mockRejectedValueOnce(new Error('disk unavailable'));
+		await harness.registry.showConflict(session.id);
+		expect(harness.registry.overwriteRequest).toBeNull();
+		expect(session.refreshError).toBe('disk unavailable');
+		expect(harness.saveText).not.toHaveBeenCalled();
+		await harness.registry.destroyAll();
+	});
+
+	it('ignores a superseded comparison read even when it ignores abort', async () => {
+		const harness = createHarness();
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		session.content = 'local';
+		const old = deferred<Awaited<ReturnType<typeof harness.readText>>>();
+		harness.readText.mockReturnValueOnce(old.promise);
+		const first = harness.registry.showConflict(session.id);
+		harness.readText.mockResolvedValueOnce({
+			content: 'disk three',
+			revision: 'v1:three',
+			path: '/workspace/file.txt',
+		});
+		const second = harness.registry.showConflict(session.id);
+		await vi.waitFor(() =>
+			expect(harness.registry.overwriteRequest?.diskRevision).toBe('v1:three'),
+		);
+		harness.registry.resolveOverwrite('cancel');
+		await second;
+		old.resolve({ content: 'disk two', revision: 'v1:two', path: '/workspace/file.txt' });
+		await first;
+		expect(harness.registry.overwriteRequest).toBeNull();
+		await harness.registry.destroyAll();
+	});
+
+	it.each(['refresh', 'reload'] as const)(
+		'guards %s of a dirty recovered buffer without a stored revision',
+		async (action) => {
+			const repository = createMemoryFileDraftRepository();
+			const harness = createHarness({ draftRepository: repository });
+			const session = (await harness.registry.open(request('file.txt')))!;
+			await vi.waitFor(() => expect(session.loading).toBe(false));
+			session.document.loadedRevision = null;
+			session.document.recovered = true;
+			session.content = 'recovered edit';
+			harness.readText.mockClear();
+			const refresh = harness.registry[action](session.id);
+			await vi.waitFor(() => expect(harness.registry.guardRequest?.reason).toBe('refresh'));
+			harness.registry.resolveGuard('cancel');
+			await refresh;
+			expect(session.content).toBe('recovered edit');
+			expect(harness.readText).not.toHaveBeenCalled();
+			await harness.registry.flushRecovery();
+			expect((await repository.getDrafts('test-user', 'test-deployment'))[0]?.content).toBe(
+				'recovered edit',
+			);
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it.each(['saved', 'rejected', 'detached'] as const)(
+		'releases active Save state after %s',
+		async (outcome) => {
+			const harness = createHarness({ saveTimeoutMs: 5 });
+			const opened = await harness.registry.open(request('reservation.ts'));
+			if (!opened) throw new Error('Expected file');
+			await vi.waitFor(() => expect(opened.loading).toBe(false));
+			opened.content = 'local';
+			const pending = deferred<Awaited<ReturnType<typeof harness.saveText>>>();
+			harness.saveText.mockReturnValueOnce(pending.promise);
+			const save = harness.registry.save(opened.id);
+			await vi.waitFor(() => expect(harness.saveText).toHaveBeenCalledOnce());
+			if (outcome === 'detached') await expect(save).resolves.toBe(false);
+			if (outcome === 'rejected') pending.reject(new ApiError(401, 'not authenticated'));
+			else
+				pending.resolve({
+					success: true,
+					path: '/workspace/reservation.ts',
+					message: 'saved',
+					revision: 'v1:saved',
+				});
+			await save;
+			await vi.waitFor(() => expect(opened.document.saveController).toBeNull());
+			expect(opened.saving).toBe(false);
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it('admits application reload only when every document is clean and Saves have settled', async () => {
+		const reloadApplication = vi.fn();
+		const { registry } = createHarness({ reloadApplication });
+		try {
+			const first = await registry.open(request('first.txt'));
+			const second = await registry.open(request('second.txt'));
+			if (!first || !second) throw new Error('Expected two open views');
+			await vi.waitFor(() => expect(second.loadedRevision).toBe('v1:initial'));
+			first.document.applyUserEdit('unsaved');
+			registry.reloadApplication();
+			expect(reloadApplication).not.toHaveBeenCalled();
+			expect(first.document.currentContent()).toBe('unsaved');
+			first.document.applyUserEdit(first.baseline);
+			first.document.saving = true;
+			registry.reloadApplication();
+			expect(reloadApplication).not.toHaveBeenCalled();
+			const publishedViews = registry.sessions;
+			registry.sessions = { [second.id]: second };
+			registry.reloadApplication();
+			expect(reloadApplication).not.toHaveBeenCalled();
+			first.document.saving = false;
+			registry.reloadApplication();
+			expect(reloadApplication).toHaveBeenCalledOnce();
+			registry.sessions = publishedViews;
+		} finally {
+			await registry.destroyAll();
+		}
+	});
 	it('canonicalizes a resolved chat link with its authoritative file root', async () => {
 		const harness = createHarness();
 		const resolved = resolveFileLinkTarget('src/file.ts', {
@@ -147,6 +596,7 @@ describe('FileSessionRegistry', () => {
 		});
 
 		expect(harness.resolveFileIdentity).toHaveBeenCalledWith({
+			executorId: 'local',
 			projectPath: '/workspace',
 			relativePath: 'current/src/file.ts',
 		});
@@ -258,8 +708,9 @@ describe('FileSessionRegistry', () => {
 	it('reconfigures attached editors when the application theme changes', async () => {
 		const harness = createHarness();
 		const session = await harness.registry.open(request('src/theme.ts'));
-		if (!session?.editor) throw new Error('Expected a code editor session');
+		if (!session) throw new Error('Expected a code editor session');
 		await vi.waitFor(() => expect(session.loading).toBe(false));
+		if (!session.editor) throw new Error('Expected a loaded code editor');
 		const host = document.createElement('div');
 		document.body.append(host);
 		const lease = session.editor.attach(host);
@@ -267,10 +718,16 @@ describe('FileSessionRegistry', () => {
 		if (!editor) throw new Error('Expected a CodeMirror editor');
 		try {
 			const lightClasses = editor.className;
-			harness.registry.setDarkTheme(true);
+			harness.registry.setThemePresentation({
+				colorScheme: 'dark',
+				rendererPalette: 'standard',
+			});
 			const darkClasses = editor.className;
 			expect(darkClasses).not.toBe(lightClasses);
-			harness.registry.setDarkTheme(false);
+			harness.registry.setThemePresentation({
+				colorScheme: 'light',
+				rendererPalette: 'standard',
+			});
 			expect(editor.className).not.toBe(darkClasses);
 		} finally {
 			session.editor.detach(lease);
@@ -278,11 +735,44 @@ describe('FileSessionRegistry', () => {
 		}
 	});
 
+	it('reconfigures editors only when their effective renderer theme changes', async () => {
+		const harness = createHarness();
+		const session = await harness.registry.open(request('src/theme-palette.ts'));
+		if (!session) throw new Error('Expected a code editor session');
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		if (!session.editor) throw new Error('Expected a loaded code editor');
+		const reconfigure = vi.spyOn(session.editor, 'reconfigure');
+
+		harness.registry.setThemePresentation({
+			colorScheme: 'light',
+			rendererPalette: 'standard',
+		});
+		expect(reconfigure).not.toHaveBeenCalled();
+
+		harness.registry.setThemePresentation({
+			colorScheme: 'light',
+			rendererPalette: 'colorblind',
+		});
+		harness.registry.setThemePresentation({
+			colorScheme: 'light',
+			rendererPalette: 'colorblind',
+		});
+		expect(reconfigure).toHaveBeenCalledOnce();
+
+		harness.registry.setThemePresentation({
+			colorScheme: 'dark',
+			rendererPalette: 'colorblind',
+		});
+		expect(reconfigure).toHaveBeenCalledTimes(2);
+	});
+
 	it('settles a loading code frame before attaching its editor after the read', async () => {
 		const read = deferred<{ content: string; path: string; revision: string }>();
+		const runtime = deferred<FileEditorRuntimeModule>();
 		const bridge = new SurfaceFrameBridge();
 		const attach = vi.fn();
 		const harness = createHarness({
+			loadEditorRuntime: () => runtime.promise,
 			async onPublish(registry) {
 				const session = registry.all[0];
 				if (!session) throw new Error('Expected a published file session');
@@ -299,10 +789,221 @@ describe('FileSessionRegistry', () => {
 			path: '/workspace/src/slow.ts',
 			revision: 'v1:loaded',
 		});
+		await Promise.resolve();
+		expect(opened?.loading).toBe(true);
+		expect(opened?.editor).toBeNull();
+		runtime.resolve(await editorRuntime());
 		await vi.waitFor(() => expect(opened?.loading).toBe(false));
 		bridge.provideRenderer({ attach, detach: vi.fn(), focusPrimary: vi.fn() });
 		await vi.waitFor(() => expect(attach).toHaveBeenCalledTimes(1));
 		expect(opened?.content).toBe('loaded');
+	});
+
+	it('reports editor loading failures and retries with a fresh loader promise', async () => {
+		const loadEditorRuntime = vi.fn(editorRuntime);
+		loadEditorRuntime.mockRejectedValueOnce(new Error('Editor chunk unavailable'));
+		const harness = createHarness({ loadEditorRuntime });
+
+		const opened = await harness.registry.open(request('src/retry.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loadError).toBe('Editor chunk unavailable'));
+		expect(opened.loading).toBe(false);
+		expect(opened.editor).toBeNull();
+		expect(opened.loadErrorRequiresPageReload).toBe(false);
+
+		await harness.registry.reload(opened.id);
+
+		expect(loadEditorRuntime).toHaveBeenCalledTimes(2);
+		expect(opened.loadError).toBeNull();
+		expect(opened.editor).toBeTruthy();
+		expect(opened.content).toBe('initial');
+	});
+
+	it('retries editor initialization after switching Markdown to source', async () => {
+		const loadEditorRuntime = vi.fn(editorRuntime);
+		loadEditorRuntime.mockRejectedValueOnce(new Error('Editor chunk unavailable'));
+		const harness = createHarness({ loadEditorRuntime });
+		const opened = await harness.registry.open(request('README.md'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+
+		await expect(harness.registry.showSource(opened.id)).resolves.toBe(false);
+		expect(opened.loadError).toBe('Editor chunk unavailable');
+		expect(opened.loadedRevision).toBe('v1:initial');
+
+		await harness.registry.reload(opened.id);
+
+		expect(loadEditorRuntime).toHaveBeenCalledTimes(2);
+		expect(harness.readText).toHaveBeenCalledOnce();
+		expect(opened.loadError).toBeNull();
+		expect(opened.editor).toBeTruthy();
+	});
+
+	it('preserves source-editor initialization errors across automatic disk reloads', async () => {
+		const loadEditorRuntime = vi.fn(editorRuntime);
+		loadEditorRuntime.mockRejectedValueOnce(new Error('Editor chunk unavailable'));
+		const harness = createHarness({ loadEditorRuntime });
+		const opened = await harness.registry.open(request('README.md'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		await expect(harness.registry.showSource(opened.id)).resolves.toBe(false);
+		harness.getFileRevision.mockResolvedValueOnce({ status: 'ready', revision: 'v1:external' });
+		harness.readText.mockResolvedValueOnce({
+			content: 'external content',
+			path: '/workspace/README.md',
+			revision: 'v1:external',
+		});
+
+		await harness.registry.checkFreshness(opened.id);
+
+		expect(opened.content).toBe('external content');
+		expect(opened.loadError).toBe('Editor chunk unavailable');
+		expect(opened.editor).toBeNull();
+		await harness.registry.reload(opened.id);
+		expect(opened.loadError).toBeNull();
+		expect(opened.editor).toBeTruthy();
+	});
+
+	it('reloads the page for a cached module failure after switching Markdown to source', async () => {
+		const reloadApplication = vi.fn();
+		const loadEditorRuntime = vi
+			.fn<() => Promise<FileEditorRuntimeModule>>()
+			.mockRejectedValue(new ModuleImportError(new Error('Editor chunk unavailable')));
+		const harness = createHarness({ loadEditorRuntime, reloadApplication });
+		const opened = await harness.registry.open(request('README.md'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+
+		await expect(harness.registry.showSource(opened.id)).resolves.toBe(false);
+		expect(opened.loadErrorRequiresPageReload).toBe(true);
+		await harness.registry.reload(opened.id);
+
+		expect(reloadApplication).toHaveBeenCalledOnce();
+		expect(loadEditorRuntime).toHaveBeenCalledOnce();
+	});
+
+	it('reloads a failed editor module only on explicit Retry, not an existing-file open', async () => {
+		const reloadApplication = vi.fn();
+		const loadEditorRuntime = vi
+			.fn<() => Promise<FileEditorRuntimeModule>>()
+			.mockRejectedValue(new ModuleImportError(new Error('Editor chunk unavailable')));
+		const harness = createHarness({ loadEditorRuntime, reloadApplication });
+
+		const opened = await harness.registry.open(request('src/reload-required.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loadError).toBe('Editor chunk unavailable'));
+		expect(opened.loadErrorRequiresPageReload).toBe(true);
+
+		await expect(harness.registry.open(request('src/reload-required.ts'))).resolves.toBe(opened);
+		expect(harness.focusCalls).toEqual([opened.id]);
+		expect(reloadApplication).not.toHaveBeenCalled();
+
+		await harness.registry.reload(opened.id);
+
+		expect(reloadApplication).toHaveBeenCalledOnce();
+		expect(loadEditorRuntime).toHaveBeenCalledOnce();
+	});
+
+	it('shares one successful editor runtime load across file sessions', async () => {
+		const loadEditorRuntime = vi.fn(editorRuntime);
+		const harness = createHarness({ loadEditorRuntime });
+
+		const first = await harness.registry.open(request('src/first-runtime.ts'));
+		const second = await harness.registry.open(request('src/second-runtime.ts'));
+		if (!first || !second) throw new Error('Expected file sessions');
+		await vi.waitFor(() => expect(first.loading || second.loading).toBe(false));
+
+		expect(loadEditorRuntime).toHaveBeenCalledOnce();
+		expect(first.editor).toBeTruthy();
+		expect(second.editor).toBeTruthy();
+	});
+
+	it('does not create an editor after destruction during runtime loading', async () => {
+		const runtime = deferred<FileEditorRuntimeModule>();
+		const harness = createHarness({ loadEditorRuntime: () => runtime.promise });
+		const opened = await harness.registry.open(request('src/disposed.ts'));
+		if (!opened) throw new Error('Expected file session');
+
+		const destruction = harness.registry.destroy(opened.id);
+		runtime.resolve(await editorRuntime());
+		await destruction;
+
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		expect(opened.editor).toBeNull();
+		expect(harness.registry.get(opened.id)).toBeNull();
+	});
+
+	it('reopens without waiting for last-view backup cleanup and orders the next checkpoint', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const allowDelete = deferred<void>();
+		const deleteDraft = repository.deleteDraft.bind(repository);
+		repository.deleteDraft = vi.fn(async (documentId) => {
+			await allowDelete.promise;
+			await deleteDraft(documentId);
+		});
+		const harness = createHarness({ draftRepository: repository });
+		const opened = await harness.registry.open(request('src/reopen.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+
+		await harness.registry.destroy(opened.id);
+		const reopened = await harness.registry.open(request('src/reopen.ts'));
+		if (!reopened) throw new Error('Expected reopened file session');
+		await vi.waitFor(() => expect(reopened.loading).toBe(false));
+		expect(harness.registry.documents[reopened.document.id]).toBe(reopened.document);
+		expect(reopened.document.editorRuntime).not.toBeNull();
+		reopened.content = 'reopened edit';
+		allowDelete.resolve();
+		await harness.registry.flushRecovery();
+		expect(await repository.getDrafts('test-user', 'test-deployment')).toHaveLength(1);
+	});
+
+	it('rechecks teardown after a same-identity side open waits in the creation queue', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const allowPlacement = deferred<void>();
+		const allowDelete = deferred<void>();
+		const deleteDraft = repository.deleteDraft.bind(repository);
+		repository.deleteDraft = vi.fn(async (documentId) => {
+			await allowDelete.promise;
+			await deleteDraft(documentId);
+		});
+		let placementCount = 0;
+		const placement: FilePlacementPort = {
+			async placeFileSession(_sessionId, _target, publication) {
+				placementCount += 1;
+				if (placementCount === 2) await allowPlacement.promise;
+				publication.publish();
+				return 'placed';
+			},
+			async focusFileSession() {},
+		};
+		const harness = createHarness({ draftRepository: repository, placement });
+		const original = await harness.registry.open(request('src/queued-reopen.ts'));
+		if (!original) throw new Error('Expected original file session');
+		await vi.waitFor(() => expect(original.loading).toBe(false));
+
+		const blocker = harness.registry.open(request('src/placement-blocker.ts'));
+		await vi.waitFor(() => expect(placementCount).toBe(2));
+		const reopening = harness.registry.open({
+			...request('src/queued-reopen.ts'),
+			openToSide: true,
+		});
+		await vi.waitFor(() => expect(harness.resolveFileIdentity).toHaveBeenCalledTimes(3));
+		const destruction = harness.registry.destroy(original.id);
+		await vi.waitFor(() => expect(repository.deleteDraft).toHaveBeenCalledOnce());
+
+		allowPlacement.resolve();
+		await blocker;
+		await destruction;
+		const reopened = await reopening;
+		if (!reopened) throw new Error('Expected reopened file session');
+		await vi.waitFor(() => expect(reopened.loading).toBe(false));
+		expect(placementCount).toBe(3);
+		expect(harness.registry.documents[reopened.document.id]).toBe(reopened.document);
+		expect(reopened.document).not.toBe(original.document);
+		expect(reopened.document.editorRuntime).not.toBeNull();
+		allowDelete.resolve();
+		await harness.registry.flushRecovery();
 	});
 
 	it('focuses an existing identity without moving or duplicating it', async () => {
@@ -354,6 +1055,7 @@ describe('FileSessionRegistry', () => {
 		const first = await harness.registry.open(request('src/first.ts'));
 		const second = await harness.registry.open(request('src/second.ts'));
 		if (!first || !second) throw new Error('Expected file sessions');
+		await vi.waitFor(() => expect(first.loading || second.loading).toBe(false));
 		first.dirty = true;
 		second.dirty = true;
 
@@ -369,6 +1071,119 @@ describe('FileSessionRegistry', () => {
 		expect(harness.registry.guardRequest).toBeNull();
 	});
 
+	it('guards overlapping closes when their reservations remove the final document views', async () => {
+		const harness = createHarness();
+		const first = await harness.registry.open(request('src/concurrent-close.ts'));
+		if (!first) throw new Error('Expected first file session');
+		await vi.waitFor(() => expect(first.loading).toBe(false));
+		const second = await harness.registry.open({
+			...request('src/concurrent-close.ts'),
+			openToSide: true,
+		});
+		if (!second) throw new Error('Expected second file session');
+		first.content = 'local edits';
+
+		const firstAdmission = harness.registry.prepareDestructiveViews([first.id], 'close');
+		const secondAdmission = harness.registry.prepareDestructiveViews([second.id], 'close');
+		await vi.waitFor(() => expect(harness.registry.guardRequest?.sessionId).toBe(second.id));
+		harness.registry.resolveGuard('cancel');
+
+		const firstRelease = await firstAdmission;
+		expect(firstRelease).toBeTypeOf('function');
+		await expect(secondAdmission).resolves.toBeNull();
+		firstRelease?.();
+		expect(harness.registry.guardRequest).toBeNull();
+
+		const admissionAfterRelease = await harness.registry.prepareDestructiveViews(
+			[first.id],
+			'close',
+		);
+		expect(admissionAfterRelease).toBeTypeOf('function');
+		expect(harness.registry.guardRequest).toBeNull();
+		admissionAfterRelease?.();
+	});
+
+	it('admits a discard close without waiting for backup deletion', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const harness = createHarness({ draftRepository: repository });
+		const opened = await harness.registry.open(request('src/discard-race.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'old edit';
+		const deletion = deferred<void>();
+		const deleteDraft = repository.deleteDraft.bind(repository);
+		vi.spyOn(repository, 'deleteDraft').mockImplementation(async (...args) => {
+			await deletion.promise;
+			await deleteDraft(...args);
+		});
+
+		const closing = harness.registry.prepareDestructiveViews([opened.id], 'close');
+		await vi.waitFor(() => expect(harness.registry.guardRequest?.sessionId).toBe(opened.id));
+		harness.registry.resolveGuard('discard');
+		await vi.waitFor(() => expect(repository.deleteDraft).toHaveBeenCalled());
+		const release = await closing;
+		expect(release).toBeTypeOf('function');
+		release?.();
+		opened.content = 'new edit after discard';
+		deletion.resolve();
+		await harness.registry.flushRecovery();
+		expect(opened.content).toBe('new edit after discard');
+		expect(opened.dirty).toBe(true);
+		expect((await repository.getDrafts('test-user', 'test-deployment'))[0].content).toBe(
+			'new edit after discard',
+		);
+	});
+
+	it('revalidates every discarded document after all bulk-close decisions settle', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const harness = createHarness({ draftRepository: repository });
+		const first = await harness.registry.open(request('src/bulk-first.ts'));
+		const second = await harness.registry.open(request('src/bulk-second.ts'));
+		if (!first || !second) throw new Error('Expected file sessions');
+		await vi.waitFor(() => expect(first.loading || second.loading).toBe(false));
+		first.content = 'first edit';
+		second.content = 'second edit';
+		const closing = harness.registry.prepareDestructiveViews([first.id, second.id], 'close');
+		await vi.waitFor(() => expect(harness.registry.guardRequest?.sessionId).toBe(first.id));
+		harness.registry.resolveGuard('discard');
+		await vi.waitFor(() => expect(harness.registry.guardRequest?.sessionId).toBe(second.id));
+		first.content = 'new edit during the second decision';
+		harness.registry.resolveGuard('discard');
+
+		await expect(closing).resolves.toBeNull();
+		expect(first.content).toBe('new edit during the second decision');
+		expect(first.dirty).toBe(true);
+	});
+
+	it('allows discard despite failed backup cleanup', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const harness = createHarness({ draftRepository: repository });
+		const first = await harness.registry.open(request('src/failed-close.ts'));
+		if (!first) throw new Error('Expected first file session');
+		await vi.waitFor(() => expect(first.loading).toBe(false));
+		const second = await harness.registry.open({
+			...request('src/failed-close.ts'),
+			openToSide: true,
+		});
+		if (!second) throw new Error('Expected second file session');
+		first.content = 'first edit';
+		vi.spyOn(repository, 'deleteDraft').mockRejectedValueOnce(new Error('quota'));
+
+		const failed = harness.registry.prepareDestructiveViews([first.id, second.id], 'close');
+		await vi.waitFor(() => expect(harness.registry.guardRequest).toBeTruthy());
+		harness.registry.resolveGuard('discard');
+		const release = await failed;
+		expect(release).toBeTypeOf('function');
+		expect(first.document.recoveryError).toBe('quota');
+		release?.();
+		first.content = 'second edit';
+
+		const singleViewClose = await harness.registry.prepareDestructiveViews([first.id], 'close');
+		expect(singleViewClose).toBeTypeOf('function');
+		expect(harness.registry.guardRequest).toBeNull();
+		singleViewClose?.();
+	});
+
 	it('cancels an owned guard when its session is destroyed', async () => {
 		const harness = createHarness();
 		const first = await harness.registry.open(request('src/first.ts'));
@@ -382,28 +1197,13 @@ describe('FileSessionRegistry', () => {
 
 		const firstDecision = harness.registry.confirmDestructive(first.id, 'refresh');
 		await vi.waitFor(() => expect(harness.registry.guardRequest?.sessionId).toBe(first.id));
-		harness.registry.destroy(first.id);
+		await harness.registry.destroy(first.id);
 		await expect(firstDecision).resolves.toBe(false);
 
 		const secondDecision = harness.registry.confirmDestructive(second.id, 'close');
 		await vi.waitFor(() => expect(harness.registry.guardRequest?.sessionId).toBe(second.id));
 		harness.registry.resolveGuard('discard');
 		await expect(secondDecision).resolves.toBe(true);
-	});
-
-	it('keeps dirty content and placement state after save failure', async () => {
-		const harness = createHarness();
-		const opened = await harness.registry.open(request('src/file.ts'));
-		if (!opened) throw new Error('Expected file session');
-		await vi.waitFor(() => expect(opened.loading).toBe(false));
-		opened.content = 'changed';
-		opened.dirty = true;
-		harness.saveText.mockRejectedValueOnce(new Error('Disk full'));
-
-		await expect(harness.registry.save(opened.id)).resolves.toBe(false);
-		expect(opened.dirty).toBe(true);
-		expect(opened.content).toBe('changed');
-		expect(opened.saveError).toBe('Disk full');
 	});
 
 	it('keeps edits made during a save dirty and serializes saves per session', async () => {
@@ -439,7 +1239,7 @@ describe('FileSessionRegistry', () => {
 		expect(opened.baseline).toBe('submitted');
 		expect(opened.content).toBe('newer edit');
 		expect(opened.dirty).toBe(true);
-		expect(opened.pendingMutationCount).toBe(0);
+		expect(opened.saving).toBe(false);
 
 		await expect(harness.registry.save(opened.id)).resolves.toBe(true);
 		expect(harness.saveText).toHaveBeenLastCalledWith(
@@ -447,40 +1247,14 @@ describe('FileSessionRegistry', () => {
 				projectPath: '/workspace',
 				filePath: 'src/file.ts',
 				content: 'newer edit',
+				executorId: 'local',
 				expectedRevision: 'v1:first-save',
 				conflictResolution: 'reject',
 			},
-			{ signal: expect.any(AbortSignal) },
+			{ signal: expect.any(AbortSignal), timeoutMs: null },
 		);
 		expect(opened.baseline).toBe('newer edit');
 		expect(opened.dirty).toBe(false);
-	});
-
-	it('aborts an in-flight save when its session is destroyed', async () => {
-		const harness = createHarness();
-		const opened = await harness.registry.open(request('src/file.ts'));
-		if (!opened) throw new Error('Expected file session');
-		await vi.waitFor(() => expect(opened.loading).toBe(false));
-		const pending = deferred<{
-			success: true;
-			path: string;
-			message: string;
-			revision: string;
-		}>();
-		harness.saveText.mockReturnValueOnce(pending.promise);
-		opened.content = 'submitted';
-		opened.dirty = true;
-
-		const save = harness.registry.save(opened.id);
-		await vi.waitFor(() => expect(harness.saveText).toHaveBeenCalledOnce());
-		const signal = harness.saveText.mock.calls[0]?.[1]?.signal;
-		expect(signal).toBeInstanceOf(AbortSignal);
-		harness.registry.destroy(opened.id);
-		expect(signal?.aborted).toBe(true);
-		pending.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
-
-		await expect(save).resolves.toBe(false);
-		expect(opened.saveError).toBeNull();
 	});
 
 	it('ignores a freshness response that started before save', async () => {
@@ -501,6 +1275,56 @@ describe('FileSessionRegistry', () => {
 
 		expect(opened.loadedRevision).toBe('v1:saved');
 		expect(opened.isExternallyStale).toBe(false);
+	});
+
+	it('preserves history when a freshness response crosses Save acknowledgement', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('src/poll-save.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		if (!opened.editor) throw new Error('Expected a loaded code editor');
+		const host = document.createElement('div');
+		document.body.append(host);
+		const lease = opened.editor.attach(host);
+		const editorElement = host.querySelector<HTMLElement>('.cm-editor');
+		if (!editorElement) throw new Error('Expected CodeMirror editor');
+		const editor = EditorView.findFromDOM(editorElement);
+		if (!editor) throw new Error('Expected CodeMirror view');
+		try {
+			editor.dispatch({ changes: { from: 0, insert: 'saved edit ' }, userEvent: 'input.type' });
+			const saveResponse = deferred<{
+				success: true;
+				path: string;
+				message: string;
+				revision: string;
+			}>();
+			harness.saveText.mockReturnValueOnce(saveResponse.promise);
+			const save = harness.registry.save(opened.id);
+			await vi.waitFor(() => expect(harness.saveText).toHaveBeenCalledOnce());
+			const freshness = deferred<FileRevisionResponse>();
+			harness.getFileRevision.mockReturnValueOnce(freshness.promise);
+			const check = harness.registry.checkFreshness(opened.id);
+			saveResponse.resolve({
+				success: true,
+				path: '/workspace/src/poll-save.ts',
+				message: 'saved',
+				revision: 'v1:saved',
+			});
+			await expect(save).resolves.toBe(true);
+			const runtime = opened.document.editorRuntime;
+			if (!(runtime instanceof FileDocumentRuntime)) throw new Error('Expected document runtime');
+			const depth = undoDepth(runtime.canonicalState);
+
+			freshness.resolve({ status: 'ready', revision: 'v1:initial' });
+			await check;
+
+			expect(undoDepth(runtime.canonicalState)).toBe(depth);
+			expect(harness.readText).toHaveBeenCalledOnce();
+			expect(opened.loadedRevision).toBe('v1:saved');
+		} finally {
+			opened.editor.detach(lease);
+			host.remove();
+		}
 	});
 
 	it('re-prompts a destructive guard when edits arrive during Save', async () => {
@@ -561,12 +1385,19 @@ describe('FileSessionRegistry', () => {
 			revision: 'v1:external',
 		});
 
+		harness.readText.mockResolvedValueOnce({
+			content: 'external',
+			path: '/workspace/src/first.ts',
+			revision: 'v1:external',
+		});
 		await harness.registry.checkFreshness(first.id);
 
-		expect(first.isExternallyStale).toBe(true);
+		expect(first.isExternallyStale).toBe(false);
+		expect(first.content).toBe('external');
+		expect(first.loadedRevision).toBe('v1:external');
 		expect(second.isExternallyStale).toBe(false);
 		await harness.registry.checkFreshness(first.id);
-		expect(harness.getFileRevision).toHaveBeenCalledTimes(1);
+		expect(harness.getFileRevision).toHaveBeenCalledTimes(2);
 	});
 
 	it('treats deletion as stale without turning polling errors into changes', async () => {
@@ -585,6 +1416,53 @@ describe('FileSessionRegistry', () => {
 		expect(missing.isExternallyStale).toBe(true);
 		expect(offline.isExternallyStale).toBe(false);
 		expect(offline.freshnessError).toBe('offline');
+	});
+
+	it('preserves edits made while polling reads changed disk content', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('src/poll-race.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		const read = deferred<{ content: string; path: string; revision: string }>();
+		harness.getFileRevision.mockResolvedValueOnce({ status: 'ready', revision: 'v1:external' });
+		harness.readText.mockReturnValueOnce(read.promise);
+
+		const check = harness.registry.checkFreshness(opened.id);
+		await vi.waitFor(() => expect(harness.readText).toHaveBeenCalledTimes(2));
+		opened.content = 'local while polling';
+		read.resolve({
+			content: 'external',
+			path: '/workspace/src/poll-race.ts',
+			revision: 'v1:external',
+		});
+		await check;
+
+		expect(opened.content).toBe('local while polling');
+		expect(opened.dirty).toBe(true);
+		expect(opened.isExternallyStale).toBe(true);
+	});
+
+	it('keeps polling a missing document and reloads it when recreated', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('src/recreated.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		harness.getFileRevision
+			.mockResolvedValueOnce({ status: 'missing' })
+			.mockResolvedValueOnce({ status: 'ready', revision: 'v1:recreated' });
+		harness.readText.mockResolvedValueOnce({
+			content: 'recreated',
+			path: '/workspace/src/recreated.ts',
+			revision: 'v1:recreated',
+		});
+
+		await harness.registry.checkFreshness(opened.id);
+		expect(opened.document.missing).toBe(true);
+		await harness.registry.checkFreshness(opened.id);
+
+		expect(opened.document.missing).toBe(false);
+		expect(opened.content).toBe('recreated');
+		expect(opened.loadedRevision).toBe('v1:recreated');
 	});
 
 	it('keeps current content mounted while a refresh loads the latest revision', async () => {
@@ -702,6 +1580,29 @@ describe('FileSessionRegistry', () => {
 		expect(opened.saveError).toBeNull();
 	});
 
+	it('accepts the displayed disk snapshot from a stale Save decision', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('src/file.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'local';
+		opened.isExternallyStale = true;
+		harness.readText.mockResolvedValueOnce({
+			content: 'disk',
+			path: '/workspace/src/file.ts',
+			revision: 'v1:disk',
+		});
+
+		const save = harness.registry.save(opened.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.diskRevision).toBe('v1:disk'));
+		harness.registry.resolveOverwrite('accept-disk');
+		await save;
+
+		expect(opened.content).toBe('disk');
+		expect(opened.loadedRevision).toBe('v1:disk');
+		expect(opened.dirty).toBe(false);
+	});
+
 	it('confirms an already-stale save before sending one overwrite request', async () => {
 		const harness = createHarness();
 		const opened = await harness.registry.open(request('src/file.ts'));
@@ -714,7 +1615,7 @@ describe('FileSessionRegistry', () => {
 		const save = harness.registry.save(opened.id);
 		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.sessionId).toBe(opened.id));
 		expect(harness.saveText).not.toHaveBeenCalled();
-		harness.registry.resolveOverwrite('overwrite');
+		harness.registry.resolveOverwrite('save-checked', 'merged local');
 
 		await expect(save).resolves.toBe(true);
 		expect(harness.saveText).toHaveBeenCalledOnce();
@@ -722,12 +1623,15 @@ describe('FileSessionRegistry', () => {
 			{
 				projectPath: '/workspace',
 				filePath: 'src/file.ts',
-				content: 'local',
+				content: 'merged local',
+				executorId: 'local',
 				expectedRevision: 'v1:initial',
-				conflictResolution: 'overwrite',
+				conflictResolution: 'reject',
 			},
-			{ signal: expect.any(AbortSignal) },
+			{ signal: expect.any(AbortSignal), timeoutMs: null },
 		);
+		expect(opened.content).toBe('merged local');
+		expect(opened.dirty).toBe(false);
 	});
 
 	it('retries one captured snapshot after explicit overwrite confirmation', async () => {
@@ -743,7 +1647,7 @@ describe('FileSessionRegistry', () => {
 
 		const save = harness.registry.save(opened.id);
 		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.sessionId).toBe(opened.id));
-		harness.registry.resolveOverwrite('overwrite');
+		harness.registry.resolveOverwrite('save-checked');
 		await expect(save).resolves.toBe(true);
 
 		expect(harness.saveText).toHaveBeenCalledTimes(2);
@@ -752,14 +1656,187 @@ describe('FileSessionRegistry', () => {
 				projectPath: '/workspace',
 				filePath: 'src/file.ts',
 				content: 'local',
+				executorId: 'local',
 				expectedRevision: 'v1:initial',
-				conflictResolution: 'overwrite',
+				conflictResolution: 'reject',
 			},
-			{ signal: expect.any(AbortSignal) },
+			{ signal: expect.any(AbortSignal), timeoutMs: null },
 		);
 		expect(opened.loadedRevision).toBe('v1:saved');
 		expect(opened.isExternallyStale).toBe(false);
 		expect(opened.dirty).toBe(false);
+	});
+
+	it('applies a merge to the buffer version shown after a Save conflict', async () => {
+		const harness = createHarness();
+		const firstSave = deferred<{
+			success: true;
+			path: string;
+			message: string;
+			revision: string;
+		}>();
+		harness.saveText.mockReturnValueOnce(firstSave.promise);
+		const opened = await harness.registry.open(request('src/file.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'submitted local';
+
+		const save = harness.registry.save(opened.id);
+		await vi.waitFor(() => expect(harness.saveText).toHaveBeenCalledOnce());
+		opened.content = 'later local that will be compared';
+		firstSave.reject(new ApiError(409, 'File changed on disk', 'FILE_REVISION_CONFLICT'));
+		await vi.waitFor(() =>
+			expect(harness.registry.overwriteRequest?.localContent).toBe(
+				'later local that will be compared',
+			),
+		);
+		harness.registry.resolveOverwrite('save-checked', 'explicit merged result');
+
+		await expect(save).resolves.toBe(true);
+		expect(opened.content).toBe('explicit merged result');
+		expect(opened.baseline).toBe('explicit merged result');
+		expect(opened.dirty).toBe(false);
+	});
+
+	it('executes a checked Save selected from the comparison workflow', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('src/file.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'local';
+		harness.readText.mockResolvedValueOnce({
+			content: 'disk',
+			path: '/workspace/src/file.ts',
+			revision: 'v1:disk',
+		});
+
+		const compare = harness.registry.showConflict(opened.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.diskRevision).toBe('v1:disk'));
+		harness.registry.resolveOverwrite('save-checked');
+		await compare;
+
+		expect(harness.saveText).toHaveBeenCalledWith(
+			expect.objectContaining({
+				content: 'local',
+				expectedRevision: 'v1:disk',
+				conflictResolution: 'reject',
+			}),
+			{ signal: expect.any(AbortSignal), timeoutMs: null },
+		);
+	});
+
+	it('keeps mixed-line-ending comparison actions nonmutating', async () => {
+		const harness = createHarness();
+		harness.readText
+			.mockResolvedValueOnce({
+				content: 'a\r\nb\nc',
+				path: '/workspace/src/mixed.ts',
+				revision: 'v1:mixed',
+			})
+			.mockResolvedValue({
+				content: 'disk',
+				path: '/workspace/src/mixed.ts',
+				revision: 'v1:disk',
+			});
+		const opened = await harness.registry.open(request('src/mixed.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		expect(opened.document.mixedLineEndings).toBe(true);
+
+		const checked = harness.registry.showConflict(opened.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest).toBeTruthy());
+		harness.registry.resolveOverwrite('save-checked', 'normalized checked');
+		await checked;
+
+		const overwrite = harness.registry.showConflict(opened.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest).toBeTruthy());
+		harness.registry.resolveOverwrite('save-checked', 'normalized overwrite');
+		await overwrite;
+
+		expect(harness.saveText).not.toHaveBeenCalled();
+		expect(opened.content).not.toContain('normalized');
+	});
+
+	it('submits against the exact disk revision displayed by the conflict dialog', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('src/file.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'local';
+		harness.readText.mockResolvedValueOnce({
+			content: 'disk-r3',
+			path: '/workspace/src/file.ts',
+			revision: 'v1:r3',
+		});
+
+		const compare = harness.registry.showConflict(opened.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.diskRevision).toBe('v1:r3'));
+		harness.getFileRevision.mockResolvedValueOnce({ status: 'ready', revision: 'v1:r4' });
+		await harness.registry.checkFreshness(opened.id);
+		expect(harness.readText).toHaveBeenCalledTimes(2);
+		expect(harness.registry.overwriteRequest?.diskRevision).toBe('v1:r3');
+		harness.registry.resolveOverwrite('save-checked', 'merged');
+		await compare;
+
+		expect(harness.saveText).toHaveBeenCalledWith(
+			expect.objectContaining({ content: 'merged', expectedRevision: 'v1:r3' }),
+			{ signal: expect.any(AbortSignal), timeoutMs: null },
+		);
+		expect(opened.content).toBe('merged');
+		expect(opened.dirty).toBe(false);
+	});
+
+	it.each(['accept-disk', 'save-checked'] as const)(
+		'rejects %s after the local buffer changes behind the comparison',
+		async (choice) => {
+			const harness = createHarness();
+			const opened = await harness.registry.open(request('src/accept-disk-race.ts'));
+			if (!opened) throw new Error('Expected file session');
+			await vi.waitFor(() => expect(opened.loading).toBe(false));
+			opened.content = 'displayed local';
+			harness.readText.mockResolvedValueOnce({
+				content: 'displayed disk',
+				path: '/workspace/src/accept-disk-race.ts',
+				revision: 'v1:disk',
+			});
+
+			const comparison = harness.registry.showConflict(opened.id);
+			await vi.waitFor(() => expect(harness.registry.overwriteRequest).toBeTruthy());
+			opened.content = 'newer local edit';
+			harness.registry.resolveOverwrite(choice);
+			await comparison;
+
+			expect(opened.content).toBe('newer local edit');
+			expect(opened.dirty).toBe(true);
+			expect(opened.saveError).toContain('buffer changed');
+			expect(harness.saveText).not.toHaveBeenCalled();
+		},
+	);
+
+	it('does not retry a conflicted save with an obsolete comparison buffer', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('src/save-checked-race.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'displayed local';
+		harness.saveText.mockRejectedValueOnce(
+			new ApiError(409, 'File changed on disk', 'FILE_REVISION_CONFLICT'),
+		);
+		harness.readText.mockResolvedValueOnce({
+			content: 'displayed disk',
+			path: '/workspace/src/save-checked-race.ts',
+			revision: 'v1:disk',
+		});
+		const save = harness.registry.save(opened.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest).toBeTruthy());
+		opened.content = 'newer local edit';
+		harness.registry.resolveOverwrite('save-checked', 'obsolete merge');
+		await expect(save).resolves.toBe(false);
+		expect(harness.saveText).toHaveBeenCalledOnce();
+		expect(opened.content).toBe('newer local edit');
+		expect(opened.dirty).toBe(true);
+		expect(opened.saving).toBe(false);
+		expect(opened.saveError).toContain('buffer changed');
 	});
 
 	it('serializes overwrite dialogs across independent sessions', async () => {
@@ -780,7 +1857,7 @@ describe('FileSessionRegistry', () => {
 		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.sessionId).toBe(first.id));
 		harness.registry.resolveOverwrite('cancel');
 		await vi.waitFor(() => expect(harness.registry.overwriteRequest?.sessionId).toBe(second.id));
-		harness.registry.resolveOverwrite('overwrite');
+		harness.registry.resolveOverwrite('save-checked');
 
 		await expect(firstSave).resolves.toBe(false);
 		await expect(secondSave).resolves.toBe(true);
@@ -823,11 +1900,13 @@ describe('FileSessionRegistry', () => {
 		await expect(save).resolves.toBe(false);
 	});
 
-	it('stores image revisions and swaps image content only after refresh succeeds', async () => {
-		const harness = createHarness();
+	it('stores image revisions without loading the editor and swaps content after refresh', async () => {
+		const loadEditorRuntime = vi.fn(editorRuntime);
+		const harness = createHarness({ loadEditorRuntime });
 		const opened = await harness.registry.open(request('assets/logo.png'));
 		if (!opened) throw new Error('Expected image session');
 		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		expect(loadEditorRuntime).not.toHaveBeenCalled();
 		const initialUrl = opened.imageObjectUrl;
 		expect(opened.loadedRevision).toBe('v1:image');
 		harness.readContent.mockResolvedValueOnce({
@@ -855,7 +1934,7 @@ describe('FileSessionRegistry', () => {
 
 		const refresh = harness.registry.refresh(opened.id);
 		await vi.waitFor(() => expect(opened.refreshing).toBe(true));
-		harness.registry.destroy(opened.id);
+		await harness.registry.destroy(opened.id);
 		pending.resolve({ blob: new Blob(['abandoned']), revision: 'v1:abandoned' });
 		await refresh;
 
@@ -907,6 +1986,171 @@ describe('FileSessionRegistry', () => {
 		expect(opened.isExternallyStale).toBe(false);
 	});
 
+	it('initializes a side-view editor during placement publication', async () => {
+		let registry!: FileSessionRegistry;
+		const harness = createHarness({
+			async onPublish(current) {
+				registry = current;
+				const published = current.all.at(-1);
+				if (current.all.length > 1) {
+					await vi.waitFor(() => expect(published?.editor).toBeTruthy());
+				}
+			},
+		});
+		const first = await harness.registry.open(request('src/shared.ts'));
+		if (!first) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(first.loading).toBe(false));
+
+		const second = await harness.registry.open({ ...request('src/shared.ts'), openToSide: true });
+
+		expect(registry).toBe(harness.registry);
+		expect(second?.editor).toBeTruthy();
+	});
+
+	it('creates a source editor when a Markdown preview enters edit mode', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('README.md'));
+		if (!opened) throw new Error('Expected Markdown view');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		expect(opened.rendererMode).toBe('markdown');
+		expect(opened.editor).toBeNull();
+
+		await expect(harness.registry.showSource(opened.id)).resolves.toBe(true);
+
+		expect(opened.rendererMode).toBe('code');
+		expect(opened.editor).toBeTruthy();
+	});
+
+	it('preserves a dirty document when opening another view', async () => {
+		const harness = createHarness();
+		const first = await harness.registry.open(request('src/shared.ts'));
+		if (!first) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(first.loading).toBe(false));
+		first.content = 'local edits';
+
+		const second = await harness.registry.open({
+			...request('src/shared.ts'),
+			openToSide: true,
+		});
+		if (!second) throw new Error('Expected second view');
+		await vi.waitFor(() => expect(second.editor).toBeTruthy());
+
+		expect(second.document).toBe(first.document);
+		expect(first.content).toBe('local edits');
+		expect(first.dirty).toBe(true);
+		expect(harness.readText).toHaveBeenCalledTimes(1);
+	});
+
+	it('leaves a shared document unchanged when side placement is cancelled', async () => {
+		let placements = 0;
+		const harness = createHarness({
+			placement: {
+				async placeFileSession(_sessionId, _target, publication) {
+					placements += 1;
+					if (placements > 1) return 'cancelled';
+					publication.publish();
+					return 'placed';
+				},
+				async focusFileSession() {},
+			},
+		});
+		const first = await harness.registry.open(request('src/shared.ts'));
+		if (!first) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(first.loading).toBe(false));
+		first.content = 'local edits';
+
+		await expect(
+			harness.registry.open({ ...request('src/shared.ts'), openToSide: true }),
+		).resolves.toBeNull();
+
+		expect(first.content).toBe('local edits');
+		expect(first.loading).toBe(false);
+		expect(first.document.viewIds.size).toBe(1);
+	});
+
+	it('keeps clean file views open when another file opens and reuses an existing view', async () => {
+		const harness = createHarness();
+		const first = await harness.registry.open(request('src/first.ts'));
+		const second = await harness.registry.open(request('src/second.ts'));
+		if (!first || !second) throw new Error('Expected file sessions');
+		await vi.waitFor(() => expect(first.loading || second.loading).toBe(false));
+
+		const reopened = await harness.registry.open(request('src/first.ts'));
+
+		expect(reopened).toBe(first);
+		expect(first.dirty).toBe(false);
+		expect(harness.registry.all).toEqual([first, second]);
+	});
+
+	it('reuses a pending file view when another open joins its placement', async () => {
+		const placement = deferred<void>();
+		let publish: (() => void) | null = null;
+		const harness = createHarness({
+			placement: {
+				async placeFileSession(_sessionId, _target, publication) {
+					publish = publication.publish;
+					await placement.promise;
+					publication.publish();
+					return 'placed';
+				},
+				async focusFileSession() {},
+			},
+		});
+		const firstOpen = harness.registry.open(request('src/pending.ts'));
+		await vi.waitFor(() => expect(publish).not.toBeNull());
+		const secondOpen = harness.registry.open(request('src/pending.ts'));
+		placement.resolve();
+
+		const [first, reopened] = await Promise.all([firstOpen, secondOpen]);
+		expect(first).not.toBeNull();
+		expect(reopened).toBe(first);
+		expect(harness.registry.all).toEqual([first]);
+	});
+
+	it('guards a dirty refresh even when another view remains open', async () => {
+		const harness = createHarness();
+		const first = await harness.registry.open(request('src/shared.ts'));
+		if (!first) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(first.loading).toBe(false));
+		await harness.registry.open({ ...request('src/shared.ts'), openToSide: true });
+		first.content = 'local edits';
+
+		const refresh = harness.registry.refresh(first.id);
+		await vi.waitFor(() => expect(harness.registry.guardRequest?.reason).toBe('refresh'));
+		harness.registry.resolveGuard('cancel');
+		await refresh;
+
+		expect(first.content).toBe('local edits');
+	});
+
+	it('deduplicates a bulk last-view guard by document', async () => {
+		const harness = createHarness();
+		const first = await harness.registry.open(request('src/shared.ts'));
+		if (!first) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(first.loading).toBe(false));
+		const second = await harness.registry.open({ ...request('src/shared.ts'), openToSide: true });
+		if (!second) throw new Error('Expected second view');
+		first.content = 'local edits';
+
+		const decision = harness.registry.confirmDestructiveViews([first.id, second.id], 'close');
+		await vi.waitFor(() => expect(harness.registry.guardRequest?.sessionId).toBeTruthy());
+		harness.registry.resolveGuard('discard');
+
+		await expect(decision).resolves.toBe(true);
+		expect(first.dirty).toBe(false);
+		expect(first.content).toBe(first.baseline);
+	});
+
+	it('refuses recovery cleanup while a dirty document is open', async () => {
+		const harness = createHarness();
+		const opened = await harness.registry.open(request('src/file.ts'));
+		if (!opened) throw new Error('Expected file session');
+		await vi.waitFor(() => expect(opened.loading).toBe(false));
+		opened.content = 'local';
+
+		await expect(harness.registry.clearRecovery()).resolves.toBe(false);
+	});
+
 	it('retries a failed file read without replacing the session', async () => {
 		const harness = createHarness();
 		harness.readText.mockRejectedValueOnce(new Error('Read failed')).mockResolvedValueOnce({
@@ -923,5 +2167,483 @@ describe('FileSessionRegistry', () => {
 		expect(opened.loadError).toBeNull();
 		expect(opened.content).toBe('recovered');
 		expect(harness.registry.get(opened.id)).toBe(opened);
+	});
+});
+
+describe('best-effort file recovery', () => {
+	it.each(['cancel', 'resume'] as const)(
+		'focuses an existing failed view before the recovery prompt and disk read (%s)',
+		async (choice) => {
+			const repository = createMemoryFileDraftRepository();
+			await repository.putDraft(storedDraft());
+			vi.spyOn(repository, 'getDrafts').mockRejectedValueOnce(new Error('Storage unavailable'));
+			const harness = createHarness({ draftRepository: repository });
+			harness.readText.mockRejectedValueOnce(new Error('Read failed'));
+			const session = (await harness.registry.open(request('file.txt')))!;
+			await vi.waitFor(() => expect(session.loadError).toBe('Read failed'));
+			await harness.registry.retryRecoveryDiscovery();
+			const disk = deferred<Awaited<ReturnType<typeof harness.readText>>>();
+			harness.readText.mockReturnValueOnce(disk.promise);
+
+			const reopening = harness.registry.open(request('file.txt'));
+			await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+			expect(harness.focusCalls).toEqual([session.id]);
+			expect(harness.readText).toHaveBeenCalledOnce();
+			harness.registry.resolveDraft(choice);
+			if (choice === 'resume') {
+				await vi.waitFor(() => expect(harness.readText).toHaveBeenCalledTimes(2));
+				expect(harness.focusCalls).toEqual([session.id]);
+				disk.resolve({ content: 'initial', path: '/workspace/file.txt', revision: 'v1:initial' });
+			}
+			await expect(reopening).resolves.toBe(session);
+			expect(session.content).toBe(choice === 'resume' ? 'recovered edit' : '');
+			expect(harness.registry.recoveredDrafts).toHaveLength(choice === 'cancel' ? 1 : 0);
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it.each(['close', 'open', 'reload', 'refresh', 'side'] as const)(
+		'preserves late-discovered backups after a failed load (%s)',
+		async (action) => {
+			const repository = createMemoryFileDraftRepository();
+			await repository.putDraft(storedDraft());
+			vi.spyOn(repository, 'getDrafts').mockRejectedValueOnce(new Error('Storage unavailable'));
+			const harness = createHarness({ draftRepository: repository });
+			harness.readText.mockRejectedValueOnce(new Error('Read failed'));
+			const session = (await harness.registry.open(request('file.txt')))!;
+			await vi.waitFor(() => expect(session.loadError).toBe('Read failed'));
+			await harness.registry.retryRecoveryDiscovery();
+			expect(harness.registry.recoveredDrafts).toHaveLength(1);
+			await harness.registry.flushRecovery();
+			if (action === 'close') {
+				await harness.registry.destroy(session.id);
+				await harness.registry.flushRecovery();
+				expect((await repository.getDrafts('test-user', 'test-deployment'))[0].content).toBe(
+					'recovered edit',
+				);
+			} else {
+				let recovery: Promise<unknown>;
+				if (action === 'reload') recovery = harness.registry.reload(session.id);
+				else if (action === 'refresh') recovery = harness.registry.refresh(session.id);
+				else
+					recovery = harness.registry.open({
+						...request('file.txt'),
+						openToSide: action === 'side',
+					});
+				await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+				harness.registry.resolveDraft('resume');
+				await recovery;
+				await vi.waitFor(() => expect(session.content).toBe('recovered edit'));
+				expect(session.dirty).toBe(true);
+				await vi.waitFor(() => expect(harness.registry.recoveredDrafts).toEqual([]));
+			}
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it.each(['cancel', 'discard'] as const)(
+		'allows %s of a late-discovered backup on Retry',
+		async (choice) => {
+			const repository = createMemoryFileDraftRepository();
+			await repository.putDraft(storedDraft());
+			vi.spyOn(repository, 'getDrafts').mockRejectedValueOnce(new Error('Storage unavailable'));
+			const harness = createHarness({ draftRepository: repository });
+			harness.readText.mockRejectedValueOnce(new Error('Read failed'));
+			const session = (await harness.registry.open(request('file.txt')))!;
+			await vi.waitFor(() => expect(session.loadError).toBe('Read failed'));
+			await harness.registry.retryRecoveryDiscovery();
+			const recovery = harness.registry.reload(session.id);
+			await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+			harness.registry.resolveDraft(choice);
+			await recovery;
+			await harness.registry.flushRecovery();
+			expect(harness.readText).toHaveBeenCalledTimes(choice === 'cancel' ? 1 : 2);
+			expect(harness.registry.recoveredDrafts).toHaveLength(choice === 'cancel' ? 1 : 0);
+			expect(await repository.getDrafts('test-user', 'test-deployment')).toHaveLength(
+				choice === 'cancel' ? 1 : 0,
+			);
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it('deletes a stale backup discovered after a clean buffer has loaded', async () => {
+		const repository = createMemoryFileDraftRepository();
+		await repository.putDraft(storedDraft());
+		vi.spyOn(repository, 'getDrafts').mockRejectedValueOnce(new Error('Storage unavailable'));
+		const harness = createHarness({ draftRepository: repository });
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		await harness.registry.retryRecoveryDiscovery();
+		await harness.registry.flushRecovery();
+		expect(harness.registry.recoveredDrafts).toEqual([]);
+		expect(await repository.getDrafts('test-user', 'test-deployment')).toEqual([]);
+		await harness.registry.destroyAll();
+	});
+
+	it('opens a discarded backup without waiting for storage deletion', async () => {
+		const repository = createMemoryFileDraftRepository();
+		await repository.putDraft(storedDraft());
+		const deletion = deferred<void>();
+		const remove = repository.deleteDraft.bind(repository);
+		vi.spyOn(repository, 'deleteDraft').mockImplementationOnce(async (id) => {
+			await deletion.promise;
+			await remove(id);
+		});
+		const harness = createHarness({ draftRepository: repository });
+		const opening = harness.registry.open(request('file.txt'));
+		await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+		harness.registry.resolveDraft('discard');
+		const session = (await opening)!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		expect(harness.registry.recoveredDrafts).toEqual([]);
+		session.content = 'new local edit';
+		deletion.resolve();
+		await harness.registry.flushRecovery();
+		expect((await repository.getDrafts('test-user', 'test-deployment'))[0].content).toBe(
+			'new local edit',
+		);
+		await harness.registry.destroyAll();
+	});
+
+	it('releases Save after Accept Disk without waiting for backup deletion', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const harness = createHarness({ draftRepository: repository });
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		session.content = 'local edit';
+		session.isExternallyStale = true;
+		const deletion = deferred<void>();
+		vi.spyOn(repository, 'deleteDraft').mockReturnValueOnce(deletion.promise);
+		const save = harness.registry.save(session.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest).not.toBeNull());
+		harness.registry.resolveOverwrite('accept-disk');
+		await expect(save).resolves.toBe(false);
+		expect(session.saving).toBe(false);
+		expect(session.content).toBe('initial');
+		await harness.registry.destroyAll();
+		deletion.resolve();
+		await harness.registry.flushRecovery();
+	});
+
+	it('reports a real cleanup storage failure separately from dirty-file blocking', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const harness = createHarness({ draftRepository: repository });
+		await harness.registry.ready();
+		vi.spyOn(repository, 'clearDrafts').mockRejectedValueOnce(new Error('Storage blocked'));
+		await expect(harness.registry.clearRecovery()).rejects.toThrow('Storage blocked');
+		expect(harness.registry.recoveryError).toBe('Storage blocked');
+		await expect(harness.registry.clearRecovery()).resolves.toBe(true);
+		await harness.registry.destroyAll();
+	});
+
+	it.each(['retry', 'refresh', 'close'] as const)(
+		'retains a selected draft after a read failure and %s',
+		async (action) => {
+			const repository = createMemoryFileDraftRepository();
+			await repository.putDraft(storedDraft());
+			const harness = createHarness({ draftRepository: repository });
+			harness.readText.mockRejectedValueOnce(new Error('Read failed'));
+			const opening = harness.registry.open(request('file.txt'));
+			await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+			harness.registry.resolveDraft('resume');
+			const session = (await opening)!;
+			await vi.waitFor(() => expect(session.loading).toBe(false));
+			expect(session.loadError).toBe('Read failed');
+			await harness.registry.flushRecovery();
+			await harness.registry.retryRecoveryDiscovery();
+			expect(harness.registry.recoveredDrafts).toHaveLength(1);
+			if (action !== 'close') {
+				if (action === 'retry') await harness.registry.reload(session.id);
+				else await harness.registry.refresh(session.id);
+				expect(session.content).toBe('recovered edit');
+				expect(session.baseline).toBe('initial');
+				expect(session.dirty).toBe(true);
+				expect(session.document.pendingRecoveryContent).toBeNull();
+				expect(harness.registry.recoveredDrafts).toEqual([]);
+			} else {
+				await harness.registry.destroy(session.id);
+			}
+			await harness.registry.flushRecovery();
+			expect((await repository.getDrafts('test-user', 'test-deployment'))[0]?.content).toBe(
+				'recovered edit',
+			);
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it('removes a resumed backup already identical to disk', async () => {
+		const repository = createMemoryFileDraftRepository();
+		await repository.putDraft(storedDraft('initial'));
+		const harness = createHarness({ draftRepository: repository });
+		const opening = harness.registry.open(request('file.txt'));
+		await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+		harness.registry.resolveDraft('resume');
+		const session = (await opening)!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		await harness.registry.flushRecovery();
+		expect(session.dirty).toBe(false);
+		expect(await repository.getDrafts('test-user', 'test-deployment')).toEqual([]);
+		await harness.registry.destroyAll();
+	});
+
+	it('clears a pending Resume when stored drafts are explicitly cleared', async () => {
+		const repository = createMemoryFileDraftRepository();
+		await repository.putDraft(storedDraft());
+		const harness = createHarness({ draftRepository: repository });
+		harness.readText.mockRejectedValueOnce(new Error('Read failed'));
+		const opening = harness.registry.open(request('file.txt'));
+		await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+		harness.registry.resolveDraft('resume');
+		const session = (await opening)!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		await expect(harness.registry.clearRecovery()).resolves.toBe(true);
+		await harness.registry.reload(session.id);
+		expect(session.content).toBe('initial');
+		expect(session.dirty).toBe(false);
+		expect(harness.registry.recoveredDrafts).toEqual([]);
+		expect(await repository.getDrafts('test-user', 'test-deployment')).toEqual([]);
+		await harness.registry.destroyAll();
+	});
+
+	it('excludes live buffers when discovery is retried', async () => {
+		const repository = createMemoryFileDraftRepository();
+		vi.spyOn(repository, 'getDrafts').mockRejectedValueOnce(new Error('Storage unavailable'));
+		const harness = createHarness({ draftRepository: repository });
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		session.content = 'live edit';
+		await harness.registry.flushRecovery();
+		await harness.registry.retryRecoveryDiscovery();
+		expect(harness.registry.recoveredDrafts).toEqual([]);
+		expect(session.content).toBe('live edit');
+		await harness.registry.destroyAll();
+	});
+
+	it('prunes a backup discovered while file placement is pending', async () => {
+		const repository = createMemoryFileDraftRepository();
+		const draft = storedDraft();
+		await repository.putDraft(draft);
+		const discovery = deferred<FileDraft[]>();
+		vi.spyOn(repository, 'getDrafts')
+			.mockRejectedValueOnce(new Error('Storage unavailable'))
+			.mockReturnValueOnce(discovery.promise);
+		const placementStarted = deferred<void>();
+		const placementReady = deferred<void>();
+		const harness = createHarness({
+			draftRepository: repository,
+			placement: {
+				async placeFileSession(_sessionId, _target, publication) {
+					placementStarted.resolve();
+					await placementReady.promise;
+					publication.publish();
+					return 'placed';
+				},
+				async focusFileSession() {},
+			},
+		});
+		const opening = harness.registry.open(request('file.txt'));
+		await placementStarted.promise;
+		const retry = harness.registry.retryRecoveryDiscovery();
+		discovery.resolve([draft]);
+		await retry;
+		expect(harness.registry.all).toEqual([]);
+		expect(harness.registry.recoveredDrafts).toHaveLength(1);
+		placementReady.resolve();
+		const session = (await opening)!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		expect(harness.registry.recoveredDrafts).toEqual([]);
+		session.content = 'saved edit';
+		await expect(harness.registry.save(session.id)).resolves.toBe(true);
+		await harness.registry.destroy(session.id);
+		const reopened = await harness.registry.open(request('file.txt'));
+		expect(reopened).not.toBeNull();
+		expect(harness.registry.draftRequest).toBeNull();
+		await harness.registry.destroyAll();
+	});
+
+	it.each(['resume', 'discard'] as const)(
+		'offers %s before opening a stored draft for editing',
+		async (choice) => {
+			const repository = createMemoryFileDraftRepository();
+			await repository.putDraft(storedDraft());
+			const harness = createHarness({ draftRepository: repository });
+			await harness.registry.ready();
+			expect(harness.registry.all).toEqual([]);
+			expect(harness.registry.recoveredDrafts).toHaveLength(1);
+			const opening = harness.registry.open(request('file.txt'));
+			await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+			expect(harness.registry.all).toEqual([]);
+			harness.registry.resolveDraft(choice);
+			const session = (await opening)!;
+			await vi.waitFor(() => expect(session.loading).toBe(false));
+			expect(session.content).toBe(choice === 'resume' ? 'recovered edit' : 'initial');
+			expect(session.dirty).toBe(choice === 'resume');
+			expect(harness.saveText).not.toHaveBeenCalled();
+			expect(harness.registry.recoveredDrafts).toEqual([]);
+			const side = await harness.registry.open({ ...request('file.txt'), openToSide: true });
+			expect(side?.document).toBe(session.document);
+			expect(harness.registry.draftRequest).toBeNull();
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it('keeps a cancelled recovery choice available without creating a document', async () => {
+		const repository = createMemoryFileDraftRepository();
+		await repository.putDraft(storedDraft());
+		const harness = createHarness({ draftRepository: repository });
+		const opening = harness.registry.open(request('file.txt'));
+		await vi.waitFor(() => expect(harness.registry.draftRequest).not.toBeNull());
+		harness.registry.resolveDraft('cancel');
+		await expect(opening).resolves.toBeNull();
+		expect(harness.registry.recoveredDrafts).toHaveLength(1);
+		expect(Object.keys(harness.registry.documents)).toEqual([]);
+		await harness.registry.destroyAll();
+	});
+
+	it('opens and saves even when recovery discovery fails', async () => {
+		const repository = createMemoryFileDraftRepository();
+		vi.spyOn(repository, 'getDrafts').mockRejectedValueOnce(new Error(''));
+		const harness = createHarness({ draftRepository: repository });
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		expect(harness.registry.recoveryError).toBeTruthy();
+		session.content = 'local';
+		await expect(harness.registry.save(session.id)).resolves.toBe(true);
+		expect(session.document.mutationGuarded).toBe(false);
+		await harness.registry.retryRecoveryDiscovery();
+		expect(harness.registry.recoveryError).toBeNull();
+		await harness.registry.destroyAll();
+	});
+
+	it.each([false, true])(
+		'saves without recovery storage, including failed cleanup (durable: %s)',
+		async (durable) => {
+			const repository = createMemoryFileDraftRepository(durable);
+			vi.spyOn(repository, 'putDraft').mockRejectedValue(new Error('quota'));
+			vi.spyOn(repository, 'deleteDraft').mockRejectedValue(new Error('quota'));
+			const harness = createHarness({ draftRepository: repository });
+			const session = (await harness.registry.open(request('file.txt')))!;
+			await vi.waitFor(() => expect(session.loading).toBe(false));
+			session.content = 'local';
+			await harness.registry.flushRecovery();
+			await expect(harness.registry.save(session.id)).resolves.toBe(true);
+			await harness.registry.flushRecovery();
+			expect(session.content).toBe('local');
+			expect(session.dirty).toBe(false);
+			expect(session.saving).toBe(false);
+			expect(session.saveError).toBeNull();
+			expect(session.document.recoveryError).toBeTruthy();
+			expect(session.document.mutationGuarded).toBe(false);
+			await harness.registry.destroyAll();
+		},
+	);
+
+	it.each([403, 404, 500])('allows retry or discard after HTTP %s', async (status) => {
+		const harness = createHarness();
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		session.content = 'local';
+		harness.saveText.mockRejectedValueOnce(new ApiError(status, 'Save failed'));
+		await expect(harness.registry.save(session.id)).resolves.toBe(false);
+		expect(session.dirty).toBe(true);
+		expect(session.saving).toBe(false);
+		expect(session.document.mutationGuarded).toBe(false);
+		await expect(harness.registry.save(session.id)).resolves.toBe(true);
+		await harness.registry.destroyAll();
+	});
+
+	it('reconciles a timed-out Save before a deliberate retry and ignores its late response', async () => {
+		const harness = createHarness({ saveTimeoutMs: 5 });
+		const session = (await harness.registry.open(request('file.txt')))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		session.content = 'submitted';
+		const pending = deferred<Awaited<ReturnType<typeof harness.saveText>>>();
+		harness.saveText.mockReturnValueOnce(pending.promise);
+		await expect(harness.registry.save(session.id)).resolves.toBe(false);
+		expect(session.saving).toBe(false);
+		expect(session.document.mutationGuarded).toBe(false);
+		expect(session.saveError).toContain('not confirmed');
+		session.content = 'newer edit';
+		const retry = harness.registry.save(session.id);
+		await vi.waitFor(() => expect(harness.registry.overwriteRequest).not.toBeNull());
+		expect(harness.saveText).toHaveBeenCalledOnce();
+		harness.registry.resolveOverwrite('save-checked');
+		await expect(retry).resolves.toBe(true);
+		pending.resolve({
+			success: true,
+			path: '/workspace/file.txt',
+			message: 'saved',
+			revision: 'v1:late',
+		});
+		await Promise.resolve();
+		expect(session.content).toBe('newer edit');
+		expect(session.baseline).toBe('newer edit');
+		expect(session.loadedRevision).toBe('v1:saved');
+		await harness.registry.destroyAll();
+	});
+
+	it('retains an unconfirmed remote save and reconciles that same executor before another write', async () => {
+		const executorId = '22222222-2222-4222-8222-222222222222';
+		const harness = createHarness();
+		const session = (await harness.registry.open({ ...request('file.txt'), executorId }))!;
+		await vi.waitFor(() => expect(session.loading).toBe(false));
+		session.content = 'unconfirmed edit';
+		harness.saveText.mockRejectedValueOnce(
+			new ApiError(503, 'Save outcome unknown', 'FILE_SAVE_OUTCOME_UNKNOWN'),
+		);
+		await expect(harness.registry.save(session.id)).resolves.toBe(false);
+		expect(session.content).toBe('unconfirmed edit');
+		expect(session.dirty).toBe(true);
+		expect(session.isExternallyStale).toBe(true);
+		expect(session.loadedRevision).toBe('v1:initial');
+		expect(session.saveError).toBe('Save outcome unknown');
+		expect(harness.readText).toHaveBeenCalledOnce();
+
+		session.content = 'newer edit';
+		const snapshot = deferred<Awaited<ReturnType<typeof harness.readText>>>();
+		harness.readText.mockReturnValueOnce(snapshot.promise);
+		const retry = harness.registry.save(session.id);
+		await vi.waitFor(() => expect(harness.readText).toHaveBeenCalledTimes(2));
+		expect(harness.readText).toHaveBeenLastCalledWith(
+			{ executorId, projectPath: '/workspace', filePath: 'file.txt' },
+			{ signal: expect.any(AbortSignal) },
+		);
+		expect(harness.saveText).toHaveBeenCalledOnce();
+		snapshot.resolve({
+			content: 'unconfirmed edit',
+			path: '/workspace/file.txt',
+			revision: 'v1:remote',
+		});
+		await vi.waitFor(() =>
+			expect(harness.registry.overwriteRequest?.diskRevision).toBe('v1:remote'),
+		);
+		expect(harness.saveText).toHaveBeenCalledOnce();
+		harness.registry.resolveOverwrite('save-checked');
+		await expect(retry).resolves.toBe(true);
+		expect(harness.saveText).toHaveBeenLastCalledWith(
+			{
+				executorId,
+				projectPath: '/workspace',
+				filePath: 'file.txt',
+				content: 'newer edit',
+				expectedRevision: 'v1:remote',
+				conflictResolution: 'reject',
+			},
+			{ signal: expect.any(AbortSignal), timeoutMs: null },
+		);
+		expect(session.content).toBe('newer edit');
+		expect(session.dirty).toBe(false);
+		await harness.registry.destroyAll();
+	});
+
+	it('allows explicitly clearing stored drafts without cross-tab ownership locks', async () => {
+		const repository = createMemoryFileDraftRepository();
+		await repository.putDraft(storedDraft());
+		const harness = createHarness({ draftRepository: repository });
+		await harness.registry.ready();
+		await expect(harness.registry.clearRecovery()).resolves.toBe(true);
+		expect(harness.registry.recoveredDrafts).toEqual([]);
+		expect(await repository.getDrafts('test-user', 'test-deployment')).toEqual([]);
+		await harness.registry.destroyAll();
 	});
 });

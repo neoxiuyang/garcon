@@ -3,12 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 
 import SidebarSaveFolderDialog from '../SidebarSaveFolderDialog.svelte';
 import SidebarTagDialog from '../SidebarTagDialog.svelte';
-import SidebarProjectPathDialog from '../SidebarProjectPathDialog.svelte';
+import SidebarProjectPathDialog from './SidebarProjectPathDialogTestHost.svelte';
 import { ApiError } from '$lib/api/client';
 import * as chatsApi from '$lib/api/chats';
 import * as gitApi from '$lib/api/git';
 import type { GitWorktreeItem } from '$lib/api/git';
-import { ProjectPathDialogState } from '../project-path-dialog-state.svelte.js';
+import { localExecutor, remoteExecutor } from '$lib/executors/__tests__/fixtures';
+import { tick } from 'svelte';
 
 vi.mock('$lib/api/chats', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/api/chats')>();
@@ -58,21 +59,74 @@ function makeWorktree(path: string, branch: string, isCurrent = false): GitWorkt
 }
 
 describe('Sidebar dialogs', () => {
-	it('explains rejected and unconfirmed project path updates', () => {
-		const dialog = new ProjectPathDialogState();
-
-		dialog.setSubmitFailure(
-			new ApiError(422, 'destination rejected', 'PROJECT_PATH_DESTINATION_REJECTED'),
-		);
-		expect(dialog.submitError).toMatch(/stayed at its current path/i);
-
-		dialog.setSubmitFailure(
-			new ApiError(504, 'outcome unknown', 'PROJECT_PATH_UPDATE_OUTCOME_UNKNOWN'),
-		);
-		expect(dialog.submitError).toMatch(/retry the same destination/i);
-
-		dialog.setSubmitFailure(new ApiError(503, 'raw provider failure', 'PROJECT_PATH_UPDATE_FAILED'));
-		expect(dialog.submitError).toBe('Failed to update project path.');
+	it('revalidates the unchanged chat path after replacement and dialog reopening', async () => {
+		vi.useFakeTimers();
+		vi.mocked(chatsApi.validateStart)
+			.mockReset()
+			.mockResolvedValueOnce({ valid: true, isGitRepo: false })
+			.mockResolvedValue({ valid: false, errorCode: 'outside_base_dir' });
+		const executors = [localExecutor, remoteExecutor];
+		const projectPathDialog = {
+			chatId: 'chat-1',
+			chatTitle: 'Synthetic project',
+			executorId: remoteExecutor.id,
+			status: 'running' as const,
+			agentOwnershipEpoch: 'epoch-1',
+			currentProjectPath: '/worker/project',
+		};
+		const rendered = render(SidebarProjectPathDialog, {
+			executors,
+			projectPathDialog,
+			projectBasePath: '/local',
+			isMobile: false,
+			onClose: vi.fn(),
+			onConfirm: vi.fn(),
+		});
+		try {
+			await tick();
+			await vi.advanceTimersByTimeAsync(250);
+			expect(chatsApi.validateStart).toHaveBeenCalledTimes(1);
+			await rendered.rerender({
+				executors: [
+					localExecutor,
+					{
+						...remoteExecutor,
+						instanceId: 'narrower',
+						projectBasePath: '/worker/project/narrow',
+					},
+				],
+			});
+			await vi.advanceTimersByTimeAsync(250);
+			await tick();
+			expect(screen.getByText('Path is outside the allowed base directory.')).toBeTruthy();
+			expect(screen.getByRole('textbox', { name: /new path/i })).toHaveProperty(
+				'value',
+				'/worker/project',
+			);
+			await rendered.rerender({
+				executors: [
+					{ ...localExecutor, instanceId: 'unrelated' },
+					{
+						...remoteExecutor,
+						instanceId: 'narrower',
+						projectBasePath: '/worker/project/narrow',
+					},
+				],
+			});
+			await vi.advanceTimersByTimeAsync(250);
+			expect(screen.getByText('Path is outside the allowed base directory.')).toBeTruthy();
+			expect(chatsApi.validateStart).toHaveBeenCalledTimes(2);
+			await rendered.rerender({ projectPathDialog: null });
+			await vi.advanceTimersByTimeAsync(250);
+			expect(chatsApi.validateStart).toHaveBeenCalledTimes(2);
+			await rendered.rerender({ projectPathDialog });
+			await vi.advanceTimersByTimeAsync(250);
+			await tick();
+			expect(screen.getByText('Path is outside the allowed base directory.')).toBeTruthy();
+			expect(chatsApi.validateStart).toHaveBeenCalledTimes(3);
+		} finally {
+			await unmountDialog(rendered);
+		}
 	});
 
 	it('constrains long chat titles in the project path dialog header', async () => {
@@ -81,6 +135,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: longTitle,
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/repo',
 			},
 			projectBasePath: '/workspace',
@@ -118,6 +174,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Feature chat',
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/repo',
 			},
 			projectBasePath: '/workspace',
@@ -143,7 +201,10 @@ describe('Sidebar dialogs', () => {
 
 			await screen.findByText(/wait for the active turn/i);
 			expect(onClose).not.toHaveBeenCalled();
-			expect(onConfirm).toHaveBeenCalledWith('chat-1', '/workspace/repo-worktree');
+			expect(onConfirm).toHaveBeenCalledWith(
+				expect.objectContaining({ chatId: 'chat-1', agentOwnershipEpoch: 'epoch-1' }),
+				'/workspace/repo-worktree',
+			);
 
 			await fireEvent.click(updateButton);
 			await waitFor(() => {
@@ -165,6 +226,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Feature chat',
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/repo',
 			},
 			projectBasePath: '/workspace',
@@ -211,6 +274,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Feature chat',
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/repo',
 			},
 			projectBasePath: '/workspace',
@@ -229,7 +294,7 @@ describe('Sidebar dialogs', () => {
 			const worktreeDialog = await screen.findByRole('dialog', { name: 'Select worktree' });
 			expect(worktreeDialog).toBeTruthy();
 			expect(gitApi.getGitWorktrees).toHaveBeenCalledWith(
-				'/workspace/repo',
+				{ executorId: 'local', projectPath: '/workspace/repo' },
 				expect.objectContaining({ signal: expect.any(AbortSignal) }),
 			);
 			await fireEvent.click(await screen.findByRole('option', { name: /feature/ }));
@@ -247,7 +312,10 @@ describe('Sidebar dialogs', () => {
 			await fireEvent.click(updateButton);
 
 			await waitFor(() => {
-				expect(onConfirm).toHaveBeenCalledWith('chat-1', selectedPath);
+				expect(onConfirm).toHaveBeenCalledWith(
+					expect.objectContaining({ chatId: 'chat-1', agentOwnershipEpoch: 'epoch-1' }),
+					selectedPath,
+				);
 			});
 		} finally {
 			rendered.unmount();
@@ -265,6 +333,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Feature chat',
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/repo',
 			},
 			projectBasePath: '/workspace',
@@ -301,6 +371,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Feature chat',
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/plain-folder',
 			},
 			projectBasePath: '/workspace',
@@ -333,6 +405,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Feature chat',
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/repo',
 			},
 			projectBasePath: '/workspace',
@@ -366,6 +440,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Feature chat',
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/repo',
 			},
 			projectBasePath: '/workspace',
@@ -418,6 +494,8 @@ describe('Sidebar dialogs', () => {
 			projectPathDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Feature chat',
+				status: 'running' as const,
+				agentOwnershipEpoch: 'epoch-1',
 				currentProjectPath: '/workspace/repo',
 			},
 			projectBasePath: '/workspace',
@@ -446,7 +524,8 @@ describe('Sidebar dialogs', () => {
 			tagDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Folder bug hunt',
-				tags: ['existing'],
+				baseTags: ['existing'],
+				editingTags: ['existing'],
 			},
 			allKnownTags: [],
 			onClose: vi.fn(),
@@ -459,7 +538,169 @@ describe('Sidebar dialogs', () => {
 			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
 			await waitFor(() => {
-				expect(onSave).toHaveBeenCalledWith('chat-1', ['existing', 'pending-tag']);
+				expect(onSave).toHaveBeenCalledWith('chat-1', ['existing'], ['existing', 'pending-tag']);
+			});
+		} finally {
+			await unmountDialog(rendered);
+		}
+	});
+
+	it('retries tag confirmation without discarding the staged edit', async () => {
+		const onRetryReconciliation = vi
+			.fn()
+			.mockRejectedValueOnce(new TypeError('Offline'))
+			.mockResolvedValueOnce(undefined);
+		const onSave = vi.fn().mockResolvedValue(undefined);
+		const props = {
+			tagDialog: {
+				chatId: 'chat-1',
+				chatTitle: 'Folder bug hunt',
+				baseTags: ['existing'],
+				editingTags: ['existing', 'staged'],
+			},
+			allKnownTags: [],
+			currentTags: ['existing'],
+			reconciliationKind: 'durability' as const,
+			onClose: vi.fn(),
+			onSave,
+			onRetryReconciliation,
+		};
+		const rendered = render(SidebarTagDialog, props);
+
+		try {
+			const input = screen.getByRole('textbox', { name: 'Type a tag and press Enter' });
+			expect(input.hasAttribute('disabled')).toBe(true);
+			await fireEvent.click(screen.getByRole('button', { name: 'Try confirmation again' }));
+			expect(
+				await screen.findByText(
+					'Saved tags still could not be confirmed. Check your connection and try again.',
+				),
+			).toBeTruthy();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Try confirmation again' }));
+			await waitFor(() => expect(onRetryReconciliation).toHaveBeenCalledTimes(2));
+			await rendered.rerender({
+				...props,
+				currentTags: ['saved'],
+				reconciliationKind: null,
+			});
+			expect(screen.getByRole('button', { name: 'Remove tag staged' })).toBeTruthy();
+			expect(
+				screen.getByText(
+					'Tags changed since this editor opened. Review the latest saved tags before saving.',
+				),
+			).toBeTruthy();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Review latest tags' }));
+			expect(screen.getByRole('button', { name: 'Remove tag saved' })).toBeTruthy();
+			expect(screen.getByRole('button', { name: 'Remove tag staged' })).toBeTruthy();
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+			await waitFor(() => {
+				expect(onSave).toHaveBeenCalledWith('chat-1', ['saved'], ['saved', 'staged']);
+			});
+		} finally {
+			await unmountDialog(rendered);
+		}
+	});
+
+	it('distinguishes a required canonical tag refresh from durability confirmation', async () => {
+		const onRetryReconciliation = vi.fn().mockRejectedValue(new TypeError('Offline'));
+		const rendered = render(SidebarTagDialog, {
+			tagDialog: {
+				chatId: 'chat-1',
+				chatTitle: 'Folder bug hunt',
+				baseTags: ['existing'],
+				editingTags: ['existing', 'staged'],
+			},
+			allKnownTags: [],
+			currentTags: ['existing'],
+			reconciliationKind: 'committed-refresh',
+			onClose: vi.fn(),
+			onSave: vi.fn(),
+			onRetryReconciliation,
+		});
+
+		try {
+			expect(
+				screen.getByText(
+					'The tag change was saved, but the latest tags could not be loaded. Refresh them before editing again.',
+				),
+			).toBeTruthy();
+			await fireEvent.click(screen.getByRole('button', { name: 'Refresh saved tags' }));
+			expect(
+				await screen.findByText(
+					'Saved tags still could not be refreshed. Check your connection and try again.',
+				),
+			).toBeTruthy();
+			expect(onRetryReconciliation).toHaveBeenCalledWith('chat-1');
+		} finally {
+			await unmountDialog(rendered);
+		}
+	});
+
+	it('does not present a rejected tag replacement as saved', async () => {
+		const rendered = render(SidebarTagDialog, {
+			tagDialog: {
+				chatId: 'chat-1',
+				chatTitle: 'Folder bug hunt',
+				baseTags: ['existing'],
+				editingTags: ['existing', 'staged'],
+			},
+			allKnownTags: [],
+			currentTags: ['existing'],
+			reconciliationKind: 'conflict-refresh',
+			onClose: vi.fn(),
+			onSave: vi.fn(),
+			onRetryReconciliation: vi.fn(),
+		});
+
+		try {
+			expect(
+				screen.getByText(
+					'The tag change was rejected because tags changed elsewhere, but the latest tags could not be loaded. Refresh them before editing again.',
+				),
+			).toBeTruthy();
+			expect(screen.queryByText(/tag change was saved/)).toBeNull();
+		} finally {
+			await unmountDialog(rendered);
+		}
+	});
+
+	it('rebases staged tag edits onto unseen canonical changes before saving', async () => {
+		const onSave = vi.fn().mockResolvedValue(undefined);
+		const props = {
+			tagDialog: {
+				chatId: 'chat-1',
+				chatTitle: 'Folder bug hunt',
+				baseTags: ['ready'],
+				editingTags: ['ready', 'urgent'],
+			},
+			allKnownTags: [],
+			currentTags: ['ready'],
+			onClose: vi.fn(),
+			onSave,
+		};
+		const rendered = render(SidebarTagDialog, props);
+
+		try {
+			await rendered.rerender({ ...props, currentTags: ['approved', 'ready'] });
+			const saveButton = screen.getByRole('button', { name: 'Save' });
+			expect(saveButton.hasAttribute('disabled')).toBe(true);
+			await fireEvent.click(saveButton);
+			expect(onSave).not.toHaveBeenCalled();
+			await fireEvent.click(screen.getByRole('button', { name: 'Review latest tags' }));
+
+			expect(screen.getByRole('button', { name: 'Remove tag approved' })).toBeTruthy();
+			expect(screen.getByRole('button', { name: 'Remove tag ready' })).toBeTruthy();
+			expect(screen.getByRole('button', { name: 'Remove tag urgent' })).toBeTruthy();
+
+			await fireEvent.click(saveButton);
+			await waitFor(() => {
+				expect(onSave).toHaveBeenCalledWith(
+					'chat-1',
+					['approved', 'ready'],
+					['approved', 'ready', 'urgent'],
+				);
 			});
 		} finally {
 			await unmountDialog(rendered);
@@ -505,7 +746,8 @@ describe('Sidebar dialogs', () => {
 			tagDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Test chat',
-				tags: [],
+				baseTags: [],
+				editingTags: [],
 			},
 			allKnownTags: [],
 			onClose: vi.fn(),
@@ -529,7 +771,8 @@ describe('Sidebar dialogs', () => {
 			tagDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Test chat',
-				tags: [],
+				baseTags: [],
+				editingTags: [],
 			},
 			allKnownTags: ['ops', 'bugs'],
 			onClose: vi.fn(),
@@ -551,7 +794,8 @@ describe('Sidebar dialogs', () => {
 			tagDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Test chat',
-				tags: [],
+				baseTags: [],
+				editingTags: [],
 			},
 			allKnownTags: ['ops'],
 			onClose: vi.fn(),
@@ -566,7 +810,7 @@ describe('Sidebar dialogs', () => {
 			// Save and verify 'ops' was included
 			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 			await waitFor(() => {
-				expect(onSave).toHaveBeenCalledWith('chat-1', ['ops']);
+				expect(onSave).toHaveBeenCalledWith('chat-1', [], ['ops']);
 			});
 		} finally {
 			await unmountDialog(rendered);
@@ -580,7 +824,8 @@ describe('Sidebar dialogs', () => {
 			tagDialog: {
 				chatId: 'chat-1',
 				chatTitle: 'Test chat',
-				tags: ['ops'],
+				baseTags: ['ops'],
+				editingTags: ['ops'],
 			},
 			allKnownTags: [],
 			onClose: vi.fn(),
@@ -595,7 +840,7 @@ describe('Sidebar dialogs', () => {
 			// Save should still only have the original 'ops', no duplicate
 			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 			await waitFor(() => {
-				expect(onSave).toHaveBeenCalledWith('chat-1', ['ops']);
+				expect(onSave).toHaveBeenCalledWith('chat-1', ['ops'], ['ops']);
 			});
 		} finally {
 			await unmountDialog(rendered);

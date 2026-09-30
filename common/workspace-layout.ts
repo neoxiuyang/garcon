@@ -15,7 +15,10 @@ export type PersistedWorkspaceSurfaceRef =
         | "pull-requests"
         | "files"
         | "commit"
-        | "chat-map";
+        | "chat-map"
+        | "chat-canvas"
+        | "chat-board"
+        | "tickets";
     }
   | { type: "terminal"; terminalId: string };
 

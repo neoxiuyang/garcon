@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$lib/api/commands.js', () => ({
@@ -15,14 +16,53 @@ const baseProps = {
 	projectPath: '',
 	supportsFork: true,
 	supportsSteering: false,
-	supportsGoals: false,
 	canScheduleIn: true,
 };
 const mockedGetSlashCommands = vi.mocked(getSlashCommands);
 
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((resolvePromise) => {
+		resolve = resolvePromise;
+	});
+	return { promise, resolve };
+}
+
 describe('SlashCommandMenu', () => {
 	beforeEach(() => {
 		mockedGetSlashCommands.mockReset();
+	});
+
+	it('refetches commands for a new executor and discards the old executor response', async () => {
+		const stale = deferred<Awaited<ReturnType<typeof getSlashCommands>>>();
+		mockedGetSlashCommands.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([
+			{ name: 'remote-command', source: 'command' },
+		]);
+		const props = { ...baseProps, projectPath: '/repo', isVisible: true, query: '-command', onSelect: vi.fn(), onClose: vi.fn() };
+		const view = render(SlashCommandMenuTestHost, props);
+		await waitFor(() => expect(mockedGetSlashCommands).toHaveBeenCalledTimes(1));
+		await view.rerender({ ...props, executorId: '11111111-1111-4111-8111-111111111111' });
+		expect(await screen.findByText('/remote-command')).toBeTruthy();
+		stale.resolve([{ name: 'local-command', source: 'command' }]);
+		await tick();
+		expect(screen.queryByText('/local-command')).toBeNull();
+		expect(screen.getByText('/remote-command')).toBeTruthy();
+	});
+
+	it('refetches for a replacement instance with identical executor and project strings', async () => {
+		const stale = deferred<Awaited<ReturnType<typeof getSlashCommands>>>();
+		mockedGetSlashCommands.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([
+			{ name: 'current-command', source: 'command' },
+		]);
+		const view = render(SlashCommandMenuTestHost, {
+			...baseProps, projectPath: '/repo', executorContextKey: 'old', isVisible: true, query: '-command', onSelect: vi.fn(), onClose: vi.fn(),
+		});
+		await waitFor(() => expect(mockedGetSlashCommands).toHaveBeenCalledOnce());
+		await view.rerender({ executorContextKey: 'new' });
+		expect(await screen.findByText('/current-command')).toBeTruthy();
+		stale.resolve([{ name: 'old-command', source: 'command' }]);
+		await tick();
+		expect(screen.queryByText('/old-command')).toBeNull();
 	});
 
 	it('lists the built-in compact command matching the query', () => {
@@ -158,23 +198,10 @@ describe('SlashCommandMenu', () => {
 		expect(onSelect).toHaveBeenCalledWith('s');
 	});
 
-	it('lists the goal command when the agent supports goals', () => {
+	it('does not advertise a built-in goal command for Codex', () => {
 		render(SlashCommandMenuTestHost, {
 			...baseProps,
-			supportsGoals: true,
-			isVisible: true,
-			query: 'goal',
-			onSelect: vi.fn(),
-			onClose: vi.fn(),
-		});
-
-		expect(screen.getByText('/goal')).toBeTruthy();
-		expect(screen.getByText('Set an agent goal and start working toward it')).toBeTruthy();
-	});
-
-	it('hides the goal command without the capability', () => {
-		render(SlashCommandMenuTestHost, {
-			...baseProps,
+			agent: 'codex',
 			isVisible: true,
 			query: 'goal',
 			onSelect: vi.fn(),
@@ -182,6 +209,7 @@ describe('SlashCommandMenu', () => {
 		});
 
 		expect(screen.queryByText('/goal')).toBeNull();
+		expect(screen.queryByRole('option')).toBeNull();
 	});
 
 	it('lists the steer commands from capability data', () => {
@@ -325,7 +353,6 @@ describe('SlashCommandMenu', () => {
 			projectPath: '/repo',
 			supportsFork: true,
 			supportsSteering: true,
-			supportsGoals: true,
 			canScheduleIn: true,
 			isVisible: true,
 			query: 'skill-11',
@@ -335,7 +362,7 @@ describe('SlashCommandMenu', () => {
 
 		expect(await screen.findByText('/skill-11')).toBeTruthy();
 		expect(mockedGetSlashCommands).toHaveBeenCalledWith(
-			{ agent: 'codex', chatId: null, projectPath: '/repo' },
+			{ executorId: 'local', agent: 'codex', chatId: null, projectPath: '/repo' },
 			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
 	});
@@ -353,7 +380,6 @@ describe('SlashCommandMenu', () => {
 			projectPath: '/repo',
 			supportsFork: true,
 			supportsSteering: true,
-			supportsGoals: true,
 			canScheduleIn: true,
 			isVisible: true,
 			query: 'skill',
@@ -415,5 +441,60 @@ describe('SlashCommandMenu', () => {
 
 		expect(screen.queryByRole('option')).toBeNull();
 		expect(screen.getByText('No matching commands')).toBeTruthy();
+	});
+
+	it('restarts discovery aborted by a pending project transition', async () => {
+		const first = deferred<Awaited<ReturnType<typeof getSlashCommands>>>();
+		mockedGetSlashCommands
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce([{ name: 'recovered-command', source: 'command' }]);
+		const view = render(SlashCommandMenuTestHost, {
+			...baseProps,
+			projectPath: '/repo',
+			isVisible: true,
+			query: 'recovered-command',
+			onSelect: vi.fn(),
+			onClose: vi.fn(),
+		});
+		await waitFor(() => expect(mockedGetSlashCommands).toHaveBeenCalledOnce());
+		const firstSignal = mockedGetSlashCommands.mock.calls[0]?.[1]?.signal;
+
+		await view.rerender({ projectPath: '', projectPending: true });
+		expect(firstSignal?.aborted).toBe(true);
+		await view.rerender({ projectPath: '/repo', projectPending: false });
+
+		await waitFor(() => expect(mockedGetSlashCommands).toHaveBeenCalledTimes(2));
+		expect(await screen.findByText('/recovered-command')).toBeTruthy();
+		first.resolve([]);
+		await tick();
+		expect(screen.getByText('/recovered-command')).toBeTruthy();
+	});
+
+	it('hides cached discovered commands while keeping built-ins available', async () => {
+		mockedGetSlashCommands.mockResolvedValue([
+			{ name: 'agent-command', source: 'command', description: 'Agent command' },
+		]);
+		const onSelect = vi.fn();
+		const view = render(SlashCommandMenuTestHost, {
+			...baseProps,
+			projectPath: '/repo',
+			isVisible: true,
+			query: 'agent-command',
+			onSelect,
+			onClose: vi.fn(),
+		});
+		await screen.findByText('/agent-command');
+
+		await view.rerender({ projectUnavailable: true });
+		expect(view.component.handleKeyDown(new KeyboardEvent('keydown', { key: 'Enter' }))).toBe(
+			false,
+		);
+		expect(screen.queryByText('/agent-command')).toBeNull();
+		expect(onSelect).not.toHaveBeenCalled();
+
+		await view.rerender({ query: 'compact' });
+		expect(screen.getByText('/compact')).toBeTruthy();
+		expect(view.component.handleKeyDown(new KeyboardEvent('keydown', { key: 'Enter' }))).toBe(true);
+		expect(onSelect).toHaveBeenCalledWith('compact');
 	});
 });

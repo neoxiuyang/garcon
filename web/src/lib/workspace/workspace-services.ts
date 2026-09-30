@@ -2,8 +2,8 @@ import * as m from '$lib/paraglide/messages.js';
 import type { AppShellStore } from '$lib/stores/app-shell.svelte.js';
 import type { ChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 import { FileSessionRegistry } from '$lib/files/sessions/file-session-registry.svelte.js';
-import type { FileRendererMode } from '$lib/files/sessions/file-session.svelte.js';
-import type { GhCapabilityStore } from '$lib/stores/gh-capability.svelte.js';
+import type { FileRendererMode } from '$lib/files/sessions/file-view-session.svelte.js';
+import type { GhCapabilityStore } from '$lib/git/pull-requests/gh-capability.svelte.js';
 import { GitQuickSummaryStore } from '$lib/git/surface/git-quick-summary.svelte.js';
 import { gitProjectInvalidations } from '$lib/git/surface/git-project-invalidation.svelte.js';
 import { GitMutationCoordinator } from '$lib/git/surface/git-mutations.svelte.js';
@@ -21,6 +21,13 @@ import type { NotificationsStore } from '$lib/stores/notifications.svelte.js';
 import { createPullRequestsStore } from '$lib/git/pull-requests/pull-requests-store.svelte.js';
 import { CommitController } from '$lib/git/commit/commit-controller.svelte.js';
 import { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
+import { ChatBoardController } from '$lib/chat-board/catalog/chat-board-controller.svelte.js';
+import { TicketsController } from '$lib/tickets/catalog/tickets-controller.svelte.js';
+import type { TicketsInvalidationHub } from '$lib/tickets/catalog/tickets-invalidation-hub.js';
+import type { ChatBoardInvalidationHub } from '$lib/chat-board/catalog/chat-board-invalidation-hub.js';
+import { chatBoardApi } from '$lib/api/chat-boards.js';
+import { saveText } from '$lib/api/files.js';
+import { effectiveExecutorId } from '$shared/executors';
 import { TerminalRegistry } from '$lib/terminal/sessions/terminal-registry.svelte.js';
 import type { PrimaryWsConnectionPort } from '$lib/ws/connection.svelte.js';
 import { createWorkspaceLayoutStore } from './workspace-layout.svelte.js';
@@ -35,9 +42,22 @@ import { WorkspaceDomainBindings } from './workspace-domain-bindings.svelte.js';
 import { TerminalLayoutBinding } from './terminal-layout-binding.js';
 import { WorkspaceLayoutPersistence } from './workspace-layout-persistence.js';
 import { WorkspaceShortcutDispatcher } from './workspace-shortcuts.js';
+import { WorkbenchCommandRegistry } from './workbench-commands.svelte.js';
+import { FILE_RECOVERY_DEPLOYMENT_ID } from '$lib/files/persistence/file-recovery-identity.js';
 import { WorkspaceTransitionArbiter } from './workspace-transition-arbiter.js';
 import { WorkspaceWindowDndController } from './window-dnd.svelte.js';
+import { WorkspaceHostGeometryState } from './workspace-host-geometry.svelte.js';
+import { ProjectResolutionStore } from './project-resolution-store.svelte.js';
 import {
+	floorWorkspacePixels,
+	resolveWorkspacePartitionRatioBounds,
+	resolveWorkspaceSplitAdmission,
+	type WorkspacePartitionRatioBoundsResolver,
+	type WorkspaceSplitAdmissionResolver,
+} from './window-geometry-policy.js';
+import { computeWindowRects } from './window-tree.js';
+import {
+	fileSurfaceId,
 	singletonSurfaceId,
 	type DesktopPlacement,
 	type WorkspaceWindowId,
@@ -72,15 +92,19 @@ export function resolveConfiguredFilePlacement(
 }
 
 export interface WorkspaceRootDependencies {
+	executors?: import('$lib/executors/executors-store.svelte.js').ExecutorsStore;
 	appShell: AppShellStore;
 	chatSessions: ChatSessionsStore;
 	ghCapability: GhCapabilityStore;
+	localProjectBasePath(): string | null;
 	localSettings: LocalSettingsStore;
 	modelCatalog: ModelCatalogStore;
 	navigation: NavigationStore;
 	notifications: NotificationsStore;
 	terminalIdentity: { readonly clientId: string | null };
 	ws: PrimaryWsConnectionPort;
+	chatBoardInvalidations: ChatBoardInvalidationHub;
+	ticketsInvalidations: TicketsInvalidationHub;
 	getRouteIdentity(): string;
 	onTerminalLauncherDismissed(): void;
 	isTerminalLauncherDismissed(): boolean;
@@ -91,6 +115,7 @@ export interface WorkspaceServices {
 	restore: ReturnType<typeof parsePersistedWorkspaceLayout>;
 	layout: WorkspaceLayoutReader;
 	context: ReturnType<typeof createWorkspaceContextStore>;
+	projectResolution: ProjectResolutionStore;
 	terminals: TerminalRegistry;
 	workspaceInteractionGate: WorkspaceInteractionGate;
 	transientLayers: TransientLayerRegistry;
@@ -104,7 +129,9 @@ export interface WorkspaceServices {
 	files: FileSessionRegistry;
 	coordinator: WorkspaceCoordinator;
 	windowDnd: WorkspaceWindowDndController;
+	hostGeometry: WorkspaceHostGeometryState;
 	shortcuts: WorkspaceShortcutDispatcher;
+	commands: WorkbenchCommandRegistry;
 	destroy(): void;
 }
 
@@ -115,7 +142,6 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			: deps.workspaceLayoutRaw;
 	const restore = parsePersistedWorkspaceLayout(workspaceLayoutRaw);
 	const layout = createWorkspaceLayoutStore(restore.snapshot);
-	const windowDnd = new WorkspaceWindowDndController(layout);
 	const persistence = new WorkspaceLayoutPersistence({
 		onError: (_error, retry) => {
 			deps.notifications.error(m.workspace_layout_persistence_failed(), {
@@ -125,10 +151,49 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			});
 		},
 	});
-	const context = createWorkspaceContextStore(deps.chatSessions, deps.modelCatalog);
+	const bindingRefreshes = new Map<string, Promise<void>>();
+	const projectResolution = new ProjectResolutionStore(
+		undefined,
+		(target) => {
+			if (deps.chatSessions.byId[target.chatId]?.projectPath !== target.projectPath) return;
+			if (bindingRefreshes.has(target.chatId)) return;
+			const refresh = (async () => {
+				try {
+					await deps.chatSessions.quietRefreshChats();
+				} catch {
+					// Resolution feedback remains authoritative when metadata refresh fails.
+				}
+			})();
+			bindingRefreshes.set(target.chatId, refresh);
+			void refresh.then(() => {
+				if (bindingRefreshes.get(target.chatId) === refresh) {
+					bindingRefreshes.delete(target.chatId);
+				}
+			});
+		},
+		deps.executors,
+	);
+	const stopProjectPathBinding = deps.chatSessions.onProjectPathChanged(
+		(chatId, projectPath, executorId) => {
+			if (projectPath === null) projectResolution.removeChatTargets(chatId);
+			else projectResolution.markObsoleteChatTargets(chatId, projectPath, executorId);
+		},
+	);
+	for (const chat of deps.chatSessions.orderedChats) {
+		if (chat.status !== 'draft') {
+			projectResolution.markObsoleteChatTargets(chat.id, chat.projectPath, chat.executorId);
+		}
+	}
+	const context = createWorkspaceContextStore(
+		deps.chatSessions,
+		deps.modelCatalog,
+		projectResolution,
+		deps.executors,
+	);
 	let placement: WorkspaceCoordinator | null = null;
 	let terminalLayoutBinding: TerminalLayoutBinding | null = null;
 	const terminals = new TerminalRegistry({
+		executors: deps.executors,
 		connection: deps.ws,
 		getClientId: () => {
 			if (!deps.terminalIdentity.clientId) {
@@ -143,9 +208,59 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 				deps.notifications.error(m.terminal_session_cleanup_failed());
 			});
 		},
-		onSuccessfulList: (terminalIds) => terminalLayoutBinding?.handleSuccessfulList(terminalIds),
+		onSuccessfulList: (terminalIds, executorId) => {
+			terminalLayoutBinding?.handleSuccessfulList(
+				terminalIds.filter((id) => terminals.executorIdFor(id) === executorId),
+				executorId,
+			);
+		},
 	});
 	const workspaceInteractionGate = new WorkspaceInteractionGate();
+	const hostGeometry: WorkspaceHostGeometryState = new WorkspaceHostGeometryState({
+		getSnapshot: () => layout.snapshot,
+		getIsMobile: () => deps.appShell.isMobile,
+		onResizeSettled: async (): Promise<boolean> => {
+			try {
+				return (await placement?.fitWindowsToHost(() => hostGeometry.size)) ?? true;
+			} catch (error) {
+				deps.notifications.error(
+					error instanceof Error ? error.message : m.workspace_open_failed(),
+				);
+				return true;
+			}
+		},
+	});
+	const resolveSplitAdmission: WorkspaceSplitAdmissionResolver = (snapshot, request) =>
+		resolveWorkspaceSplitAdmission({
+			snapshot,
+			hostSize: hostGeometry.size,
+			...request,
+		});
+	const resolvePartitionRatioBounds: WorkspacePartitionRatioBoundsResolver = (
+		snapshot,
+		partitionId,
+	) => {
+		const entry = computeWindowRects(snapshot.desktopRoot).partitions.find(
+			(candidate) => candidate.partition.id === partitionId,
+		);
+		if (!entry) return null;
+		const size = hostGeometry.size;
+		let partitionAxisPixels: number | null = null;
+		if (size) {
+			const horizontal = entry.partition.direction === 'horizontal';
+			const boundsFraction = horizontal ? entry.bounds.width : entry.bounds.height;
+			const hostPixels = horizontal ? size.width : size.height;
+			partitionAxisPixels = floorWorkspacePixels(boundsFraction, hostPixels);
+		}
+		return {
+			currentRatio: entry.partition.ratio,
+			bounds: resolveWorkspacePartitionRatioBounds({
+				partition: entry.partition,
+				partitionAxisPixels,
+			}),
+		};
+	};
+	const windowDnd = new WorkspaceWindowDndController(layout, resolveSplitAdmission);
 	const unregisterWorkspaceInteraction = workspaceInteractionGate.register({
 		cancelApplicationDrag: () => windowDnd.endDrag(),
 	});
@@ -153,14 +268,22 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 	const surfaceFrames = new SurfaceFrameRegistry();
 	const gitQuickSummary = new GitQuickSummaryStore();
 	const gitMutations = new GitMutationCoordinator({
-		onChanged: async (effectiveProjectKey, projectPath) => {
-			gitProjectInvalidations.markChanged(effectiveProjectKey);
-			await gitQuickSummary.refreshFor(projectPath, 'invalidation');
+		onChanged: async (executorId, _effectiveProjectKey, projectPath) => {
+			gitProjectInvalidations.markChanged(executorId);
+			// Checkout, discard, stash and pull rewrite files outside the editor.
+			singletonSurfaces.filesIfPresent()?.refreshForExecutorChange(executorId);
+			files.checkExecutorFreshness(executorId);
+			await gitQuickSummary.refreshFor({ executorId, projectPath }, 'invalidation');
 		},
-		onInvalidationError: (error, _effectiveProjectKey, projectPath) => {
+		onMutationError: (error, executorId, projectPath) => {
+			deps.notifications.error(
+				`${deps.executors?.label(executorId) ?? executorId}: ${projectPath}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		},
+		onInvalidationError: (error, executorId, _effectiveProjectKey, projectPath) => {
 			deps.notifications.error(
 				m.git_related_refresh_failed({
-					projectPath,
+					projectPath: `${deps.executors?.label(executorId) ?? executorId}: ${projectPath}`,
 					detail: error instanceof Error ? error.message : String(error),
 				}),
 			);
@@ -169,25 +292,66 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 	const createGitBranchSelector = () =>
 		new GitBranchSelectorState({
 			openMainInert: (commitOpen) => transientLayers.open('main-inert', commitOpen),
-			runMutation: (surfaceId, projectPath, effectiveProjectKey, execute) =>
+			runMutation: (surfaceId, executorId, projectPath, effectiveProjectKey, execute) =>
 				gitMutations.run({
+					executorId,
 					surfaceId,
 					effectiveProjectKey,
 					projectPath,
 					execute,
-					didMutate: (result) => result.success,
 				}),
 		});
 	const gitBranchActions = createGitBranchSelector();
 	const gitReviewDisplay = new GitReviewDisplaySettingsStore();
 	const comparisonPreferences = new LocalGitComparisonPreferences();
+	const projectSelection = {
+		projectResolution,
+		executors: deps.executors,
+		projectBasePath: (executorId: string) =>
+			deps.executors?.get(executorId)?.projectBasePath ??
+			(executorId === 'local' ? deps.localProjectBasePath() : null),
+	};
 	const singletonSurfaces = new SingletonSurfaceRegistry({
+		projectSelection,
+		executors: deps.executors,
+		createTickets: () => new TicketsController({ invalidations: deps.ticketsInvalidations }),
+		createChatBoard: () =>
+			new ChatBoardController({
+				api: chatBoardApi,
+				invalidations: deps.chatBoardInvalidations,
+				preferences: {
+					get selectedBoardId() {
+						return deps.localSettings.selectedChatBoardId;
+					},
+					setSelectedBoardId(boardId) {
+						deps.localSettings.set('selectedChatBoardId', boardId);
+					},
+					get itemLayout() {
+						return deps.localSettings.chatBoardItemLayout;
+					},
+					setItemLayout(layout) {
+						deps.localSettings.set('chatBoardItemLayout', layout);
+					},
+					getActiveColumnId(boardId) {
+						return deps.localSettings.chatBoardActiveColumnByBoardId[boardId] ?? null;
+					},
+					setActiveColumnId(boardId, columnId) {
+						deps.localSettings.set('chatBoardActiveColumnByBoardId', {
+							...deps.localSettings.chatBoardActiveColumnByBoardId,
+							[boardId]: columnId,
+						});
+					},
+					pruneActiveColumns(boards) {
+						deps.localSettings.pruneChatBoardActiveColumns(boards);
+					},
+				},
+			}),
 		createCommit: () =>
 			new CommitController({
+				projectSelection,
 				createGitBranchSelector,
 				gitMutations,
-				invalidationVersion: (effectiveProjectKey) =>
-					gitProjectInvalidations.version(effectiveProjectKey),
+				invalidationVersion: (executorId) => gitProjectInvalidations.version(executorId),
 				reviewDisplay: gitReviewDisplay,
 				runMutation: (request) =>
 					gitMutations.run({
@@ -197,18 +361,19 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			}),
 		createPullRequests: () =>
 			createPullRequestsStore({
+				projectSelection,
+				ghCapability: deps.ghCapability,
 				notifyError: (message) => deps.notifications.error(message),
 			}),
 		createGitBranchSelector,
 		gitMutations,
-		invalidationVersion: (effectiveProjectKey) =>
-			gitProjectInvalidations.version(effectiveProjectKey),
+		invalidationVersion: (executorId) => gitProjectInvalidations.version(executorId),
 		reviewDisplay: gitReviewDisplay,
 		comparisonPreferences,
 	});
 	const domainBindings = new WorkspaceDomainBindings({
 		workspaceContext: context,
-		ghCapability: deps.ghCapability,
+		projectResolution,
 		localSettings: deps.localSettings,
 		singletons: singletonSurfaces,
 		gitQuickSummary,
@@ -216,6 +381,19 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 	});
 
 	const files: FileSessionRegistry = new FileSessionRegistry({
+		saveText: async (request, options) => {
+			try {
+				return await saveText(request, options);
+			} finally {
+				const executorId = effectiveExecutorId(request.executorId);
+				gitProjectInvalidations.markChanged(executorId);
+				for (const project of gitQuickSummary.visibleProjects) {
+					if (project.executorId === executorId)
+						gitQuickSummary.scheduleRefreshFor(project, 'invalidation', 100);
+				}
+			}
+		},
+		isExecutorAvailable: (executorId) => deps.executors?.filesAvailable(executorId) ?? executorId === 'local',
 		getIsMobile: () => deps.appShell.isMobile,
 		getDefaultPlacement: (mode, origin) =>
 			resolveConfiguredFilePlacement(
@@ -225,6 +403,9 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 				placement?.defaultWindowId ?? 'window-main',
 			),
 		getEditorSettings: () => ({
+			get vimMode() {
+				return deps.localSettings.codeEditorVimMode;
+			},
 			get wordWrap() {
 				return deps.localSettings.codeEditorWordWrap;
 			},
@@ -235,9 +416,25 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 				return Number.parseInt(deps.localSettings.codeEditorFontSize, 10) || 12;
 			},
 		}),
-		getPlacement: (): WorkspaceCoordinator => {
+		getPlacement: () => {
 			if (!placement) throw new Error('Workspace placement is not ready');
 			return placement;
+		},
+		deploymentId: FILE_RECOVERY_DEPLOYMENT_ID,
+		onRecoveryError: (document, error) => {
+			deps.notifications.error(
+				m.file_recovery_checkpoint_failed({ fileName: document.fileName, detail: error.message }),
+				{
+					key: `file-recovery:${document.id}`,
+					timeoutMs: null,
+					action: {
+						label: m.file_recovery_retry(),
+						onClick: () => {
+							void files.flushRecovery();
+						},
+					},
+				},
+			);
 		},
 		onOpenError: (request, error) => {
 			console.error('Failed to resolve file identity', error);
@@ -249,11 +446,16 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			);
 		},
 		openMainInert: (commitOpen) => transientLayers.open('main-inert', commitOpen),
+		isDocumentVisible: (documentId) =>
+			[...(files.documents[documentId]?.viewIds ?? [])].some((viewId) =>
+				placement?.isSurfacePresented(fileSurfaceId(viewId)),
+			),
 	});
 	const coordinator = new WorkspaceCoordinator({
 		arbiter: new WorkspaceTransitionArbiter(layout, layout),
 		terminals,
 		workspaceContext: context,
+		projectResolution,
 		appShell: deps.appShell,
 		workspaceInteractionGate,
 		transientLayers,
@@ -261,7 +463,13 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		singletons: singletonSurfaces,
 		gitMutations,
 		surfaceFrames,
-		onLayoutChanged: (snapshot) => persistence.schedule(snapshot),
+		resolveSplitAdmission,
+		resolvePartitionRatioBounds,
+		onLayoutChanged: (snapshot) => {
+			hostGeometry.layoutPublished();
+			persistence.schedule(snapshot);
+			for (const session of files.all) files.viewVisibilityChanged(session.id);
+		},
 		onTerminalLauncherDismissed: deps.onTerminalLauncherDismissed,
 		getRouteIdentity: deps.getRouteIdentity,
 	});
@@ -278,19 +486,37 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			});
 		},
 	});
+	const commands = new WorkbenchCommandRegistry({
+		workspace: coordinator,
+		files,
+		terminals,
+		appShell: deps.appShell,
+		filesSurface: () => singletonSurfaces.files(),
+		filesSurfaceIfPresent: () => singletonSurfaces.filesIfPresent(),
+		onError: (error) =>
+			deps.notifications.error(error instanceof Error ? error.message : m.workspace_open_failed()),
+		onInfo: (message) => deps.notifications.info(message, { key: 'file-command-feedback' }),
+	});
 	const shortcuts = new WorkspaceShortcutDispatcher({
 		workspace: coordinator,
 		transients: transientLayers,
 		appShell: deps.appShell,
 		navigation: deps.navigation,
-		files,
+		commands,
 		localSettings: deps.localSettings,
+	});
+	const stopGitExecutorBinding = deps.executors?.onChanged(() => {
+		const ids = new Set(deps.executors!.executors.map((executor) => executor.id));
+		gitProjectInvalidations.pruneExecutors(ids);
+		gitQuickSummary.pruneExecutors(ids);
+		singletonSurfaces.pruneGitExecutors(ids);
 	});
 
 	return {
 		restore,
 		layout,
 		context,
+		projectResolution,
 		terminals,
 		workspaceInteractionGate,
 		transientLayers,
@@ -304,17 +530,23 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		files,
 		coordinator,
 		windowDnd,
+		hostGeometry,
 		shortcuts,
+		commands,
 		destroy() {
+			stopGitExecutorBinding?.();
 			windowDnd.endDrag();
 			unregisterWorkspaceInteraction();
 			domainBindings.destroy();
 			terminalLayoutBinding?.destroy();
 			terminals.destroy();
+			void files.destroyAll();
 			surfaceFrames.destroy();
 			singletonSurfaces.destroy();
 			gitQuickSummary.destroy();
 			gitBranchActions.destroy();
+			stopProjectPathBinding();
+			projectResolution.destroy();
 			persistence.destroy();
 		},
 	};

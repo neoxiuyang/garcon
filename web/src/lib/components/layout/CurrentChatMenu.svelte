@@ -15,7 +15,7 @@
 	import * as m from '$lib/paraglide/messages.js';
 
 	interface CurrentChatMenuProps {
-		selectedChat: ChatSessionRecord;
+		selectedChat: ChatSessionRecord | null;
 		isMobileLayout: boolean;
 		canReload: boolean;
 		canUpdateProjectPath: boolean;
@@ -25,6 +25,11 @@
 		onOpenUserMessageNavigator?: () => void;
 		onOpenGitHistory?: () => void;
 		onOpenGitCompare?: () => void;
+		onOpenTickets?: () => void;
+		onOpenChatMap?: () => void;
+		onOpenCanvas?: () => void;
+		onOpenPullRequests?: () => void;
+		onConfigurePreambles?: () => void;
 		onRename: () => void;
 		onDetails: () => void;
 		onReload: () => void;
@@ -45,6 +50,11 @@
 		onOpenUserMessageNavigator,
 		onOpenGitHistory,
 		onOpenGitCompare,
+		onOpenTickets,
+		onOpenChatMap,
+		onOpenCanvas,
+		onOpenPullRequests,
+		onConfigurePreambles,
 		onRename,
 		onDetails,
 		onReload,
@@ -76,6 +86,11 @@
 			{onOpenUserMessageNavigator}
 			{onOpenGitHistory}
 			{onOpenGitCompare}
+			{onOpenTickets}
+			{onOpenChatMap}
+			{onOpenCanvas}
+			{onOpenPullRequests}
+			{onConfigurePreambles}
 			{onRename}
 			{onDetails}
 			{onReload}

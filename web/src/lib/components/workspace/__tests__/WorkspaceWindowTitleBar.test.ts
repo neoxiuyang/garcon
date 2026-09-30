@@ -1,9 +1,16 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WorkspaceWindowTitleBar from '../WorkspaceWindowTitleBar.svelte';
+import WorkspaceWindowAddMenu from '../WorkspaceWindowAddMenu.svelte';
+import { WorkspaceWindowAddMenuState } from '../workspace-window-add-menu-state.svelte.js';
+import {
+	DEFAULT_WORKSPACE_WINDOW_TITLEBAR_METRICS,
+	workspaceWindowTitlebarMetrics,
+} from '../workspace-window-chrome.js';
 import { WorkspaceWindowDndController } from '$lib/workspace/window-dnd.svelte.js';
+import { resolveUnmeasuredWorkspaceSplit } from '$lib/workspace/__tests__/workspace-geometry-test-fixtures.js';
 import { createWorkspaceLayoutStore } from '$lib/workspace/workspace-layout.svelte.js';
-import { portableSingletonDescriptor } from '$lib/workspace/surface-types.js';
+import { portableSingletonDescriptor, TERMINAL_LAUNCHER_ID } from '$lib/workspace/surface-types.js';
 import type {
 	DesktopWorkspaceNode,
 	SurfaceDescriptor,
@@ -11,11 +18,20 @@ import type {
 	WorkspaceWindowNode,
 } from '$lib/workspace/surface-types.js';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
+import type { FileViewSession } from '$lib/files/sessions/file-view-session.svelte.js';
+import {
+	installResizeObserverHarness,
+	ResizeObserverHarness,
+} from '$lib/components/shared/__tests__/resize-observer-harness.js';
 import * as m from '$lib/paraglide/messages.js';
+import { terminalDisplayName } from '$lib/terminal/sessions/terminal-display-name.js';
+import type { GhCapabilityStore } from '$lib/git/pull-requests/gh-capability.svelte.js';
+import type { WorkspaceContextStore } from '$lib/workspace/workspace-context.svelte.js';
 
 const {
 	closeSurface,
 	closeWindow,
+	closeOtherWindows,
 	createTerminal,
 	activateWindow,
 	enterWindowFullscreen,
@@ -24,6 +40,7 @@ const {
 	moveTabToWindow,
 	noteWindowChromeFocus,
 	openSingletonAsTab,
+	openTerminalSession,
 	moveTabToNewWindow,
 	copyToClipboard,
 	notificationError,
@@ -32,6 +49,7 @@ const {
 	activateWindow: vi.fn(),
 	closeSurface: vi.fn(async () => true),
 	closeWindow: vi.fn(async () => true),
+	closeOtherWindows: vi.fn(async () => true),
 	createTerminal: vi.fn(async () => 'terminal-created'),
 	enterWindowFullscreen: vi.fn(async () => true),
 	exitWindowFullscreen: vi.fn(async () => undefined),
@@ -39,6 +57,7 @@ const {
 	moveTabToWindow: vi.fn(async () => undefined),
 	noteWindowChromeFocus: vi.fn(),
 	openSingletonAsTab: vi.fn(async () => undefined),
+	openTerminalSession: vi.fn(async () => undefined),
 	moveTabToNewWindow: vi.fn(async () => undefined),
 	copyToClipboard: vi.fn(async () => true),
 	notificationError: vi.fn(),
@@ -50,6 +69,7 @@ const {
 		surfaceCloseBlocked: false,
 		processingChatIds: new Set<string>(),
 		chatSessions: {} as Record<string, Pick<ChatSessionRecord, 'projectPath'>>,
+		fileSessions: {} as Record<string, Pick<FileViewSession, 'fullPath'>>,
 		terminalSessions: [] as Array<{
 			metadata: { terminalId: string; displaySequence: number; title: string | null };
 		}>,
@@ -61,6 +81,7 @@ vi.mock('$lib/utils/clipboard', () => ({ copyToClipboard }));
 
 vi.mock('$lib/context', () => ({
 	getWorkspaceCoordinator: () => ({
+		terminalCreationExecutorIdFor: () => 'local',
 		layout: {
 			get snapshot() {
 				return {
@@ -83,19 +104,25 @@ vi.mock('$lib/context', () => ({
 			return runtime.windowCount;
 		},
 		isWindowCloseBlocked: () => runtime.closeBlocked,
+		isOtherWindowsCloseBlocked: () => runtime.windowCount < 2 || runtime.closeBlocked,
 		isSurfaceCloseBlocked: () => runtime.surfaceCloseBlocked,
 		noteWindowChromeFocus,
 		activateWindow,
 		focusSurface,
 		moveTabToWindow,
 		moveTabToNewWindow,
+		resolveSplitAdmission: () =>
+			runtime.windowCount >= 4
+				? { allowed: false, reason: 'resource-ceiling' as const }
+				: { allowed: true as const },
 		openSingletonAsTab,
 		createTerminal,
-		openTerminalSession: vi.fn(async () => undefined),
+		openTerminalSession,
 		closeSurface,
 		enterWindowFullscreen,
 		exitWindowFullscreen,
 		closeWindow,
+		closeOtherWindows,
 	}),
 	getChatSessions: () => ({
 		get byId() {
@@ -103,13 +130,27 @@ vi.mock('$lib/context', () => ({
 		},
 		isChatProcessing: (chatId: string) => runtime.processingChatIds.has(chatId),
 	}),
+	getFileSessions: () => ({ get: (id: string) => runtime.fileSessions[id] ?? null }),
 	getNotifications: () => ({ error: notificationError }),
 	getTerminalRegistry: () => ({
+		hasRemoteHosts: false,
+		hosts: [{ id: 'local', label: 'Local', available: true, full: false }],
+		canCreate: (executorId: string) => executorId === 'local' && runtime.terminalSessions.length < 8,
+		displayName: (metadata: { title: string | null; displaySequence: number }) =>
+			terminalDisplayName(metadata, 'Local'),
 		get orderedSessions() {
 			return runtime.terminalSessions;
 		},
 	}),
-	getGhCapability: () => ({ hasChecked: true, available: true }),
+	getGhCapability: () => ({
+		forExecutor: (_executorId: string) =>
+			({ hasChecked: true, available: true }) satisfies Pick<
+				ReturnType<GhCapabilityStore['forExecutor']>,
+				'hasChecked' | 'available'
+			>,
+	}),
+	getWorkspaceContext: () =>
+		({ currentTarget: null }) satisfies Pick<WorkspaceContextStore, 'currentTarget'>,
 	getOptionalTransientLayers: () => null,
 }));
 
@@ -133,6 +174,10 @@ const terminalSurface = {
 	type: 'terminal',
 	terminalId: 'terminal-a',
 } as const satisfies SurfaceDescriptor;
+const terminalLauncherSurface = {
+	id: TERMINAL_LAUNCHER_ID,
+	type: 'terminal-launcher',
+} as const satisfies SurfaceDescriptor;
 const otherChatSurface = {
 	id: 'chat-view:window-two',
 	type: 'chat',
@@ -150,6 +195,7 @@ const localTabActionOrder = [
 	'move-new-right',
 	'move-new-top',
 	'move-new-bottom',
+	'close-other-windows',
 	'close-tab',
 ] as const;
 
@@ -234,15 +280,20 @@ function labelFor(surfaceId: string): string {
 }
 
 function renderTitleBar(
-	node: WorkspaceWindowNode,
+	executor: WorkspaceWindowNode,
 	isCurrent = true,
 	resolveLabel: (surfaceId: string) => string = labelFor,
+	titlebarHeightDeltaPx = 0,
 ) {
 	return render(WorkspaceWindowTitleBar, {
-		workspaceWindow: node,
+		workspaceWindow: executor,
 		labelFor: resolveLabel,
-		dnd: new WorkspaceWindowDndController(createWorkspaceLayoutStore()),
+		dnd: new WorkspaceWindowDndController(
+			createWorkspaceLayoutStore(),
+			resolveUnmeasuredWorkspaceSplit,
+		),
 		isCurrent,
+		titlebarMetrics: workspaceWindowTitlebarMetrics(titlebarHeightDeltaPx),
 	});
 }
 
@@ -256,6 +307,7 @@ describe('WorkspaceWindowTitleBar', () => {
 		runtime.surfaceCloseBlocked = false;
 		runtime.processingChatIds.clear();
 		runtime.chatSessions = { 'chat-a': { projectPath: '/workspace/project-a' } };
+		runtime.fileSessions = {};
 		runtime.terminalSessions = [];
 		runtime.surfaces = { [chatSurface.id]: chatSurface, [gitSurface.id]: gitSurface };
 		vi.stubGlobal('ResizeObserver', undefined);
@@ -274,7 +326,7 @@ describe('WorkspaceWindowTitleBar', () => {
 		const toolbar = screen.getByRole('toolbar');
 		expect(toolbar.classList.contains('relative')).toBe(true);
 		expect(toolbar.classList.contains('z-50')).toBe(true);
-		expect(toolbar.classList.contains('h-10')).toBe(true);
+		expect(toolbar.style.height).toBe('40px');
 		expect(toolbar.classList.contains('bg-workspace-window-titlebar')).toBe(false);
 		expect(toolbar.classList.contains('bg-workspace-window-titlebar-active')).toBe(true);
 		expect(screen.getByRole('button', { name: m.workspace_add_to_window() })).toBeTruthy();
@@ -282,6 +334,37 @@ describe('WorkspaceWindowTitleBar', () => {
 		expect(screen.getByRole('button', { name: m.workspace_fullscreen() })).toBeTruthy();
 		expect(screen.queryByRole('button', { name: m.workspace_close_window() })).toBeNull();
 	});
+
+	it.each([
+		['-2 px', -2, 38, 26, 13, 11],
+		['+6 px', 6, 46, 34, 17, 14],
+	] as const)(
+		'scales titlebar chrome at a %s adjustment',
+		(_label, delta, height, controlSize, iconSize, fontSize) => {
+			const { container } = renderTitleBar(
+				workspaceWindow([chatSurface.id]),
+				true,
+				labelFor,
+				delta,
+			);
+			expect(
+				container.querySelector<HTMLElement>('[data-workspace-window-titlebar]')?.style.height,
+			).toBe(`${height}px`);
+			const tab = screen.getByRole('tab', { name: 'Chat A' });
+			expect(tab.style.height).toBe(`${controlSize}px`);
+			expect(tab.style.fontSize).toBe(`${fontSize}px`);
+			expect(tab.querySelector('svg')?.getAttribute('height')).toBe(`${iconSize}`);
+			const fullscreen = screen.getByRole('button', { name: m.workspace_fullscreen() });
+			expect(fullscreen.style.height).toBe(`${controlSize}px`);
+			expect(fullscreen.querySelector('svg')?.getAttribute('height')).toBe(`${iconSize}`);
+			expect(screen.getByRole('button', { name: m.workspace_add_to_window() }).style.height).toBe(
+				`${controlSize}px`,
+			);
+			expect(screen.getByRole('button', { name: m.workspace_window_actions() }).style.height).toBe(
+				`${controlSize}px`,
+			);
+		},
+	);
 
 	it('keeps an empty Chat tab non-draggable', () => {
 		runtime.surfaces = { [emptyChatSurface.id]: emptyChatSurface };
@@ -300,6 +383,18 @@ describe('WorkspaceWindowTitleBar', () => {
 		expect(screen.getByRole('tab', { name: 'Git' }).getAttribute('title')).toBe('Git');
 	});
 
+	it('shows the full file path on hover without expanding the tab label', () => {
+		runtime.surfaces[fileSurface.id] = fileSurface;
+		runtime.fileSessions[fileSurface.fileSessionId] = {
+			fullPath: '/workspace/project-a/README.md',
+		};
+		renderTitleBar(workspaceWindow([chatSurface.id, fileSurface.id]));
+
+		const tab = screen.getByRole('tab', { name: 'README.md' });
+		expect(tab.textContent?.trim()).toBe('README.md');
+		expect(tab.title).toBe('/workspace/project-a/README.md');
+	});
+
 	it('uses a window-local tablist when multiple tabs exist', () => {
 		renderTitleBar(workspaceWindow([chatSurface.id, gitSurface.id], gitSurface.id));
 
@@ -307,7 +402,7 @@ describe('WorkspaceWindowTitleBar', () => {
 		expect(tablist).toBeTruthy();
 		expect(screen.getByRole('tab', { name: 'Git' }).getAttribute('aria-selected')).toBe('true');
 		expect(screen.getByRole('tab', { name: 'Chat A' }).getAttribute('aria-selected')).toBe('false');
-		expect(tablist.closest('header')?.classList.contains('h-10')).toBe(true);
+		expect(tablist.closest('header')?.getAttribute('style')).toContain('height: 40px');
 	});
 
 	it('keeps hover close regions inside the managed tab interaction model', async () => {
@@ -577,6 +672,122 @@ describe('WorkspaceWindowTitleBar', () => {
 		).toBe(false);
 	});
 
+	it('opens the sole tab menu from the trailing title-bar space and the tab', async () => {
+		renderTitleBar(workspaceWindow([chatSurface.id]));
+		const tablist = screen.getByRole('tablist');
+		const tab = screen.getByRole('tab', { name: 'Chat A' });
+		expect(tablist.hasAttribute('disabled')).toBe(false);
+
+		await fireEvent.contextMenu(tablist, { clientX: 300, clientY: 12 });
+		const trailingSpaceMenu = await screen.findByRole('menu');
+		expect(trailingSpaceMenu.getAttribute('data-workspace-window-tab-context-menu')).toBe(
+			chatSurface.id,
+		);
+		expect(
+			Array.from(
+				trailingSpaceMenu.querySelectorAll<HTMLElement>('[data-workspace-window-tab-action]'),
+				(item) => item.dataset.workspaceWindowTabAction,
+			),
+		).toEqual(localTabActionOrder);
+
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+		await waitFor(() => expect(document.activeElement).toBe(tab));
+
+		await fireEvent.contextMenu(tab);
+		await screen.findByRole('menuitem', { name: m.workspace_close_tab() });
+		expect(
+			document.querySelectorAll(`[data-workspace-window-tab-context-menu="${chatSurface.id}"]`),
+		).toHaveLength(1);
+	});
+
+	it('restores selected-tab focus across sole and multi-tab layouts', async () => {
+		const dnd = new WorkspaceWindowDndController(
+			createWorkspaceLayoutStore(),
+			resolveUnmeasuredWorkspaceSplit,
+		);
+		const rendered = render(WorkspaceWindowTitleBar, {
+			workspaceWindow: workspaceWindow([chatSurface.id]),
+			labelFor,
+			dnd,
+			isCurrent: true,
+			titlebarMetrics: DEFAULT_WORKSPACE_WINDOW_TITLEBAR_METRICS,
+		});
+		const soleChatTab = screen.getByRole('tab', { name: 'Chat A' });
+		soleChatTab.focus();
+
+		await rendered.rerender({
+			workspaceWindow: workspaceWindow([chatSurface.id, gitSurface.id]),
+			labelFor,
+			dnd,
+			isCurrent: true,
+			titlebarMetrics: DEFAULT_WORKSPACE_WINDOW_TITLEBAR_METRICS,
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Chat A' })),
+		);
+		expect(document.activeElement).not.toBe(soleChatTab);
+
+		const gitTab = screen.getByRole('tab', { name: 'Git' });
+		gitTab.focus();
+		await rendered.rerender({
+			workspaceWindow: workspaceWindow([gitSurface.id]),
+			labelFor,
+			dnd,
+			isCurrent: true,
+			titlebarMetrics: DEFAULT_WORKSPACE_WINDOW_TITLEBAR_METRICS,
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Git' })),
+		);
+		expect(document.activeElement).not.toBe(gitTab);
+	});
+
+	it('keeps multi-tab trailing title-bar space outside tab context menus', async () => {
+		renderTitleBar(workspaceWindow([chatSurface.id, gitSurface.id]));
+
+		await fireEvent.contextMenu(screen.getByRole('tablist'));
+		expect(screen.queryByRole('menu')).toBeNull();
+
+		await fireEvent.contextMenu(screen.getByRole('tab', { name: 'Chat A' }));
+		expect(await screen.findByRole('menu')).toBeTruthy();
+	});
+
+	it('keeps a sole terminal launcher outside tab context menus', async () => {
+		runtime.surfaces = { [terminalLauncherSurface.id]: terminalLauncherSurface };
+		renderTitleBar(workspaceWindow([terminalLauncherSurface.id]));
+
+		await fireEvent.contextMenu(screen.getByRole('tablist'));
+		await fireEvent.contextMenu(screen.getByRole('tab'));
+
+		expect(screen.queryByRole('menu')).toBeNull();
+	});
+
+	it('opens the sole tab menu from a touch long-press on trailing title-bar space', async () => {
+		renderTitleBar(workspaceWindow([chatSurface.id]));
+		const tablist = screen.getByRole('tablist');
+
+		await fireEvent.pointerDown(tablist, {
+			pointerType: 'touch',
+			pointerId: 1,
+			isPrimary: true,
+			clientX: 300,
+			clientY: 12,
+		});
+		const closeItem = await screen.findByRole(
+			'menuitem',
+			{ name: m.workspace_close_tab() },
+			{ timeout: 1_000 },
+		);
+		await fireEvent.pointerUp(tablist, {
+			pointerType: 'touch',
+			pointerId: 1,
+			isPrimary: true,
+		});
+
+		expect(closeItem).toBeTruthy();
+	});
+
 	it('activates the surface from inactive window chrome without hijacking controls', async () => {
 		const rendered = renderTitleBar(workspaceWindow([chatSurface.id]), false);
 		const toolbar = rendered.getByRole('toolbar');
@@ -699,7 +910,553 @@ describe('WorkspaceWindowTitleBar', () => {
 		expect(openSingletonAsTab).toHaveBeenCalledWith('git-history', 'window-main');
 	});
 
-	it('keeps all available view commands in canonical order before open terminals', async () => {
+	it.each([
+		{ kind: 'chat-map', label: m.workspace_open_chat_map },
+		{ kind: 'chat-canvas', label: m.workspace_open_chat_canvas },
+		{ kind: 'chat-board', label: m.workspace_open_chat_board },
+	] as const)(
+		'opens $kind through Chat Views in both titlebar layouts',
+		async ({ kind, label }) => {
+			const executor = workspaceWindow([chatSurface.id]);
+			const rendered = render(WorkspaceWindowAddMenu, {
+				windowId: executor.id,
+				tabs: executor.tabs,
+				measure: { naturalWidth: 200, viewportWidth: 0 },
+			});
+			await fireEvent.click(screen.getByRole('button', { name: m.workspace_add_to_window() }));
+			expect(screen.queryByRole('menuitem', { name: label() })).toBeNull();
+			const submenuTrigger = screen.getByRole('menuitem', { name: m.workspace_chat_views() });
+			submenuTrigger.focus();
+			await fireEvent.keyDown(submenuTrigger, { key: 'ArrowRight' });
+			await fireEvent.click(await screen.findByRole('menuitem', { name: label() }));
+			expect(openSingletonAsTab).toHaveBeenLastCalledWith(kind, 'window-main');
+
+			await rendered.rerender({
+				windowId: executor.id,
+				tabs: executor.tabs,
+				measure: { naturalWidth: 100, viewportWidth: 1_000 },
+			});
+			const inlineTrigger = await screen.findByRole('button', { name: m.workspace_chat_views() });
+			expect(screen.queryByRole('button', { name: label() })).toBeNull();
+			await fireEvent.click(inlineTrigger);
+			expect(screen.getAllByRole('menuitem').map((item) => item.textContent?.trim())).toEqual([
+				m.workspace_open_chat_map(),
+				m.workspace_open_chat_canvas(),
+				m.workspace_open_chat_board(),
+			]);
+			await fireEvent.click(screen.getByRole('menuitem', { name: label() }));
+			expect(openSingletonAsTab).toHaveBeenCalledTimes(2);
+			expect(openSingletonAsTab).toHaveBeenLastCalledWith(kind, 'window-main');
+		},
+	);
+
+	it('omits Chat Views already in this window and removes an empty group', async () => {
+		const executor = workspaceWindow([chatSurface.id, 'singleton:chat-map']);
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+		await fireEvent.click(await screen.findByRole('button', { name: m.workspace_chat_views() }));
+		expect(screen.queryByRole('menuitem', { name: m.workspace_open_chat_map() })).toBeNull();
+		expect(screen.getAllByRole('menuitem').map((item) => item.textContent?.trim())).toEqual([
+			m.workspace_open_chat_canvas(),
+			m.workspace_open_chat_board(),
+		]);
+		const allViews = workspaceWindow([
+			...executor.tabs.order,
+			'singleton:chat-canvas',
+			'singleton:chat-board',
+		]);
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: allViews.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+		expect(screen.queryByRole('button', { name: m.workspace_chat_views() })).toBeNull();
+		expect(screen.queryByRole('menuitem', { name: m.workspace_open_chat_canvas() })).toBeNull();
+	});
+
+	it('restores Chat Views focus when its open submenu moves between layouts', async () => {
+		const executor = workspaceWindow([chatSurface.id]);
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 0 },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: m.workspace_add_to_window() }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: m.workspace_chat_views() }));
+		const canvasItem = await screen.findByRole('menuitem', {
+			name: m.workspace_open_chat_canvas(),
+		});
+		canvasItem.focus();
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(
+				screen.getByRole('button', { name: m.workspace_chat_views() }),
+			),
+		);
+		expect(screen.queryByRole('menuitem', { name: m.workspace_open_chat_canvas() })).toBeNull();
+
+		await fireEvent.click(screen.getByRole('button', { name: m.workspace_chat_views() }));
+		screen.getByRole('menuitem', { name: m.workspace_open_chat_board() }).focus();
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 0 },
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(
+				screen.getByRole('button', { name: m.workspace_add_to_window() }),
+			),
+		);
+		expect(screen.queryByRole('menuitem', { name: m.workspace_open_chat_board() })).toBeNull();
+	});
+
+	it('keeps tab titles full while moving add actions in and out of the toolbar', async () => {
+		const restoreResizeObserver = installResizeObserverHarness();
+		const rendered = renderTitleBar(workspaceWindow([chatSurface.id]));
+		const tabViewport = rendered.container.querySelector<HTMLElement>(
+			'[data-workspace-window-tabs="window-main"]',
+		)!;
+		const measurementTab = rendered.container.querySelector<HTMLElement>(
+			`[data-window-tab-measure-id="${chatSurface.id}"]`,
+		)!;
+		let viewportWidth = 190;
+		Object.defineProperty(tabViewport, 'clientWidth', {
+			configurable: true,
+			get: () => viewportWidth,
+		});
+		measurementTab.getBoundingClientRect = () => ({ width: 100 }) as DOMRect;
+
+		try {
+			ResizeObserverHarness.emit(tabViewport, viewportWidth);
+			await waitFor(() =>
+				expect(
+					rendered.container.querySelectorAll('[data-workspace-window-add-inline]'),
+				).toHaveLength(3),
+			);
+			expect(tabViewport.dataset.workspaceTabLabelMode).toBe('full');
+
+			viewportWidth = 10;
+			ResizeObserverHarness.emit(tabViewport, viewportWidth);
+			await waitFor(() =>
+				expect(
+					rendered.container.querySelectorAll('[data-workspace-window-add-inline]'),
+				).toHaveLength(0),
+			);
+			expect(tabViewport.dataset.workspaceTabLabelMode).not.toBe('full');
+
+			viewportWidth = 160;
+			ResizeObserverHarness.emit(tabViewport, viewportWidth);
+			await waitFor(() =>
+				expect(
+					rendered.container.querySelectorAll('[data-workspace-window-add-inline]'),
+				).toHaveLength(2),
+			);
+			expect(tabViewport.dataset.workspaceTabLabelMode).toBe('full');
+		} finally {
+			rendered.unmount();
+			restoreResizeObserver();
+		}
+	});
+
+	it('keeps the terminal actions menu open while a tab label changes', async () => {
+		runtime.terminalSessions = [
+			{ metadata: { terminalId: 'terminal-seven', displaySequence: 7, title: 'Build logs' } },
+		];
+		const restoreResizeObserver = installResizeObserverHarness();
+		const executor = workspaceWindow([chatSurface.id]);
+		const dnd = new WorkspaceWindowDndController(
+			createWorkspaceLayoutStore(),
+			resolveUnmeasuredWorkspaceSplit,
+		);
+		const rendered = render(WorkspaceWindowTitleBar, {
+			workspaceWindow: executor,
+			labelFor,
+			dnd,
+			isCurrent: true,
+			titlebarMetrics: DEFAULT_WORKSPACE_WINDOW_TITLEBAR_METRICS,
+		});
+		const tabViewport = rendered.container.querySelector<HTMLElement>(
+			'[data-workspace-window-tabs="window-main"]',
+		)!;
+		const measurementTab = rendered.container.querySelector<HTMLElement>(
+			`[data-window-tab-measure-id="${chatSurface.id}"]`,
+		)!;
+		Object.defineProperty(tabViewport, 'clientWidth', {
+			configurable: true,
+			value: 1_000,
+		});
+		measurementTab.getBoundingClientRect = () => ({ width: 100 }) as DOMRect;
+
+		try {
+			ResizeObserverHarness.emit(tabViewport, 1_000);
+			const terminalTrigger = await screen.findByRole('button', {
+				name: m.workspace_terminal_actions(),
+			});
+			await fireEvent.click(terminalTrigger);
+			await screen.findByRole('menuitem', { name: m.workspace_new_terminal() });
+
+			await rendered.rerender({
+				workspaceWindow: executor,
+				labelFor: () => 'Renamed Chat',
+				dnd,
+				isCurrent: true,
+			});
+
+			await screen.findByRole('tab', { name: 'Renamed Chat' });
+			expect(screen.getByRole('button', { name: m.workspace_terminal_actions() })).toBe(
+				terminalTrigger,
+			);
+			expect(terminalTrigger.getAttribute('aria-expanded')).toBe('true');
+			expect(screen.getByRole('menuitem', { name: m.workspace_new_terminal() })).toBeTruthy();
+		} finally {
+			rendered.unmount();
+			restoreResizeObserver();
+		}
+	});
+
+	it('moves an ordered action prefix inline without duplicating menu actions', async () => {
+		const executor = workspaceWindow([chatSurface.id]);
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 318 },
+		});
+		const expectedLabels = [
+			m.workspace_open_surface({ surface: m.workspace_surface_git_workbench() }),
+			m.workspace_open_git_history(),
+			m.workspace_open_git_compare(),
+			m.workspace_open_surface({ surface: m.workspace_surface_pull_requests() }),
+			m.workspace_open_surface({ surface: m.workspace_surface_files() }),
+			m.workspace_open_surface({ surface: m.workspace_surface_commit() }),
+			m.workspace_open_surface({ surface: m.tickets_title() }),
+			m.workspace_chat_views(),
+			m.workspace_new_terminal(),
+		];
+
+		await waitFor(() =>
+			expect(
+				Array.from(
+					rendered.container.querySelectorAll<HTMLElement>('[data-workspace-window-add-inline]'),
+					(button) => button.getAttribute('aria-label'),
+				),
+			).toEqual(expectedLabels.slice(0, 3)),
+		);
+
+		await fireEvent.click(screen.getByRole('button', { name: expectedLabels[1] }));
+		expect(openSingletonAsTab).toHaveBeenCalledWith('git-history', 'window-main');
+
+		await fireEvent.click(screen.getByRole('button', { name: m.workspace_add_to_window() }));
+		const menu = document.querySelector<HTMLElement>(
+			'[data-workspace-window-add-menu="window-main"]',
+		)!;
+		expect(
+			within(menu)
+				.getAllByRole('menuitem')
+				.map((item) => item.textContent?.trim()),
+		).toEqual(expectedLabels.slice(3));
+		for (const label of expectedLabels.slice(0, 3)) {
+			expect(within(menu).queryByRole('menuitem', { name: label })).toBeNull();
+		}
+	});
+
+	it('hides the plus menu when every eligible action fits inline', async () => {
+		const executor = workspaceWindow([chatSurface.id]);
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+
+		await waitFor(() =>
+			expect(
+				rendered.container.querySelectorAll('[data-workspace-window-add-inline]'),
+			).toHaveLength(9),
+		);
+		expect(screen.queryByRole('button', { name: m.workspace_add_to_window() })).toBeNull();
+
+		await fireEvent.click(screen.getByRole('button', { name: m.workspace_new_terminal() }));
+		expect(createTerminal).toHaveBeenCalledWith(
+			'window-main',
+			'workspace-window:window-main',
+			undefined,
+		);
+	});
+
+	it('keeps a busy inline terminal action focused while creation is pending', async () => {
+		let resolveTerminalCreation!: (terminalId: string) => void;
+		createTerminal.mockImplementationOnce(
+			() =>
+				new Promise<string>((resolve) => {
+					resolveTerminalCreation = resolve;
+				}),
+		);
+		const executor = workspaceWindow([chatSurface.id]);
+		render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+		const terminalAction = await screen.findByRole('button', {
+			name: m.workspace_new_terminal(),
+		});
+		terminalAction.focus();
+
+		await fireEvent.click(terminalAction);
+
+		await waitFor(() => expect(terminalAction.getAttribute('aria-disabled')).toBe('true'));
+		expect(terminalAction.hasAttribute('disabled')).toBe(false);
+		expect(document.activeElement).toBe(terminalAction);
+		resolveTerminalCreation('terminal-created');
+		await waitFor(() => expect(terminalAction.hasAttribute('aria-disabled')).toBe(false));
+	});
+
+	it('restores focus when adaptive add controls move between the toolbar and menu', async () => {
+		const executor = workspaceWindow([chatSurface.id]);
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 0 },
+		});
+		const addLabel = m.workspace_add_to_window();
+		const firstActionLabel = m.workspace_open_surface({
+			surface: m.workspace_surface_git_workbench(),
+		});
+		const trigger = screen.getByRole('button', { name: addLabel });
+
+		trigger.focus();
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(screen.getByRole('button', { name: firstActionLabel })),
+		);
+
+		const inlineAction = screen.getByRole('button', { name: firstActionLabel });
+		inlineAction.focus();
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 0 },
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(screen.getByRole('button', { name: addLabel })),
+		);
+
+		await fireEvent.click(screen.getByRole('button', { name: addLabel }));
+		const secondActionLabel = m.workspace_open_git_history();
+		const menuAction = await screen.findByRole('menuitem', { name: secondActionLabel });
+		menuAction.focus();
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 260 },
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(screen.getByRole('button', { name: secondActionLabel })),
+		);
+		expect(screen.getByRole('button', { name: addLabel })).toBeTruthy();
+		expect(screen.queryByRole('menuitem', { name: secondActionLabel })).toBeNull();
+	});
+
+	it('keeps retained action focus across an open menu focus-scope refresh', async () => {
+		const openAutoFocus = vi.spyOn(WorkspaceWindowAddMenuState.prototype, 'handleOpenAutoFocus');
+		const executor = workspaceWindow([chatSurface.id]);
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 200 },
+		});
+		try {
+			const trigger = screen.getByRole('button', { name: m.workspace_add_to_window() });
+			await fireEvent.click(trigger);
+			const menu = await screen.findByRole('menu');
+			await waitFor(() => expect(openAutoFocus).toHaveBeenCalled());
+			const owner = openAutoFocus.mock.contexts.at(-1);
+			if (!(owner instanceof WorkspaceWindowAddMenuState)) {
+				throw new Error('Missing mounted add-menu controller.');
+			}
+			const retainedAction = screen.getByRole('menuitem', { name: m.workspace_open_git_history() });
+			retainedAction.focus();
+
+			// Bits UI refreshes its focus scope with close/open callbacks while the menu stays open.
+			const refreshClose = new CustomEvent('focusScope.onCloseAutoFocus', { cancelable: true });
+			owner.handleCloseAutoFocus(refreshClose);
+			expect(refreshClose.defaultPrevented).toBe(true);
+			owner.handleOpenAutoFocus(
+				new CustomEvent('focusScope.onOpenAutoFocus', { cancelable: true }),
+			);
+			await rendered.rerender({
+				windowId: executor.id,
+				tabs: executor.tabs,
+				measure: { naturalWidth: 200, viewportWidth: 230 },
+			});
+			await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+			expect(
+				rendered.container.querySelectorAll('[data-workspace-window-add-inline]'),
+			).toHaveLength(1);
+			expect(screen.getByRole('menu')).toBe(menu);
+			expect(screen.getByRole('menuitem', { name: m.workspace_open_git_history() })).toBe(
+				retainedAction,
+			);
+			expect(document.activeElement).toBe(retainedAction);
+
+			await fireEvent.keyDown(retainedAction, { key: 'Escape' });
+			await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+			await waitFor(() => expect(document.activeElement).toBe(trigger));
+			const actualClose = new CustomEvent('focusScope.onCloseAutoFocus', { cancelable: true });
+			owner.handleCloseAutoFocus(actualClose);
+			expect(actualClose.defaultPrevented).toBe(false);
+		} finally {
+			openAutoFocus.mockRestore();
+		}
+	});
+
+	it('moves saved terminals into the inline terminal menu', async () => {
+		runtime.terminalSessions = [
+			{ metadata: { terminalId: 'terminal-seven', displaySequence: 7, title: 'Build logs' } },
+		];
+		const executor = workspaceWindow([chatSurface.id]);
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+
+		await waitFor(() =>
+			expect(
+				rendered.container.querySelectorAll('[data-workspace-window-add-inline]'),
+			).toHaveLength(8),
+		);
+		expect(screen.queryByRole('button', { name: m.workspace_add_to_window() })).toBeNull();
+		const trigger = screen.getByRole('button', { name: m.workspace_terminal_actions() });
+		expect(trigger.getAttribute('data-workspace-window-add-terminal-trigger')).toBe('window-main');
+
+		await fireEvent.click(trigger);
+		const menu = document.querySelector<HTMLElement>(
+			'[data-workspace-window-add-terminal-menu="window-main"]',
+		)!;
+		const newTerminal = within(menu).getByRole('menuitem', { name: m.workspace_new_terminal() });
+		const separator = menu.querySelector<HTMLElement>('[data-slot="dropdown-menu-separator"]')!;
+		const openTerminals = within(menu).getByText(m.workspace_open_terminals());
+		const savedTerminal = within(menu).getByRole('menuitem', { name: 'Build logs' });
+
+		expect(within(menu).getAllByRole('menuitem')).toEqual([newTerminal, savedTerminal]);
+		expect(separator.previousElementSibling).toBe(newTerminal);
+		expect(separator.nextElementSibling).toBe(openTerminals);
+		expect(openTerminals.nextElementSibling).toBe(savedTerminal);
+
+		await fireEvent.click(newTerminal);
+		expect(createTerminal).toHaveBeenCalledWith(
+			'window-main',
+			'workspace-window:window-main',
+			undefined,
+		);
+		await fireEvent.click(trigger);
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Build logs' }));
+		expect(openTerminalSession).toHaveBeenCalledWith('terminal-seven', 'window-main');
+	});
+
+	it('restores focus from the inline terminal menu to plus when actions overflow', async () => {
+		runtime.terminalSessions = [
+			{ metadata: { terminalId: 'terminal-seven', displaySequence: 7, title: 'Build logs' } },
+		];
+		const executor = workspaceWindow([chatSurface.id]);
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+		const terminalTrigger = await screen.findByRole('button', {
+			name: m.workspace_terminal_actions(),
+		});
+		terminalTrigger.focus();
+
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 0 },
+		});
+
+		await waitFor(() =>
+			expect(document.activeElement).toBe(
+				screen.getByRole('button', { name: m.workspace_add_to_window() }),
+			),
+		);
+	});
+
+	it('restores plus and menu-item focus to the sole inline terminal menu', async () => {
+		const kinds = [
+			'tickets',
+			'git',
+			'git-history',
+			'git-compare',
+			'pull-requests',
+			'files',
+			'commit',
+			'chat-map',
+			'chat-canvas',
+			'chat-board',
+		] as const;
+		const singletonSurfaces = kinds.map((kind) => portableSingletonDescriptor(kind));
+		runtime.surfaces = Object.fromEntries(
+			singletonSurfaces.map((surface) => [surface.id, surface]),
+		);
+		runtime.terminalSessions = [
+			{ metadata: { terminalId: 'terminal-seven', displaySequence: 7, title: 'Build logs' } },
+		];
+		const executor = workspaceWindow(singletonSurfaces.map((surface) => surface.id));
+		const rendered = render(WorkspaceWindowAddMenu, {
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 0 },
+		});
+		const plusTrigger = screen.getByRole('button', { name: m.workspace_add_to_window() });
+		plusTrigger.focus();
+
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(
+				screen.getByRole('button', { name: m.workspace_terminal_actions() }),
+			),
+		);
+
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 200, viewportWidth: 0 },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: m.workspace_add_to_window() }));
+		const newTerminalItem = await screen.findByRole('menuitem', {
+			name: m.workspace_new_terminal(),
+		});
+		newTerminalItem.focus();
+
+		await rendered.rerender({
+			windowId: executor.id,
+			tabs: executor.tabs,
+			measure: { naturalWidth: 100, viewportWidth: 1_000 },
+		});
+		await waitFor(() =>
+			expect(document.activeElement).toBe(
+				screen.getByRole('button', { name: m.workspace_terminal_actions() }),
+			),
+		);
+	});
+
+	it('keeps view commands canonical and terminal options at the bottom', async () => {
 		const kinds = [
 			'git',
 			'git-history',
@@ -708,6 +1465,8 @@ describe('WorkspaceWindowTitleBar', () => {
 			'files',
 			'commit',
 			'chat-map',
+			'chat-canvas',
+			'chat-board',
 		] as const;
 		runtime.surfaces = Object.fromEntries(
 			[chatSurface, ...kinds.map((kind) => portableSingletonDescriptor(kind))].map((surface) => [
@@ -722,7 +1481,10 @@ describe('WorkspaceWindowTitleBar', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: m.workspace_add_to_window() }));
 
-		expect(screen.getByText(m.workspace_open_views())).toBeTruthy();
+		expect(screen.queryByText('Open views')).toBeNull();
+		const menu = document.querySelector<HTMLElement>(
+			'[data-workspace-window-add-menu="window-main"]',
+		)!;
 		const items = screen.getAllByRole('menuitem');
 		const viewLabels = [
 			m.workspace_open_surface({ surface: m.workspace_surface_git_workbench() }),
@@ -731,13 +1493,19 @@ describe('WorkspaceWindowTitleBar', () => {
 			m.workspace_open_surface({ surface: m.workspace_surface_pull_requests() }),
 			m.workspace_open_surface({ surface: m.workspace_surface_files() }),
 			m.workspace_open_surface({ surface: m.workspace_surface_commit() }),
-			m.workspace_open_chat_map(),
+			m.workspace_open_surface({ surface: m.tickets_title() }),
+			m.workspace_chat_views(),
 		];
 		const viewItems = viewLabels.map((label) => screen.getByRole('menuitem', { name: label }));
+		const newTerminal = screen.getByRole('menuitem', { name: m.workspace_new_terminal() });
+		const separator = menu.querySelector<HTMLElement>('[data-slot="dropdown-menu-separator"]')!;
+		const openTerminals = screen.getByText(m.workspace_open_terminals());
 		const terminal = screen.getByRole('menuitem', { name: 'Build logs' });
 
-		expect(viewItems.map((item) => items.indexOf(item))).toEqual([1, 2, 3, 4, 5, 6, 7]);
-		expect(items.indexOf(viewItems.at(-1)!)).toBeLessThan(items.indexOf(terminal));
+		expect(items).toEqual([...viewItems, newTerminal, terminal]);
+		expect(separator.previousElementSibling).toBe(newTerminal);
+		expect(separator.nextElementSibling).toBe(openTerminals);
+		expect(openTerminals.nextElementSibling).toBe(terminal);
 	});
 
 	it('closes the plus menu when New Terminal enters its busy state', async () => {
@@ -746,7 +1514,11 @@ describe('WorkspaceWindowTitleBar', () => {
 		await fireEvent.click(trigger);
 		await fireEvent.click(screen.getByRole('menuitem', { name: m.workspace_new_terminal() }));
 
-		expect(createTerminal).toHaveBeenCalledWith('window-main', 'workspace-window:window-main');
+		expect(createTerminal).toHaveBeenCalledWith(
+			'window-main',
+			'workspace-window:window-main',
+			undefined,
+		);
 		await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('false'));
 	});
 
@@ -789,7 +1561,11 @@ describe('WorkspaceWindowTitleBar', () => {
 		expect(chatId.textContent).toContain('chat-a');
 		expect(menu.querySelector('[data-workspace-chat-metadata]')).toBeNull();
 		expect(projectPathItem.parentElement).toBe(menu);
-		expect(lastMovementAction?.nextElementSibling).toBe(closeAction);
+		const closeOthersAction = menu.querySelector(
+			'[data-workspace-window-tab-action="close-other-windows"]',
+		);
+		expect(lastMovementAction?.nextElementSibling).toBe(closeOthersAction);
+		expect(closeOthersAction?.nextElementSibling).toBe(closeAction);
 		expect(closeAction?.nextElementSibling).toBe(tabActionsSeparator);
 		expect(tabActionsSeparator?.nextElementSibling).toBe(projectPathItem);
 		expect(projectPathItem.nextElementSibling).toBe(chatId);
@@ -816,16 +1592,49 @@ describe('WorkspaceWindowTitleBar', () => {
 		await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('false'));
 	});
 
+	it.each(['dropdown', 'context'] as const)(
+		'copies the target file path from the %s menu',
+		async (kind) => {
+			const path = '/workspace/clients/acme/products/garcon/README.md';
+			runtime.surfaces[fileSurface.id] = fileSurface;
+			runtime.fileSessions[fileSurface.fileSessionId] = { fullPath: path };
+			renderTitleBar(
+				workspaceWindow(
+					[chatSurface.id, fileSurface.id],
+					kind === 'dropdown' ? fileSurface.id : chatSurface.id,
+				),
+			);
+			if (kind === 'dropdown') {
+				await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
+			} else {
+				await fireEvent.contextMenu(screen.getByRole('tab', { name: 'README.md' }));
+			}
+			const item = await screen.findByRole('menuitem', { name: `Copy file path: ${path}` });
+			const value = within(item).getByText('…/acme/products/garcon/README.md');
+			expect(value.title).toBe(path);
+			expect(value.classList).toContain('text-muted-foreground');
+			expect(item.querySelector('svg')).not.toBeNull();
+			expect(
+				item.previousElementSibling?.hasAttribute('data-workspace-window-tab-actions-separator'),
+			).toBe(true);
+			await fireEvent.click(item);
+			await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith(path));
+			await waitFor(() =>
+				expect(screen.queryByRole('menuitem', { name: `Copy file path: ${path}` })).toBeNull(),
+			);
+		},
+	);
+
 	it('uses the clicked tab as the full context-menu target', async () => {
 		const projectPath = '/workspace/project-a';
 		runtime.chatSessions = { 'chat-a': { projectPath } };
 		renderTitleBar(workspaceWindow([chatSurface.id, gitSurface.id], gitSurface.id));
 
 		await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
-		expect(document.querySelector('[data-workspace-chat-metadata-field]')).toBeNull();
+		expect(document.querySelector('[data-workspace-copy-item]')).toBeNull();
 		await fireEvent.keyDown(document, { key: 'Escape' });
 		await waitFor(() =>
-			expect(screen.queryByRole('menuitem', { name: m.workspace_pop_out() })).toBeNull(),
+			expect(document.querySelector('[data-workspace-window-tab-menu="dropdown"]')).toBeNull(),
 		);
 
 		await fireEvent.contextMenu(screen.getByRole('tab', { name: 'Chat A' }));
@@ -835,7 +1644,6 @@ describe('WorkspaceWindowTitleBar', () => {
 		const contextMenu = projectPathItem.closest<HTMLElement>(
 			`[data-workspace-window-tab-context-menu="${chatSurface.id}"]`,
 		)!;
-		expect(within(contextMenu).queryByRole('menuitem', { name: m.workspace_pop_out() })).toBeNull();
 		expect(
 			Array.from(
 				contextMenu.querySelectorAll<HTMLElement>('[data-workspace-window-tab-action]'),
@@ -847,13 +1655,51 @@ describe('WorkspaceWindowTitleBar', () => {
 		await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith(projectPath));
 	});
 
+	it.each([chatSurface, fileSurface, gitSurface, terminalSurface])(
+		'omits Pop out for $type tabs while keeping maximize',
+		async (surface) => {
+			runtime.surfaces[surface.id] = surface;
+			renderTitleBar(workspaceWindow([surface.id]));
+			expect(screen.getByRole('button', { name: m.workspace_fullscreen() })).toBeTruthy();
+			await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
+			expect(screen.queryByRole('menuitem', { name: 'Pop out' })).toBeNull();
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			await waitFor(() =>
+				expect(document.querySelector('[data-workspace-window-tab-menu="dropdown"]')).toBeNull(),
+			);
+			await fireEvent.contextMenu(screen.getByRole('tab'));
+			await screen.findByRole('menuitem', { name: m.workspace_close_tab() });
+			expect(screen.queryByRole('menuitem', { name: 'Pop out' })).toBeNull();
+		},
+	);
+
 	it('closes the active movable tab from the window menu', async () => {
 		renderTitleBar(workspaceWindow([chatSurface.id, gitSurface.id], gitSurface.id));
 		await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
-		expect(document.querySelector('[data-workspace-chat-metadata-field]')).toBeNull();
+		expect(document.querySelector('[data-workspace-copy-item]')).toBeNull();
 		await fireEvent.click(screen.getByRole('menuitem', { name: m.workspace_close_tab() }));
 
 		expect(closeSurface).toHaveBeenCalledWith(gitSurface.id);
+	});
+
+	it('closes other windows relative to the menu window', async () => {
+		runtime.windowCount = 3;
+		runtime.closeBlocked = false;
+		renderTitleBar(workspaceWindow([chatSurface.id, gitSurface.id]));
+		await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
+		await fireEvent.click(
+			screen.getByRole('menuitem', { name: m.workspace_close_other_windows() }),
+		);
+		expect(closeOtherWindows).toHaveBeenCalledWith('window-main');
+	});
+
+	it('disables closing other windows when the close policy blocks it', async () => {
+		renderTitleBar(workspaceWindow([chatSurface.id, gitSurface.id]));
+		await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
+		const action = screen.getByRole('menuitem', { name: m.workspace_close_other_windows() });
+		expect(action.getAttribute('aria-disabled')).toBe('true');
+		await fireEvent.click(action);
+		expect(closeOtherWindows).not.toHaveBeenCalled();
 	});
 
 	it('places active-tab movement actions before current-tab actions', async () => {
@@ -887,15 +1733,15 @@ describe('WorkspaceWindowTitleBar', () => {
 	});
 
 	it('offers every other window as a Chat move destination', async () => {
-		const node = workspaceWindow([chatSurface.id, gitSurface.id]);
+		const executor = workspaceWindow([chatSurface.id, gitSurface.id]);
 		runtime.windowCount = 2;
-		runtime.desktopRoot = twoWindowRoot(node.tabs, otherChatSurface.id);
+		runtime.desktopRoot = twoWindowRoot(executor.tabs, otherChatSurface.id);
 		runtime.surfaces = {
 			[chatSurface.id]: chatSurface,
 			[gitSurface.id]: gitSurface,
 			[otherChatSurface.id]: otherChatSurface,
 		};
-		renderTitleBar(node);
+		renderTitleBar(executor);
 		await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
 		await fireEvent.click(
 			screen.getByRole('menuitem', {
@@ -915,20 +1761,20 @@ describe('WorkspaceWindowTitleBar', () => {
 	});
 
 	it('keeps long move-destination labels on one truncated line in both tab menus', async () => {
-		const node = workspaceWindow([chatSurface.id, gitSurface.id]);
+		const executor = workspaceWindow([chatSurface.id, gitSurface.id]);
 		const destinationTitle =
 			'Chat B with a deliberately long title that cannot fit inside the destination menu';
 		const moveLabel = m.workspace_move_to_window({ window: destinationTitle });
 		const resolveLabel = (surfaceId: string): string =>
 			surfaceId === otherChatSurface.id ? destinationTitle : labelFor(surfaceId);
 		runtime.windowCount = 2;
-		runtime.desktopRoot = twoWindowRoot(node.tabs, otherChatSurface.id);
+		runtime.desktopRoot = twoWindowRoot(executor.tabs, otherChatSurface.id);
 		runtime.surfaces = {
 			[chatSurface.id]: chatSurface,
 			[gitSurface.id]: gitSurface,
 			[otherChatSurface.id]: otherChatSurface,
 		};
-		renderTitleBar(node, true, resolveLabel);
+		renderTitleBar(executor, true, resolveLabel);
 
 		await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
 		const actionsItem = screen.getByRole('menuitem', { name: moveLabel });
@@ -976,7 +1822,7 @@ describe('WorkspaceWindowTitleBar', () => {
 		);
 	});
 
-	it('keeps neutral Close Tab directly after directional actions in the context menu', async () => {
+	it('places neutral close actions after directional actions in the context menu', async () => {
 		renderTitleBar(workspaceWindow([chatSurface.id, gitSurface.id], gitSurface.id));
 		await fireEvent.contextMenu(screen.getByRole('tab', { name: 'Git' }));
 		const below = await screen.findByRole('menuitem', {
@@ -984,12 +1830,14 @@ describe('WorkspaceWindowTitleBar', () => {
 		});
 		const close = screen.getByRole('menuitem', { name: m.workspace_close_tab() });
 
-		expect(below.nextElementSibling).toBe(close);
+		const closeOthers = screen.getByRole('menuitem', { name: m.workspace_close_other_windows() });
+		expect(below.nextElementSibling).toBe(closeOthers);
+		expect(closeOthers.nextElementSibling).toBe(close);
 		expect(close.getAttribute('data-variant')).toBe('default');
 	});
 
 	it('disables directional new-window actions in both tab menus at the window cap', async () => {
-		const node = workspaceWindow([chatSurface.id, gitSurface.id]);
+		const executor = workspaceWindow([chatSurface.id, gitSurface.id]);
 		const directionalActionLabels = [
 			m.workspace_move_tab_to_new_window_left(),
 			m.workspace_move_tab_to_new_window_right(),
@@ -997,8 +1845,8 @@ describe('WorkspaceWindowTitleBar', () => {
 			m.workspace_move_tab_to_new_window_below(),
 		];
 		runtime.windowCount = 4;
-		runtime.desktopRoot = fourWindowRoot(node.tabs);
-		renderTitleBar(node);
+		runtime.desktopRoot = fourWindowRoot(executor.tabs);
+		renderTitleBar(executor);
 
 		await fireEvent.click(screen.getByRole('button', { name: m.workspace_window_actions() }));
 		for (const label of directionalActionLabels) {

@@ -1,5 +1,9 @@
 <script lang="ts">
+	import { setExecutorsTestContext } from '$lib/executors/__tests__/executors-test-context';
+	setExecutorsTestContext();
+	import { untrack } from 'svelte';
 	import Sidebar from '../Sidebar.svelte';
+	import SidebarSearchDialogs from '../SidebarSearchDialogs.svelte';
 	import {
 		setAppShell,
 		setLocalSettings,
@@ -17,17 +21,21 @@
 		type SidebarSearchStore,
 	} from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { ChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 	import type {
 		SidebarChatGrouping,
-		SidebarChatItemLayout,
 		SidebarInactivityDuration,
 		SidebarSortMode,
 	} from '$lib/stores/local-settings.svelte';
+	import type { ChatItemLayout } from '$lib/layout/chat-item-layout.js';
 	import type { ChatListDock } from '$lib/layout/desktop-layout.js';
+	import type { ChatSearchSort } from '$shared/chat-search';
 	import { setWorkspaceWindowDndTestContext } from './workspace-window-dnd-test-context.js';
+	import { workspaceSplitAdmissions } from '$lib/workspace/__tests__/workspace-geometry-test-fixtures.js';
 
 	interface SidebarHostProps {
 		chats?: ChatSessionRecord[];
+		chatSessions?: ChatSessionsStore;
 		isMobile?: boolean;
 		notifications?: unknown;
 		selectedChatId?: string | null;
@@ -36,19 +44,23 @@
 		sidebarGrouping?: SidebarChatGrouping;
 		sidebarInactivityDuration?: SidebarInactivityDuration;
 		sidebarGroupNestedProjectPaths?: boolean;
-		sidebarChatItemLayout?: SidebarChatItemLayout;
+		sidebarChatItemLayout?: ChatItemLayout;
 		chatListAutohide?: boolean;
 		chatListAutohideAvailable?: boolean;
 		chatListDock?: ChatListDock;
 		reduceMotion?: boolean;
 		collapsedProjectKeys?: Set<string>;
 		sidebarSortMode?: SidebarSortMode;
+		sidebarSearchResultSort?: ChatSearchSort;
 		onQuietRefresh?: () => Promise<void> | void;
 		onRequestRecenter?: () => void;
+		onChatSelect?: (chatId: string) => void;
+		onNewChat?: () => void;
 	}
 
 	let {
 		chats = [],
+		chatSessions,
 		isMobile = false,
 		notifications,
 		selectedChatId = null,
@@ -57,16 +69,20 @@
 		sidebarGrouping = 'project',
 		sidebarInactivityDuration = '3-days',
 		sidebarGroupNestedProjectPaths = false,
-		sidebarChatItemLayout = 'default',
+		sidebarChatItemLayout = 'detailed',
 		chatListAutohide = false,
 		chatListAutohideAvailable = false,
 		chatListDock = 'left',
 		reduceMotion = false,
 		collapsedProjectKeys = new Set<string>(),
 		sidebarSortMode = 'manual',
+		sidebarSearchResultSort = 'relevance',
 		onQuietRefresh = () => Promise.resolve(),
 		onRequestRecenter = () => {},
+		onChatSelect = () => {},
+		onNewChat = () => {},
 	}: SidebarHostProps = $props();
+	let displayedChats = $derived(chatSessions?.orderedChats ?? chats);
 
 	setAppShell({
 		onSidebarRecenterRequested() {
@@ -128,6 +144,9 @@
 		get sidebarSortMode() {
 			return sidebarSortMode;
 		},
+		get sidebarSearchResultSort() {
+			return sidebarSearchResultSort;
+		},
 		get chatListAutohide() {
 			return chatListAutohide;
 		},
@@ -145,6 +164,7 @@
 				| 'sidebarGrouping'
 				| 'sidebarChatItemLayout'
 				| 'sidebarSortMode'
+				| 'sidebarSearchResultSort'
 				| 'chatListAutohide'
 				| 'chatListDock',
 			value: string | boolean,
@@ -154,11 +174,15 @@
 				return;
 			}
 			if (key === 'sidebarChatItemLayout') {
-				sidebarChatItemLayout = value as SidebarChatItemLayout;
+				sidebarChatItemLayout = value as ChatItemLayout;
 				return;
 			}
 			if (key === 'sidebarSortMode') {
 				sidebarSortMode = value as SidebarSortMode;
+				return;
+			}
+			if (key === 'sidebarSearchResultSort') {
+				sidebarSearchResultSort = value as ChatSearchSort;
 				return;
 			}
 			if (key === 'chatListAutohide') chatListAutohide = value as boolean;
@@ -193,7 +217,8 @@
 	function createDefaultSidebarSearchContext(): SidebarSearchStore {
 		return createSidebarSearchStore({
 			getTranscriptSearchEnabled: () => true,
-			getChats: () => chats,
+			getSearchResultSort: () => 'relevance',
+			getChats: () => displayedChats,
 			getSelectedChatId: () => selectedChatId,
 			notifyError: (message) => {
 				(getNotificationsContext() as { error?: (message: string) => void }).error?.(message);
@@ -205,6 +230,7 @@
 	setSidebarSearch(sidebarSearchContext);
 
 	setModelCatalog({
+		forExecutor() { return this; },
 		supportsFork() {
 			return true;
 		},
@@ -218,11 +244,14 @@
 
 	setWorkspaceWindowDndTestContext();
 
-	setChatSessions({
-		get selectedChat() {
-			return null;
-		},
-	} as never);
+	setChatSessions(
+		untrack(() => chatSessions) ??
+			({
+				get selectedChat() {
+					return null;
+				},
+			} as never),
+	);
 
 	$effect(() => {
 		if (!autoLoadSavedSearches) return;
@@ -231,23 +260,43 @@
 </script>
 
 <Sidebar
-	{chats}
+	chats={displayedChats}
 	{selectedChatId}
 	isLoading={false}
 	{isMobile}
-	onChatSelect={() => {}}
-	onNewChat={() => {}}
+	{onChatSelect}
+	{onNewChat}
 	{onQuietRefresh}
 	onRequestDeleteChat={() => {}}
 	onRequestRenameChat={() => {}}
 	onTogglePinned={() => {}}
 	onToggleArchive={() => {}}
+	isArchiveMutationPending={(chatId) => chatSessions?.isArchiveMutationPending(chatId) ?? false}
+	isChatOptimisticallyArchived={(chatId) =>
+		chatSessions?.isChatOptimisticallyArchived(chatId) ?? false}
+	startArchivingChats={(chatIds) =>
+		chatSessions?.startArchivingChats(chatIds) ?? {
+			chatIds: [],
+			completion: Promise.resolve(),
+		}}
+	startUnarchivingChats={(chatIds) =>
+		chatSessions?.startUnarchivingChats(chatIds) ?? {
+			chatIds: [],
+			completion: Promise.resolve(),
+		}}
 	onShowDetails={() => {}}
 	onForkChat={() => {}}
 	onShareChat={() => {}}
 	onManageTags={() => {}}
 	{chatListAutohideAvailable}
 	onShowScheduledPrompts={() => {}}
+	onShowPreambles={() => {}}
+	onShowSnippets={() => {}}
 	onShowSettings={() => {}}
-	newWindowBlocked={false}
+	newWindowEdges={workspaceSplitAdmissions()}
+/>
+
+<SidebarSearchDialogs
+	chats={displayedChats}
+	onSelectResult={({ chatId }) => onChatSelect(chatId)}
 />

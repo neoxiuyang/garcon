@@ -4,15 +4,15 @@ import type { PermissionDecisionPayload } from '@garcon/common/chat-command-cont
 import { extractCompactionSummary, isCompactionSummaryText, parseCompactMetadata } from "./compaction.js";
 import { attachNativeMessageSource } from '@garcon/server-agent-common/shared/native-message-source';
 import { convertClaudePermissionTool } from "./permission-tool-converter.js";
-import { ClaudeCliVersionProbe } from "./cli-version.js";
+import { buildClaudeCLIEnvironment } from './cli-environment.js';
+import { resolveClaudeModel } from './model-context.js';
+import { configureClaudeSessionModel } from './session-model.js';
+import type { AgentRuntimeOperation } from '@garcon/server-agent-common/execution/runtime-events';
 import {
-  type AgentRuntimeOperation,
-} from '@garcon/server-agent-common/execution/runtime-events';
-import type {
-  AgentSteerRequest,
-  AgentSteerResult,
-  AgentSteerTarget,
+  AgentIntegrationError,
+  type AgentSteerResult,
 } from '@garcon/server-agent-interface';
+import type { RuntimeSteerRequest as AgentSteerRequest, RuntimeSteerTarget as AgentSteerTarget } from '@garcon/server-agent-common/execution/runtime-events';
 import type { ClaudeThinkingMode, PermissionMode, ThinkingMode } from '@garcon/common/chat-modes';
 import {
   assertClaudeExecutionOpen,
@@ -70,16 +70,16 @@ import {
 import {
   INTERRUPT_COMPLETION_TIMEOUT_MS,
   INTERRUPT_RECEIPT_TIMEOUT_MS,
-  NOOP_LOGGER,
+  CONVERSATION_RESET_FAILURE,
+  defaultClaudeCliDependencies,
   type ClaudeRunningSession,
   type InterruptFallbackStage,
   type PendingPermission,
 } from './runtime-state.js';
 
-const CONVERSATION_RESET_FAILURE = 'Claude CLI cleared the conversation mid-turn. The chat transcript is unchanged; send the message again to continue from it.';
-
 class ClaudeCliRuntime {
   #runningSessions = new Map<string, ClaudeRunningSession>();
+  #resumeOwners = new WeakMap<ClaudeRunningSession, symbol>();
   #processRetirements = new ClaudeProcessRetirementTracker();
   #pendingPermissions = new Set<PendingPermission>();
   #controlBroker: ClaudeControlBroker;
@@ -726,14 +726,14 @@ class ClaudeCliRuntime {
 
     const session = this.#runningSessions.get(agentSessionId);
     if (session && session.chatId !== request.chatId) {
-      throw new Error('Chat ID mismatch');
+      throw new AgentIntegrationError('SESSION_BUSY', 'Chat ID mismatch', false);
     }
     if (session?.activeTurn) {
-      throw new Error('Cannot update project path while Claude is running');
+      throw new AgentIntegrationError('SESSION_BUSY', 'Cannot update project path while Claude is running', false);
     }
     for (const pending of this.#pendingPermissions) {
       if (pending.agentSessionId === agentSessionId) {
-        throw new Error('Cannot update project path while Claude is waiting for permission');
+        throw new AgentIntegrationError('SESSION_BUSY', 'Cannot update project path while Claude is waiting for permission', false);
       }
     }
 
@@ -771,7 +771,7 @@ class ClaudeCliRuntime {
 
     session.options = { ...session.options, thinkingMode: mode };
 
-    if (session.process && !session.activeTurn) {
+    if (session.process && !session.activeTurn && mode !== session.currentThinkingMode) {
       this.#retireSessionProcessInBackground(session);
     }
   }
@@ -782,7 +782,7 @@ class ClaudeCliRuntime {
 
     session.options = { ...session.options, claudeThinkingMode: mode };
 
-    if (session.process && !session.activeTurn) {
+    if (session.process && !session.activeTurn && mode !== session.currentClaudeThinkingMode) {
       this.#retireSessionProcessInBackground(session);
     }
   }
@@ -927,6 +927,9 @@ class ClaudeCliRuntime {
   ): Promise<ReturnType<typeof Bun.spawn>> {
     await session.retirement;
     await this.#processRetirements.wait(session.id, session.chatId);
+    if (this.#shuttingDown || this.#runningSessions.get(session.id) !== session) {
+      throw new Error('Claude session ended before its process could start');
+    }
     if (session.process || session.transport) {
       throw new Error(`Claude session ${session.id} already has a process`);
     }
@@ -946,14 +949,10 @@ class ClaudeCliRuntime {
       stdin: 'pipe',
       stdout: 'pipe',
       stderr: 'pipe',
-      env: (() => {
-        const { CLAUDECODE, ...env } = process.env;
-        return {
-          ...env,
-          ...options.envOverrides,
-          CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
-        };
-      })(),
+      env: {
+        ...buildClaudeCLIEnvironment(options.model, options.envOverrides),
+        CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+      },
     });
 
     session.options = options;
@@ -1025,6 +1024,7 @@ class ClaudeCliRuntime {
 
   async startClaudeCliSession(request: ClaudeStartRequest): Promise<string> {
     assertClaudeExecutionOpen(request);
+    resolveClaudeModel(request.model || '');
     const {
       command,
       agentSessionId,
@@ -1082,12 +1082,14 @@ class ClaudeCliRuntime {
     const activeTurn = this.#beginTurn(session, operation);
 
     const previous = this.#runningSessions.get(agentSessionId);
-    if (previous) await this.#retireSession(previous);
+    // Fences pending reconfiguration on the old session before its retirement can yield.
     this.#runningSessions.set(agentSessionId, session);
-    request.onSessionActivated?.();
 
     let cliVersion: readonly [number, number, number];
     try {
+      if (previous) await this.#retireSession(previous);
+      if (this.#runningSessions.get(agentSessionId) !== session) return agentSessionId;
+      request.onSessionActivated?.();
       cliVersion = await this.#dependencies.versionProbe.assertCompatible(this.#dependencies.binary());
     } catch (error) {
       if (this.#runningSessions.get(agentSessionId) === session) {
@@ -1127,6 +1129,7 @@ class ClaudeCliRuntime {
 
   async runClaudeTurn(request: ClaudeResumeRequest): Promise<void> {
     assertClaudeExecutionOpen(request);
+    resolveClaudeModel(request.model || '');
     const {
       command,
       agentSessionId,
@@ -1200,25 +1203,27 @@ class ClaudeCliRuntime {
       await this.#waitForTurnComplete(session.activeTurn);
       assertClaudeExecutionOpen(requestAdmission);
     }
-    if (session.activeTurn) {
+    if (session.activeTurn || this.#resumeOwners.has(session)) {
       throw new Error(`Claude session ${agentSessionId} already has an active turn`);
     }
 
+    // Claims the idle configuration phase too, so a competing resume cannot retire its winner.
+    const resumeOwner = Symbol();
+    this.#resumeOwners.set(session, resumeOwner);
     let ownedTurn: ClaudeActiveTurn | null = null;
     let cleanupVideoAttachments = async () => {};
     try {
-      if (chatId !== session.chatId) {
-        throw new Error('Chat ID mismatch');
-      }
+      if (chatId !== session.chatId) throw new Error('Chat ID mismatch');
 
-      session.options = mergeClaudeSessionOptions(session.options, allOpts);
-      session.chatId = chatId;
+      const desiredOptions = mergeClaudeSessionOptions(session.options, allOpts);
+      const desiredModel = desiredOptions.model || '';
+      resolveClaudeModel(desiredModel);
+      session.options = desiredOptions;
       session.lastActivityAt = Date.now();
       const desiredThinkingMode = session.options.thinkingMode || 'none';
       const desiredClaudeThinkingMode = normalizeClaudeThinkingModeForState(
         session.options.claudeThinkingMode,
       );
-      const desiredModel = session.options.model || '';
       const desiredPermissionMode = session.options.permissionMode || 'default';
       const previousProviderPermissionMode = session.process
         ? providerStartupPermissionMode(session.currentPermissionMode)
@@ -1242,24 +1247,16 @@ class ClaudeCliRuntime {
         await this.#retireSessionProcess(session);
       }
 
-      if (!session.process) {
-        // Always resumes because the native transcript owns conversation context.
-        assertClaudeExecutionOpen(requestAdmission);
-        await this.#spawnCLI(
-          session,
-          session.options,
-          true,
-          cliVersion,
-        );
-      }
-
-      if (session.process && desiredModel !== session.currentModel) {
-        await this.#controlBroker.request(session.id, {
-          subtype: 'set_model',
-          model: desiredModel,
-        });
-        session.currentModel = desiredModel;
-      }
+      await configureClaudeSessionModel(session, desiredModel, {
+        executionAdmission,
+        controlBroker: this.#controlBroker,
+        logger: this.#dependencies.logger,
+        isCurrentSession: () => !this.#shuttingDown
+          && this.#runningSessions.get(agentSessionId) === session
+          && this.#resumeOwners.get(session) === resumeOwner,
+        retireProcess: () => this.#retireSessionProcess(session),
+        resumeProcess: () => this.#spawnCLI(session, session.options, true, cliVersion),
+      });
 
       if (
         session.currentPermissionMode
@@ -1285,6 +1282,7 @@ class ClaudeCliRuntime {
       }
       throw error;
     } finally {
+      if (this.#resumeOwners.get(session) === resumeOwner) this.#resumeOwners.delete(session);
       await cleanupVideoAttachments();
     }
   }
@@ -1447,6 +1445,16 @@ class ClaudeCliRuntime {
       }));
   }
 
+  async releaseSession(chatId: string, agentSessionId: string | null): Promise<void> {
+    if (!agentSessionId) return;
+    const session = this.#runningSessions.get(agentSessionId);
+    if (!session) return this.#processRetirements.wait(agentSessionId, chatId);
+    if (session.chatId !== chatId) return;
+    this.#runningSessions.delete(agentSessionId);
+    this.#resumeOwners.delete(session);
+    await this.#retireSession(session);
+  }
+
   startPurgeTimer(): void {
     this.#idlePurger.start();
   }
@@ -1469,14 +1477,6 @@ class ClaudeCliRuntime {
     this.#runningSessions.clear();
     this.#pendingPermissions.clear();
   }
-}
-
-function defaultClaudeCliDependencies(): ClaudeCliDependencies {
-  return {
-    binary: () => 'claude',
-    logger: NOOP_LOGGER,
-    versionProbe: new ClaudeCliVersionProbe(),
-  };
 }
 
 export { ClaudeCliRuntime, buildClaudeCLIArgs, buildClaudePermissionApprovalResponse, convertCLIMessageToChatMessages, runSingleQuery };

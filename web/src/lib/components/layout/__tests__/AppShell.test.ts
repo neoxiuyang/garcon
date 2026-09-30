@@ -10,6 +10,10 @@ import { HOVER_CAPABLE_MEDIA_QUERY } from '$lib/layout/desktop-layout.js';
 import { AppShellStore } from '$lib/stores/app-shell.svelte.js';
 import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte.js';
 import { WorkspaceInteractionGate } from '$lib/workspace/workspace-interaction-gate.svelte.js';
+import { page } from '$lib/mocks/app/state';
+import type { WorkspaceCoordinator } from '$lib/workspace/workspace-coordinator.svelte.js';
+import type { TicketsController } from '$lib/tickets/catalog/tickets-controller.svelte.js';
+import { searchNavigationPort } from './app-shell-search-navigation-test-port.js';
 
 const testContext = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 const chatNavigation = vi.hoisted(() => ({
@@ -31,10 +35,12 @@ vi.mock('$lib/context', () => ({
 	getMinuteClock: () => testContext.current?.minuteClock,
 	getNavigation: () => testContext.current?.navigation,
 	getNotifications: () => testContext.current?.notifications,
+	getRemoteSettings: () => testContext.current?.remoteSettings,
 	getSidebarProjectCollapse: () => testContext.current?.projectCollapse,
 	getSidebarSearch: () => testContext.current?.sidebarSearch,
 	getTerminalRegistry: () => testContext.current?.terminals,
 	getWorkspaceCoordinator: () => testContext.current?.workspace,
+	getSingletonSurfaces: () => testContext.current?.singletons,
 	getTransientLayers: () => testContext.current?.transientLayers,
 	getWs: () => testContext.current?.ws,
 	setChatDrafts: chatDraftContext.set,
@@ -58,9 +64,6 @@ vi.mock('$lib/components/shared/NotificationHost.svelte', async () => ({
 vi.mock('../../chat/NewChatDialog.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
-vi.mock('../../files/FileDialogHost.svelte', async () => ({
-	default: (await import('./AppShellGenericStub.svelte')).default,
-}));
 vi.mock('../../files/FileDirtyUnloadGuard.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
@@ -68,6 +71,9 @@ vi.mock('$lib/components/workspace/WorkspaceCloseGuard.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
 vi.mock('$lib/components/chat/ChatActionDialogs.svelte', async () => ({
+	default: (await import('./AppShellGenericStub.svelte')).default,
+}));
+vi.mock('$lib/components/chat/HandoffForkDialog.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
 vi.mock('$lib/components/chat/ChatProjectPathDialog.svelte', async () => ({
@@ -79,8 +85,21 @@ vi.mock('$lib/components/chat/ShareChatDialog.svelte', async () => ({
 vi.mock('$lib/components/sidebar/SidebarTagDialog.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
+vi.mock('$lib/components/sidebar/SidebarSearchDialogs.svelte', async () => ({
+	default: (await import('./AppShellSearchDialogsStub.svelte')).default,
+}));
 
 const AppShell = (await import('../AppShell.svelte')).default;
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (error: unknown) => void;
+	const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+		resolve = resolvePromise;
+		reject = rejectPromise;
+	});
+	return { promise, resolve, reject };
+}
 
 class TestMediaQueryList {
 	readonly media: string;
@@ -133,6 +152,11 @@ class TestMediaQueryList {
 	}
 }
 
+function setViewportWidth(width: number, dispatch = true): void {
+	Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+	if (dispatch) window.dispatchEvent(new Event('resize'));
+}
+
 function installContext(): AppShellBreakpointWorkspace {
 	const workspace = new AppShellBreakpointWorkspace();
 	const noOpSubscription = () => () => undefined;
@@ -158,6 +182,7 @@ function installContext(): AppShellBreakpointWorkspace {
 		rememberSelectedChat: vi.fn(),
 		refreshChats: vi.fn(async () => undefined),
 		quietRefreshChats: vi.fn(async () => undefined),
+		projectPathRevision: vi.fn(() => 0),
 		upsertServerChat: vi.fn(),
 		hasChat: vi.fn((chatId: string) => chatId === 'chat-test'),
 		removeChat: vi.fn(),
@@ -184,6 +209,7 @@ function installContext(): AppShellBreakpointWorkspace {
 			},
 		},
 		localSettings: new AppShellLocalSettingsState(),
+		remoteSettings: { snapshot: null },
 		minuteClock: { currentTime: new Date('2025-01-02T00:00:00.000Z') },
 		terminals: { orderedSessions: [] },
 		notifications: {
@@ -192,7 +218,7 @@ function installContext(): AppShellBreakpointWorkspace {
 			hasKey: vi.fn(() => false),
 			dismissKey: vi.fn(),
 		},
-		sidebarSearch: { filteredChats: [], allKnownTags: [] },
+		sidebarSearch: { filteredChats: [], allKnownTags: [], resetDialogs: vi.fn() },
 		projectCollapse: { collapsedProjectKeys: new Set<string>() },
 		ghCapability: { available: true },
 	};
@@ -200,16 +226,14 @@ function installContext(): AppShellBreakpointWorkspace {
 }
 
 describe('AppShell responsive workspace binding', () => {
-	let breakpointMediaQuery: TestMediaQueryList;
 	let hoverMediaQuery: TestMediaQueryList;
 
 	beforeEach(() => {
-		breakpointMediaQuery = new TestMediaQueryList('(max-width: 768px)');
+		setViewportWidth(1_024, false);
 		hoverMediaQuery = new TestMediaQueryList(HOVER_CAPABLE_MEDIA_QUERY, true);
 		vi.stubGlobal(
 			'matchMedia',
 			vi.fn((query: string) => {
-				if (query === breakpointMediaQuery.media) return breakpointMediaQuery;
 				if (query === hoverMediaQuery.media) return hoverMediaQuery;
 				throw new Error(`Unexpected media query: ${query}`);
 			}),
@@ -218,6 +242,7 @@ describe('AppShell responsive workspace binding', () => {
 
 	afterEach(() => {
 		cleanup();
+		page.url = new URL('http://localhost');
 		document.querySelector('[data-mobile-sidebar-focus-trigger]')?.remove();
 		testContext.current = null;
 		vi.unstubAllGlobals();
@@ -225,6 +250,67 @@ describe('AppShell responsive workspace binding', () => {
 		chatNavigation.gotoChat.mockReset();
 		chatNavigation.gotoChat.mockResolvedValue(undefined);
 		chatDraftContext.set.mockReset();
+		searchNavigationPort.open.mockClear();
+		searchNavigationPort.cancel.mockClear();
+	});
+
+	it('waits for the dialog close update and only opens the newest selection', async () => {
+		installContext();
+		render(AppShell);
+		await waitFor(() => expect(screen.getByTestId('workspace-root-stub')).toBeTruthy());
+		screen.getByRole('button', { name: 'First search result' }).click();
+		screen.getByRole('button', { name: 'Second search result' }).click();
+		expect(searchNavigationPort.open).not.toHaveBeenCalled();
+		await waitFor(() =>
+			expect(searchNavigationPort.open).toHaveBeenCalledExactlyOnceWith({
+				chatId: 'second',
+				target: null,
+			}),
+		);
+	});
+
+	it('a regular chat selection supersedes the pending search close handoff', async () => {
+		installContext();
+		render(AppShell);
+		await waitFor(() => expect(screen.getByTestId('workspace-root-stub')).toBeTruthy());
+		screen.getByRole('button', { name: 'First search result' }).click();
+		screen.getByRole('button', { name: 'Select test chat' }).click();
+		await waitFor(() => expect(chatNavigation.gotoChat).toHaveBeenCalledWith('chat-test'));
+		expect(searchNavigationPort.open).not.toHaveBeenCalled();
+	});
+
+	it('unregistration cancels search before the close handoff finishes', async () => {
+		installContext();
+		const view = render(AppShell);
+		await waitFor(() => expect(screen.getByTestId('workspace-root-stub')).toBeTruthy());
+		screen.getByRole('button', { name: 'First search result' }).click();
+		view.unmount();
+		await Promise.resolve();
+		expect(searchNavigationPort.open).not.toHaveBeenCalled();
+		expect(searchNavigationPort.cancel).toHaveBeenCalled();
+	});
+
+	it('opens a ticket deep link after surface admission without selecting a chat', async () => {
+		const workspace = installContext();
+		const opened = deferred<void>();
+		const openSingletonAsTab = vi.fn<WorkspaceCoordinator['openSingletonAsTab']>(
+			() => opened.promise,
+		);
+		Object.assign(workspace, { openSingletonAsTab });
+		const tickets = { select: vi.fn<TicketsController['select']>() } satisfies Pick<
+			TicketsController,
+			'select'
+		>;
+		testContext.current!.singletons = { tickets: () => tickets };
+		page.url = new URL('http://localhost/?ticket=G-42');
+		render(AppShell);
+		await waitFor(() =>
+			expect(openSingletonAsTab).toHaveBeenCalledWith('tickets', workspace.currentWindowId),
+		);
+		expect(tickets.select).not.toHaveBeenCalled();
+		opened.resolve(undefined);
+		await waitFor(() => expect(tickets.select).toHaveBeenCalledWith('G-42'));
+		expect(chatNavigation.gotoChat).not.toHaveBeenCalled();
 	});
 
 	it('provides one shared draft store for the shell lifetime', () => {
@@ -246,27 +332,101 @@ describe('AppShell responsive workspace binding', () => {
 		await waitFor(() => expect(workspace.exitCalls).toBe(1));
 		expect(screen.getByTestId('workspace-root-stub').getAttribute('data-mobile')).toBe('false');
 
-		breakpointMediaQuery.setMatches(true);
+		setViewportWidth(390);
 		await waitFor(() => expect(workspace.enterCalls).toBe(1));
 		expect(screen.getByTestId('workspace-root-stub').getAttribute('data-mobile')).toBe('true');
 
-		breakpointMediaQuery.setMatches(false);
+		setViewportWidth(1_024);
 		await waitFor(() => expect(workspace.exitCalls).toBe(2));
 		expect(screen.getByTestId('workspace-root-stub').getAttribute('data-mobile')).toBe('false');
 	});
 
-	it('reconciles breakpoint changes from resize when the media query omits change events', async () => {
+	it('deduplicates same-breakpoint resizes and stops responding after teardown', async () => {
 		const workspace = installContext();
-		render(AppShell);
+		const view = render(AppShell);
 
 		await waitFor(() => expect(workspace.exitCalls).toBe(1));
-		breakpointMediaQuery.matches = true;
-		window.dispatchEvent(new Event('resize'));
-		await waitFor(() => expect(workspace.enterCalls).toBe(1));
+		setViewportWidth(1_200);
+		await Promise.resolve();
+		expect(workspace.exitCalls).toBe(1);
 
-		breakpointMediaQuery.matches = false;
-		window.dispatchEvent(new Event('resize'));
+		setViewportWidth(390);
+		await waitFor(() => expect(workspace.enterCalls).toBe(1));
+		setViewportWidth(600);
+		await Promise.resolve();
+		expect(workspace.enterCalls).toBe(1);
+
+		view.unmount();
+		setViewportWidth(1_024);
+		await Promise.resolve();
+		expect(workspace.exitCalls).toBe(1);
+	});
+
+	it('retries one failed transition against the current breakpoint', async () => {
+		setViewportWidth(390, false);
+		const workspace = installContext();
+		const enter = vi
+			.spyOn(workspace, 'enterMobilePresentation')
+			.mockRejectedValueOnce(new Error('presentation failed'));
+
+		render(AppShell);
+
+		await waitFor(() => expect(enter).toHaveBeenCalledTimes(2));
+		expect(workspace.isMobile).toBe(true);
+	});
+
+	it('stops after one failed breakpoint retry', async () => {
+		setViewportWidth(390, false);
+		const workspace = installContext();
+		const enter = vi
+			.spyOn(workspace, 'enterMobilePresentation')
+			.mockRejectedValue(new Error('presentation failed'));
+
+		render(AppShell);
+
+		await waitFor(() => expect(enter).toHaveBeenCalledTimes(2));
+		await new Promise((resolve) => window.setTimeout(resolve, 10));
+		expect(enter).toHaveBeenCalledTimes(2);
+	});
+
+	it('cancels a failed transition retry after a rapid breakpoint reversal', async () => {
+		const pending = deferred<void>();
+		const workspace = installContext();
+		const enter = vi
+			.spyOn(workspace, 'enterMobilePresentation')
+			.mockReturnValueOnce(pending.promise);
+		render(AppShell);
+		await waitFor(() => expect(workspace.exitCalls).toBe(1));
+
+		setViewportWidth(390);
+		await waitFor(() => expect(enter).toHaveBeenCalledOnce());
+		setViewportWidth(600);
+		await Promise.resolve();
+		expect(enter).toHaveBeenCalledOnce();
+		setViewportWidth(1_024);
 		await waitFor(() => expect(workspace.exitCalls).toBe(2));
+		pending.reject(new Error('superseded transition failed'));
+		await new Promise((resolve) => window.setTimeout(resolve, 10));
+
+		expect(enter).toHaveBeenCalledOnce();
+		expect(workspace.isMobile).toBe(false);
+	});
+
+	it('cancels a failed transition retry on teardown', async () => {
+		setViewportWidth(390, false);
+		const pending = deferred<void>();
+		const workspace = installContext();
+		const enter = vi
+			.spyOn(workspace, 'enterMobilePresentation')
+			.mockReturnValueOnce(pending.promise);
+		const view = render(AppShell);
+		expect(enter).toHaveBeenCalledOnce();
+
+		view.unmount();
+		pending.reject(new Error('unmounted transition failed'));
+		await new Promise((resolve) => window.setTimeout(resolve, 10));
+
+		expect(enter).toHaveBeenCalledOnce();
 	});
 
 	it('loads the initial chat list independently of WebSocket connection state', async () => {
@@ -287,7 +447,7 @@ describe('AppShell responsive workspace binding', () => {
 			setSidebarOpen: ReturnType<typeof vi.fn>;
 		};
 		appShell.sidebarOpen = true;
-		breakpointMediaQuery.matches = true;
+		setViewportWidth(390, false);
 		const { container } = render(AppShell);
 
 		await waitFor(() => expect(workspace.enterCalls).toBe(1));
@@ -299,14 +459,14 @@ describe('AppShell responsive workspace binding', () => {
 		await fireEvent.pointerDown(backdrop);
 		await fireEvent.click(backdrop);
 		await waitFor(() => expect(appShell.setSidebarOpen).toHaveBeenCalledWith(false));
-		expect(screen.queryByRole('dialog', { name: 'Chats' })).toBeNull();
+		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Chats' })).toBeNull());
 	});
 
 	it('opens the mobile drawer through the main-inert handoff', async () => {
 		const workspace = installContext();
 		const transientLayers = testContext.current?.transientLayers as TransientLayerRegistry;
 		const open = vi.spyOn(transientLayers, 'open');
-		breakpointMediaQuery.matches = true;
+		setViewportWidth(390, false);
 		render(AppShell);
 		await waitFor(() => expect(workspace.enterCalls).toBe(1));
 
@@ -319,11 +479,43 @@ describe('AppShell responsive workspace binding', () => {
 		expect(transientLayers.ownsTopModalTarget(dialog)).toBe(true);
 	});
 
+	it('resets the sidebar search dialog cluster when the mobile drawer closes', async () => {
+		const workspace = installContext();
+		const appShell = testContext.current?.appShell as AppShellStore;
+		const sidebarSearch = testContext.current?.sidebarSearch as {
+			resetDialogs: ReturnType<typeof vi.fn>;
+		};
+		appShell.sidebarOpen = true;
+		setViewportWidth(390, false);
+		render(AppShell);
+
+		await waitFor(() => expect(workspace.enterCalls).toBe(1));
+		expect(sidebarSearch.resetDialogs).not.toHaveBeenCalled();
+
+		appShell.sidebarOpen = false;
+		await waitFor(() => expect(sidebarSearch.resetDialogs).toHaveBeenCalledOnce());
+	});
+
+	it('does not reset the sidebar search dialogs while on desktop', async () => {
+		const workspace = installContext();
+		const appShell = testContext.current?.appShell as AppShellStore;
+		const sidebarSearch = testContext.current?.sidebarSearch as {
+			resetDialogs: ReturnType<typeof vi.fn>;
+		};
+		setViewportWidth(1_024, false);
+		render(AppShell);
+
+		await waitFor(() => expect(workspace.exitCalls).toBe(1));
+		appShell.sidebarOpen = true;
+		appShell.sidebarOpen = false;
+		expect(sidebarSearch.resetDialogs).not.toHaveBeenCalled();
+	});
+
 	it('contains mobile drawer focus, closes on registered Escape, and restores focus', async () => {
 		const workspace = installContext();
 		const appShell = testContext.current?.appShell as AppShellStore;
 		const transientLayers = testContext.current?.transientLayers as TransientLayerRegistry;
-		breakpointMediaQuery.matches = true;
+		setViewportWidth(390, false);
 		render(AppShell);
 		await waitFor(() => expect(workspace.enterCalls).toBe(1));
 		const trigger = document.createElement('button');
@@ -481,7 +673,7 @@ describe('AppShell responsive workspace binding', () => {
 		);
 	});
 
-	it.each(['git-history', 'git-compare'] as const)(
+	it.each(['git-history', 'git-compare', 'chat-map', 'chat-canvas', 'pull-requests'] as const)(
 		'hides the mobile bottom bar for transient %s',
 		async (kind) => {
 			const workspace = installContext();
@@ -499,34 +691,44 @@ describe('AppShell responsive workspace binding', () => {
 			]);
 			workspace.layout.publish(workspace.layout.revision, mobile);
 			workspace.isMobile = true;
-			breakpointMediaQuery.matches = true;
+			setViewportWidth(390, false);
 
 			render(AppShell);
 			expect(screen.queryByTestId('bottom-tab-bar-stub')).toBeNull();
 		},
 	);
 
-	it('keeps Chat Map in the persistent mobile navigation and marks it active', async () => {
-		const workspace = installContext();
-		const mobile = reduceWorkspaceLayout(workspace.layout.snapshot, [
-			{
-				type: 'register-surface',
-				surface: portableSingletonDescriptor('chat-map'),
-			},
-			{
-				type: 'set-mobile-presentation',
-				activeId: 'singleton:chat-map',
-				returnStack: [],
-			},
-		]);
-		workspace.layout.publish(workspace.layout.revision, mobile);
-		workspace.isMobile = true;
-		breakpointMediaQuery.matches = true;
+	it.each([
+		{ kind: 'git', label: 'Git' },
+		{ kind: 'files', label: 'Files' },
+	] as const)(
+		'keeps $label in the persistent mobile navigation and marks it active',
+		async ({ kind, label }) => {
+			const workspace = installContext();
+			const mobile = reduceWorkspaceLayout(workspace.layout.snapshot, [
+				...(workspace.layout.surface(`singleton:${kind}`)
+					? []
+					: [
+							{
+								type: 'register-surface' as const,
+								surface: portableSingletonDescriptor(kind),
+							},
+						]),
+				{
+					type: 'set-mobile-presentation',
+					activeId: `singleton:${kind}`,
+					returnStack: [],
+				},
+			]);
+			workspace.layout.publish(workspace.layout.revision, mobile);
+			workspace.isMobile = true;
+			setViewportWidth(390, false);
 
-		render(AppShell);
-		const bottomBar = screen.getByTestId('bottom-tab-bar-stub');
-		expect(bottomBar.getAttribute('data-active-item')).toBe('chat-map');
-		await fireEvent.click(screen.getByRole('button', { name: 'Select Map tab' }));
-		expect(workspace.focusedMobileSingletons).toContain('chat-map');
-	});
+			render(AppShell);
+			const bottomBar = screen.getByTestId('bottom-tab-bar-stub');
+			expect(bottomBar.getAttribute('data-active-item')).toBe(kind);
+			await fireEvent.click(screen.getByRole('button', { name: `Select ${label} tab` }));
+			expect(workspace.focusedMobileSingletons).toContain(kind);
+		},
+	);
 });

@@ -3,13 +3,20 @@
 	import { onMount, onDestroy, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import MessageSquare from '@lucide/svelte/icons/message-square';
 	import { Button } from '$lib/components/ui/button/index.js';
+	import GarconMark from '$lib/components/shared/GarconMark.svelte';
 
 	import { createAuthStore } from '$lib/stores/auth.svelte.js';
 	import { createLocalSettingsStore } from '$lib/stores/local-settings.svelte.js';
 	import { createRemoteSettingsStore } from '$lib/stores/remote-settings.svelte.js';
 	import { createScheduledPromptsStore } from '$lib/scheduling/scheduled-prompts-store.svelte.js';
+	import { createPreamblesStore } from '$lib/preambles/preambles-store.svelte.js';
+	import { ExecutorsStore } from '$lib/executors/executors-store.svelte.js';
+	import { ExecutorInventoryChanges } from '$lib/executors/executor-inventory-changes.js';
+	import { ExecutorsRouter } from '$lib/events/executors-router.svelte.js';
+	import { ApiProvidersRouter } from '$lib/events/api-providers-router.svelte.js';
+	import { ApiProvidersStore } from '$lib/api-providers/api-providers-store.svelte.js';
+	import { createChatPreambleSelectionInvalidationHub } from '$lib/preambles/chat-selection-invalidation-hub.js';
 	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
 	import { createAppTitleStore } from '$lib/stores/app-title.svelte.js';
 	import { createMinuteClockStore } from '$lib/stores/minute-clock.svelte.js';
@@ -24,7 +31,7 @@
 	import { installCompletionSoundUnlockListeners } from '$lib/notifications/completion-sound.js';
 	import { projectOverlayBackdropEffects } from '$lib/overlays/backdrop-effects.js';
 	import { createSidebarSearchStore } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
-	import { createGhCapabilityStore } from '$lib/stores/gh-capability.svelte.js';
+	import { createGhCapabilityStore } from '$lib/git/pull-requests/gh-capability.svelte.js';
 	import { createSidebarProjectCollapseStore } from '$lib/sidebar/projects/sidebar-project-collapse.svelte.js';
 	import { resolveFirstRegistrationOnboarding } from '$lib/onboarding/first-registration-onboarding.js';
 	import {
@@ -46,25 +53,34 @@
 		setMinuteClock,
 		setGhCapability,
 		setScheduledPrompts,
+		setPreambles,
+		setExecutors,
+		setApiProviders,
+		setChatPreambleSelectionInvalidationHub,
 		setSnippets,
 		setWorkspaceLayout,
 		setWorkspaceContext,
+		setProjectResolution,
 		setTerminalRegistry,
 		setWorkspaceCoordinator,
 		setWorkspaceWindowDnd,
+		setWorkspaceHostGeometry,
 		setTransientLayers,
 		setSurfaceFrames,
 		setWorkspaceShortcuts,
+		setWorkbenchCommands,
 		setGitQuickSummary,
 		setGitBranchActions,
 		setGitMutations,
 		setGitReviewDisplay,
 		setGitViewLauncher,
 		setSingletonSurfaces,
+		setThemeRuntime,
 	} from '$lib/context';
 	import { RemoteSettingsRouter } from '$lib/events/remote-settings-router.svelte.js';
 	import { TranscriptSearchStatusRouter } from '$lib/events/transcript-search-status-router.svelte.js';
 	import { ScheduledPromptsRouter } from '$lib/events/scheduled-prompts-router.svelte.js';
+	import { PreamblesRouter } from '$lib/events/preambles-router.svelte.js';
 	import { SnippetsRouter } from '$lib/events/snippets-router.svelte.js';
 	import AppShell from '$lib/components/layout/AppShell.svelte';
 	import CommandMenu from '$lib/components/shared/CommandMenu.svelte';
@@ -85,6 +101,12 @@
 		serializeTerminalLauncherDismissal,
 	} from '$lib/workspace/terminal-launcher-dismissal.js';
 	import { createWorkspaceServices } from '$lib/workspace/workspace-services.js';
+	import { ThemeController } from '$lib/theme/theme-controller.svelte.js';
+	import { createChatBoardInvalidationHub } from '$lib/chat-board/catalog/chat-board-invalidation-hub.js';
+	import { ChatBoardsRouter } from '$lib/events/chat-boards-router.svelte.js';
+	import { TicketsRouter } from '$lib/events/tickets-router.svelte.js';
+	import { TicketsInvalidationHub } from '$lib/tickets/catalog/tickets-invalidation-hub.js';
+	import { setTicketsInvalidations } from '$lib/context/tickets-context.js';
 
 	let { children } = $props();
 
@@ -93,6 +115,12 @@
 	const localSettings = createLocalSettingsStore();
 	const remoteSettings = createRemoteSettingsStore();
 	const scheduledPrompts = createScheduledPromptsStore();
+	const preambles = createPreamblesStore();
+	const executors = new ExecutorsStore();
+	const chatPreambleSelectionInvalidationHub = createChatPreambleSelectionInvalidationHub();
+	const chatBoardInvalidations = createChatBoardInvalidationHub();
+	const ticketsInvalidations = new TicketsInvalidationHub();
+	setTicketsInvalidations(ticketsInvalidations);
 	const snippets = createSnippetsStore();
 	const appTitle = createAppTitleStore();
 	const navigation = createNavigationStore();
@@ -105,8 +133,19 @@
 	const chatProcessingReconciler = new ChatProcessingReconciler(ws, chatSessions);
 	const readReceiptOutbox = createReadReceiptOutbox(chatSessions);
 	const modelCatalog = createModelCatalogStore();
-	const ghCapability = createGhCapabilityStore();
+	const executorInventory = new ExecutorInventoryChanges();
+	$effect(() => {
+		const snapshots = executors.executors;
+		if (!executors.hasSnapshot) return;
+		untrack(() => {
+			modelCatalog.reconcileExecutors(snapshots);
+			if (executorInventory.observe(snapshots)) void chatSessions.quietRefreshChats();
+		});
+	});
+	const ghCapability = createGhCapabilityStore(executors);
 	const workspaceServices = createWorkspaceServices({
+		localProjectBasePath: () => remoteSettings.snapshot?.projectBasePath ?? null,
+		executors,
 		appShell,
 		chatSessions,
 		ghCapability,
@@ -116,6 +155,8 @@
 		notifications,
 		terminalIdentity,
 		ws,
+		chatBoardInvalidations,
+		ticketsInvalidations,
 		getRouteIdentity: () => page.url.pathname,
 		onTerminalLauncherDismissed: () => {
 			if (!terminalIdentity.clientId) return;
@@ -132,6 +173,7 @@
 	});
 	const workspaceLayout = workspaceServices.layout;
 	const workspaceContext = workspaceServices.context;
+	const projectResolution = workspaceServices.projectResolution;
 	const terminals = workspaceServices.terminals;
 	const transientLayers = workspaceServices.transientLayers;
 	const surfaceFrames = workspaceServices.surfaceFrames;
@@ -144,13 +186,21 @@
 	const fileSessions = workspaceServices.files;
 	const workspace = workspaceServices.coordinator;
 	const workspaceShortcuts = workspaceServices.shortcuts;
+	const workbenchCommands = workspaceServices.commands;
 	const sidebarProjectCollapse = createSidebarProjectCollapseStore();
 	const minuteClock = createMinuteClockStore();
+	const themeController = new ThemeController({
+		getPreference: () => localSettings.themePreference,
+		setTerminalPresentation: (presentation) => terminals.setThemePresentation(presentation),
+		setEditorPresentation: (presentation) => fileSessions.setThemePresentation(presentation),
+		reportError: (message) => console.error(message),
+	});
 	const sidebarSearch = createSidebarSearchStore({
 		getChats: () => chatSessions.orderedChats,
 		getSelectedChatId: () => chatSessions.selectedChatId,
 		getTranscriptSearchEnabled: () =>
 			remoteSettings.snapshot?.features?.transcriptSearch.enabled === true,
+		getSearchResultSort: () => localSettings.sidebarSearchResultSort,
 		notifyError: (message) => notifications.error(message),
 		searchChatTranscripts,
 		logError: (message, error) => {
@@ -161,6 +211,9 @@
 	setLocalSettings(localSettings);
 	setRemoteSettings(remoteSettings);
 	setScheduledPrompts(scheduledPrompts);
+	setPreambles(preambles);
+	setExecutors(executors);
+	setChatPreambleSelectionInvalidationHub(chatPreambleSelectionInvalidationHub);
 	setSnippets(snippets);
 	setAppTitle(appTitle);
 	setNavigation(navigation);
@@ -168,12 +221,15 @@
 	setAppShell(appShell);
 	setWorkspaceLayout(workspaceLayout);
 	setWorkspaceContext(workspaceContext);
+	setProjectResolution(projectResolution);
 	setTerminalRegistry(terminals);
 	setWorkspaceCoordinator(workspace);
 	setWorkspaceWindowDnd(workspaceServices.windowDnd);
+	setWorkspaceHostGeometry(workspaceServices.hostGeometry);
 	setTransientLayers(transientLayers);
 	setSurfaceFrames(surfaceFrames);
 	setWorkspaceShortcuts(workspaceShortcuts);
+	setWorkbenchCommands(workbenchCommands);
 	setGitQuickSummary(gitQuickSummary);
 	setGitBranchActions(gitBranchActions);
 	setGitMutations(gitMutations);
@@ -190,6 +246,7 @@
 	setSidebarSearch(sidebarSearch);
 	setSidebarProjectCollapse(sidebarProjectCollapse);
 	setMinuteClock(minuteClock);
+	setThemeRuntime(themeController);
 
 	const publicRoutes = ['/login', '/setup'];
 	let isPublicRoute = $derived(
@@ -197,47 +254,6 @@
 	);
 
 	let commandMenu = $state<{ toggle: () => void } | null>(null);
-	const DARK_THEME_COLOR = '#0c1117';
-	const LIGHT_THEME_COLOR = '#ffffff';
-
-	function applyThemeDom(isDark: boolean): void {
-		terminals.setDarkTheme(isDark);
-		document.documentElement.classList.toggle('dark', isDark);
-		document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
-		fileSessions.setDarkTheme(isDark);
-
-		const statusBarMeta = document.querySelector(
-			'meta[name="apple-mobile-web-app-status-bar-style"]',
-		);
-		statusBarMeta?.setAttribute('content', isDark ? 'black-translucent' : 'default');
-
-		const themeColor = isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR;
-		const themeColorMetas = document.querySelectorAll('meta[name="theme-color"]');
-		themeColorMetas.forEach((meta) => meta.setAttribute('content', themeColor));
-	}
-
-	// Applies theme class to document element. When 'system', listens for
-	// OS-level preference changes (e.g. Dark Reader or system toggle).
-	$effect(() => {
-		const theme = localSettings.theme;
-		if (theme !== 'system') {
-			applyThemeDom(theme === 'dark');
-			return;
-		}
-		const mql = window.matchMedia('(prefers-color-scheme: dark)');
-		applyThemeDom(mql.matches);
-		function onChange(e: MediaQueryListEvent) {
-			applyThemeDom(e.matches);
-		}
-		mql.addEventListener('change', onChange);
-		return () => mql.removeEventListener('change', onChange);
-	});
-
-	// Toggles colorblind-friendly color overrides on the root element.
-	$effect(() => {
-		document.documentElement.classList.toggle('colorblind', localSettings.colorblindMode);
-	});
-
 	// Projects the browser-local backdrop preference to portal-rendered overlays.
 	$effect(() => {
 		return projectOverlayBackdropEffects(
@@ -249,12 +265,30 @@
 	// Connects WebSocket after authentication.
 	// Uses untrack to prevent the effect from re-running when connect() mutates
 	// internal $state fields (which would cause an infinite reconnect loop).
+	let fileRecoveryInitialized = false;
 	$effect(() => {
 		if (auth.isAuthenticated) {
 			const token = auth.token;
 			const authDisabled = auth.authDisabled;
+			if (!fileRecoveryInitialized) {
+				const userId = untrack(() => auth.user?.id);
+				if (authDisabled || userId) {
+					fileRecoveryInitialized = true;
+					const namespace = authDisabled ? 'local' : `user:${userId}`;
+					untrack(() => {
+						void fileSessions.initializeRecovery(namespace);
+					});
+				}
+			}
 			untrack(() => ws.connect(token, authDisabled));
 		}
+	});
+
+	$effect(() => {
+		const authenticated = auth.isAuthenticated;
+		auth.token;
+		auth.authDisabled;
+		untrack(() => ticketsInvalidations.publishAuthority(authenticated));
 	});
 
 	let terminalsInitialized = false;
@@ -282,17 +316,34 @@
 		sidebarSearch.applyTranscriptSearchStatus(status),
 	);
 	const scheduledPromptsRouter = new ScheduledPromptsRouter(ws, scheduledPrompts);
+	const preamblesRouter = new PreamblesRouter(ws, preambles, chatPreambleSelectionInvalidationHub);
 	const snippetsRouter = new SnippetsRouter(ws, snippets);
+	const executorsRouter = new ExecutorsRouter(ws, executors);
+	const apiProviders = new ApiProvidersStore(() => modelCatalog.invalidateAll());
+	setApiProviders(apiProviders);
+	const apiProvidersRouter = new ApiProvidersRouter(ws, apiProviders);
+	const chatBoardsRouter = new ChatBoardsRouter(ws, chatBoardInvalidations);
+	const ticketsRouter = new TicketsRouter(ws, ticketsInvalidations);
 	settingsRouter.start();
 	transcriptSearchStatusRouter.start();
 	scheduledPromptsRouter.start();
+	preamblesRouter.start();
 	snippetsRouter.start();
+	executorsRouter.start();
+	apiProvidersRouter.start();
+	chatBoardsRouter.start();
+	ticketsRouter.start();
 	$effect(() => {
 		ws.messageVersion;
 		settingsRouter.tick();
 		transcriptSearchStatusRouter.tick();
 		scheduledPromptsRouter.tick();
+		preamblesRouter.tick();
 		snippetsRouter.tick();
+		executorsRouter.tick();
+		apiProvidersRouter.tick();
+		chatBoardsRouter.tick();
+		ticketsRouter.tick();
 	});
 
 	$effect(() => {
@@ -304,7 +355,15 @@
 				.catch(() => undefined);
 		});
 		untrack(() => void scheduledPrompts.refreshIfLoaded());
+		untrack(() => void preambles.refreshIfLoaded());
 		untrack(() => void snippets.refreshIfLoaded());
+		untrack(() => void executors.refresh());
+		untrack(() => { apiProviders.invalidate(); void modelCatalog.refreshIfStale(); });
+		// A reconnect also refreshes an already-open chat selection editor;
+		// its dirty draft is preserved by the controller's refresh path.
+		untrack(() => chatPreambleSelectionInvalidationHub.publishReconnect());
+		untrack(() => chatBoardInvalidations.publishReconnect());
+		untrack(() => ticketsInvalidations.publishReconnect());
 	});
 
 	onMount(() => {
@@ -365,14 +424,7 @@
 		if (!auth.isAuthenticated) return;
 		untrack(() => {
 			void modelCatalog.refreshIfStale();
-		});
-	});
-
-	// Checks host GitHub CLI readiness once after app authentication.
-	$effect(() => {
-		if (!auth.isAuthenticated) return;
-		untrack(() => {
-			void ghCapability.ensureChecked();
+			void executors.refresh();
 		});
 	});
 
@@ -393,7 +445,13 @@
 		settingsRouter.destroy();
 		transcriptSearchStatusRouter.destroy();
 		scheduledPromptsRouter.destroy();
+		preamblesRouter.destroy();
 		snippetsRouter.destroy();
+		executorsRouter.destroy();
+		apiProvidersRouter.destroy();
+		ghCapability.destroy();
+		chatBoardsRouter.destroy();
+		ticketsRouter.destroy();
 		localSettings.destroy();
 		sidebarProjectCollapse.destroy();
 		minuteClock.destroy();
@@ -465,9 +523,7 @@
 	<div class="min-h-dvh bg-background flex items-center justify-center p-4">
 		<div class="text-center">
 			<div class="flex justify-center mb-4">
-				<div class="w-16 h-16 bg-primary rounded-lg flex items-center justify-center shadow-sm">
-					<MessageSquare class="w-8 h-8 text-primary-foreground" />
-				</div>
+				<GarconMark class="size-16 shadow-sm" />
 			</div>
 			<h1 class="text-2xl font-bold text-foreground mb-2">{m.sidebar_app_title()}</h1>
 			<div class="flex items-center justify-center space-x-2">
@@ -485,12 +541,10 @@
 		</div>
 	</div>
 {:else if auth.isUnavailable && (!isPublicRoute || auth.token)}
-	<div class="min-h-dvh bg-background flex items-center justify-center p-4">
+	<div data-auth-recovery class="min-h-dvh bg-background flex items-center justify-center p-4">
 		<div class="max-w-md text-center">
 			<div class="flex justify-center mb-4">
-				<div class="w-16 h-16 bg-primary rounded-lg flex items-center justify-center shadow-sm">
-					<MessageSquare class="w-8 h-8 text-primary-foreground" />
-				</div>
+				<GarconMark class="size-16 shadow-sm" />
 			</div>
 			<h1 class="text-2xl font-bold text-foreground mb-2">{m.auth_reconnecting_title()}</h1>
 			<p class="text-muted-foreground mb-4">

@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "bun run test:server",
-    "test:server": "bun test --max-concurrency=1 --timeout=30000 tests/server && bun run test:sacs",
+    "test:server": "bun run test:server:lane && bun run test:sacs",
+    "test:server:lane": "bun run run-server-tests.ts",
     "test:sacs": "bun test --max-concurrency=1 --timeout=120000 tests/sacs",
     "test:e2e": "bun test --max-concurrency=1 --timeout=60000 tests/e2e",
     "test:chromium": "bun ../scripts/run-test-files.js 'tests/chromium/*.test.ts' --max-concurrency=1 --timeout=120000",
@@ -14,16 +15,21 @@
     "test:live:claude": "bun test --max-concurrency=1 --timeout=120000 tests/live/claude",
     "test:live:codex": "bun test --max-concurrency=1 --timeout=240000 tests/live/codex",
     "test:live:opencode": "bun test --max-concurrency=1 --timeout=180000 tests/live/opencode",
+    "pretypecheck": "bun run --cwd ../web i18n:compile",
     "typecheck": "bunx tsc -p tsconfig.json"
   },
   "devDependencies": {
-    "@anthropic-ai/claude-code": "2.1.238",
-    "@earendil-works/pi-coding-agent": "0.84.2",
-    "@openai/codex": "0.153.4",
-    "@types/bun": "1.4.0",
-    "opencode-ai": "1.18.22",
-    "playwright": "1.62.1",
-    "puppeteer-core": "25.8.0",
-    "typescript": "7.0.2"
+    "@anthropic-ai/claude-code": "2.1.280",
+    "@earendil-works/pi-coding-agent": "0.85.1",
+    "@openai/codex": "0.159.2",
+    "@sveltejs/vite-plugin-svelte": "^7.3.0",
+    "@types/bun": "1.4.2",
+    "bun-pty": "0.4.10",
+    "opencode-ai": "1.18.31",
+    "playwright": "1.63.0",
+    "puppeteer-core": "25.11.0",
+    "svelte": "5.57.1",
+    "typescript": "7.0.2",
+    "vite": "^8.3.0"
   }
 }

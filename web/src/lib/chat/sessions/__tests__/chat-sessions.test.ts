@@ -11,7 +11,6 @@ function makeServerSession(overrides: Partial<ChatSession> = {}): ChatSession {
 		model: 'opus',
 		title: 'A',
 		projectPath: '/p',
-		effectiveProjectKey: '/p',
 		orderGroup: 'normal',
 		tags: [],
 		permissionMode: 'default',
@@ -33,6 +32,25 @@ function makeServerSession(overrides: Partial<ChatSession> = {}): ChatSession {
 }
 
 describe('ChatSessionsStore', () => {
+	it('publishes each changed project binding through one ordered boundary', () => {
+		const store = new ChatSessionsStore();
+		const listener = vi.fn();
+		const unsubscribe = store.onProjectPathChanged(listener);
+
+		store.upsertFromServer([makeServerSession({ id: 'a', projectPath: '/workspace/a' })]);
+		store.patchChat('a', { projectPath: '/workspace/b' });
+		store.patchChat('a', { projectPath: '/workspace/b' });
+		store.removeChat('a');
+
+		expect(listener.mock.calls).toEqual([
+			['a', '/workspace/a', undefined],
+			['a', '/workspace/b', undefined],
+			['a', null, undefined],
+		]);
+		expect(store.projectPathRevision('a')).toBe(3);
+		unsubscribe();
+	});
+
 	it('preserves identity for unchanged records on upsert', () => {
 		const store = new ChatSessionsStore();
 
@@ -184,7 +202,10 @@ describe('ChatSessionsStore', () => {
 	});
 
 	it('creates a pending draft and applies its projected start entry', () => {
-		const store = new ChatSessionsStore();
+		const started = makeServerSession({ id: 'draft-1', title: 'Hello' });
+		const store = new ChatSessionsStore({
+			listChats: async () => ({ sessions: [started], total: 1, lastSelectedChatId: null }),
+		});
 
 		store.createDraft({
 			id: 'draft-1',
@@ -206,15 +227,15 @@ describe('ChatSessionsStore', () => {
 		expect(store.selectedChatId).toBe('draft-1');
 		expect(store.order[0]).toBe('draft-1');
 
-		store.applyStartEntry(makeServerSession({ id: 'draft-1', title: 'Hello' }));
+		store.applyStartEntry(started);
 
 		expect(store.byId['draft-1']?.status).toBe('running');
 		expect(store.startupByChatId['draft-1']).toBeUndefined();
 	});
 
 	it('updates draft tags without calling the server', async () => {
-		const setChatTags = vi.fn();
-		const store = new ChatSessionsStore({ setChatTags });
+		const replaceChatTags = vi.fn();
+		const store = new ChatSessionsStore({ replaceChatTags });
 		store.createDraft({
 			id: 'draft-1',
 			projectPath: '/repo',
@@ -228,11 +249,15 @@ describe('ChatSessionsStore', () => {
 			},
 		});
 
-		await expect(store.setChatTags('draft-1', ['urgent'])).resolves.toBe(true);
+		await expect(store.replaceChatTags({
+			chatId: 'draft-1',
+			expectedTags: [],
+			tags: ['urgent'],
+		})).resolves.toMatchObject({ success: true });
 
 		expect(store.byId['draft-1'].tags).toEqual(['urgent']);
 		expect(store.startupByChatId['draft-1'].tags).toEqual(['urgent']);
-		expect(setChatTags).not.toHaveBeenCalled();
+		expect(replaceChatTags).not.toHaveBeenCalled();
 	});
 
 	it('selectedChat derives from selectedChatId and byId', () => {
@@ -573,7 +598,10 @@ describe('ChatSessionsStore', () => {
 	});
 
 	it('reapplying a server entry does not duplicate a running chat', () => {
-		const store = new ChatSessionsStore();
+		const started = makeServerSession({ id: 'a' });
+		const store = new ChatSessionsStore({
+			listChats: async () => ({ sessions: [started], total: 1, lastSelectedChatId: null }),
+		});
 
 		store.upsertFromServer([makeServerSession({ id: 'a' })]);
 		store.applyStartEntry(makeServerSession({ id: 'a' }));
@@ -652,7 +680,10 @@ describe('ChatSessionsStore', () => {
 	});
 
 	it('isDraft returns false after promotion', () => {
-		const store = new ChatSessionsStore();
+		const started = makeServerSession({ id: 'draft-1', title: 'Hello' });
+		const store = new ChatSessionsStore({
+			listChats: async () => ({ sessions: [started], total: 1, lastSelectedChatId: null }),
+		});
 
 		store.createDraft({
 			id: 'draft-1',

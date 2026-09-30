@@ -13,13 +13,15 @@ import {
 } from '@garcon/common/chat-types';
 import { convertClaudeToolUse } from './tool-use-converter.js';
 import { claudeToolResultContent } from './tool-result-converter.js';
-import { extractCompactionSummary, parseCompactMetadata } from './compaction.js';
+import { extractCompactionSummary, parseCompactMetadata, type CompactionInfo } from './compaction.js';
 import { stripResolvedFileMentionContext } from '@garcon/server-agent-common/shared/file-mention-context';
 import { attachNativeMessageSource, getNativeMessageSource } from '@garcon/server-agent-common/shared/native-message-source';
 import { parseFirstJsonlValue } from '@garcon/server-agent-common/lib/jsonl';
 import type { AgentLogger } from '@garcon/server-agent-interface';
 import { deterministicTranscriptTimestamp } from '@garcon/server-agent-common/shared/transcript-timestamp';
 import { compareTranscriptTimestamps } from '@garcon/server-agent-common/shared/transcript-order';
+import { readJsonlLineEntries } from '@garcon/server-agent-common/shared/history-loader-utils';
+import { EventLoopSteps } from '@garcon/server-agent-common/shared/event-loop';
 import { claudeSteeringInputsFromNativeContent } from './user-input.js';
 
 const NOOP_LOGGER: AgentLogger = {
@@ -96,7 +98,12 @@ function isProviderOwnedUserMessage(
   entry: Record<string, unknown>,
   text: string,
 ): boolean {
-  return asRecord(entry.origin).kind === 'task-notification' || isSystemUserMessage(text);
+  const originKind = asRecord(entry.origin).kind;
+  // The SDK classifies every present origin except "human" as provider-injected, including future kinds.
+  // https://github.com/anthropics/claude-agent-sdk-python/blob/99a734c94ff4f41e08a9edb05371003538a366b2/src/claude_agent_sdk/types.py#L1049-L1120
+  return (
+    typeof originKind === 'string' && originKind !== 'human'
+  ) || isSystemUserMessage(text);
 }
 
 function queuedCommandPrompts(entry: Record<string, unknown>): readonly string[] {
@@ -136,35 +143,89 @@ export function parseClaudeJsonlEntryWithSource(
   });
 }
 
-export function sortClaudeEntries(entries: Record<string, unknown>[]): Record<string, unknown>[] {
-  return entries
-    .map((entry, index) => ({ entry, index }))
-    .sort((a, b) => {
-      const left = timestampMs(a.entry.timestamp);
-      const right = timestampMs(b.entry.timestamp);
-      return compareTranscriptTimestamps(left, right) || a.index - b.index;
-    })
-    .map(({ entry }) => entry);
+interface ClaudeSortKey {
+  readonly entry: Record<string, unknown>;
+  readonly index: number;
+  readonly time: number;
 }
 
-// Microcompaction re-appends retained entries with their original uuids and
-// content, differing only in parent rechaining, so the first occurrence is the
-// canonical one and later copies must not render again.
-function dedupeClaudeEntriesByUuid(
-  entries: Record<string, unknown>[],
-): Record<string, unknown>[] {
+function claudeSortKey(entry: Record<string, unknown>, index: number): ClaudeSortKey {
+  return { entry, index, time: timestampMs(entry.timestamp) };
+}
+
+function compareClaudeSortKeys(a: ClaudeSortKey, b: ClaudeSortKey): number {
+  return compareTranscriptTimestamps(a.time, b.time) || a.index - b.index;
+}
+
+export function sortClaudeEntries(entries: Record<string, unknown>[]): Record<string, unknown>[] {
+  return entries.map(claudeSortKey).sort(compareClaudeSortKeys).map(({ entry }) => entry);
+}
+
+// The sort itself stays one call: a transcript is appended in time order, so
+// sorting it is close to linear.
+export async function sortClaudeEntriesInSteps(
+  entries: readonly Record<string, unknown>[],
+  steps: EventLoopSteps,
+): Promise<Record<string, unknown>[]> {
+  const keys: ClaudeSortKey[] = [];
+  await steps.forEach(entries, (entry) => { keys.push(claudeSortKey(entry, keys.length)); });
+  keys.sort(compareClaudeSortKeys);
+  const sorted: Record<string, unknown>[] = [];
+  await steps.forEach(keys, ({ entry }) => { sorted.push(entry); });
+  return sorted;
+}
+
+// Keeps the first occurrence of each entry and collects compaction boundaries,
+// which conversion pairs with their summaries. Microcompaction re-appends
+// retained entries with their original uuids and content, differing only in
+// parent rechaining, so the first occurrence is the canonical one and later
+// copies must not render again.
+function collectClaudeEntries(): {
+  readonly entries: Record<string, unknown>[];
+  readonly compactions: CompactionInfo[];
+  add(entry: Record<string, unknown>): void;
+} {
   const seenUuids = new Set<string>();
-  return entries.filter((entry) => {
-    const uuid = asString(entry.uuid);
-    if (!uuid) return true;
-    if (seenUuids.has(uuid)) return false;
-    seenUuids.add(uuid);
-    return true;
-  });
+  const entries: Record<string, unknown>[] = [];
+  const compactions: CompactionInfo[] = [];
+  return {
+    entries,
+    compactions,
+    add(entry) {
+      const uuid = asString(entry.uuid);
+      if (uuid && seenUuids.has(uuid)) return;
+      if (uuid) seenUuids.add(uuid);
+      entries.push(entry);
+      if (entry.type === 'system' && entry.subtype === 'compact_boundary') {
+        compactions.push(parseCompactMetadata(entry.compactMetadata ?? entry.compact_metadata));
+      }
+    },
+  };
 }
 
 export function convertClaudeEntries(rawEntries: Record<string, unknown>[]): ChatMessage[] {
-  const entries = dedupeClaudeEntriesByUuid(rawEntries);
+  const collected = collectClaudeEntries();
+  for (const entry of rawEntries) collected.add(entry);
+  const converter = createClaudeEntryConverter(collected.compactions);
+  for (const entry of collected.entries) converter.convert(entry);
+  return converter.messages;
+}
+
+export async function convertClaudeEntriesInSteps(
+  rawEntries: readonly Record<string, unknown>[],
+  steps: EventLoopSteps,
+): Promise<ChatMessage[]> {
+  const collected = collectClaudeEntries();
+  await steps.forEach(rawEntries, collected.add);
+  const converter = createClaudeEntryConverter(collected.compactions);
+  await steps.forEach(collected.entries, converter.convert);
+  return converter.messages;
+}
+
+function createClaudeEntryConverter(compactions: readonly CompactionInfo[]): {
+  readonly messages: ChatMessage[];
+  convert(entry: Record<string, unknown>): void;
+} {
   const messages: ChatMessage[] = [];
   const sourceOrdinals = new WeakMap<Record<string, unknown>, number>();
 
@@ -192,14 +253,11 @@ export function convertClaudeEntries(rawEntries: Record<string, unknown>[]): Cha
   }
 
   // A compact_boundary and its summary carry near-identical timestamps and can be
-  // reordered by the chronological sort, so collect boundary metadata up front and
-  // pair it FIFO with the summaries rather than relying on boundary-before-summary order.
-  const compactions = entries
-    .filter((entry) => entry.type === 'system' && entry.subtype === 'compact_boundary')
-    .map((entry) => parseCompactMetadata(entry.compactMetadata ?? entry.compact_metadata));
+  // reordered by the chronological sort, so boundary metadata is collected up front and
+  // paired FIFO with the summaries rather than relying on boundary-before-summary order.
   let compactionIndex = 0;
 
-  for (const entry of entries) {
+  function convert(entry: Record<string, unknown>): void {
     const source = getNativeMessageSource(entry);
     const ts = asString(entry.timestamp)
       || deterministicTranscriptTimestamp(source?.lineNumber, source?.byteOffset);
@@ -207,7 +265,7 @@ export function convertClaudeEntries(rawEntries: Record<string, unknown>[]): Cha
 
     if (entry.type === 'progress' || entry.type === 'queue-operation' ||
       entry.type === 'file-history-snapshot' || entry.type === 'summary') {
-      continue;
+      return;
     }
 
     const queuedPrompts = queuedCommandPrompts(entry);
@@ -216,12 +274,12 @@ export function convertClaudeEntries(rawEntries: Record<string, unknown>[]): Cha
       for (const prompt of queuedPrompts) {
         pushMessage(entry, userMessage(entry, attachmentTimestamp || ts, prompt));
       }
-      continue;
+      return;
     }
 
-    if (entry.type === 'attachment') continue;
+    if (entry.type === 'attachment') return;
 
-    if (entry.type === 'system') continue;
+    if (entry.type === 'system') return;
 
     if (entry.isCompactSummary) {
       const summaryText = getMessageText(message.content);
@@ -236,17 +294,17 @@ export function convertClaudeEntries(rawEntries: Record<string, unknown>[]): Cha
         );
         pushMessage(entry, compactionMessage);
       }
-      continue;
+      return;
     }
 
-    if (entry.isMeta) continue;
+    if (entry.isMeta) return;
 
     if (entry.isApiErrorMessage) {
       const errorText = entry.error
         ? (typeof entry.error === 'string' ? entry.error : JSON.stringify(entry.error))
         : getMessageText(message.content) || 'API error';
       pushMessage(entry, new ErrorMessage(ts, errorText));
-      continue;
+      return;
     }
 
     if (message.role === 'user') {
@@ -275,7 +333,7 @@ export function convertClaudeEntries(rawEntries: Record<string, unknown>[]): Cha
           ));
         }
       }
-      continue;
+      return;
     }
 
     if (message.role === 'assistant' && message.content) {
@@ -301,7 +359,7 @@ export function convertClaudeEntries(rawEntries: Record<string, unknown>[]): Cha
           pushMessage(entry, new AssistantMessage(ts, content));
         }
       }
-      continue;
+      return;
     }
 
     if (entry.type === 'thinking' && message.content) {
@@ -313,15 +371,22 @@ export function convertClaudeEntries(rawEntries: Record<string, unknown>[]): Cha
     }
   }
 
-  return messages;
+  return { messages, convert };
 }
 
-function parseClaudeJsonlLines(lines: string[], strict = false): ChatMessage[] {
-  return convertClaudeEntries(sortClaudeEntries(lines
-    .map((line, index) => strict
-      ? parseStrictClaudeJsonlEntryWithSource(line, index + 1)
-      : parseClaudeJsonlEntryWithSource(line, index + 1))
-    .filter((entry): entry is Record<string, unknown> => Boolean(entry))));
+// Parses each line as its 64 KiB chunk arrives. Conversion needs the complete chronological
+// order and runs after, continuing the same time-bounded steps.
+async function parseClaudeJsonlFile(nativePath: string, strict: boolean): Promise<ChatMessage[]> {
+  const steps = new EventLoopSteps('claude-history-load');
+  const entries: Record<string, unknown>[] = [];
+  for await (const { line, lineNumber } of readJsonlLineEntries(nativePath)) {
+    const entry = strict
+      ? parseStrictClaudeJsonlEntryWithSource(line, lineNumber!)
+      : parseClaudeJsonlEntryWithSource(line, lineNumber!);
+    if (entry) entries.push(entry);
+    if (steps.due) await steps.next();
+  }
+  return convertClaudeEntriesInSteps(await sortClaudeEntriesInSteps(entries, steps), steps);
 }
 
 function parseStrictClaudeJsonlEntryWithSource(
@@ -391,8 +456,7 @@ export async function loadClaudeChatMessages(
   }
 
   try {
-    const raw = await fs.readFile(nativePath, 'utf8');
-    return parseClaudeJsonlLines(raw.split('\n'), options.throwOnError === true);
+    return await parseClaudeJsonlFile(nativePath, options.throwOnError === true);
   } catch (error) {
     if (options.throwOnError) throw error;
     logger.error('Claude transcript load failed', {

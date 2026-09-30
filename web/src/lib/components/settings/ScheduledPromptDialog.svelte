@@ -10,12 +10,13 @@
 		getChatSessions,
 		getLocalSettings,
 		getModelCatalog,
+		getExecutors,
 		getRemoteSettings,
 	} from '$lib/context';
 	import { nonDirectAgentIds } from '$lib/agents/direct-agents.js';
 	import { browserTimeZoneLabel, localDateValue } from '$lib/scheduling/local-schedule';
 	import {
-		SCHEDULED_PROMPT_INTERVAL_HOURS_MIN,
+		SCHEDULED_PROMPT_INTERVAL_MINUTES_MIN,
 		type ScheduledPrompt,
 		type ScheduledPromptDefinitionInput,
 	} from '$shared/scheduled-prompts';
@@ -30,20 +31,18 @@
 	}
 
 	let { open, scheduledPrompt, onSave, onClose }: Props = $props();
-	const modelCatalog = getModelCatalog();
+	const rootModelCatalog = getModelCatalog();
+	const executors = getExecutors();
 	const localSettings = getLocalSettings();
 	const remoteSettings = getRemoteSettings();
 	const sessions = getChatSessions();
-	const selectableAgentIds = $derived.by(() => {
-		const allAgentIds = modelCatalog.getSelectableAgents();
-		return localSettings.allowDirectChats ? allAgentIds : nonDirectAgentIds(allAgentIds);
-	});
 	const knownTags = $derived(
 		Array.from(new Set(sessions.orderedChats.flatMap((chat) => chat.tags))).sort(),
 	);
 
 	function createForm(): ScheduledPromptFormState {
-		return new ScheduledPromptFormState(modelCatalog, remoteSettings, sessions, {
+		return new ScheduledPromptFormState(rootModelCatalog, remoteSettings, sessions, {
+			executors,
 			get selectableAgentIds() {
 				return selectableAgentIds;
 			},
@@ -51,6 +50,13 @@
 	}
 
 	let form = $state(createForm());
+	const modelCatalog = $derived(rootModelCatalog.forExecutor(form.startup.executorId));
+	const pathContextKey = $derived(form.startup.pathContextKey);
+	function selectableAgentsForExecutor(executorId: string) {
+		const allAgentIds = rootModelCatalog.forExecutor(executorId).getSelectableAgents();
+		return localSettings.allowDirectChats ? allAgentIds : nonDirectAgentIds(allAgentIds);
+	}
+	const selectableAgentIds = $derived(selectableAgentsForExecutor(form.startup.executorId));
 	let pickerOpen = $state(false);
 	let isMobile = $state(false);
 	let initialization = 0;
@@ -65,10 +71,11 @@
 		if (!open) return;
 		const currentPrompt = scheduledPrompt;
 		const token = ++initialization;
-		const nextForm = createForm();
-		form = nextForm;
-		pickerOpen = false;
 		untrack(() => {
+			const nextForm = createForm();
+			form.dispose();
+			form = nextForm;
+			pickerOpen = false;
 			void nextForm.initialize(currentPrompt).catch((error) => {
 				if (token !== initialization || form !== nextForm) return;
 				nextForm.error =
@@ -78,9 +85,18 @@
 	});
 
 	$effect(() => {
-		if (!open || form.targetType !== 'new-chat') return;
-		void form.startup.trimmedPath;
-		form.startup.validatePath();
+		const activeForm = form;
+		if (!open || activeForm.targetType !== 'new-chat') return;
+		void activeForm.startup.trimmedPath;
+		void pathContextKey;
+		untrack(() => activeForm.startup.validatePath());
+	});
+
+	$effect(() => {
+		if (!open || form.targetType !== 'new-chat' || !form.startup.executorReady) return;
+		const catalog = modelCatalog;
+		void catalog.version;
+		untrack(() => void catalog.refreshIfStale());
 	});
 
 	$effect(() => {
@@ -106,27 +122,31 @@
 
 	onDestroy(() => {
 		initialization += 1;
+		form.dispose();
 	});
 
 	async function save(): Promise<void> {
-		if (!form.canSave || form.saving) return;
-		const definition = form.buildDefinition();
+		const submittingForm = form;
+		if (!submittingForm.canSave || submittingForm.saving) return;
+		const definition = submittingForm.buildDefinition();
 		if (!definition) return;
-		form.saving = true;
-		form.error = null;
+		submittingForm.saving = true;
+		submittingForm.error = null;
 		try {
 			await onSave(definition);
+			if (form !== submittingForm) return;
 			onClose();
 		} catch (error) {
-			form.error = error instanceof Error ? error.message : m.scheduled_prompts_save_error();
+			if (form !== submittingForm) return;
+			submittingForm.error =
+				error instanceof Error ? error.message : m.scheduled_prompts_save_error();
 		} finally {
-			form.saving = false;
+			if (form === submittingForm) submittingForm.saving = false;
 		}
 	}
 
 	function handlePromptKeydown(event: KeyboardEvent): void {
 		if (event.key !== 'Enter' || (!event.ctrlKey && !event.metaKey)) return;
-		if (!form.canSave) return;
 		event.preventDefault();
 		void save();
 	}
@@ -216,7 +236,7 @@
 								<input
 									id="scheduled-prompt-interval"
 									type="number"
-									min={SCHEDULED_PROMPT_INTERVAL_HOURS_MIN}
+									min={SCHEDULED_PROMPT_INTERVAL_MINUTES_MIN}
 									max={form.intervalAmountMax}
 									step="1"
 									bind:value={form.intervalAmount}
@@ -225,8 +245,9 @@
 								<select
 									aria-label={m.scheduled_prompts_interval_unit()}
 									bind:value={form.intervalUnit}
-									class="h-10 rounded-md border border-border bg-background px-3 text-base sm:pointer-fine:text-sm"
+									class="select-native select-native-surface h-10 pl-3 text-base sm:pointer-fine:text-sm"
 								>
+									<option value="minutes">{m.scheduled_prompts_minutes()}</option>
 									<option value="hours">{m.scheduled_prompts_hours()}</option>
 									<option value="days">{m.scheduled_prompts_days()}</option>
 								</select>
@@ -317,7 +338,7 @@
 						startup={form.startup}
 						{modelCatalog}
 						{remoteSettings}
-						{selectableAgentIds}
+						getSelectableAgentIds={selectableAgentsForExecutor}
 						prompt={form.prompt}
 						promptError={form.promptError}
 						{knownTags}

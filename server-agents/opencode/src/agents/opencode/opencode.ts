@@ -1,9 +1,11 @@
 // OpenCode SDK integration. Each provider operation owns its transcript publisher.
 
 import crypto from 'crypto';
+import type { AgentFinalResponse } from '@garcon/server-agent-interface';
 import { isRecord } from '@garcon/common/json';
 import { errorMessage } from '@garcon/server-agent-common/lib/errors';
 import { buildPromptBody, parseOpenCodeModel } from './prompt.js';
+import { parseOpenCodePromptResponse } from './prompt-response.js';
 import {
   extractSessionId,
   extractTextParts,
@@ -27,7 +29,7 @@ import {
   type OpenCodeSession,
   type OpenCodeTurnContext,
 } from './turn-events.js';
-import { CompactionMessage } from '@garcon/common/chat-types';
+import type { CompactionTrigger } from '@garcon/common/chat-types';
 import { attachNativeMessageSource } from '@garcon/server-agent-common/shared/native-message-source';
 import {
   runtimeRows,
@@ -81,17 +83,18 @@ import {
   OpenCodeDecisionController,
   mapPermissionMode,
 } from './permissions.js';
-import { createOpenCodeInstance } from './server-instance.js';
+import { normalizeOpenCodeRuntimeOptions, type OpenCodeRuntimeOptions, type NormalizedOpenCodeRuntimeOptions } from './runtime-options.js';
 import {
   configuredProvidersFromResult,
   connectedProvidersFromListResult,
   modelsFromProviders,
   type OpenCodeModelOption,
 } from './model-catalog.js';
-import { adoptOpenCodeCompactionPartRoute, manualCompactionBoundaryRow } from './compaction-routing.js';
+import { adoptOpenCodeCompactionPartRoute, compactionBoundaryRow, compactionEventTrigger } from './compaction-routing.js';
 import { OpenCodeIdleLifecycle } from './idle-lifecycle.js';
 import {
   OPEN_CODE_ABORTED_TURN_FAILURE_MESSAGE,
+  latestOpenCodePromptTerminal,
   openCodeProviderFailureRow,
 } from './turn-failure.js';
 
@@ -102,75 +105,11 @@ const SILENT_LOGGER: AgentLogger = Object.freeze({
   error() {},
 });
 
-// Matches OpenCode's own subprocess harness: cold starts of the platform binary are
-// dominated by transpile and plugin init, not the listen() call.
-// https://github.com/anomalyco/opencode/blob/49c69c5ed3ccf706b61b3febb43c8aaff7f8325e/packages/opencode/test/lib/cli-process.ts#L363
-const DEFAULT_OPENCODE_STARTUP_TIMEOUT_MS = 15_000;
-const DEFAULT_OPENCODE_MODEL_DISCOVERY_TIMEOUT_MS = 3_000;
-const DEFAULT_OPENCODE_REQUEST_TIMEOUT_MS = 10_000;
-const DEFAULT_OPENCODE_UNAVAILABLE_RETRY_MS = 60_000;
-const DEFAULT_OPENCODE_SSE_RETRY_DELAY_MS = 3_000;
 const RETAINED_SESSION_DELETION_LIMIT = 256;
-const DEFAULT_OPENCODE_SSE_HEARTBEAT_TIMEOUT_MS = 30_000;
-const DEFAULT_OPENCODE_MODEL_CACHE_TTL_MS = 5 * 60_000;
-const DEFAULT_OPENCODE_SHUTDOWN_STARTUP_GRACE_MS = 100;
-const DEFAULT_OPENCODE_SHUTDOWN_FORK_GRACE_MS = 3_000;
 type OpenCodeForkSessionOptions = { projectPath?: string | null; messageId?: string; permissionMode?: string; signal?: AbortSignal };
 interface PendingTurnWaiter {
   promise: Promise<Error | null>;
   settle: (failure: Error | null) => void;
-}
-
-interface OpenCodeRuntimeOptions {
-  config?: OpenCodeConfig;
-  logger?: AgentLogger;
-  startupTimeoutMs?: number;
-  modelDiscoveryTimeoutMs?: number;
-  requestTimeoutMs?: number;
-  unavailableRetryMs?: number;
-  sseRetryDelayMs?: number;
-  sseHeartbeatTimeoutMs?: number;
-  modelCacheTtlMs?: number;
-  shutdownStartupGraceMs?: number;
-  shutdownNativeForkGraceMs?: number;
-  idleRetirementDelayMs?: number;
-  idleRetirementCheckIntervalMs?: number;
-  now?: () => number;
-  createInstance?: (input: { signal: AbortSignal }) => Promise<OpenCodeInstance>;
-}
-
-interface NormalizedOpenCodeRuntimeOptions {
-  startupTimeoutMs: number;
-  modelDiscoveryTimeoutMs: number;
-  requestTimeoutMs: number;
-  unavailableRetryMs: number;
-  sseRetryDelayMs: number;
-  sseHeartbeatTimeoutMs: number;
-  modelCacheTtlMs: number;
-  shutdownStartupGraceMs: number;
-  shutdownNativeForkGraceMs: number;
-  now: () => number;
-  requiresExecutable: boolean;
-  createInstance: (input: { signal: AbortSignal }) => Promise<OpenCodeInstance>;
-}
-
-function normalizeOptions(options: OpenCodeRuntimeOptions): NormalizedOpenCodeRuntimeOptions {
-  return {
-    startupTimeoutMs: options.startupTimeoutMs ?? DEFAULT_OPENCODE_STARTUP_TIMEOUT_MS,
-    modelDiscoveryTimeoutMs: options.modelDiscoveryTimeoutMs ?? DEFAULT_OPENCODE_MODEL_DISCOVERY_TIMEOUT_MS,
-    requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_OPENCODE_REQUEST_TIMEOUT_MS,
-    unavailableRetryMs: options.unavailableRetryMs ?? DEFAULT_OPENCODE_UNAVAILABLE_RETRY_MS,
-    sseRetryDelayMs: options.sseRetryDelayMs ?? DEFAULT_OPENCODE_SSE_RETRY_DELAY_MS,
-    sseHeartbeatTimeoutMs: options.sseHeartbeatTimeoutMs ?? DEFAULT_OPENCODE_SSE_HEARTBEAT_TIMEOUT_MS,
-    modelCacheTtlMs: options.modelCacheTtlMs ?? DEFAULT_OPENCODE_MODEL_CACHE_TTL_MS,
-    shutdownStartupGraceMs:
-      options.shutdownStartupGraceMs ?? DEFAULT_OPENCODE_SHUTDOWN_STARTUP_GRACE_MS,
-    shutdownNativeForkGraceMs:
-      options.shutdownNativeForkGraceMs ?? DEFAULT_OPENCODE_SHUTDOWN_FORK_GRACE_MS,
-    now: options.now ?? (() => Date.now()),
-    requiresExecutable: options.createInstance === undefined,
-    createInstance: options.createInstance ?? createOpenCodeInstance,
-  };
 }
 
 export class OpenCodeRuntime {
@@ -212,7 +151,7 @@ export class OpenCodeRuntime {
     this.#config = options.config ?? { isTestEnvironment: () => false };
     this.#logger = options.logger ?? SILENT_LOGGER;
     this.#operationRoutes = new OpenCodeOperationRoutes(this.#logger);
-    this.#options = normalizeOptions(options);
+    this.#options = normalizeOpenCodeRuntimeOptions(options);
     this.#decisions = new OpenCodeDecisionController({
       logger: this.#logger,
       publish: (agentSessionId, operation, event) => this.#publish(
@@ -631,11 +570,12 @@ export class OpenCodeRuntime {
     this.#publish(agentSessionId, operation, { type: 'rows', rows: runtimeRows(messages) });
   }
 
-  #publishFinished(agentSessionId: string, operation: AgentRuntimeOperation): void {
+  #publishFinished(agentSessionId: string, operation: AgentRuntimeOperation, finalResponse?: AgentFinalResponse): void {
     this.#publish(agentSessionId, operation, {
       type: 'run-ended',
       runId: operation.runId,
       outcome: 'finished',
+      ...(finalResponse ? { finalResponse } : {}),
     });
   }
 
@@ -679,7 +619,7 @@ export class OpenCodeRuntime {
     session.lastActivityAt = Date.now();
     this.#decisions.cancelForSession(agentSessionId, 'cancelled');
     this.#rejectTurnWaiter(agentSessionId, new Error(message));
-    const row = openCodeProviderFailureRow(message, entryId, session.turn.assistantMessageIds);
+    const row = openCodeProviderFailureRow(message, entryId, session.turn);
     this.#publishRows(agentSessionId, session.turn.operation, [row]);
     this.#publishFailed(agentSessionId, session.turn.operation, message);
   }
@@ -695,7 +635,7 @@ export class OpenCodeRuntime {
       if (this.isTemporarilyUnavailable()) this.#idleLifecycle.closeInstanceIfIdle();
       return;
     }
-    const providerTerminal = Array.from(route.turn.assistantTerminals.values()).at(-1);
+    const providerTerminal = latestOpenCodePromptTerminal(route.turn);
     if (providerTerminal?.outcome === 'failed') {
       this.#failTurnForProviderError(
         route.sessionId, session, providerTerminal.error, providerTerminal.messageId,
@@ -768,7 +708,10 @@ export class OpenCodeRuntime {
     session.status = 'completed';
     session.lastActivityAt = Date.now();
     this.#resolveTurnWaiter(agentSessionId);
-    this.#publishFinished(agentSessionId, session.turn.operation);
+    const candidate = session.turn.finalResponse;
+    this.#publishFinished(agentSessionId, session.turn.operation,
+      candidate?.messageId === terminal.messageId ? candidate.response : undefined);
+    session.turn.finalResponse = undefined;
   }
 
   #releaseDeferredTerminal(agentSessionId: string, session: OpenCodeSession): void {
@@ -917,25 +860,26 @@ export class OpenCodeRuntime {
   }
 
   #dispatchOpenCodeEvent(event: SSEEvent, route: OpenCodeOperationRoute): void {
-    if (route.turn.compaction) {
-      this.#dispatchCompactionBoundary(event, route);
+    const compactionTrigger = compactionEventTrigger(event, route.turn);
+    if (compactionTrigger) {
+      this.#dispatchCompactionBoundary(event, route, compactionTrigger);
       return;
     }
     const chatMessages = convertOpenCodeEventToChatMessages(event, route.turn, this.#logger);
-    if (!chatMessages || !chatMessages.length) {
-      return;
-    }
+    if (!chatMessages?.length) return;
 
     this.#publishRows(route.sessionId, route.turn.operation, chatMessages);
   }
 
-  // A manual compaction turn surfaces only the boundary marker; the provider's
-  // summary text and control parts stay internal to the native session.
-  #dispatchCompactionBoundary(event: SSEEvent, route: OpenCodeOperationRoute): void {
-    if (route.turn.compactionBoundaryPublished) return;
-    const boundary = manualCompactionBoundaryRow(event);
+  #dispatchCompactionBoundary(
+    event: SSEEvent,
+    route: OpenCodeOperationRoute,
+    trigger: CompactionTrigger,
+  ): void {
+    if (trigger === 'manual' && route.turn.manualCompactionBoundaryPublished) return;
+    const boundary = compactionBoundaryRow(event, trigger);
     if (!boundary) return;
-    route.turn.compactionBoundaryPublished = true;
+    if (trigger === 'manual') route.turn.manualCompactionBoundaryPublished = true;
     this.#publishRows(route.sessionId, route.turn.operation, [
       attachNativeMessageSource(boundary.row, { entryId: boundary.summaryMessageId }),
     ]);
@@ -945,31 +889,18 @@ export class OpenCodeRuntime {
     result: unknown,
     route: OpenCodeOperationRoute,
   ): OpenCodeAssistantTerminal {
-    const response = isRecord(result) && isRecord(result.data) ? result.data : null;
-    const info = response && isRecord(response.info) ? response.info : null;
-    if (info?.role !== 'assistant' || typeof info.id !== 'string' || !info.id) {
-      throw new Error('OpenCode prompt response is missing its assistant message');
-    }
-
-    const messageEvent: SSEEvent = {
-      type: 'message.updated',
-      properties: { sessionID: route.sessionId, info },
-    };
-    const responseParentId = typeof info.parentID === 'string' && info.parentID
-      ? info.parentID
-      : null;
-    if (!this.#operationRoutes.activateFromResponse(route, responseParentId ?? info.id)) {
+    const { messageId, responseParentId, messageEvent, parts, isCompaction, finalResponse } = parseOpenCodePromptResponse(result, route.sessionId);
+    if (!this.#operationRoutes.activateFromResponse(route, responseParentId ?? messageId)) {
       throw new Error('OpenCode operation route retired before prompt completion');
     }
     if (responseParentId) route.turn.providerContinuationMessageIds.add(responseParentId);
     this.#operationRoutes.observe(route, messageEvent);
-    const isCompaction = isOpenCodeCompactionAssistant(info);
     if (!isCompaction) {
-      route.turn.assistantMessageIds.add(info.id);
+      route.turn.assistantMessageIds.add(messageId);
       this.#dispatchOpenCodeEvent(messageEvent, route);
     }
 
-    const parts = response && Array.isArray(response.parts) ? response.parts : [];
+    route.turn.finalResponse = finalResponse;
     for (const part of isCompaction ? [] : parts) {
       if (!isRecord(part)) continue;
       const partEvent: SSEEvent = {
@@ -981,7 +912,7 @@ export class OpenCodeRuntime {
     }
 
     return openCodeAssistantTerminal(messageEvent)
-      ?? { outcome: 'finished', messageId: info.id };
+      ?? { outcome: 'finished', messageId };
   }
 
   async #completePromptRequest(
@@ -1644,7 +1575,7 @@ export class OpenCodeRuntime {
     options.signal?.throwIfAborted();
     // Native fork clones only messages: the forked session carries no permission
     // ruleset, so without this the forked chat prompts for everything the source
-    // had allowed. https://github.com/anomalyco/opencode/blob/v1.18.22/packages/opencode/src/session/session.ts#L691-L701
+    // had allowed. https://github.com/anomalyco/opencode/blob/014614d35b397775e5d397a490fc72368c894ec2/packages/opencode/src/session/session.ts#L691-L701
     const permissionMode = options.permissionMode;
     if (permissionMode) {
       try {
@@ -1694,6 +1625,28 @@ export class OpenCodeRuntime {
     );
     const session = this.#sessions.get(agentSessionId.trim());
     if (session) relocateOpenCodeSession(session, directory.trim());
+  }
+
+  async releaseSession(chatId: string, agentSessionId: string | null): Promise<void> {
+    if (!agentSessionId) return;
+    const session = this.#sessions.get(agentSessionId);
+    if (!session || session.chatId !== chatId) return;
+    await this.#endpointCoordinator.runProtectedNativeCleanup(async () => {
+      await this.#pendingSessionAborts.get(session);
+      if (this.#sessions.get(agentSessionId) !== session) return;
+      const client = this.getClientIfInitialized();
+      if (client) {
+        if (session.status === 'running') session.providerWorkRequiresQuiescence = true;
+        await this.#quiesceRetiredProviderWork(client, agentSessionId, session, {
+          directory: session.directory,
+        });
+      }
+      if (this.#sessions.get(agentSessionId) !== session) return;
+      this.#operationRoutes.retireSession(chatId, agentSessionId);
+      this.#decisions.cancelForSession(agentSessionId, 'cancelled');
+      this.#rejectTurnWaiter(agentSessionId, new Error('OpenCode session released'));
+      this.#sessions.delete(agentSessionId);
+    });
   }
 
   abort(agentSessionId: string): Promise<boolean> {

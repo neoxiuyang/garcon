@@ -1,5 +1,5 @@
 ARG NODE_IMAGE=node:24-bookworm-slim
-ARG BUN_IMAGE=oven/bun:1.4.0
+ARG BUN_IMAGE=oven/bun:1.4.2
 
 FROM ${BUN_IMAGE} AS bun
 
@@ -30,6 +30,7 @@ FROM base AS build
 WORKDIR /app
 
 COPY package.json bun.lock bunfig.toml ./
+COPY patches/ patches/
 COPY common/package.json common/
 COPY server/package.json server/
 COPY web/package.json web/
@@ -61,7 +62,7 @@ FROM base AS runtime
 
 ARG GARCON_UID=1000
 ARG GARCON_GID=1000
-ARG OPENCODE_VERSION=1.18.22
+ARG OPENCODE_VERSION=1.18.31
 
 RUN npm install -g "opencode-ai@${OPENCODE_VERSION}" && npm cache clean --force
 RUN set -eu; \

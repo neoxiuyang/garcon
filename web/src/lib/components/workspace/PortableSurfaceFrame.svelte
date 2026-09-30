@@ -1,8 +1,14 @@
 <script lang="ts">
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import X from '@lucide/svelte/icons/x';
-	import { getFileSessions, getSurfaceFrames, getWorkspaceCoordinator } from '$lib/context';
+	import {
+		getFileSessions,
+		getSurfaceFrames,
+		getTerminalRegistry,
+		getWorkspaceCoordinator,
+	} from '$lib/context';
 	import { shouldWaitForFileRenderer } from '$lib/components/files/file-renderer-frame.js';
+	import { shouldWaitForTerminalRenderer } from '$lib/components/terminal/terminal-renderer-frame.js';
 	import * as m from '$lib/paraglide/messages.js';
 	import { surfaceFrame } from '$lib/workspace/surface-frame-action.js';
 	import type { SurfaceFrameBridge } from '$lib/workspace/surface-frame-context.js';
@@ -18,6 +24,7 @@
 		style,
 		onSendToChat,
 		onAppendToChatDraft,
+		onChooseProjectFolder,
 		frameBridge,
 	}: {
 		surface: SurfaceDescriptor;
@@ -26,14 +33,28 @@
 		style: string;
 		onSendToChat: (message: string) => Promise<boolean>;
 		onAppendToChatDraft: ChatDraftAppend;
+		onChooseProjectFolder?: () => void;
 		frameBridge: SurfaceFrameBridge;
 	} = $props();
 
 	const workspace = getWorkspaceCoordinator();
 	const fileSessions = getFileSessions();
+	const terminals = getTerminalRegistry();
 	const surfaceFrames = getSurfaceFrames();
 	const fileSession = $derived(
 		surface.type === 'file' ? fileSessions.get(surface.fileSessionId) : null,
+	);
+	const terminalSession = $derived(
+		surface.type === 'terminal' ? (terminals.sessions[surface.terminalId] ?? null) : null,
+	);
+	const showMobileNavigation = $derived(
+		presentation === 'mobile' &&
+			surface.type === 'singleton' &&
+			(surface.kind === 'commit' ||
+				surface.kind === 'chat-board' ||
+				surface.kind === 'chat-map' ||
+				surface.kind === 'chat-canvas' ||
+				surface.kind === 'pull-requests'),
 	);
 </script>
 
@@ -58,7 +79,7 @@
 		version: workspace.frameVersion(surface.id),
 		renderer: frameBridge,
 		waitForRenderer:
-			surface.type === 'terminal' ||
+			(surface.type === 'terminal' && shouldWaitForTerminalRenderer(terminalSession)) ||
 			(surface.type === 'file' && shouldWaitForFileRenderer(fileSession)),
 	}}
 >
@@ -69,7 +90,7 @@
 			onClose={() => void workspace.closeSurface(surface.id)}
 			closeDisabled={workspace.isSurfaceCloseBlocked(surface.id)}
 		/>
-	{:else if presentation === 'mobile' && surface.type === 'singleton' && surface.kind === 'commit'}
+	{:else if showMobileNavigation}
 		<div class="flex h-full min-h-0 flex-col">
 			<div class="flex h-10 shrink-0 items-center gap-1 border-b border-border bg-background px-2">
 				<button
@@ -99,6 +120,7 @@
 					{visible}
 					{onSendToChat}
 					{onAppendToChatDraft}
+					{onChooseProjectFolder}
 					{frameBridge}
 				/>
 			</div>
@@ -110,6 +132,7 @@
 			{visible}
 			{onSendToChat}
 			{onAppendToChatDraft}
+			{onChooseProjectFolder}
 			{frameBridge}
 		/>
 	{/if}

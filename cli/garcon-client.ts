@@ -2,12 +2,19 @@ import type { AgentTurnReceipt } from '@garcon/common/agent-turn-receipt';
 import { parseAgentTurnReceipt } from '@garcon/common/agent-turn-receipt';
 import type {
   AgentRunCommandRequest,
+  CommandAcceptedResponse,
   AgentStopCommandRequest,
   AgentStopResponse,
   AgentTurnCommandResponse,
+  StartChatCommandResponse,
   StartChatCommandRequest,
   SteerCommandRequest,
   SteerCommandResponse,
+  PermissionDecisionCommandRequest,
+  ForkChatCommandRequest,
+  ForkChatResponse,
+  ForkRunCommandRequest,
+  ForkRunCommandResponse,
 } from '@garcon/common/chat-command-contracts';
 import {
   parseAddChatRowResponse,
@@ -17,8 +24,29 @@ import {
   type ChatRowTargetResponse,
 } from '@garcon/common/chat-row-contracts';
 import { parseChatExecutionControlState } from '@garcon/common/chat-execution-control';
+import {
+  normalizeChatTagsMutationResponse,
+  normalizeCommandTagMutationOutcome,
+  normalizeRecoverChatTagsResponse,
+  type ReplaceChatTagsRequest,
+} from '@garcon/common/chat-tag-mutations';
 import { CHAT_STOP_OUTCOMES, type ChatStopOutcome } from '@garcon/common/chat-types';
-import type { ChatListResponse } from '@garcon/common/chat-list';
+import { parseChatListResponse, type ChatListResponse } from '@garcon/common/chat-list';
+import { parseParentChatRef, type ParentChatRef } from '@garcon/common/chat-parentage';
+import {
+  parseChatHistoryResponse,
+  type ChatHistoryResponse,
+  type ChatMessagesRequest,
+} from '@garcon/common/chat-view';
+import {
+  parseChatSearchResponse,
+  parseTranscriptSearchStatusResponse,
+  parseTranscriptSearchRebuildResponse,
+  type ChatSearchRequest,
+  type ChatSearchResponse,
+  type TranscriptSearchStatusResponse,
+  type TranscriptSearchRebuildResponse,
+} from '@garcon/common/chat-search';
 import { stableJsonStringify } from '@garcon/common/json';
 import {
   parseChatSnapshotResponse,
@@ -28,8 +56,27 @@ import type {
   UpdateChatTitleRequest,
   UpdateChatTitleResponse,
 } from '@garcon/common/chat-title-contracts';
+import { parseUpdateChatTitleResponse } from '@garcon/common/chat-title-contracts';
+import {
+  parseSetChatOrderStateResponse,
+  type SetChatArchivedRequest,
+  type SetChatOrderStateResponse,
+  type SetChatPinnedRequest,
+} from '@garcon/common/chat-order-contracts';
+import {
+  type SetChatTagsRequest,
+  type SetChatTagsResponse,
+} from '@garcon/common/chat-tags-contracts';
 import type { ModelCatalogResponse } from '@garcon/common/model-catalog';
+import {
+  normalizePreamblesSnapshot,
+  type PreamblesSnapshot,
+} from '@garcon/common/preambles';
 import type { RemoteSettingsSnapshot } from '@garcon/common/settings';
+import {
+  parseNativeSessionLookupResponse,
+  type NativeSessionLookupRequest,
+} from '@garcon/common/native-session-lookup';
 import {
   parseTranscriptExportResponse,
   type TranscriptExportCategory,
@@ -44,6 +91,13 @@ import { normalizeRemoteSettingsSnapshot } from '@garcon/common/settings';
 import { abortableDelay } from './abortable-delay.js';
 import { CliError, type CliErrorPhase } from './errors.js';
 import { probeRuntime, type RuntimeConnection } from './discovery.js';
+import { CLI_SERVER_INSTANCE_HEADER, parseCliContext } from '@garcon/common/server-runtime';
+import type { HttpTicketMutationRequest } from '@garcon/common/ticket-commands';
+import { ticketSearchParams } from '@garcon/common/ticket-query';
+import { parseTicketWriteResult } from '@garcon/common/ticket-records';
+import { parseTicketBootstrap, parseTicketDetail, parseTicketHistoryPage, parseTicketPage,
+  parseTicketProjectDefault } from '@garcon/common/ticket-responses';
+import type { TicketHistoryQuery, TicketListQuery, TicketReadQuery } from '@garcon/common/tickets';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const HANDOFF_REQUEST_TIMEOUT_MS = 10 * 60_000;
@@ -65,18 +119,23 @@ export class GarconHttpError extends CliError {
     readonly errorCode: string | null,
     readonly retryable: boolean,
     readonly retryAfterMs: number | null = null,
+    readonly responseError: string | null = null,
   ) {
     super(
       phase,
       message,
       errorCode === 'SESSION_NOT_FOUND'
+        || errorCode === 'NATIVE_SESSION_NOT_FOUND'
+        || errorCode === 'NATIVE_SESSION_AMBIGUOUS'
         || errorCode === 'UNSUPPORTED_AGENT'
         || errorCode === 'EXPECTED_AGENT_MISMATCH'
         || errorCode === 'EXPLICIT_BYPASS_REQUIRED'
+        || errorCode === 'TRANSCRIPT_SEARCH_DISABLED'
         || ((phase === 'catalog resolution'
           || phase === 'title update'
           || phase === 'export'
-          || phase === 'handoff artifact') && status === 400)
+          || phase === 'handoff artifact'
+          || phase === 'chat search') && status === 400)
         ? 2
         : 3,
     );
@@ -118,16 +177,19 @@ async function responseBody(response: Response, phase: CliErrorPhase): Promise<u
   }
 }
 
-function parseAcceptedResponse(value: unknown): AgentTurnCommandResponse {
+function parseCommandAcceptedResponse(value: unknown): CommandAcceptedResponse {
   const raw = record(value);
+  const tagMutation = raw?.tagMutation === undefined
+    ? undefined
+    : normalizeCommandTagMutationOutcome(raw.tagMutation);
   if (
     raw?.success !== true
     || typeof raw.commandType !== 'string'
     || typeof raw.clientRequestId !== 'string'
     || typeof raw.chatId !== 'string'
-    || typeof raw.turnId !== 'string'
     || (raw.status !== 'accepted' && raw.status !== 'duplicate')
     || typeof raw.acceptedAt !== 'string'
+    || tagMutation === null
   ) {
     throw new CliError('submission', 'server returned an invalid command acceptance response', 3);
   }
@@ -136,9 +198,106 @@ function parseAcceptedResponse(value: unknown): AgentTurnCommandResponse {
     commandType: raw.commandType,
     clientRequestId: raw.clientRequestId,
     chatId: raw.chatId,
-    turnId: raw.turnId,
+    ...(typeof raw.turnId === 'string' ? { turnId: raw.turnId } : {}),
     status: raw.status,
     acceptedAt: raw.acceptedAt,
+    ...(tagMutation === undefined ? {} : { tagMutation }),
+  };
+}
+
+function parseAcceptedResponse(value: unknown): AgentTurnCommandResponse {
+  const raw = record(value);
+  const accepted = parseCommandAcceptedResponse(value);
+  if (typeof accepted.chatId !== 'string' || typeof accepted.turnId !== 'string') {
+    throw new CliError('submission', 'server returned an invalid command acceptance response', 3);
+  }
+  return {
+    ...accepted,
+    chatId: accepted.chatId,
+    turnId: accepted.turnId,
+    parentChat: parseRequiredParentChat(raw),
+  };
+}
+
+function parseRequiredParentChat(raw: Record<string, unknown> | null): ParentChatRef | null {
+  if (!raw || !Object.hasOwn(raw, 'parentChat')) {
+    throw new CliError('submission', 'server returned an invalid command parent relation', 3);
+  }
+  if (raw.parentChat === null) return null;
+  const parsed = parseParentChatRef(raw.parentChat);
+  if (!parsed) {
+    throw new CliError('submission', 'server returned an invalid command parent relation', 3);
+  }
+  return parsed;
+}
+
+function parentChatRefsEqual(
+  left: ParentChatRef | null,
+  right: ParentChatRef | null,
+): boolean {
+  if (left === null || right === null) return left === right;
+  if (left.chatId !== right.chatId || left.relation !== right.relation) return false;
+  if (left.relation === 'delegation' || right.relation === 'delegation') return true;
+  return left.transcriptViewId === right.transcriptViewId
+    && left.ordinal === right.ordinal;
+}
+
+function parseStartResponse(value: unknown): StartChatCommandResponse {
+  const accepted = parseAcceptedResponse(value);
+  const raw = record(value);
+  if (!raw || !Object.hasOwn(raw, 'chat')) {
+    throw new CliError('submission', 'server returned an invalid started chat', 3);
+  }
+  const chat = raw.chat === null
+    ? null
+    : parseCommandChat(raw.chat, 'server returned an invalid started chat');
+  return { ...accepted, chat };
+}
+
+function parseCommandChat(value: unknown, message: string): ChatListResponse['sessions'][number] {
+  try {
+    return parseChatListResponse({
+      sessions: [value],
+      total: 1,
+      lastSelectedChatId: null,
+    }).sessions[0]!;
+  } catch (error) {
+    throw new CliError('submission', message, 3, { cause: error });
+  }
+}
+
+function parseForkResponse(value: unknown): ForkChatResponse {
+  const raw = record(value);
+  if (raw?.success !== true || !Object.hasOwn(raw, 'chat')) {
+    throw new CliError('submission', 'server returned an invalid forked chat', 3);
+  }
+  return {
+    success: true,
+    chat: parseCommandChat(raw.chat, 'server returned an invalid forked chat'),
+  };
+}
+
+function parseForkRunResponse(value: unknown): ForkRunCommandResponse {
+  const accepted = parseCommandAcceptedResponse(value);
+  const raw = record(value);
+  if (
+    !raw
+    || typeof accepted.chatId !== 'string'
+    || typeof accepted.turnId !== 'string'
+    || !Object.hasOwn(raw, 'chat')
+  ) {
+    throw new CliError('submission', 'server returned an invalid forked chat', 3);
+  }
+  const chat = parseCommandChat(raw.chat, 'server returned an invalid forked chat');
+  const responseParentChat = Object.hasOwn(raw, 'parentChat')
+    ? parseRequiredParentChat(raw)
+    : undefined;
+  return {
+    ...accepted,
+    chatId: accepted.chatId,
+    turnId: accepted.turnId,
+    parentChat: responseParentChat === undefined ? chat.parentChat : responseParentChat,
+    chat,
   };
 }
 
@@ -168,6 +327,7 @@ function parseStopResponse(value: unknown): AgentStopResponse {
     acceptedAt: raw.acceptedAt,
     outcome: raw.outcome as ChatStopOutcome,
     control,
+    parentChat: parseRequiredParentChat(raw),
   };
 }
 
@@ -186,6 +346,7 @@ function retryAfterMilliseconds(value: string | null): number | null {
 function isAmbiguousSubmissionError(error: unknown): boolean {
   if (error instanceof GarconTransportError) return true;
   if (error instanceof GarconHttpError) {
+    if (error.errorCode?.startsWith('CLI_')) return false;
     return error.status === 408
       || error.status === 425
       || error.status === 429
@@ -214,6 +375,9 @@ function isAmbiguousSteerSubmissionError(error: unknown): boolean {
 export class GarconClient {
   readonly #baseUrl: string;
   readonly #instanceId: string;
+  readonly #endpointInstanceId: string;
+  readonly defaultExecutorId: string;
+  readonly workspaceName: string | null;
   readonly #capability: string;
   readonly #fetch: typeof fetch;
   readonly #submissionDelay: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
@@ -221,20 +385,29 @@ export class GarconClient {
   constructor(options: GarconClientOptions) {
     this.#baseUrl = options.baseUrl;
     this.#instanceId = options.instanceId;
+    this.#endpointInstanceId = options.endpointInstanceId;
+    this.defaultExecutorId = options.defaultExecutorId;
+    this.workspaceName = options.workspaceName;
     this.#capability = options.localCapability;
     this.#fetch = options.fetch ?? fetch;
     this.#submissionDelay = options.submissionDelay ?? abortableDelay;
   }
 
+  get serverInstanceId(): string {
+    return this.#instanceId;
+  }
+
   async getModelCatalog(
     agentId?: string,
     signal?: AbortSignal,
+    executorId: string = this.defaultExecutorId,
   ): Promise<ModelCatalogResponse> {
-    const query = agentId === undefined ? '' : `?agent=${encodeURIComponent(agentId)}`;
+    const query = new URLSearchParams(agentId === undefined ? {} : { agent: agentId });
+    query.set('executorId', executorId);
     const value = await this.#request(
       'catalog resolution',
       'GET',
-      `/api/v1/models${query}`,
+      `/api/v1/models?${query}`,
       undefined,
       signal,
     );
@@ -253,13 +426,144 @@ export class GarconClient {
     return settings;
   }
 
-  async listChats(signal?: AbortSignal): Promise<ChatListResponse> {
-    const value = await this.#request('resume admission', 'GET', '/api/v1/chats', undefined, signal);
-    const raw = record(value);
-    if (!Array.isArray(raw?.sessions) || typeof raw.total !== 'number') {
-      throw new CliError('resume admission', 'server returned an invalid chat list', 3);
+  async getPreambles(signal?: AbortSignal): Promise<PreamblesSnapshot> {
+    const value = await this.#request(
+      'catalog resolution',
+      'GET',
+      '/api/v1/preambles',
+      undefined,
+      signal,
+    );
+    const snapshot = normalizePreamblesSnapshot(value);
+    if (!snapshot) {
+      throw new CliError('catalog resolution', 'server returned an invalid preamble catalog', 3);
     }
-    return value as ChatListResponse;
+    return snapshot;
+  }
+
+  async listChats(signal?: AbortSignal): Promise<ChatListResponse> {
+    const value = await this.#request('chat discovery', 'GET', '/api/v1/chats', undefined, signal);
+    try {
+      return parseChatListResponse(value);
+    } catch (error) {
+      throw new CliError('chat discovery', 'server returned an invalid chat list', 3, {
+        cause: error,
+      });
+    }
+  }
+
+  async getChatMessages(
+    request: ChatMessagesRequest,
+    signal?: AbortSignal,
+  ): Promise<ChatHistoryResponse> {
+    const query = new URLSearchParams({
+      chatId: request.chatId,
+      limit: String(request.limit ?? 50),
+    });
+    if (request.beforeOrdinal !== undefined) {
+      query.set('beforeOrdinal', String(request.beforeOrdinal));
+    }
+    if (request.transcriptViewId !== undefined) {
+      query.set('transcriptViewId', request.transcriptViewId);
+    }
+    if (request.purpose !== undefined) query.set('purpose', request.purpose);
+    const value = await this.#request(
+      'chat read',
+      'GET',
+      `/api/v1/chats/messages?${query.toString()}`,
+      undefined,
+      signal,
+    );
+    try {
+      return parseChatHistoryResponse(request, value);
+    } catch (error) {
+      throw new CliError('chat read', 'server returned an invalid transcript page', 3, {
+        cause: error,
+      });
+    }
+  }
+
+  async searchChats(
+    request: ChatSearchRequest,
+    signal?: AbortSignal,
+  ): Promise<ChatSearchResponse> {
+    const value = await this.#request(
+      'chat search',
+      'POST',
+      '/api/v1/chats/search',
+      request,
+      signal,
+    );
+    try {
+      return parseChatSearchResponse(request, value);
+    } catch (error) {
+      throw new CliError('chat search', 'server returned an invalid search response', 3, {
+        cause: error,
+      });
+    }
+  }
+
+  async getTranscriptSearchStatus(signal?: AbortSignal): Promise<TranscriptSearchStatusResponse> {
+    const value = await this.#request(
+      'chat search',
+      'GET',
+      '/api/v1/chats/search/status',
+      undefined,
+      signal,
+    );
+    try {
+      return parseTranscriptSearchStatusResponse(value);
+    } catch (error) {
+      throw new CliError('chat search', 'server returned an invalid transcript search status', 3, {
+        cause: error,
+      });
+    }
+  }
+
+  async rebuildTranscriptSearch(signal?: AbortSignal): Promise<TranscriptSearchRebuildResponse> {
+    const value = await this.#request(
+      'chat search',
+      'POST',
+      '/api/v1/chats/search/rebuild',
+      undefined,
+      signal,
+      null,
+    );
+    try {
+      return parseTranscriptSearchRebuildResponse(value);
+    } catch (error) {
+      throw new CliError('chat search', 'server returned an invalid transcript search rebuild response', 3, {
+        cause: error,
+      });
+    }
+  }
+
+  async setTranscriptSearchEnabled(
+    enabled: boolean,
+    signal?: AbortSignal,
+  ): Promise<RemoteSettingsSnapshot> {
+    const value = await this.#request(
+      'chat search',
+      'PUT',
+      '/api/v1/app/settings',
+      { features: { transcriptSearch: { enabled } } },
+      signal,
+      null,
+    );
+    const response = record(value);
+    const rawSettings = record(response?.settings);
+    const rawFeatures = record(rawSettings?.features);
+    const rawTranscriptSearch = record(rawFeatures?.transcriptSearch);
+    const settings = normalizeRemoteSettingsSnapshot(rawSettings);
+    if (
+      response?.success !== true
+      || rawTranscriptSearch?.enabled !== enabled
+      || !settings
+      || settings.features.transcriptSearch.enabled !== enabled
+    ) {
+      throw new CliError('chat search', 'server returned an invalid transcript search setting', 3);
+    }
+    return settings;
   }
 
   async getChatSnapshot(
@@ -373,8 +677,39 @@ export class GarconClient {
     return response;
   }
 
-  startChat(request: StartChatCommandRequest, signal?: AbortSignal): Promise<AgentTurnCommandResponse> {
-    return this.#submitTurn('/api/v1/chats/start', 'chat-start', request, signal, isAmbiguousSubmissionError);
+  async lookupNativeSession(
+    request: NativeSessionLookupRequest,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const value = await this.#request(
+      'native session lookup',
+      'POST',
+      '/api/v1/chats/lookup-native-session',
+      { executorId: this.defaultExecutorId, ...request },
+      signal,
+    );
+    try {
+      return parseNativeSessionLookupResponse(value).chatId;
+    } catch (error) {
+      throw new CliError(
+        'native session lookup',
+        'server returned an invalid native session lookup response',
+        3,
+        { cause: error },
+      );
+    }
+  }
+
+  startChat(request: StartChatCommandRequest, signal?: AbortSignal): Promise<StartChatCommandResponse> {
+    return this.#submitTurn(
+      '/api/v1/chats/start',
+      'chat-start',
+      request,
+      signal,
+      isAmbiguousSubmissionError,
+      REQUEST_TIMEOUT_MS,
+      parseStartResponse,
+    );
   }
 
   runChat(request: AgentRunCommandRequest, signal?: AbortSignal): Promise<AgentTurnCommandResponse> {
@@ -385,11 +720,84 @@ export class GarconClient {
       signal,
       isAmbiguousSubmissionError,
       request.handoff ? HANDOFF_REQUEST_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+      parseAcceptedResponse,
+    );
+  }
+
+  async forkChat(
+    request: ForkChatCommandRequest,
+    signal?: AbortSignal,
+  ): Promise<ForkChatResponse> {
+    try {
+      const response = parseForkResponse(await this.#request(
+        'submission',
+        'POST',
+        '/api/v1/chats/fork',
+        request,
+        signal,
+        null,
+      ));
+      if (
+        response.chat.id !== request.chatId
+        || response.chat.parentChat?.chatId !== request.sourceChatId
+        || response.chat.parentChat.relation !== 'fork'
+      ) {
+        throw new CliError('submission', 'server returned an uncorrelated forked chat', 3);
+      }
+      return response;
+    } catch (error) {
+      if (!signal?.aborted && isAmbiguousSubmissionError(error)) {
+        throw new CliError(
+          'transport recovery',
+          `the fork into chat ${request.chatId} may have reached Garcon; inspect that chat before retrying`,
+          3,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  }
+
+  forkRun(
+    request: ForkRunCommandRequest,
+    signal?: AbortSignal,
+  ): Promise<ForkRunCommandResponse> {
+    return this.#submitTurn(
+      '/api/v1/chats/fork-run',
+      'fork-run',
+      request,
+      signal,
+      isAmbiguousSubmissionError,
+      null,
+      (value) => {
+        const response = parseForkRunResponse(value);
+        const responseParentChat = response.parentChat ?? null;
+        const chatParentChat = response.chat.parentChat ?? null;
+        if (
+          response.chat.id !== request.chatId
+          || responseParentChat?.chatId !== request.sourceChatId
+          || responseParentChat.relation !== 'fork'
+          || chatParentChat?.chatId !== request.sourceChatId
+          || chatParentChat.relation !== 'fork'
+          || !parentChatRefsEqual(responseParentChat, chatParentChat)
+        ) {
+          throw new CliError('submission', 'server returned an uncorrelated fork-run response', 3);
+        }
+        return response;
+      },
     );
   }
 
   steerChat(request: SteerCommandRequest, signal?: AbortSignal): Promise<SteerCommandResponse> {
-    return this.#submitTurn('/api/v1/chats/steer', 'steer', request, signal, isAmbiguousSteerSubmissionError)
+    return this.#submitTurn(
+      '/api/v1/chats/steer',
+      'steer',
+      request,
+      signal,
+      isAmbiguousSteerSubmissionError,
+      REQUEST_TIMEOUT_MS,
+      parseAcceptedResponse,
+    )
       .then((response) => {
         // #submitTurn rejects mismatched commandType values, so a correlated
         // success is guaranteed to carry the steer literal.
@@ -408,6 +816,30 @@ export class GarconClient {
         && response.chatId === submitted.chatId
       ),
       ambiguityDescription: `the stop command for chat ${request.chatId}`,
+    }, signal);
+  }
+
+  decidePermission(
+    request: PermissionDecisionCommandRequest,
+    signal?: AbortSignal,
+  ): Promise<CommandAcceptedResponse> {
+    return this.#submitCorrelated({
+      route: '/api/v1/chats/permissions/decision',
+      request,
+      parse: parseCommandAcceptedResponse,
+      correlates: (response, submitted) => (
+        response.commandType === 'permission-decision'
+        && response.clientRequestId === submitted.clientRequestId
+        && response.chatId === submitted.chatId
+      ),
+      ambiguityDescription: `the permission decision for chat ${request.chatId}`,
+      // The server classifies these delivery failures itself, so a prompt retry cannot improve them.
+      ambiguous: (error) => (
+        isAmbiguousSubmissionError(error)
+        && !(error instanceof GarconHttpError
+          && (error.errorCode === 'PERMISSION_DECISION_OUTCOME_UNKNOWN'
+            || error.errorCode === 'PERMISSION_DECISION_NOT_DELIVERED'))
+      ),
     }, signal);
   }
 
@@ -458,7 +890,10 @@ export class GarconClient {
     }, signal);
   }
 
-  async updateChatTitle(request: UpdateChatTitleRequest, signal?: AbortSignal): Promise<void> {
+  async updateChatTitle(
+    request: UpdateChatTitleRequest,
+    signal?: AbortSignal,
+  ): Promise<UpdateChatTitleResponse> {
     const value = await this.#request(
       'title update',
       'PUT',
@@ -466,10 +901,92 @@ export class GarconClient {
       request,
       signal,
     );
-    const response = record(value) as Partial<UpdateChatTitleResponse> | null;
-    if (response?.success !== true) {
+    const response = parseUpdateChatTitleResponse(value);
+    if (!response || response.chatId !== request.chatId || response.title !== request.title.trim()) {
       throw new CliError('title update', 'server returned an invalid title update response', 3);
     }
+    return response;
+  }
+
+  async setChatPinned(
+    request: SetChatPinnedRequest,
+    signal?: AbortSignal,
+  ): Promise<SetChatOrderStateResponse> {
+    const value = await this.#request(
+      'submission',
+      'PUT',
+      '/api/v1/chats/pin',
+      request,
+      signal,
+    );
+    const response = parseSetChatOrderStateResponse(value);
+    if (!response || response.chatId !== request.chatId || response.isPinned !== request.isPinned) {
+      throw new CliError('submission', 'server returned an invalid pinned-state response', 3);
+    }
+    return response;
+  }
+
+  async setChatArchived(
+    request: SetChatArchivedRequest,
+    signal?: AbortSignal,
+  ): Promise<SetChatOrderStateResponse> {
+    const value = await this.#request(
+      'submission',
+      'PUT',
+      '/api/v1/chats/archive',
+      request,
+      signal,
+    );
+    const response = parseSetChatOrderStateResponse(value);
+    if (!response || response.chatId !== request.chatId || response.isArchived !== request.isArchived) {
+      throw new CliError('submission', 'server returned an invalid archived-state response', 3);
+    }
+    return response;
+  }
+
+  async setChatTags(
+    request: SetChatTagsRequest,
+    signal?: AbortSignal,
+  ): Promise<SetChatTagsResponse> {
+    const query = new URLSearchParams({ chatId: request.chatId });
+    const recoveredValue = await this.#request(
+      'submission',
+      'GET',
+      `/api/v1/chats/tags?${query.toString()}`,
+      undefined,
+      signal,
+    );
+    const recovered = normalizeRecoverChatTagsResponse(recoveredValue);
+    if (!recovered || recovered.chatId !== request.chatId) {
+      throw new CliError('submission', 'server returned an invalid tag recovery response', 3);
+    }
+
+    const replacement = {
+      chatId: request.chatId,
+      expectedTags: recovered.tags,
+      tags: request.tags,
+    } satisfies ReplaceChatTagsRequest;
+    const value = await this.#request(
+      'submission',
+      'PATCH',
+      '/api/v1/chats/tags',
+      replacement,
+      signal,
+    );
+    const response = normalizeChatTagsMutationResponse(value);
+    if (
+      !response
+      || response.chatId !== request.chatId
+      || stableJsonStringify(response.tags) !== stableJsonStringify(request.tags)
+    ) {
+      throw new CliError('submission', 'server returned an invalid tag-state response', 3);
+    }
+    return {
+      success: true,
+      chatId: response.chatId,
+      tags: [...response.tags],
+      changed: response.addedTags.length > 0 || response.removedTags.length > 0,
+    };
   }
 
   async getTurnReceipt(chatId: string, turnId: string, signal?: AbortSignal): Promise<AgentTurnReceipt> {
@@ -491,27 +1008,35 @@ export class GarconClient {
   }
 
   async verifyRuntime(signal?: AbortSignal): Promise<boolean> {
-    return probeRuntime(
+    if (!await probeRuntime(
       this.#baseUrl,
-      this.#instanceId,
+      this.#endpointInstanceId,
       this.#capability,
       this.#fetch,
       signal,
-    );
+    )) return false;
+    try {
+      const context = parseCliContext(await this.#request('runtime verification', 'GET', '/api/v1/cli/context', undefined, signal));
+      return context.serverInstanceId === this.#instanceId && context.defaultExecutorId === this.defaultExecutorId;
+    } catch (error) {
+      if (error instanceof GarconHttpError && error.errorCode === 'CLI_CONTROLLER_CHANGED') return false;
+      throw error;
+    }
   }
 
-  async #submitTurn(
+  async #submitTurn<TResponse extends AgentTurnCommandResponse>(
     route: string,
-    commandType: 'chat-start' | 'agent-run' | 'steer',
-    request: StartChatCommandRequest | AgentRunCommandRequest | SteerCommandRequest,
+    commandType: 'chat-start' | 'agent-run' | 'steer' | 'fork-run',
+    request: StartChatCommandRequest | AgentRunCommandRequest | SteerCommandRequest | ForkRunCommandRequest,
     signal: AbortSignal | undefined,
     ambiguous: (error: unknown) => boolean,
-    timeoutMs = REQUEST_TIMEOUT_MS,
-  ): Promise<AgentTurnCommandResponse> {
+    timeoutMs: number | null = REQUEST_TIMEOUT_MS,
+    parse: (value: unknown) => TResponse,
+  ): Promise<TResponse> {
     return this.#submitCorrelated({
       route,
       request,
-      parse: parseAcceptedResponse,
+      parse,
       correlates: (response, submitted) => (
         response.commandType === commandType
         && response.clientRequestId === submitted.clientRequestId
@@ -534,11 +1059,12 @@ export class GarconClient {
       correlates: (response: TResponse, request: TRequest) => boolean;
       ambiguityDescription: string;
       ambiguous?: (error: unknown) => boolean;
-      timeoutMs?: number;
+      timeoutMs?: number | null;
     },
     signal?: AbortSignal,
   ): Promise<TResponse> {
     const ambiguous = options.ambiguous ?? isAmbiguousSubmissionError;
+    let uncertain = false;
     for (let attempt = 0; attempt < SUBMISSION_ATTEMPTS; attempt += 1) {
       try {
         const accepted = options.parse(
@@ -558,7 +1084,13 @@ export class GarconClient {
         }
         return accepted;
       } catch (error) {
-        if (!ambiguous(error) || signal?.aborted) throw error;
+        if (!ambiguous(error) || signal?.aborted) {
+          if (uncertain) throw new CliError('transport recovery',
+            `${options.ambiguityDescription} may have been accepted; recovery stopped: ${error instanceof Error ? error.message : String(error)}`,
+            3, { cause: error });
+          throw error;
+        }
+        uncertain = true;
         if (attempt === SUBMISSION_ATTEMPTS - 1) {
           throw new CliError(
             'transport recovery',
@@ -592,9 +1124,55 @@ export class GarconClient {
     throw new CliError('transport recovery', 'submission recovery exhausted unexpectedly', 3);
   }
 
+  async getTicketBootstrap(signal?: AbortSignal) {
+    return this.#ticketResponse('GET', '/bootstrap', undefined, parseTicketBootstrap, signal);
+  }
+
+  async getTicketProjectDefault(directory: string, signal?: AbortSignal) {
+    return this.#ticketResponse('POST', '/project-default', { directory, executorId: this.defaultExecutorId }, parseTicketProjectDefault, signal);
+  }
+
+  async listTickets(query: TicketListQuery, signal?: AbortSignal) {
+    return this.#ticketResponse('GET', `?${ticketSearchParams(query)}`, undefined, parseTicketPage, signal);
+  }
+
+  async readTicket(query: TicketReadQuery, signal?: AbortSignal) {
+    return this.#ticketResponse('GET', `/detail?${ticketSearchParams(query)}`, undefined, (value) => {
+      const detail = parseTicketDetail(value);
+      if (detail.ticket.id !== query.ticketId) throw new Error('Ticket ID disagrees with the request');
+      return detail;
+    }, signal);
+  }
+
+  async getTicketHistory(query: TicketHistoryQuery, signal?: AbortSignal) {
+    return this.#ticketResponse('GET', `/history?${ticketSearchParams(query)}`, undefined, (value) => {
+      const page = parseTicketHistoryPage(value);
+      if (page.items.some((item) => item.ticketId !== query.ticketId)) throw new Error('History belongs to another ticket');
+      return page;
+    }, signal);
+  }
+
+  async mutateTicket(request: HttpTicketMutationRequest, signal?: AbortSignal) {
+    return this.#ticketResponse('POST', '/mutate', request, (value) => {
+      const result = parseTicketWriteResult(value);
+      if (result.storeId !== request.expectedStoreId
+        || (request.payload.action !== 'create' && result.ticket.id !== request.payload.ticketId)) {
+        throw new Error('Mutation result does not match the request');
+      }
+      return result;
+    }, signal);
+  }
+
+  async #ticketResponse<T>(method: 'GET' | 'POST', route: string, body: unknown,
+    parse: (value: unknown) => T, signal?: AbortSignal): Promise<T> {
+    const value = await this.#request('tickets', method, `/api/v1/tickets${route}`, body, signal);
+    try { return parse(value); }
+    catch (error) { throw new CliError('tickets', 'server returned an invalid ticket response', 3, { cause: error }); }
+  }
+
   async #request(
     phase: CliErrorPhase,
-    method: 'GET' | 'POST' | 'PUT',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH',
     route: string,
     body: unknown,
     signal?: AbortSignal,
@@ -613,6 +1191,7 @@ export class GarconClient {
         headers: {
           Accept: 'application/json',
           Authorization: `Bearer ${this.#capability}`,
+          [CLI_SERVER_INSTANCE_HEADER]: this.#instanceId,
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -630,16 +1209,19 @@ export class GarconClient {
     if (!response.ok) {
       const envelope = record(value) as ErrorEnvelope | null;
       const errorCode = typeof envelope?.errorCode === 'string' ? envelope.errorCode : null;
-      const message = typeof envelope?.error === 'string'
-        ? envelope.error
+      const responseError = typeof envelope?.error === 'string' ? envelope.error : null;
+      const message = responseError
+        ? responseError
         : `Garcon server returned HTTP ${response.status}`;
+      if (errorCode === 'CLI_OUTCOME_UNKNOWN') throw new GarconTransportError(phase, message);
       throw new GarconHttpError(
         response.status === 401 || response.status === 403 ? 'authentication' : phase,
         `${message} (HTTP ${response.status}${errorCode ? `, ${errorCode}` : ''})`,
         response.status,
         errorCode,
-        envelope?.retryable === true || response.status >= 500,
+        envelope?.retryable ?? response.status >= 500,
         retryAfterMilliseconds(response.headers.get('Retry-After')),
+        responseError,
       );
     }
     if (value === null) throw new CliError(phase, 'server returned invalid JSON', 3);

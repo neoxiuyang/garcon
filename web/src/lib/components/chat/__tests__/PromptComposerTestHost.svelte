@@ -1,7 +1,9 @@
 <script lang="ts">
+	import { setExecutorsTestContext } from '$lib/executors/__tests__/executors-test-context';
+	import type { ExecutorSnapshot } from '$shared/executors';
 	import PromptComposer from '../PromptComposer.svelte';
 	import ConversationPanelStatusDock from '../ConversationPanelStatusDock.svelte';
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import {
 		setAgentState,
 		setAppShell,
@@ -10,6 +12,8 @@
 		setLocalSettings,
 		setModelCatalog,
 		setNotifications,
+		setPreambles,
+		setProjectResolution,
 		setRemoteSettings,
 		setSnippets,
 		setTransientLayers,
@@ -27,10 +31,13 @@
 	import type { ModelCatalogStore, ModelOption } from '$lib/agents/model-catalog-store.svelte';
 	import type { GitQuickSummaryReady } from '$lib/api/git.js';
 	import type { RecentAgentSetting, RemoteSettingsSnapshot } from '$shared/settings';
+	import type { ChatMaxWidth } from '$lib/stores/local-settings.svelte';
 	import { WorkspaceInteractionGate } from '$lib/workspace/workspace-interaction-gate.svelte';
 	import KeyboardShortcuts from '$lib/components/shared/KeyboardShortcuts.svelte';
 	import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte';
 	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
+	import { createPreamblesStore } from '$lib/preambles/preambles-store.svelte.js';
+	import type { PreamblesSnapshot } from '$shared/preambles';
 	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
 	import { agentLabelFor } from '$lib/agents/agent-labels.js';
 	import {
@@ -44,15 +51,19 @@
 	} from '$lib/workspace/workspace-shortcuts.js';
 	import { CANONICAL_CHAT_SURFACE_ID } from '$lib/workspace/canonical-layout.js';
 	import { setCanonicalWorkspaceLayout } from './workspace-layout-test-context.js';
+	import { ProjectResolutionStore } from '$lib/workspace/project-resolution-store.svelte.js';
+	import type { ProjectTarget } from '$shared/project-resolution';
 
 	interface Props {
+		selectedExecutorId?: string;
+		executors?: readonly ExecutorSnapshot[];
+		catalog?: ModelCatalogStore;
 		selectedChatId?: string;
 		projectPath?: string;
 		selectedAgentId?: SessionAgentId;
 		selectedThinkingMode?: ChatSessionRecord['thinkingMode'];
 		selectedStatus?: ChatStatus;
 		selectedIsProcessing?: boolean;
-		isSubmitting?: boolean;
 		isVisible?: boolean;
 		isPresented?: boolean;
 		focusRequestToken?: number;
@@ -62,28 +73,35 @@
 		allowDirectChats?: boolean;
 		reduceMotion?: boolean;
 		steerWithCtrlEnter?: boolean;
+		chatMaxWidth?: ChatMaxWidth;
 		snippetTrigger?: string;
 		snippetTemplate?: string;
 		snippetDefaultArguments?: string;
+		preambleSnapshot?: PreamblesSnapshot;
 		quickCommitTrayVisible?: boolean;
 		quickCommitRefreshing?: boolean;
 		quickCommitSummary?: GitQuickSummaryReady | null;
 		directAdmissionPending?: boolean;
 		requiresQueuedSubmission?: boolean;
+		fetchProjectResolution?: ConstructorParameters<typeof ProjectResolutionStore>[0];
 		onsubmit?: () => void;
 		onSteerPreferredSubmit?: () => void;
 		onAbort?: () => void;
 		onQuickCommit?: () => void;
+		onChooseProjectFolder?: (chatId: string) => void;
+		onAvailabilityNoticeChange?: (shown: boolean) => void;
 	}
 
 	let {
+		selectedExecutorId = 'local',
+		executors: executorSnapshots,
+		catalog,
 		selectedChatId = 'chat-1',
 		projectPath = '/workspace/project',
 		selectedAgentId = 'claude',
 		selectedThinkingMode = 'none',
 		selectedStatus = 'running',
 		selectedIsProcessing = false,
-		isSubmitting = false,
 		isVisible = true,
 		isPresented,
 		focusRequestToken = 0,
@@ -93,18 +111,23 @@
 		allowDirectChats = false,
 		reduceMotion = false,
 		steerWithCtrlEnter = true,
+		chatMaxWidth = 'medium',
 		snippetTrigger = ';;',
 		snippetTemplate = 'Review {{arguments}} in {{project_path}}',
 		snippetDefaultArguments = '',
+		preambleSnapshot = { revision: 0, preambles: [] },
 		quickCommitTrayVisible = false,
 		quickCommitRefreshing = false,
 		quickCommitSummary = null,
 		directAdmissionPending = false,
 		requiresQueuedSubmission: requiresQueuedSubmissionOverride,
+		fetchProjectResolution,
 		onsubmit = () => {},
 		onSteerPreferredSubmit = () => {},
 		onAbort = () => {},
 		onQuickCommit = () => {},
+		onChooseProjectFolder,
+		onAvailabilityNoticeChange,
 	}: Props = $props();
 
 	const chatDrafts = new ChatDraftStore();
@@ -127,6 +150,31 @@
 	});
 	const notifications = createNotificationsStore();
 	let snippetLoadCount = $state(0);
+	let projectResolutionRequestCount = 0;
+	export function getProjectResolutionRequestCount(): number {
+		return projectResolutionRequestCount;
+	}
+	function getInitialProjectResolver() {
+		return (
+			fetchProjectResolution ??
+			(async (target: ProjectTarget) => {
+				projectResolutionRequestCount += 1;
+				return {
+					target,
+					resolution: { kind: 'available' as const, effectiveProjectKey: target.projectPath },
+				};
+			})
+		);
+	}
+	const executors = setExecutorsTestContext(untrack(() => executorSnapshots));
+	export function applyExecutors(snapshot: readonly ExecutorSnapshot[]): void {
+		executors.applySnapshot(snapshot);
+	}
+	const projectResolution = new ProjectResolutionStore(
+		getInitialProjectResolver(),
+		undefined,
+		executors,
+	);
 	const modelOptionsByAgent: Record<string, ModelOption[]> = {
 		claude: [{ value: 'opus', label: 'Opus', supportsImages: true }],
 		codex: [{ value: 'gpt-5', label: 'GPT-5', supportsImages: true }],
@@ -154,7 +202,15 @@
 		version: 1,
 		features: {
 			transcriptSearch: { enabled: false },
-			agentCommands: { enabled: true, chatIdDiscovery: true, sendMessage: true },
+			agentCommands: {
+				enabled: true,
+				chatIdDiscovery: true,
+				sendMessage: true,
+				startAgent: true,
+				resumeAgent: true,
+				schedule: true,
+				tickets: true,
+			},
 		},
 		ui: {},
 		uiEffective: {},
@@ -199,11 +255,10 @@
 	}
 
 	const selectedChat = $derived<ChatSessionRecord>({
+		executorId: selectedExecutorId,
 		id: selectedChatId,
 		parentChat: null,
 		projectPath,
-		effectiveProjectKey: projectPath,
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: selectedChatId,
 		agentId: selectedAgentId,
@@ -226,10 +281,7 @@
 	});
 
 	$effect(() => {
-		composer.isSubmitting = isSubmitting;
-	});
-
-	$effect(() => {
+		agent.executorId = selectedExecutorId;
 		agent.setAgentId(selectedAgentId);
 		agent.setThinkingMode(selectedThinkingMode);
 		agent.setModelSelection({
@@ -262,6 +314,9 @@
 		get snippetTrigger() {
 			return snippetTrigger;
 		},
+		get chatMaxWidth() {
+			return chatMaxWidth;
+		},
 		get showQuickCommitTray() {
 			return true;
 		},
@@ -281,7 +336,11 @@
 		},
 		startupByChatId: {},
 	} as never);
-	setModelCatalog({
+	const fallbackCatalog = {
+		isValidated: true,
+		forExecutor() {
+			return this;
+		},
 		version: 0,
 		getSelectableAgents: () => selectableAgents,
 		getAgent: (agentId: string) => ({
@@ -292,7 +351,6 @@
 			supportsForkAtMessage: agentId !== 'amp',
 			supportsForkWhileRunning: agentId !== 'amp',
 			supportsSteering: agentId === 'codex',
-			supportsGoals: agentId === 'codex',
 			supportsUpdateProjectPath: true,
 			supportsImages: true,
 			acceptsApiProviderEndpoints: true,
@@ -324,7 +382,7 @@
 		supportsFork: (agentId: string) => agentId !== 'amp',
 		supportsForkWhileRunning: () => true,
 		supportsSteering: (agentId: string) => agentId === 'codex',
-		supportsGoals: (agentId: string) => agentId === 'codex',
+		supportsUpdateProjectPath: () => true,
 		selectionFor: (_agentId: string, model: string) => ({
 			model,
 			apiProviderId: null,
@@ -335,7 +393,8 @@
 		isLocalModel: () => false,
 		findEndpoint: () => null,
 		refreshIfStale: () => Promise.resolve(),
-	} as unknown as ModelCatalogStore);
+	} as unknown as ModelCatalogStore;
+	setModelCatalog(untrack(() => catalog ?? fallbackCatalog));
 	setRemoteSettings({
 		get snapshot() {
 			return remoteSettingsSnapshot;
@@ -351,6 +410,7 @@
 		applyOptimisticSnapshot: () => () => {},
 	} as never);
 	setNotifications(notifications);
+	setProjectResolution(projectResolution);
 	setSnippets(
 		createSnippetsStore({
 			get: async () => {
@@ -371,12 +431,16 @@
 			},
 		}),
 	);
+	const preambles = createPreamblesStore();
+	preambles.applySnapshot(untrack(() => preambleSnapshot));
+	setPreambles(preambles);
 	const transientLayers = new TransientLayerRegistry(new WorkspaceInteractionGate());
 	setTransientLayers(transientLayers);
 	setCanonicalWorkspaceLayout();
 	onDestroy(() => {
 		unsubscribeSidebarRecenter();
 		chatDrafts.destroy();
+		projectResolution.destroy();
 	});
 	const shortcutWorkspace = {
 		focusOwner: { kind: 'surface' as const, surfaceId: CANONICAL_CHAT_SURFACE_ID },
@@ -401,7 +465,7 @@
 				requestNavigateChatAbove: () => undefined,
 				requestNavigateChatBelow: () => undefined,
 			},
-			files: { save: async () => true },
+			commands: { execute: async () => false, isEnabled: () => false },
 			localSettings: { globalShortcuts: {} },
 		}),
 	);
@@ -409,7 +473,7 @@
 
 <KeyboardShortcuts />
 <ConversationPanelStatusDock
-	chatMaxWidth="medium"
+	{chatMaxWidth}
 	isProcessing={selectedIsProcessing}
 	status={lifecycle.loadingStatus}
 	agentId={selectedAgentId}
@@ -433,6 +497,8 @@
 	{composerEditorOpenRequestId}
 	{directAdmissionPending}
 	{requiresQueuedSubmission}
+	{onChooseProjectFolder}
+	{onAvailabilityNoticeChange}
 	resendCandidates={transcript.resendCandidates}
 	onExcludeResendCandidate={(ordinal) => transcript.excludeResendCandidate(ordinal)}
 />

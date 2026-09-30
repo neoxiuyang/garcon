@@ -17,19 +17,19 @@
 	import Search from '@lucide/svelte/icons/search';
 	import Settings from '@lucide/svelte/icons/settings';
 	import CalendarClock from '@lucide/svelte/icons/calendar-clock';
+	import Braces from '@lucide/svelte/icons/braces';
+	import FileText from '@lucide/svelte/icons/file-text';
 	import EllipsisVertical from '@lucide/svelte/icons/ellipsis-vertical';
 	import FolderTree from '@lucide/svelte/icons/folder-tree';
 	import History from '@lucide/svelte/icons/history';
 	import Activity from '@lucide/svelte/icons/activity';
+	import CircleDot from '@lucide/svelte/icons/circle-dot';
 	import List from '@lucide/svelte/icons/list';
 	import SquareCheck from '@lucide/svelte/icons/square-check';
 	import PanelLeftClose from '@lucide/svelte/icons/panel-left-close';
 	import PanelRight from '@lucide/svelte/icons/panel-right';
-	import type {
-		SidebarChatGrouping,
-		SidebarChatItemLayout,
-		SidebarSortMode,
-	} from '$lib/stores/local-settings.svelte';
+	import type { SidebarChatGrouping, SidebarSortMode } from '$lib/stores/local-settings.svelte';
+	import type { ChatItemLayout } from '$lib/layout/chat-item-layout.js';
 	import type { SavedChatSearch } from '$lib/api/settings';
 	import { sidebarGroupingUsesProjects } from './sidebar-display-options';
 
@@ -38,7 +38,7 @@
 		visibleUnreadCount?: number;
 		chatGrouping?: SidebarChatGrouping;
 		groupNestedProjectPaths?: boolean;
-		chatItemLayout?: SidebarChatItemLayout;
+		chatItemLayout?: ChatItemLayout;
 		sortMode?: SidebarSortMode;
 		chatListAutohide?: boolean;
 		chatListAutohideAvailable?: boolean;
@@ -50,12 +50,14 @@
 		onMarkAllRead?: () => void;
 		onSetChatGrouping?: (grouping: SidebarChatGrouping) => void;
 		onToggleGroupNestedProjectPaths?: () => void;
-		onSetChatItemLayout?: (layout: SidebarChatItemLayout) => void;
+		onSetChatItemLayout?: (layout: ChatItemLayout) => void;
 		onSetSortMode?: (mode: SidebarSortMode) => void;
 		onToggleChatListAutohide?: () => void;
 		onSetDockOnRight?: (enabled: boolean) => void;
 		onApplySidebarMenuSearch?: (query: string) => void;
 		onShowScheduledPrompts: () => void;
+		onShowPreambles: () => void;
+		onShowSnippets: () => void;
 		onShowSettings: () => void;
 	}
 
@@ -64,7 +66,7 @@
 		visibleUnreadCount = 0,
 		chatGrouping = 'project',
 		groupNestedProjectPaths = false,
-		chatItemLayout = 'default',
+		chatItemLayout = 'detailed',
 		sortMode = 'manual',
 		chatListAutohide = false,
 		chatListAutohideAvailable = false,
@@ -82,6 +84,8 @@
 		onSetDockOnRight,
 		onApplySidebarMenuSearch,
 		onShowScheduledPrompts,
+		onShowPreambles,
+		onShowSnippets,
 		onShowSettings,
 	}: SidebarControlsRowProps = $props();
 
@@ -206,6 +210,10 @@
 							<Activity class="h-3.5 w-3.5" />
 							{m.settings_sidebar_group_by_activity()}
 						</DropdownMenuRadioItem>
+						<DropdownMenuRadioItem value="status">
+							<CircleDot class="h-3.5 w-3.5" />
+							{m.settings_sidebar_group_by_status()}
+						</DropdownMenuRadioItem>
 					</DropdownMenuRadioGroup>
 				</DropdownMenuGroup>
 				<DropdownMenuCheckboxItem
@@ -223,10 +231,10 @@
 					</DropdownMenuGroupHeading>
 					<DropdownMenuRadioGroup
 						value={chatItemLayout}
-						onValueChange={(layout) => onSetChatItemLayout?.(layout as SidebarChatItemLayout)}
+						onValueChange={(layout) => onSetChatItemLayout?.(layout as ChatItemLayout)}
 					>
-						<DropdownMenuRadioItem value="default">
-							{m.settings_sidebar_chat_item_layout_default()}
+						<DropdownMenuRadioItem value="detailed">
+							{m.settings_sidebar_chat_item_layout_detailed()}
 						</DropdownMenuRadioItem>
 						<DropdownMenuRadioItem value="compact">
 							{m.settings_sidebar_compact_chat_items()}
@@ -257,9 +265,17 @@
 					<CalendarClock class="h-3.5 w-3.5" />
 					{m.sidebar_actions_scheduled_prompts()}
 				</DropdownMenuItem>
+				<DropdownMenuItem onclick={onShowPreambles}>
+					<FileText class="h-3.5 w-3.5" />
+					{m.sidebar_actions_preambles()}
+				</DropdownMenuItem>
+				<DropdownMenuItem onclick={onShowSnippets}>
+					<Braces class="h-3.5 w-3.5" />
+					{m.snippets_title()}
+				</DropdownMenuItem>
 				<DropdownMenuItem onclick={onShowSettings}>
 					<Settings class="h-3.5 w-3.5" />
-					{m.sidebar_actions_settings()}
+					{m.settings_title()}
 				</DropdownMenuItem>
 			</DropdownMenuContent>
 		</DropdownMenu>

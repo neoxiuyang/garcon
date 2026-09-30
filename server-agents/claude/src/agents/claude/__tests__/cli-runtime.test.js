@@ -1,4 +1,5 @@
 import { describe, expect, it, mock } from 'bun:test';
+import { getNativeMessageRevisionSource } from '@garcon/server-agent-common/shared/native-message-source';
 
 import { ClaudeCliRuntime } from '../claude-cli.js';
 
@@ -19,7 +20,7 @@ function createRuntime(logger = createLogger(), overrides = {}) {
     binary: () => 'claude',
     logger,
     versionProbe: {
-      assertCompatible: mock(() => Promise.resolve([2, 1, 220])),
+      assertCompatible: mock(() => Promise.resolve([2, 1, 238])),
     },
     ...overrides,
   });
@@ -90,17 +91,22 @@ function createFakeClaudeProcess(options = {}) {
         const message = JSON.parse(line);
         if (
           message.type !== 'control_request'
-          || !['initialize', 'set_model'].includes(message.request?.subtype)
           || options.autoControls === false
         ) return;
+        let response;
+        if (options.respondToControl) {
+          response = options.respondToControl(message.request);
+        } else if (['initialize', 'set_model'].includes(message.request?.subtype)) {
+          response = { subtype: 'success', response: { commands: [] } };
+        }
+        if (!response) return;
         queueMicrotask(() => {
           if (stdoutClosed) return;
           stdoutController.enqueue(new TextEncoder().encode(JSON.stringify({
             type: 'control_response',
             response: {
-              subtype: 'success',
               request_id: message.request_id,
-              response: { commands: [] },
+              ...response,
             },
           }) + '\n'));
         });
@@ -259,6 +265,130 @@ function startOptions(overrides = {}) {
 }
 
 describe('ClaudeCliRuntime stdout protocol handling', () => {
+  it.each(['idle', 'active'])('releases an %s process without retiring another chat or a replacement', async (phase) => {
+    const originalSpawn = Bun.spawn;
+    const first = createFakeClaudeProcess();
+    const sibling = createFakeClaudeProcess();
+    const replacement = createFakeClaudeProcess();
+    Bun.spawn = mock().mockReturnValueOnce(first.proc).mockReturnValueOnce(sibling.proc)
+      .mockReturnValueOnce(replacement.proc);
+    const runtime = createRuntime();
+    try {
+      const start = runtime.startClaudeCliSession(startOptions());
+      await waitForWrittenUserMessage(first);
+      if (phase === 'idle') {
+        await enqueueResult(first);
+        await start;
+      }
+      const siblingStart = runtime.startClaudeCliSession(startOptions({
+        chatId: 'chat-sibling', agentSessionId: 'sibling-session',
+      }));
+      await waitForWrittenUserMessage(sibling);
+      await runtime.releaseSession('wrong-chat', 'expected-session');
+      await runtime.releaseSession('chat-1', null);
+      expect(first.proc.stdin.end).not.toHaveBeenCalled();
+
+      await runtime.releaseSession('chat-1', 'expected-session');
+      await start;
+      expect(first.proc.stdin.end).toHaveBeenCalledTimes(1);
+      expect(sibling.proc.stdin.end).not.toHaveBeenCalled();
+      expect(runtime.isClaudeInternalSessionRunning('sibling-session')).toBe(true);
+
+      const next = runtime.startClaudeCliSession(startOptions({ agentSessionId: 'replacement-session' }));
+      await waitForWrittenUserMessage(replacement);
+      await runtime.releaseSession('chat-1', 'expected-session');
+      expect(replacement.proc.stdin.end).not.toHaveBeenCalled();
+      await enqueueResult(sibling);
+      await enqueueResult(replacement);
+      await Promise.all([siblingStart, next]);
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it.each(['Final part A.\n\nFinal part B.\r', '', undefined])('captures only the last correlated terminal result: %j', async (text) => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    Bun.spawn = mock(() => fake.proc);
+    const runtime = createRuntime();
+    const published = collectOperation('run-final');
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ operation: published.operation }));
+      const input = await enqueueInputStarted(fake);
+      enqueueAssistantAndResult(fake, input.uuid, 'Intermediate commentary.');
+      enqueueCliMessage(fake, { type: 'assistant', message: { role: 'assistant', content: [
+        { type: 'text', text: 'Final part A.' }, { type: 'text', text: 'Final part B.\r' },
+      ] } });
+      enqueueCliMessage(fake, { type: 'result', subtype: 'success', is_error: false,
+        ...(text === undefined ? {} : { result: text }), user_message_uuid: input.uuid });
+      enqueueProviderState(fake, 'idle');
+      await start;
+      expect(published.events.at(-1).finalResponse).toEqual(text === undefined ? undefined : { type: 'text', text });
+      expect(publishedMessages(published.events).some((message) => message.content === 'Intermediate commentary.')).toBe(true);
+    } finally { await runtime.shutdown(); Bun.spawn = originalSpawn; }
+  });
+  it('publishes live automatic compaction metadata without exposing the synthetic user message', async () => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    Bun.spawn = mock(() => fake.proc);
+
+    try {
+      const runtime = createRuntime();
+      const published = collectOperation('run-auto-compaction');
+      const start = runtime.startClaudeCliSession(startOptions({
+        operation: published.operation,
+      }));
+      const input = await enqueueInputStarted(fake);
+      enqueueCliMessage(fake, {
+        type: 'system',
+        subtype: 'compact_boundary',
+        compact_metadata: {
+          trigger: 'auto',
+          pre_tokens: 81_000,
+          post_tokens: 12_000,
+        },
+      });
+      enqueueCliMessage(fake, {
+        type: 'user',
+        uuid: 'compaction-summary-uuid',
+        message: {
+          role: 'user',
+          content: 'This session is being continued from a previous conversation.\n\nSummary:\nKept context.',
+        },
+      });
+      enqueueCliMessage(fake, {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'done',
+        user_message_uuid: input.uuid,
+      });
+      enqueueProviderState(fake, 'idle');
+
+      await expect(start).resolves.toBe('expected-session');
+      const messages = publishedMessages(published.events);
+      const compactionMessages = messages.filter((message) => message.type === 'compaction');
+      expect(compactionMessages).toEqual([
+        expect.objectContaining({
+          type: 'compaction',
+          trigger: 'auto',
+          summary: 'Kept context.',
+          preTokens: 81_000,
+          postTokens: 12_000,
+        }),
+      ]);
+      expect(getNativeMessageRevisionSource(compactionMessages[0])).toEqual({
+        entryId: 'compaction-summary-uuid',
+        withinSourceOrdinal: 0,
+      });
+      expect(messages.some((message) => message.type === 'user-message')).toBe(false);
+      await runtime.shutdown();
+    } finally {
+      Bun.spawn = originalSpawn;
+    }
+  });
+
   it('[TLV5-L07.03-CLAUDE-UNIT-01] publishes two turns on one native session through their concrete operations', async () => {
     const originalSpawn = Bun.spawn;
     const fake = createFakeClaudeProcess();
@@ -1923,7 +2053,390 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
     }
   });
 
-  it('does not spawn a replacement until the previous native-session writer exits', async () => {
+  it.each([
+    ['custom', 'custom[922k]', 'custom[1m]', '922k'],
+    ['custom[922k]', 'custom', 'custom', null],
+    ['custom[922k]', 'custom[1m]', 'custom[1m]', null],
+  ])('resumes the same session when adding or removing a context cap: %s -> %s', async (from, to, wireModel, cap) => {
+    const originalSpawn = Bun.spawn;
+    const first = createFakeClaudeProcess();
+    const second = createFakeClaudeProcess();
+    const runtime = createRuntime();
+    Bun.spawn = mock().mockReturnValueOnce(first.proc).mockReturnValueOnce(second.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({
+        model: from,
+        envOverrides: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '700000' },
+      }));
+      await enqueueResult(first);
+      await start;
+      const resumed = runtime.runClaudeTurn(startOptions({ model: to }));
+      await enqueueResult(second);
+      await resumed;
+
+      expect(first.proc.stdin.end).toHaveBeenCalledTimes(1);
+      expect(Bun.spawn).toHaveBeenCalledTimes(2);
+      const [args, options] = Bun.spawn.mock.calls[1];
+      expect(args).toContain('--resume=expected-session');
+      expect(args[args.indexOf('--model') + 1]).toBe(wireModel);
+      if (cap === null) {
+        expect(args).not.toContain('--autocompact');
+        expect(options.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('700000');
+      } else {
+        expect(args[args.indexOf('--autocompact') + 1]).toBe(cap);
+        expect(options.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined();
+      }
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it('verifies numeric cap changes before sending a prompt and remembers the updated selection', async () => {
+    const originalSpawn = Bun.spawn;
+    let model = 'first[1m]';
+    let cap = '922000';
+    const fake = createFakeClaudeProcess({
+      respondToControl(request) {
+        let response = {};
+        if (request.subtype === 'get_settings') {
+          response = { sources: [{ source: 'flagSettings', settings: { env: { KEEP: 'value' } } }] };
+        } else if (request.subtype === 'apply_flag_settings') {
+          expect(request.settings.env.KEEP).toBe('value');
+          cap = request.settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+        } else if (request.subtype === 'set_model') {
+          model = request.model;
+        } else if (request.subtype === 'get_context_usage') {
+          expect(writtenUserMessages(fake)).toHaveLength(cap === '850000' ? 1 : 2);
+          response = { model, rawMaxTokens: Number(cap), autocompactSource: 'env' };
+        }
+        return { subtype: 'success', response };
+      },
+    });
+    const runtime = createRuntime();
+    Bun.spawn = mock(() => fake.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ model: 'first[922k]' }));
+      await enqueueResult(fake);
+      await start;
+      for (const next of ['second[850k]', 'second[950k]']) {
+        const resumed = runtime.runClaudeTurn(startOptions({ model: next }));
+        await enqueueResult(fake);
+        await resumed;
+      }
+      const controlsBeforeContinuation = fake.proc.stdin.write.mock.calls
+        .filter(([line]) => JSON.parse(line).type === 'control_request').length;
+      const continued = runtime.runClaudeTurn({
+        agentSessionId: 'expected-session', chatId: 'chat-1', command: 'continue',
+        operation: collectOperation('run-cap-continue').operation,
+      });
+      await enqueueResult(fake);
+      await continued;
+      expect(fake.proc.stdin.write.mock.calls.filter(([line]) => JSON.parse(line).type === 'control_request'))
+        .toHaveLength(controlsBeforeContinuation);
+      expect(fake.proc.stdin.write.mock.calls.map(([line]) => JSON.parse(line).request)
+        .filter(request => request?.subtype === 'set_model'))
+        .toEqual([{ subtype: 'set_model', model: 'second[1m]' }]);
+      expect(Bun.spawn).toHaveBeenCalledTimes(1);
+      expect(fake.proc.stdin.end).not.toHaveBeenCalled();
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it.each(['get_settings', 'apply_flag_settings', 'set_model', 'get_context_usage', 'verification'])
+  ('retires and resumes before delivering the prompt after a failed context update: %s', async failure => {
+    const originalSpawn = Bun.spawn;
+    const first = createFakeClaudeProcess({
+      respondToControl(request) {
+        if (request.subtype === failure) return { subtype: 'error', error: 'synthetic-private-credential' };
+        return { subtype: 'success', response: { sources: [] } };
+      },
+    });
+    const second = createFakeClaudeProcess();
+    const logger = createLogger();
+    const runtime = createRuntime(logger);
+    Bun.spawn = mock().mockReturnValueOnce(first.proc).mockReturnValueOnce(second.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ model: 'first[922k]' }));
+      await enqueueResult(first);
+      await start;
+      const resumed = runtime.runClaudeTurn(startOptions({ model: 'second[850k]', command: 'next prompt' }));
+      await enqueueResult(second);
+      await resumed;
+      expect(first.proc.stdin.end).toHaveBeenCalledTimes(1);
+      expect(writtenUserMessages(first)).toHaveLength(1);
+      const requests = second.proc.stdin.write.mock.calls.map(([line]) => JSON.parse(line));
+      expect(requests.filter(request => request.type === 'user')).toHaveLength(1);
+      expect(requests.some(request => request.request?.subtype === 'apply_flag_settings')).toBe(false);
+      const args = Bun.spawn.mock.calls[1][0];
+      expect(args).toContain('--resume=expected-session');
+      expect(args[args.indexOf('--model') + 1]).toBe('second[1m]');
+      expect(args[args.indexOf('--autocompact') + 1]).toBe('850k');
+      expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('synthetic-private-credential');
+      expect(Bun.spawn).toHaveBeenCalledTimes(2);
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it('rejects concurrent cap changes without retiring the winning resume process', async () => {
+    const originalSpawn = Bun.spawn;
+    let settingsRequests = 0;
+    const first = createFakeClaudeProcess({
+      respondToControl(request) {
+        let response = {};
+        if (request.subtype === 'get_settings') {
+          settingsRequests += 1;
+          // A competing control is held until the first resume has sent its prompt.
+          if (settingsRequests === 2) return;
+          response = { sources: [] };
+        } else if (request.subtype === 'get_context_usage') {
+          response = { model: 'second[1m]', rawMaxTokens: 850_000, autocompactSource: 'env' };
+        }
+        return { subtype: 'success', response };
+      },
+    });
+    const second = createFakeClaudeProcess();
+    const runtime = createRuntime();
+    const pending = [];
+    Bun.spawn = mock().mockReturnValueOnce(first.proc).mockReturnValueOnce(second.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ model: 'first[922k]' }));
+      await enqueueResult(first);
+      await start;
+      const initialInput = writtenUserMessage(first);
+      const winning = runtime.runClaudeTurn(startOptions({ model: 'second[850k]', command: 'winning prompt' }));
+      const competing = runtime.runClaudeTurn(startOptions({ model: 'second[850k]', command: 'competing prompt' }));
+      const competingError = competing.then(() => null, error => error);
+      pending.push(winning, competingError);
+      await waitForWrittenUserMessage(first, initialInput.uuid);
+      const held = first.proc.stdin.write.mock.calls.map(([line]) => JSON.parse(line))
+        .filter(message => message.request?.subtype === 'get_settings')[1];
+      if (held) {
+        enqueueCliMessage(first, {
+          type: 'control_response',
+          response: { request_id: held.request_id, subtype: 'success', response: { sources: [] } },
+        });
+      }
+      expect(await competingError).toBeInstanceOf(Error);
+      expect(Bun.spawn).toHaveBeenCalledTimes(1);
+      expect(settingsRequests).toBe(1);
+      expect(first.proc.stdin.end).not.toHaveBeenCalled();
+      expect(writtenUserMessages(first)).toHaveLength(2);
+      await enqueueResult(first);
+      await winning;
+
+      const continued = runtime.runClaudeTurn(startOptions({ model: 'second[850k]' }));
+      pending.push(continued);
+      await enqueueResult(first);
+      await continued;
+      expect(Bun.spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.shutdown();
+      await Promise.allSettled(pending);
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it.each(['cancel', 'shutdown', 'exit'])('handles %s during a context update without reusing the process', async action => {
+    const originalSpawn = Bun.spawn;
+    const pending = deferred();
+    const first = createFakeClaudeProcess({
+      respondToControl(request) {
+        if (request.subtype === 'get_settings') return { subtype: 'success', response: { sources: [] } };
+        if (request.subtype === 'apply_flag_settings') {
+          pending.resolve();
+          return;
+        }
+        return { subtype: 'success', response: {} };
+      },
+    });
+    const second = createFakeClaudeProcess();
+    const runtime = createRuntime();
+    const admission = new AbortController();
+    Bun.spawn = mock().mockReturnValueOnce(first.proc).mockReturnValueOnce(second.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ model: 'first[922k]' }));
+      await enqueueResult(first);
+      await start;
+      const resumed = runtime.runClaudeTurn(startOptions({
+        model: 'second[850k]',
+        executionAdmission: { signal: admission.signal, markStarted: async () => {} },
+      }));
+      const settled = resumed.then(() => null, error => error);
+      await pending.promise;
+      if (action === 'exit') {
+        first.exit(1);
+        await enqueueResult(second);
+        expect(await settled).toBeNull();
+        expect(Bun.spawn).toHaveBeenCalledTimes(2);
+      } else {
+        if (action === 'shutdown') await runtime.shutdown();
+        else admission.abort(new Error('synthetic cancellation'));
+        expect(await settled).toBeInstanceOf(Error);
+        expect(Bun.spawn).toHaveBeenCalledTimes(1);
+      }
+      expect(writtenUserMessages(first)).toHaveLength(1);
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it('does not let a failed context update revive a session superseded by another start', async () => {
+    const originalSpawn = Bun.spawn;
+    const pending = deferred();
+    const first = createFakeClaudeProcess({
+      respondToControl(request) {
+        if (request.subtype === 'get_settings') {
+          pending.resolve();
+          return;
+        }
+        return { subtype: 'success', response: {} };
+      },
+    });
+    const second = createFakeClaudeProcess();
+    const runtime = createRuntime();
+    Bun.spawn = mock().mockReturnValueOnce(first.proc).mockReturnValueOnce(second.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ model: 'first[922k]' }));
+      await enqueueResult(first);
+      await start;
+      const resumed = runtime.runClaudeTurn(startOptions({ model: 'second[850k]' }));
+      const settled = resumed.then(() => null, error => error);
+      await pending.promise;
+      const replacement = runtime.startClaudeCliSession(startOptions({ model: 'replacement[922k]' }));
+      await enqueueResult(second);
+      await replacement;
+      expect(await settled).toBeInstanceOf(Error);
+      expect(Bun.spawn).toHaveBeenCalledTimes(2);
+      const args = Bun.spawn.mock.calls[1][0];
+      expect(args[args.indexOf('--model') + 1]).toBe('replacement[1m]');
+      expect(writtenUserMessages(first)).toHaveLength(1);
+      expect(writtenUserMessages(second)).toHaveLength(1);
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it('falls back after a context control timeout without submitting to the stalled process', async () => {
+    const originalSpawn = Bun.spawn;
+    const originalSetTimeout = globalThis.setTimeout;
+    const timedOut = deferred();
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      if (delay !== 10_000) return originalSetTimeout(callback, delay, ...args);
+      return originalSetTimeout(() => {
+        callback(...args);
+        timedOut.resolve();
+      }, 1);
+    };
+    const first = createFakeClaudeProcess();
+    const second = createFakeClaudeProcess();
+    const runtime = createRuntime();
+    Bun.spawn = mock().mockReturnValueOnce(first.proc).mockReturnValueOnce(second.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ model: 'first[922k]' }));
+      await enqueueResult(first);
+      await start;
+      const resumed = runtime.runClaudeTurn(startOptions({ model: 'second[850k]' }));
+      await timedOut.promise;
+      await enqueueResult(second);
+      await resumed;
+      expect(first.proc.stdin.end).toHaveBeenCalledTimes(1);
+      expect(writtenUserMessages(first)).toHaveLength(1);
+      expect(writtenUserMessages(second)).toHaveLength(1);
+      expect(Bun.spawn).toHaveBeenCalledTimes(2);
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+      globalThis.setTimeout = originalSetTimeout;
+    }
+  });
+
+  it('uses a normalized set_model for same-cap changes and remembers the annotated selection', async () => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    const runtime = createRuntime();
+    Bun.spawn = mock(() => fake.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ model: 'first[922k]' }));
+      await enqueueResult(fake);
+      await start;
+      runtime.setInternalThinkingMode('expected-session', 'none');
+      runtime.setInternalClaudeThinkingMode('expected-session', 'auto');
+      expect(fake.proc.stdin.end).not.toHaveBeenCalled();
+      const switched = runtime.runClaudeTurn(startOptions({ model: 'second[922k]' }));
+      await enqueueResult(fake);
+      await switched;
+      const continued = runtime.runClaudeTurn({
+        agentSessionId: 'expected-session', chatId: 'chat-1', command: 'continue',
+        operation: { runId: 'run-context-continue', publish() {} },
+      });
+      await enqueueResult(fake);
+      await continued;
+      const models = fake.proc.stdin.write.mock.calls
+        .map(([line]) => JSON.parse(line).request)
+        .filter(request => request?.subtype === 'set_model');
+      expect(models).toEqual([{ subtype: 'set_model', model: 'second[1m]' }]);
+      expect(Bun.spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it.each(['startClaudeCliSession', 'runClaudeTurn'])('rejects invalid %s models without poisoning subsequent resumes', async (method) => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    const runtime = createRuntime();
+    const onSessionActivated = mock(() => undefined);
+    Bun.spawn = mock(() => fake.proc);
+    try {
+      await expect(runtime[method](startOptions({ model: 'custom[99k]', onSessionActivated })))
+        .rejects.toThrow('context suffix');
+      expect(onSessionActivated).not.toHaveBeenCalled();
+      expect(Bun.spawn).not.toHaveBeenCalled();
+      const resumed = runtime.runClaudeTurn(startOptions({ model: 'custom[922k]' }));
+      await enqueueResult(fake);
+      await resumed;
+      expect(Bun.spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it('rejects an invalid cap before changing the healthy process or its saved options', async () => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    const runtime = createRuntime();
+    Bun.spawn = mock(() => fake.proc);
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ model: 'custom[922k]' }));
+      await enqueueResult(fake);
+      await start;
+      await expect(runtime.runClaudeTurn(startOptions({ model: 'custom[99k]' })))
+        .rejects.toThrow('context suffix');
+      const continued = runtime.runClaudeTurn({
+        agentSessionId: 'expected-session', chatId: 'chat-1', command: 'continue',
+        operation: { runId: 'run-context-recover', publish() {} },
+      });
+      await enqueueResult(fake);
+      await continued;
+      expect(Bun.spawn).toHaveBeenCalledTimes(1);
+      expect(fake.proc.stdin.end).not.toHaveBeenCalled();
+      expect(fake.proc.stdin.write.mock.calls.some(([line]) => JSON.parse(line).request?.subtype === 'set_model')).toBe(false);
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it.each([{ thinkingMode: 'high' }, { model: 'custom[922k]' }])('waits for the previous native-session writer before restarting for %j', async (change) => {
     const originalSpawn = Bun.spawn;
     const first = createFakeClaudeProcess({ onEnd: () => null });
     const second = createFakeClaudeProcess();
@@ -1940,7 +2453,7 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
 
       const resumed = runtime.runClaudeTurn(startOptions({
         command: 'restart after config change',
-        thinkingMode: 'high',
+        ...change,
       }));
       for (
         let attempt = 0;
@@ -1958,6 +2471,38 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
       expect(Bun.spawn).toHaveBeenCalledTimes(2);
     } finally {
       await runtime?.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it('returns typed project-path refusals without retiring the active session', async () => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    Bun.spawn = mock(() => fake.proc);
+    const runtime = createRuntime();
+    const request = {
+      chatId: 'chat-1',
+      agentSessionId: 'expected-session',
+      previousProjectPath: '/tmp',
+      nextProjectPath: '/next',
+      nativePath: '/config/projects/tmp/expected-session.jsonl',
+    };
+
+    try {
+      const start = runtime.startClaudeCliSession(startOptions());
+      await waitForWrittenUserMessage(fake);
+      await expect(runtime.prepareClaudeProjectPathUpdate({ ...request, chatId: 'other-chat' }))
+        .rejects.toMatchObject({ code: 'SESSION_BUSY', message: 'Chat ID mismatch' });
+      await expect(runtime.prepareClaudeProjectPathUpdate(request))
+        .rejects.toMatchObject({ code: 'SESSION_BUSY', message: 'Cannot update project path while Claude is running' });
+      expect(fake.proc.stdin.end).not.toHaveBeenCalled();
+
+      await enqueueResult(fake);
+      await start;
+      await expect(runtime.prepareClaudeProjectPathUpdate(request)).resolves.toBeUndefined();
+      expect(fake.proc.stdin.end).toHaveBeenCalledTimes(1);
+    } finally {
+      await runtime.shutdown();
       Bun.spawn = originalSpawn;
     }
   });
@@ -2024,6 +2569,31 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
     } finally {
       globalThis.setTimeout = originalSetTimeout;
       runtime?.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it('keeps repeated releases pending until the retired process exits', async () => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess({ onEnd: () => null });
+    Bun.spawn = mock(() => fake.proc);
+    const runtime = createRuntime();
+    try {
+      const start = runtime.startClaudeCliSession(startOptions());
+      await enqueueResult(fake);
+      await start;
+      const completed = [];
+      const first = runtime.releaseSession('chat-1', 'expected-session').then(() => completed.push('first'));
+      const second = runtime.releaseSession('chat-1', 'expected-session').then(() => completed.push('second'));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(completed).toEqual([]);
+      fake.exit(0);
+      await Promise.all([first, second]);
+      expect(completed).toHaveLength(2);
+      expect(fake.proc.stdin.end).toHaveBeenCalledTimes(1);
+    } finally {
+      fake.exit(0);
+      await runtime.shutdown();
       Bun.spawn = originalSpawn;
     }
   });

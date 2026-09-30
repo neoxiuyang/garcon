@@ -1,9 +1,12 @@
+<p align="center">
+  <img src="docs/brand/garcon-fork-tail-forest.svg" alt="" width="96" />
+</p>
 <h1 align="center">Garcon</h1>
 
-<p align="center"><strong>Run the agents. Steer the work. Ship the change.</strong></p>
+<p align="center"><strong>Run the agents. See the work. Ship the change.</strong></p>
 
 <p align="center">
-  Garcon is a self-hosted workspace for coding agents. Run Claude Code, Codex, Cursor Agent, OpenCode, Amp, Factory Droid, and Pi side by side on the machine that has your code, redirect active work, and review, commit, and ship without leaving the browser.
+  Garcon is a self-hosted visual workspace for coding agents. Run Claude Code, Codex, Cursor Agent, OpenCode, Amp, Factory Droid, and Pi side by side, coordinate their work, and move from prompt to reviewed commit without leaving the browser.
 </p>
 
 <p align="center">
@@ -14,14 +17,14 @@
 </p>
 
 <p align="center">
-  <a href="screenshots/readme-parallel-agents-dark.png">
-    <img src="screenshots/readme-parallel-agents-dark.png" alt="A dark Garcon workspace with four tiled windows showing two collaborating agent chats, Chat Map, and Git with window-local tabs" width="100%" />
+  <a href="screenshots/readme-agent-coordination-dark.png">
+    <img src="screenshots/readme-agent-coordination-dark.png" alt="Garcon's dark windowed workspace showing a delegated agent result, Chat Map lineage across 33 chats, and project files" width="100%" />
   </a>
 </p>
 
-<p align="center"><em>Arrange the whole development loop as window-local tabs: agent chats, Chat Map, Git, files, terminals, history, and pull requests.</em></p>
+<p align="center"><em>Keep delegated results, chat lineage, files, terminals, and Git visible in one resizable workspace.</em></p>
 
-Agents, terminals, files, Git, and pull request commands run on the Garcon host under your account, using the agent logins and model endpoints you configure.
+Garcon runs agents, terminals, files, Git, and pull request commands on the host under your account, using the agent logins and model endpoints you configure.
 
 ## Quick Start
 
@@ -38,58 +41,72 @@ Requirements:
 
 - [Bun](https://bun.sh/), `git`, and a modern browser.
 - At least one working coding agent or API provider.
-- Optional pull request support: an authenticated GitHub CLI on the Garcon host. The Pull Requests tab stays hidden when `gh` is unavailable.
+- Optional pull request support: an authenticated GitHub CLI on the Garcon host.
 
-For a containerized install, set `GARCON_PROJECT_DIR`, `GARCON_UID`, and `GARCON_GID` in `.env`, then run `docker compose up --build -d`. See the [Docker guide](docs/docker.md) for volumes, agent login, Git, SSH, and toolchain setup.
+Garcon publishes an official multi-platform container image for every commit on `main`:
+
+```bash
+docker pull ghcr.io/cfal/garcon:main
+```
+
+The [Docker guide](docs/docker.md) covers running the published image, building the current checkout, image tags, volumes, agent login, Git, SSH, and toolchains.
 
 ## Why Garcon
 
-The terminal is excellent for one focused agent session. It gets harder when several agents are working, one needs approval, another has finished, and the resulting change still needs review.
+One agent chat is easy. The hard part begins when several agents are running, one needs approval, another has finished, and their changes still need to be understood and shipped.
 
-Garcon keeps the full loop together:
+Garcon keeps that development loop coherent:
 
-- **Build the workspace around the task.** Tile up to four resizable windows, keep each window's chats, files, terminals, Git, history, pull requests, and Chat Map in local tabs, then drag tabs or chats between windows.
-- **Steer without waiting.** Queue the next instruction, interrupt or redirect the active turn, approve tool use, answer agent questions, pause the queue, or stop work in place.
-- **Review the real change.** Browse and edit files, use a terminal, inspect rendered reasoning, tool calls, edits, and diagrams, then stage individual lines, hunks, files, or folders.
-- **Coordinate agents visibly.** Send provenance-labeled messages between chats, record delegated parents, and navigate fork, handoff, and delegation lineage in Chat Map.
-- **Find and organize the work.** Group chats by activity or project, search metadata and indexed transcripts, save filters, tag, pin, archive, share read-only snapshots, and schedule prompts.
-- **Move context deliberately.** Fork where the provider supports it, export complete Markdown or XML transcripts, create token-budgeted handoff artifacts, or delegate into a fresh chat.
-- **Close the loop from anywhere.** Work with branches, worktrees, history, pull requests, commits, and pushes from desktop or phone, with optional Telegram alerts when attention is needed.
+- **Orchestrate visually.** Tile up to four resizable windows, move local tabs between them, organize live chats on durable canvases, track work on tag-driven boards, and inspect fork, handoff, and delegation lineage in Chat Map.
+- **Stay in control of every turn.** Queue and reorder instructions, steer active work, approve tools, answer agent questions, pause the queue, interrupt, or stop without losing the transcript.
+- **Coordinate agents visibly.** Exchange provenance-labeled messages between chats, launch delegated children, receive their final results, and keep parentage auditable instead of hiding it in a side channel.
+- **Track durable work.** Create workspace tickets in a list or status board, assign and claim work, discuss progress, and retain attributed change history across chat deletion and server restarts.
+- **Review the real change.** Browse and edit files, run terminals, inspect reasoning and tool calls, review diffs, then stage individual lines, hunks, files, or folders before committing and pushing.
+- **Find and reuse context.** Search chat metadata and indexed transcripts, save filters, tag, pin, archive, export Markdown or XML, build bounded handoffs, share snapshots, and schedule prompts.
+- **Work from any screen.** Use the responsive workspace on desktop or phone and choose Classic, Phosphor, or colorblind-aware themes in light or dark mode.
 
 ## See It In Action
 
-<p align="center"><strong>Agents that can coordinate</strong></p>
-
 <p align="center">
-  <a href="screenshots/readme-agent-steering.png">
-    <img src="screenshots/readme-agent-steering.png" alt="A light Garcon workspace with two agent chats showing a provenance-labeled inter-agent review message and the resulting response" width="100%" />
+  <a href="screenshots/readme-chat-canvas-dark.png">
+    <img src="screenshots/readme-chat-canvas-dark.png" alt="Garcon Chat Canvas in dark mode with 24 content-rich chat cards arranged into connected Research, Implementation, Review, and Validation and Release boxes" width="100%" />
   </a>
 </p>
 
-<p align="center">An agent can discover its chat ID and message up to 16 peers. Garcon preserves the sender, transcript, and delivery outcome, whether the target is idle or already running.</p>
+<p align="center"><strong>Shape parallel work on a canvas.</strong> Group live chats into named boxes, connect related work, save multiple canvases, and switch to a structured list when that view fits better.</p>
+
+<p align="center">
+  <a href="screenshots/readme-chat-board-light.png">
+    <img src="screenshots/readme-chat-board-light.png" alt="Garcon Chat Board in light mode with 32 detailed chats distributed across Backlog, In progress, Review, and Done columns" width="100%" />
+  </a>
+</p>
+
+<p align="center"><strong>Turn live metadata into a delivery board.</strong> Define columns from chat filters and move work by applying the configured tag transitions.</p>
+
+<p align="center">
+  <a href="screenshots/readme-development-loop-dark.png">
+    <img src="screenshots/readme-development-loop-dark.png" alt="Garcon's dark workspace showing a detailed agent chat, a passing test run in a terminal, and staged, unstaged, and untracked Git changes" width="100%" />
+  </a>
+</p>
+
+<p align="center"><strong>Keep the development loop together.</strong> Follow the agent, run focused checks, inspect changed files, stage precisely, and commit from the same workspace.</p>
 
 <table>
   <tr>
-    <td width="70%" align="center">
-      <a href="screenshots/readme-git-review.png">
-        <img src="screenshots/readme-git-review.png" alt="Garcon's dark windowed workspace showing the Git workbench beside an agent chat and terminal" width="100%" />
+    <td width="50%" align="center">
+      <a href="screenshots/readme-mobile-coordination-dark.png">
+        <img src="screenshots/readme-mobile-coordination-dark.png" alt="Garcon on mobile showing a completed delegated agent review with detailed checks and bottom workspace navigation" width="100%" />
       </a>
     </td>
-    <td width="30%" align="center">
-      <a href="screenshots/readme-mobile-workspace.png">
-        <img src="screenshots/readme-mobile-workspace.png" alt="A mobile Garcon workspace showing a detailed agent chat, workspace navigation, and active task context" width="100%" />
+    <td width="50%" align="center">
+      <a href="screenshots/readme-mobile-canvas-light.png">
+        <img src="screenshots/readme-mobile-canvas-light.png" alt="Garcon Chat Canvas list view on mobile showing detailed chats in the Research workstream" width="100%" />
       </a>
     </td>
   </tr>
   <tr>
-    <td align="center">
-      <strong>Review and ship</strong><br />
-      Inspect the actual diff, stage only what belongs, commit, and push.
-    </td>
-    <td align="center">
-      <strong>Stay in control</strong><br />
-      Check progress, steer, or unblock the same work from your phone.
-    </td>
+    <td align="center"><strong>Steer and unblock from anywhere.</strong></td>
+    <td align="center"><strong>Carry the same visual plan to mobile.</strong></td>
   </tr>
 </table>
 
@@ -101,36 +118,42 @@ Garcon keeps the full loop together:
 
 **Provider presets and discovery:** Ollama, OpenRouter, Gemini, Fireworks, Together, Alibaba Cloud, Z.AI, and custom OpenAI or Anthropic compatible services.
 
-Use an existing agent login or subscription where its CLI supports one, or configure API providers in Settings. Each chat keeps its own agent, model, effort, and permission settings where supported. CLI-backed agents retain native history where supported; direct API-backed chats live in Garcon.
+Use an existing agent login or subscription where its CLI supports one, or configure API providers in Settings. Each chat keeps its own agent, model, effort, permission, provider, endpoint, and preamble settings where supported.
+
+Claude Code requires version 2.1.238 or newer. A model ending in `[Nk]` sets a per-chat auto-compaction window without a per-model configuration table. For example, `gpt-6-astra[922k]` launches Claude with `--model gpt-6-astra[1m] --autocompact 922k`; Claude strips `[1m]` before calling the provider. `N` must be an integer from 100 through 1000 (thousands of tokens). The suffix should reflect the model's supported **input** limit, not input plus output; Claude reserves additional compaction headroom below it. Garcon retains the annotated model in the chat configuration. Custom endpoints must include that exact annotated ID in their model catalog.
+
+Existing `[1m]` names keep Claude's native compaction policy. An explicit `[Nk]` annotation overrides `CLAUDE_CODE_AUTO_COMPACT_WINDOW` for that child process only; other environment and Claude settings remain in effect. Changes between numeric caps use a verified runtime control between turns without restarting. The control updates the child process's environment, which may also be inherited by its tools. Adding or removing a numeric cap, changing other startup-only options, or failing runtime verification resumes the same native session in a new process. Initial launches and one-shot queries retain `--autocompact`. See [Claude's context-window documentation](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction).
 
 ## Automate And Delegate
 
-Garcon's CLI starts or resumes ordinary visible chats through an already-running server. It also records delegated parentage, queries the live agent and model catalog, observes exact turns, exports transcripts, builds bounded handoff artifacts, appends presentation-only rows, delivers asynchronous work, steers active turns, and stops execution.
+The CLI drives ordinary visible Garcon chats through an already-running server. It covers live catalog discovery, synchronous or detached starts and resumes, steering, exact-turn waiting, status and fenced permission decisions, chat metadata, transcript search and bounded reads, export, handoff, and stop controls.
 
 ```bash
-# Start a visible delegated chat and record its lineage in Chat Map.
-bun cli/main.ts --workspace default --cwd /path/to/project \
-  --parent 1785337200123456 \
-  --agent codex --model gpt-5.4 --permissions acceptEdits \
-  "Implement the validation and run its focused tests."
+# Start detached work with explicit lineage.
+bun cli/main.ts --runtime controller start-async --cwd /path/to/project \
+  --parent 1785337200123456 --agent codex --model gpt-5.4 \
+  --permissions acceptEdits "Implement the validation and run focused tests."
 
-# Deliver a new turn, or steer the target when it is already busy.
-bun cli/main.ts --workspace default send-async 1785337200123456 \
+# Find prior work, then read exact context around a durable transcript row.
+bun cli/main.ts --runtime controller search '"version bump"' --json
+bun cli/main.ts --runtime controller read 1785337200123456 84 -B 5 -A 5
+
+# Inspect or steer work without creating a hidden session.
+bun cli/main.ts --runtime controller status 1785337200123456 --messages 20
+bun cli/main.ts --runtime controller resume-async 1785337200123456 \
   --allow-steer "Address the review finding and rerun the tests."
-
-# Observe the chat or export its complete authoritative transcript.
-bun cli/main.ts --workspace default status 1785337200123456 --messages 20
-bun cli/main.ts --workspace default export 1785337200123456 \
-  --format xml --output transcript.xml
 ```
 
-See the [CLI and server guide](docs/cli.md) for server configuration, catalog discovery, message presentation, reattachment, status, export, handoff, queue behavior, and connection rules. `bun run build-exe` produces `garcon-cli-linux-x64` and `garcon-cli-darwin-arm64` when a repository checkout is not the desired invocation path.
+See the [CLI and server guide](docs/cli.md) for the full command and connection reference. `bun run build-exe` produces standalone Linux x64 and macOS arm64 executables.
 
-The companion [cfal/garcon-skills](https://github.com/cfal/garcon-skills) repository exposes this control plane to Claude, Codex, Pi, and other skill-aware agents:
+The companion [cfal/garcon-skills](https://github.com/cfal/garcon-skills) package exposes the same control plane to Claude, Codex, Pi, and other skill-aware agents:
 
-- `garcon-agent` validates live agent, provider, model, permission, and effort choices before starting or resuming a visible chat.
-- `garcon-message` sends in-band messages between one or many existing chats, visible by default and anonymous only when explicitly requested.
-- `garcon-amp` surrounds a durable parent agent with fresh Oracle, Finder, Librarian, and Reporter specialists for review, repository retrieval, external evidence, and transcript extraction.
+- `garcon-captain` searches, reads, organizes, monitors, and coordinates chats; `garcon-agent` starts or resumes a selected agent through the CLI.
+- `garcon-task` starts, resumes, stops, or removes delegated child chats and returns their final output; `garcon-message` exchanges in-band messages with up to 16 existing chats.
+- `garcon-schedule` creates future or recurring prompts for the current chat; `garcon-amp` equips a parent with fresh Oracle, Finder, Librarian, and Reporter specialists.
+- `garcon-ticket` manages durable workspace tickets from a chat.
+
+Garcon also installs six editable preambles: a Captain control room for CLI-based chat discovery and coordination, plus the in-chat protocols for chat identity, inter-chat messages, delegated agents, scheduled prompts, and tickets. They are excluded from automatic defaults but can be selected per chat. Fresh workspaces receive all six; existing workspaces receive only missing entries on startup, without overwriting edits or restoring deleted entries. The companion skills provide deeper workflows and Garcon-Amp orchestration.
 
 ```bash
 git clone https://github.com/cfal/garcon-skills.git
@@ -138,9 +161,19 @@ cd garcon-skills
 ./link.sh
 ```
 
-The skills resolve `garcon-cli` from `PATH`, `$HOME/garcon`, or `/garcon`. Inter-agent messages remain ordinary, auditable transcript input; delegated chats keep explicit lineage instead of relying on a hidden side channel.
+The installer links the skills for Claude, Codex, Pi, and other compatible agents. Messages, delegated work, results, and lineage remain visible in Garcon.
 
-Under the hood, `<garcon-get-chat-id />` gives an agent its runtime identity and `<garcon-send-message>` delivers a bounded message to up to 16 explicit chat IDs. Garcon infers the visible sender, supports deliberate anonymity, and creates no automatic replies.
+## Tickets
+
+Open **Tickets** from a workspace window's add menu. Create work without starting a chat, switch between list and board, and filter by project, status, priority, label, assignee, or readiness. The detail pane shares properties, comments, relationships, and activity across both layouts. On narrow screens, Back returns to the collection. Status menus provide a keyboard equivalent to board dragging; closing asks for Done or Canceled. Moving a card changes only its status, not its assignee.
+
+Project is an editable grouping string, not a directory permission. Enter any name, use an exact project filter, or accept the default from the selected chat's repository/folder. If Git fails or cannot identify the primary checkout, the default is the chat's project path. Tickets are also available through the [CLI](docs/cli.md#tickets) and the `garcon-ticket-*` agent commands. Agent command settings do not disable human ticket management.
+
+Drafts stay in the current browser tab's recovery storage when available. Save and comment shortcuts use Cmd/Ctrl+Enter; Enter in a multiline field inserts a newline. After an uncertain save, **Retry same request** confirms the original operation and refreshes current server values. Conflicts preserve local text for review. Recovery is not a backup: copy text before closing if storage reports a warning. Different accounts and replacement ticket databases never inherit a draft's write authority.
+
+Comment removal retains previous text in activity history; it is not redaction. Tickets live in the workspace's `tickets.sqlite`, independently of chats and transcripts. Back up a live store through SQLite's backup API or `VACUUM INTO`, not by copying only the main file while WAL writes are active. A damaged or unknown-schema store is left unavailable for explicit recovery, never rebuilt from transcripts.
+
+Activity's **Open source** opens the originating chat at the visible ticket-command result, including older rows outside the loaded transcript. If the transcript was reloaded or the exact result is missing, it opens the chat with a notification instead. Deleted chats cannot be opened. Source addresses remain immutable; navigation never substitutes a row from a replacement transcript.
 
 ## Trusted Local Use
 
@@ -152,7 +185,7 @@ bun run start --disable-auth
 GARCON_DISABLE_AUTH=true bun run start
 ```
 
-Do not expose an unauthenticated instance to an untrusted network. Garcon does not sandbox agents or their commands. Review the [security notes](docs/security.md), including WebSocket token logging considerations, before exposing Garcon beyond a trusted network.
+Do not expose an unauthenticated instance to an untrusted network. Garcon does not sandbox agents or their commands. Review the [security notes](docs/security.md) before exposing it beyond a trusted network.
 
 ## Build And Develop
 

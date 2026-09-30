@@ -1,16 +1,23 @@
 import { cleanup, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FileTreeResponse } from '$shared/file-contracts';
+import { browserCanvasRecovery } from '$lib/chat-canvas/canvas-recovery';
+import { canvas } from '$lib/chat-canvas/__tests__/canvas-fixtures';
 import { CommitController } from '$lib/git/commit/commit-controller.svelte.js';
 import { createGitSurfaceTestDeps } from '$lib/git/__tests__/git-surface-test-deps.js';
 import { PullRequestsStore } from '$lib/git/pull-requests/pull-requests-store.svelte.js';
+import type { ChatBoardApi } from '$lib/api/chat-boards.js';
+import { ChatBoardController } from '$lib/chat-board/catalog/chat-board-controller.svelte.js';
+import { ChatBoardInvalidationHub } from '$lib/chat-board/catalog/chat-board-invalidation-hub.js';
 import { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
 import SingletonSurfaceRegistryTemplateHost from './SingletonSurfaceRegistryTemplateHost.svelte';
+import { ticketTestHarness } from '$lib/components/tickets/__tests__/ticket-test-harness';
 
 const registries: SingletonSurfaceRegistry[] = [];
 
 afterEach(() => {
 	cleanup();
+	sessionStorage.clear();
 	for (const registry of registries.splice(0)) registry.destroy();
 });
 
@@ -53,6 +60,11 @@ function createRegistry() {
 		setPresentationVisible: ReturnType<typeof vi.fn>;
 		dispose: ReturnType<typeof vi.fn>;
 	}> = [];
+	const chatBoards: Array<{
+		setProjectState: ReturnType<typeof vi.fn>;
+		setPresentationVisible: ReturnType<typeof vi.fn>;
+		dispose: ReturnType<typeof vi.fn>;
+	}> = [];
 	const gitSurfaceDeps = createGitSurfaceTestDeps();
 	const registry = new SingletonSurfaceRegistry({
 		...gitSurfaceDeps,
@@ -77,22 +89,137 @@ function createRegistry() {
 			pullRequestsStores.push(tracked);
 			return controller;
 		},
+		createChatBoard: () => {
+			const api = {
+				load: vi.fn(async () => ({ revision: 0, boards: [] })),
+				create: vi.fn(),
+				update: vi.fn(),
+				remove: vi.fn(),
+				reorder: vi.fn(),
+			} satisfies ChatBoardApi;
+			const controller = new ChatBoardController({
+				api,
+				invalidations: new ChatBoardInvalidationHub(),
+				preferences: {
+					get selectedBoardId() {
+						return null;
+					},
+					setSelectedBoardId() {},
+					get itemLayout() {
+						return 'compact' as const;
+					},
+					setItemLayout() {},
+					getActiveColumnId() {
+						return null;
+					},
+					setActiveColumnId() {},
+					pruneActiveColumns() {},
+				},
+			});
+			chatBoards.push({
+				setProjectState: vi.spyOn(controller, 'setProjectState'),
+				setPresentationVisible: vi.spyOn(controller, 'setPresentationVisible'),
+				dispose: vi.spyOn(controller, 'dispose'),
+			});
+			return controller;
+		},
 	});
 	registries.push(registry);
 	return {
 		registry,
 		commits,
 		pullRequestsStores,
+		chatBoards,
 		comparisonPreferences: gitSurfaceDeps.comparisonPreferences,
 	};
 }
 
 describe('SingletonSurfaceRegistry', () => {
+	it('constructs Tickets lazily and retains its global controller across visibility and project changes', async () => {
+		const harness = ticketTestHarness();
+		const createTickets = vi.fn(() => harness.controller);
+		const gitDeps = createGitSurfaceTestDeps();
+		const registry = new SingletonSurfaceRegistry({
+			...gitDeps,
+			createTickets,
+			createCommit: () => new CommitController(gitDeps),
+			createPullRequests: () => new PullRequestsStore(),
+		});
+		registries.push(registry);
+		expect(registry.ticketsIfPresent()).toBeNull();
+		expect(createTickets).not.toHaveBeenCalled();
+		registry.setPresentationVisible('tickets', true);
+		const tickets = registry.tickets();
+		await tickets.refresh();
+		expect(harness.api.bootstrap).toHaveBeenCalledOnce();
+		expect(registry.hasVisibleProjectSurface).toBe(false);
+		registry.setPresentationVisible('tickets', false);
+		expect(registry.tickets()).toBe(tickets);
+		const dispose = vi.spyOn(tickets, 'dispose');
+		registry.disposeSurface('tickets');
+		expect(dispose).toHaveBeenCalledOnce();
+		expect(registry.ticketsIfPresent()).toBeNull();
+	});
+	it('retains the Tickets exit guard after closing a renderer with old-store recovery', () => {
+		const harness = ticketTestHarness();
+		const gitDeps = createGitSurfaceTestDeps();
+		const registry = new SingletonSurfaceRegistry({
+			...gitDeps,
+			createTickets: () => harness.controller,
+			createCommit: () => new CommitController(gitDeps),
+			createPullRequests: () => new PullRequestsStore(),
+		});
+		registries.push(registry);
+		const tickets = registry.tickets();
+		tickets.drafts.oldEntries = [
+			{
+				partition: {
+					storeId: '22222222-2222-4222-8222-222222222222',
+					viewerKey: 'synthetic-viewer',
+				},
+				entry: { key: 'synthetic-old-recovery', raw: 'Synthetic old-store draft', draft: null },
+			},
+		];
+		registry.disposeSurface('tickets');
+		expect(registry.ticketsIfPresent()).toBe(tickets);
+		const exit = new Event('beforeunload', { cancelable: true });
+		window.dispatchEvent(exit);
+		expect(exit.defaultPrevented).toBe(true);
+		registry.destroy();
+		const destroyedExit = new Event('beforeunload', { cancelable: true });
+		window.dispatchEvent(destroyedExit);
+		expect(destroyedExit.defaultPrevented).toBe(false);
+	});
+	it('protects recovered drafts before opening Canvas', () => {
+		browserCanvasRecovery.write(canvas());
+		const { registry } = createRegistry();
+		expect(registry.chatCanvasIfPresent()).toBeNull();
+		const exit = new Event('beforeunload', { cancelable: true });
+		window.dispatchEvent(exit);
+		expect(exit.defaultPrevented).toBe(true);
+	});
+
+	it('keeps inactive Canvas drafts protected after closing the surface', () => {
+		const { registry } = createRegistry();
+		registry.chatCanvas();
+		browserCanvasRecovery.write(canvas());
+		registry.disposeSurface('chat-canvas');
+		expect(registry.chatCanvasIfPresent()).toBeNull();
+		const exit = new Event('beforeunload', { cancelable: true });
+		window.dispatchEvent(exit);
+		expect(exit.defaultPrevented).toBe(true);
+		registry.destroy();
+		const destroyedExit = new Event('beforeunload', { cancelable: true });
+		window.dispatchEvent(destroyedExit);
+		expect(destroyedExit.defaultPrevented).toBe(false);
+	});
+
 	it('retains singleton context while a selected draft resolves', () => {
 		const { registry, commits, pullRequestsStores } = createRegistry();
 		registry.setProjectState({
 			kind: 'available',
 			project: {
+				target: { kind: 'chat' as const, chatId: 'chat-a', projectPath: '/project-a' },
 				chatId: 'chat-a',
 				projectPath: '/project-a',
 				effectiveProjectKey: '/canonical/a',
@@ -105,6 +232,7 @@ describe('SingletonSurfaceRegistry', () => {
 		const resolving = {
 			kind: 'resolving' as const,
 			context: {
+				target: { kind: 'chat' as const, chatId: 'draft-b', projectPath: '/project-b' },
 				chatId: 'draft-b',
 				projectPath: '/project-b',
 				effectiveProjectKey: null,
@@ -126,22 +254,32 @@ describe('SingletonSurfaceRegistry', () => {
 		registry.setPresentationVisible('git', true);
 		registry.setPresentationVisible('files', true);
 		registry.setPresentationVisible('chat-map', true);
+		registry.setPresentationVisible('chat-canvas', true);
+		const chatCanvas = registry.chatCanvas();
+		registry.setPresentationVisible('chat-board', true);
 		const git = registry.gitWorkbench();
 		const files = registry.files();
 		const chatMap = registry.chatMap();
+		const chatBoard = registry.chatBoard();
 		chatMap.setQuery('retained query');
-		git.target.showTargetDialog = true;
+		chatCanvas.view = 'list';
+		git.target.projectSelection.showFolderDialog = true;
 
 		registry.setPresentationVisible('git', false);
 		registry.setPresentationVisible('files', false);
 		registry.setPresentationVisible('chat-map', false);
+		registry.setPresentationVisible('chat-canvas', false);
+		registry.setPresentationVisible('chat-board', false);
 
 		expect(registry.gitWorkbench()).toBe(git);
 		expect(registry.files()).toBe(files);
 		expect(registry.chatMap()).toBe(chatMap);
+		expect(registry.chatCanvas()).toBe(chatCanvas);
+		expect(registry.chatBoard()).toBe(chatBoard);
 		expect(chatMap.query).toBe('retained query');
+		expect(chatCanvas.view).toBe('list');
 		expect(git.presentationVisible).toBe(false);
-		expect(git.target.showTargetDialog).toBe(false);
+		expect(git.target.projectSelection.showFolderDialog).toBe(false);
 		expect(files.presentationVisible).toBe(false);
 	});
 
@@ -184,20 +322,60 @@ describe('SingletonSurfaceRegistry', () => {
 		const firstPullRequests = registry.pullRequests();
 		const firstCommit = registry.commit();
 		const firstChatMap = registry.chatMap();
+		const firstChatCanvas = registry.chatCanvas();
+		const disposeChatCanvas = vi.spyOn(firstChatCanvas, 'dispose');
+		const firstChatBoard = registry.chatBoard();
 
 		registry.disposeSurface('git');
 		registry.disposeSurface('files');
 		registry.disposeSurface('pull-requests');
 		registry.disposeSurface('commit');
 		registry.disposeSurface('chat-map');
+		registry.disposeSurface('chat-board');
+
+		expect(registry.chatCanvas()).toBe(firstChatCanvas);
+		expect(disposeChatCanvas).not.toHaveBeenCalled();
+		registry.disposeSurface('chat-canvas');
 
 		expect(registry.gitWorkbench()).not.toBe(firstGit);
 		expect(registry.files()).not.toBe(firstFiles);
 		expect(registry.pullRequests()).not.toBe(firstPullRequests);
 		expect(registry.commit()).not.toBe(firstCommit);
 		expect(registry.chatMap()).not.toBe(firstChatMap);
+		expect(registry.chatCanvas()).not.toBe(firstChatCanvas);
+		expect(disposeChatCanvas).toHaveBeenCalledOnce();
+		expect(registry.chatBoard()).not.toBe(firstChatBoard);
 		expect(firstPullRequests.dispose).toHaveBeenCalledOnce();
 		expect(firstCommit.dispose).toHaveBeenCalledOnce();
+	});
+
+	it('does not classify Chat Map or Canvas as project surfaces', () => {
+		const { registry } = createRegistry();
+		registry.setPresentationVisible('chat-map', true);
+		registry.setPresentationVisible('chat-canvas', true);
+
+		expect(registry.hasVisibleProjectSurface).toBe(false);
+		registry.setPresentationVisible('git', true);
+		expect(registry.hasVisibleProjectSurface).toBe(true);
+	});
+
+	it('keeps Chat Board global and out of project-dependent visibility', () => {
+		const { registry, chatBoards } = createRegistry();
+		registry.setPresentationVisible('chat-board', true);
+		const board = registry.chatBoard();
+		expect(registry.hasVisibleProjectSurface).toBe(false);
+
+		registry.setProjectState({
+			kind: 'available',
+			project: {
+				target: { kind: 'chat' as const, chatId: 'chat-a', projectPath: '/project-a' },
+				chatId: 'chat-a',
+				projectPath: '/project-a',
+				effectiveProjectKey: '/canonical/a',
+			},
+		});
+		expect(registry.chatBoard()).toBe(board);
+		expect(chatBoards[0]?.setProjectState).toHaveBeenCalled();
 	});
 
 	it('constructs independent Workbench, History, and Compare controllers', () => {
@@ -225,18 +403,26 @@ describe('SingletonSurfaceRegistry', () => {
 			toRevision: 'HEAD',
 			mode: 'direct' as const,
 		};
-		comparisonPreferences.rememberChat('chat-a', specification);
+		comparisonPreferences.rememberChat({ executorId: 'local', chatId: 'chat-a' }, specification);
 		registry.gitCompare();
 
 		registry.disposeSurface('git-compare');
-		expect(comparisonPreferences.recall({ chatId: 'chat-a', projectPath: '/project-a' })).toEqual(
-			specification,
-		);
+		expect(
+			comparisonPreferences.recall({
+				executorId: 'local',
+				chatId: 'chat-a',
+				projectPath: '/project-a',
+			}),
+		).toEqual(specification);
 
 		registry.destroy();
-		expect(comparisonPreferences.recall({ chatId: 'chat-a', projectPath: '/project-a' })).toEqual(
-			specification,
-		);
+		expect(
+			comparisonPreferences.recall({
+				executorId: 'local',
+				chatId: 'chat-a',
+				projectPath: '/project-a',
+			}),
+		).toEqual(specification);
 	});
 
 	it('routes visibility for every singleton through one lifecycle owner', () => {

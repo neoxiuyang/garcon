@@ -1,6 +1,6 @@
 # Transcript Ledger V5 Conformance Test Suite
 
-Status: Revision 29 integrated catalog. PR #500 release acceptance is anchored
+Status: Revision 41 integrated catalog. PR #500 release acceptance is anchored
 historically at squash merge
 `80540fc80399957ebcfe18cb2c2a741938e5cf64`; the current post-merge corrections
 include PR #518, PR #521 presentation-only chat rows, the PR #527 native-drift
@@ -11,13 +11,56 @@ and has no merge anchor yet. Revision 23 adds ordinary user transcript export;
 revision 24 makes its rendered artifacts transcript-first and succinct.
 Revision 29 permits a settled chat-ID request to dispatch again within the same
 long-lived provider turn.
+Revision 30 adds provider-neutral preamble boundaries, atomic title-only
+application notices, receipt-proven native sanitation, and the lazy catalog
+browser workflow.
+Revision 31 removes the per-application frame and receipt identifier; exact
+length and SHA-256 remain the sole native-sanitation proof.
+Revision 32 expands the shared `{{chat_id}}` token in preamble bodies with the
+target chat ID, validates the expanded combined budget, and documents the
+token below the preamble composer.
+Revision 33 defines receipt SHA-256 over exact JavaScript UTF-16 code units in
+little-endian order, preventing lone-surrogate replacement from aliasing a
+distinct same-length prefix during native sanitation.
+Revision 34 makes a native occurrence mandatory after a provider-origin
+terminal proves the preamble turn completed; persistence lag fails retryably
+before Reload cutover or native-fidelity target publication.
+Revision 36 adds revisioned ordered per-chat preamble selections, canonical
+UUID-v4 catalog identity with permanent retirement, registry-first live Save,
+and distinct title-only update notices. Missing selected IDs remain durable and
+skip safely; omitted creation defaults, explicit empty, inheritance, selected
+order, direct/queued admission serialization, and REST/WebSocket/browser
+contracts become conformance obligations.
+
+Revision 35 makes automatic compaction boundaries visible as best-effort live
+provider rows without adding native Reload reconstruction.
+
+Revision 37 reconciles the governing design with the Direct native-session
+behavior already implemented in PR #549 (`61ebb144a`) and covered below:
+provider-owned durable JSONL and resume, native Reload, null legacy-import and
+native-activity facets, and persisted Responses checkpoints. Ledger context
+folds supply new-session seeds and carryover, not universal per-turn resume
+context. This documentation correction adds no cases or runtime obligations.
+
+Revision 38 allows explicitly selected, in-scope preambles when automatic
+catalog inclusion is disabled. Revision 39 distinguishes combined-tool warm
+windows from bounded cold-cache restoration and treats collapsed tool groups
+as client-only projections of individually addressed ledger rows.
+
+Revision 40 makes the complete provider integration an executor boundary:
+events reach the ledger through instance-scoped producer bindings, and remote
+delivery is bounded and ordered. Revision 41 resumes remote producer bindings
+across an executor disconnect within a bounded grace, settles launches whose
+replies were lost with a session, and runs whole-view staging, copying, and
+deletion in bounded steps. Neither revision adds inventory IDs; the inventory
+has been unchanged since PR #691.
 
 Governing artifact:
 
-- `docs/transcript-ledger-v5-design.md`, revision 29, SHA-256
-  `ddfcd00add9ae059d07b98bb3acdd1a0903fe1fa184d01d967a236a909f4c606`
+- `docs/transcript-ledger-v5-design.md`, revision 41, SHA-256
+  `4a9cd1beb0e3ed680b2ac0e2465279da4751f3c3413935fcbc8925f4d6d599a3`
 
-Current inventory: 411 discovered stable IDs, validated by
+Current inventory: 419 discovered stable IDs, validated by
 `scripts/validate-transcript-ledger-v5-cases.js` against
 `scripts/conformance/transcript-ledger-v5-cases.txt`. The PR #500 squash merge
 above is the historical acceptance anchor for the first 256. Later cases are
@@ -192,17 +235,23 @@ interface ExpectedTranscriptRow {
 
 The required browser assertions are:
 
-- DOM row order equals ordinal order.
-- Every inspected row has the expected address, type, and exact text.
-- Equal-content occurrences retain separate addresses and DOM rows.
-- The final conversational ordinal is mounted and visible at the live edge.
+- Visible DOM rows preserve ledger ordinal order. A collapsed client-only tool
+  summary represents its member interval; expanding it restores individually
+  addressed rows in that order.
+- Every inspected row has the expected address, type, and exact text; a group
+  summary is checked against its exact member interval instead.
+- Equal-content occurrences retain separate addresses and, when expanded,
+  separate DOM rows.
+- The final conversational row, or its containing collapsed summary, is
+  mounted and visible at the live edge.
 - A sampled reading anchor stays connected and within one pixel on every
   animation frame during a claimed stable operation.
 - A null anchor frame, unmounted wrapper, ordinal inversion, or unexpected row
   removal fails immediately.
-- No ordinary earlier-page button appears except explicit error retry.
-- Bash uses remain individual rows and render `$ <command>` without a group
-  header or copy wrapper.
+- An ordinary earlier-page boundary appears only for a collapsed combined-tool
+  run with more history available; explicit error retry remains available.
+- With combination disabled or a group expanded, Bash uses remain individual
+  rows and render `$ <command>` without a copy wrapper.
 
 Compact and wide are environments for the same semantic requirement. They are
 separate cases only where layout, touch input, custom scrollbar behavior, or
@@ -233,7 +282,7 @@ release-only replay and hygiene evidence below.
 | 1     | `bun run test:transcript-inventory`   | Stable-ID discovery and inventory integrity                                  |
 | 2     | `git diff --check origin/main...HEAD` | Patch hygiene                                                                |
 | 3     | `bun run typecheck`                   | Provider packages, server, CLI, web, and integration contracts               |
-| 4     | `bun run check`                       | ESLint and Svelte diagnostics                                                |
+| 4     | `bun run check`                       | ESLint plus every typecheck, including Svelte diagnostics                    |
 | 5     | `bun run test`                        | Common, scripts, every provider unit, server unit, CLI, and web Vitest cases |
 | 6     | `bun run test:integration:server`     | Server black-box and required provider-scripted cases                        |
 | 7     | `bun run test:integration:e2e`        | Lightpanda browser behavior                                                  |
@@ -253,7 +302,7 @@ routine local testing.
 | ID          | Obligation                                                                                                                 | Required evidence             |
 | ----------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
 | TLV5-L01.01 | Ordinary paging, snapshots, and reconnect read only the current ledger view.                                               | Unit, server black-box        |
-| TLV5-L01.02 | Rendering, search, preview, context, carryover, fork lookup, and command attribution consume their specified ledger folds. | Unit matrix, server black-box |
+| TLV5-L01.02 | Rendering, search, preview, context seeding, carryover, fork lookup, and command attribution consume their specified ledger folds. | Unit matrix, server black-box |
 | TLV5-L01.03 | A share is a self-contained snapshot and is unaffected by reload or view deletion.                                         | Unit, server black-box        |
 | TLV5-L01.04 | Ordinary serving never reads provider-native or integration-private history.                                               | Static, provider scripted     |
 
@@ -321,7 +370,7 @@ routine local testing.
 | TLV5-L07.06 | A route survives Garcon terminal publication until its provider event source retires.                                                       | Provider unit, provider scripted                 |
 | TLV5-L07.07 | A failed new start does not retire an established source.                                                                                   | Provider unit, provider scripted                 |
 | TLV5-L07.08 | A rejected stale publish is absorbed at the provider dispatch boundary and cannot fail another chat.                                        | Provider scripted                                |
-| TLV5-L07.09 | `runExisting`, compaction, goal control, approval, cancellation, and error paths use the creating operation's publisher.                    | Provider unit, provider scripted where supported |
+| TLV5-L07.09 | `runExisting`, compaction, approval, cancellation, and error paths use the creating operation's publisher.                                  | Provider unit, provider scripted where supported |
 | TLV5-L07.10 | Provider-local route and callback state is released when its source can no longer emit.                                                     | Unit, soak                                       |
 
 ### L8 View Stability
@@ -383,6 +432,23 @@ routine local testing.
 | TLV5-CHAT-ID-DISCOVERY.05     | Every reference provider immediately receives one disclosure steer per eligible request during the requesting run; settled sequential same-run requests each receive one, and no synthetic user row becomes durable. | Claude, Codex, OpenCode, Pi scripted |
 | TLV5-CHAT-ID-DISCOVERY.06     | Disabled discovery strips the marker, emits exactly one typed error, and sends no disclosure to the provider.                           | Core unit, Claude scripted         |
 | TLV5-CHAT-ID-DISCOVERY.07     | Typed generic discovery failures render with error semantics.                                                                            | Web component                      |
+
+### Preambles
+
+| ID                    | Obligation                                                                                                                                            | Required evidence                                      |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| TLV5-PREAMBLE.01      | The public application notice contains only a fixed type plus unique immutable `{id, title}` snapshots; bodies, paths, scopes, revisions, and receipts are rejected. | Shared contract                                        |
+| TLV5-PREAMBLE.02      | A matched boundary expands active `{{chat_id}}` tokens with the target chat ID, commits one adjacent notice/input group atomically, stores its private proof and exact expanded-prefix receipt using SHA-256 over little-endian UTF-16 code units, and keeps the body only in the transient provider prefix; a zero match stores only the proof-bearing input. | Store and service unit                                 |
+| TLV5-PREAMBLE.03      | Lifecycle and selection-change boundaries resolve the chat's ordered selection against current in-scope catalog entries once, including manually selected entries with automatic inclusion off, and use that target chat ID for expansion; blocked provider slash input stores nothing and retains the complete boundary identity. | Core unit, server black-box, provider scripted         |
+| TLV5-PREAMBLE.04      | Reload and native-fidelity fork collect exact binding evidence, sanitize carried context before receipt-proven prefixes, hash exact UTF-16 code units without surrogate replacement, require one matching receipt signature before selecting the earliest unused exact receipt, reconstruct the notice and private input fields, tolerate absent native occurrences only without provider-completion proof, retry before publication when completed turns are not yet persisted, and fail closed on unprovable, ambiguous, or excess leading frames. | Native-import, Reload, fork, and scripted-provider unit |
+| TLV5-PREAMBLE.05      | Application notices render, freeze, share, and export with IDs/titles only while remaining absent from search, preview, resend, model context, and carryover input. | Canonical read-fold matrix and presentation tests      |
+| TLV5-PREAMBLE.06      | The lazy SPA catalog creates, edits, deletes, reorders, filters, disables, and re-enables entries; scoped rules retain independent nested flags, the composer identifies the supported `{{chat_id}}` token, and historical application/update rows remain title-only. | Component and Lightpanda browser behavior              |
+| TLV5-PREAMBLE.07      | Catalog IDs are server-generated canonical UUID v4 values; deletion atomically retires each ID forever under bounded version-2 storage, including ambiguous post-rename durability. | Shared/store contract and fault injection              |
+| TLV5-PREAMBLE.08      | Every chat persists a revisioned ordered ID list; missing and out-of-scope IDs remain selected with exact reasons but contribute no prefix, application notice, or slash block. Catalog `enabled` controls automatic defaults only; an in-scope manual selection applies. | Registry, resolution, and server black-box             |
+| TLV5-PREAMBLE.09      | Omitted new-chat selection resolves current server defaults, explicit empty means none, forks and continuations clone source-current IDs at revision zero, and agent switch preserves selection/revision. | Command, lifecycle, and server black-box               |
+| TLV5-PREAMBLE.10      | Existing-chat Save is view-qualified, revisioned, idempotent, registry-first, and serialized before the next direct/queued admission without changing active provider work; partial and unknown outcomes never claim rollback. | Service fault/concurrency unit and server black-box    |
+| TLV5-PREAMBLE.11      | `Preambles updated` is a distinct title-only notice with empty-state support and ordinary notice folds; REST/WebSocket/browser parsers reject malformed identity, projection, and ordering relationships. | Shared/API/WS/component contract                       |
+| TLV5-PREAMBLE.12      | Exact selected-order composition validation runs at changed Save, explicit creation, and admission; typed slash/composition failures retain prepared targets and cannot wedge queued successors. | Core/queue unit and server black-box                   |
 
 ### Presentation-Only Chat Rows
 
@@ -468,8 +534,8 @@ routine local testing.
 
 ### Active Transcript and Browser Geometry
 
-Revision 18 L7 and section 4.4 define active-window retention and bounded
-cache restoration.
+Revision 39 L7 and section 4.4 distinguish untrimmed active intervals,
+bounded inactive combined-tool windows, and cold bounded-cache restoration.
 
 | ID         | Obligation                                                                                                               | Required evidence                 |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------- |
@@ -480,10 +546,11 @@ cache restoration.
 | TLV5-UX.05 | Mutation-time retention never trims expanded active history.                                                             | State unit, static                |
 | TLV5-UX.06 | Page publication preserves an address-keyed reading anchor on every sampled frame.                                       | Chromium geometry                 |
 | TLV5-UX.07 | Directional intent, error retry, reversal, and programmatic ownership cannot cause runaway or unauthorized paging.       | Controller unit, browser behavior |
-| TLV5-UX.08 | Every renderable message remains an individual row in exact ordinal order.                                               | Logic unit, Chromium              |
-| TLV5-UX.09 | The final conversational ordinal is mounted and visible at the live edge.                                                | Chromium geometry, release replay |
+| TLV5-UX.08 | Every message retains its distinct view-qualified ordinal address and exact order; a collapsed combined-tool summary represents its member interval without changing the ledger. | Logic unit, Chromium |
+| TLV5-UX.09 | The final conversational message, or its containing collapsed summary, is mounted and visible at the live edge.         | Chromium geometry, release replay |
 | TLV5-UX.11 | Chat switch, reconnect, reload, visibility change, and navigation cannot apply stale work or move a detached reader.     | State unit, Chromium              |
-| TLV5-UX.17 | Active mutations and the retired 180-second boundary never trim under a reader; chat switch discards expansion and return restores only the bounded cache and raw continuation. | State, controller, static, Chromium |
+| TLV5-UX.17 | Active mutations and the retired 180-second boundary never trim under a reader; cold restoration uses the bounded cache and raw continuation. | State, controller, static, Chromium |
+| TLV5-UX.18 | Combined-tool switching restores an eligible parked interval and reading target without refetching it; whole-window limits, invalidation, and background replay preserve a bounded fallback to the cold cache. Non-combined switching is unchanged. | Store, registry, reconnect, Chromium |
 
 ### Paging and Reconnect Replay
 
@@ -511,7 +578,7 @@ cache restoration.
 
 | ID                | Obligation                                                                                                      | Required evidence   |
 | ----------------- | --------------------------------------------------------------------------------------------------------------- | ------------------- |
-| TLV5-OPENCODE.01  | Pinned V1 automatic compaction is marker-routed into the owning turn and continues with only user-facing output. | Provider scripted   |
+| TLV5-OPENCODE.01  | Pinned V1 automatic compaction is marker-routed into the owning turn; a successful summary publishes one informational boundary before user-facing output continues. | Provider scripted   |
 | TLV5-OPENCODE.02  | The owned process does not force autocompaction off and ships no plugin or session-latest continuation route.   | Static plus unit    |
 
 ### Observability and Release Hygiene
@@ -612,8 +679,8 @@ Key current evidence:
 | TLV5-PERM.10 | Runtime-router retry invokes the same live capability after a failed first response and appends one resolution only on success. | Covered               |
 | TLV5-PERM.11 | Ledger-to-transient integration suppresses late actionability without disturbing a colliding live control; notifier coverage preserves the later idle notice. | Covered |
 
-The core suites in `server/ledger/__tests__/permission-occurrence.test.js` and
-`server/agents/__tests__/runtime-router-permission-retry.test.js` are the
+The core suites in `server/controller/ledger/__tests__/permission-occurrence.test.js` and
+`server/controller/agents/__tests__/runtime-router-permission-retry.test.js` are the
 primary authority evidence. `TLV5-PERM.08-BROWSER-CHROMIUM-01` complements them
 through the pinned Claude CLI: two visible occurrences share one private native
 ID, a delayed provider terminal closes only A, stale A reaches typed rejection
@@ -654,7 +721,7 @@ useful but do not replace this cross-surface matrix.
 | Rendering           | conversational, notice, provider error, switch, specialized permission; terminal as state | Ledger presentation and browser mixed ordering  | Covered                 |
 | Search              | conversational only                                                       | Search controller, worker, lazy-adoption server, and frontier-health tests | Covered |
 | Preview             | latest conversational only                                                | Registry cache and metadata tests               | Covered                 |
-| Model context       | conversational excluding current prompt                                   | Canonical all-kind matrix with current-prompt exclusion | Covered          |
+| Context seeding     | conversational excluding current prompt when starting a new native session | Canonical all-kind matrix with current-prompt exclusion | Covered          |
 | Carryover           | conversational, switch, and quarantine-notice frozen projection rules      | Canonical all-kind matrix plus handoff, fork, and reload tests | Covered |
 | Share               | rendering snapshot fixed at publish                                       | Native reload integration and share-store tests | Covered                 |
 | Fork lookup         | provider metadata passed unread to owner                                  | Fork units and scripted fork matrices           | Covered                 |
@@ -670,6 +737,29 @@ classification, durable ordinals, and provider-metadata privacy.
 `TLV5-CHAT-ROW.03-READ-FOLDS-CORE-UNIT-01` is the required subtype companion:
 it proves that CLI rows of every style and integration-owned `ErrorMessage` rows
 remain presentation-only even though the latter retains `provider-row` kind.
+`PREAMBLE-SELECTION.01-CONTRACT-01` and the canonical matrix distinguish the
+two preamble facts: `preamble-application` survives frozen projection and is
+receipt-backed, while `preamble-selection-changed` is an ordinary public
+notice that renders, shares, and exports but is absent from every conversational
+fold and may be dropped by manual native Reload.
+
+## Per-Chat Preamble Selection Coverage
+
+| Requirement | Primary evidence | State |
+| ----------- | ---------------- | ----- |
+| TLV5-PREAMBLE.07 | Shared UUID guards, catalog v2 migration/store collision and phase-aware fault tests | Covered |
+| TLV5-PREAMBLE.08 | Registry codec/clone tests, ordered selection projection units, deleted-ID server case | Covered |
+| TLV5-PREAMBLE.09 | Start/fork/continuation/ownership units and server creation/fork cases | Covered |
+| TLV5-PREAMBLE.10 | Selection service/store fault and lock-interleaving units plus server Save workflow | Covered |
+| TLV5-PREAMBLE.11 | Shared response/notice, route, WebSocket, controller, and component tests | Covered |
+| TLV5-PREAMBLE.12 | Selected composition, registry admission, accepted-input, and queue-drainer tests | Covered |
+
+Browser behavior uses one shared selection panel for New Chat and existing
+chat editing. Component coverage locks draft suspension/restoration around
+catalog management, captured chat/view targeting, reconnect refresh, dirty
+invalidation preservation, candidate eligibility labels, keyboard submission,
+spinner/duplicate gating, and empty/update rendering. Lightpanda proves the
+creation and existing-chat Save/application flows through real transport.
 
 ## Browser Behavior Matrix
 
@@ -688,7 +778,8 @@ the input and geometry paths without multiplying every dimension blindly.
 | held earlier page during keyboard paging                       | Chromium            | Chromium            | Covered                        |
 | held earlier page during wheel input                           | Required            | Required            | Partial                        |
 | direction reversal on publication frame                        | Scrollbar case      | Scrollbar case      | Partial explicit frame barrier |
-| switch away from expanded history and return to bounded cache  | State unit          | State unit          | Covered, layout-independent    |
+| switch away from expanded combined history and return warm     | State unit          | Chromium            | Covered                        |
+| return after eviction, invalidation, or with combination off   | State unit          | State unit          | Covered, layout-independent    |
 | chat switch during page load                                   | Chromium            | Chromium            | Covered                        |
 | idle detached native reload                                    | Chromium            | Chromium            | Covered                        |
 | reconnect replay while detached                                | Chromium            | Chromium            | Covered across separate cases  |
@@ -740,7 +831,7 @@ not merely that the final transcript matched.
 
 | ID                | Current evidence                                                                                                      | State          |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------- | -------------- |
-| TLV5-OPENCODE.01  | Pinned real-binary fixtures assert threshold and first-turn overflow compaction continue through the owning turn's route, replay inherits operation metadata, and interruption leaves the next turn clean. | Covered |
+| TLV5-OPENCODE.01  | Pinned real-binary fixtures assert threshold and first-turn overflow compaction publish a live informational boundary through the owning turn's route, replay inherits operation metadata, and interruption leaves the next turn clean. | Covered |
 | TLV5-OPENCODE.02  | Static and unit guards keep autocompaction unforced and require absence of the plugin and session-latest route.       | Covered |
 
 Parsing already stored compaction summaries remains supported.
@@ -776,7 +867,7 @@ Static negative guards should reject reintroduction of:
 - durable future-turn queue recovery;
 - content, timestamp, or fuzzy transcript identity;
 - mutation-time trimming of the active reading interval;
-- grouped transcript feed items.
+- server-side grouped ledger rows or grouping while combination is disabled.
 
 ## Failure Injection Matrix
 
@@ -793,6 +884,10 @@ Static negative guards should reject reintroduction of:
 | Evicted ledger close fails                                           | Failure belongs to evicted chat; requested chat opens                     | Covered                                         |
 | Evicted ledger passive checkpoint fails                              | Evicted chat is never fenced; requested chat opens                        | Covered                                         |
 | Permission response fails after claim                                | Claim restored only while exact occurrence remains actionable             | Covered                                         |
+| Catalog write fails after rename while retiring an ID                | Candidate/tombstone stays installed; later catalog mutations fence         | Covered unit                                    |
+| Selection registry write fails before or after rename                | Old state remains before rename; candidate stays installed and Saves fence after rename | Covered unit                         |
+| Selection notice append fails after registry decision                | Typed committed partial result; no compensation or fabricated notice       | Covered unit and server black-box               |
+| Selection Save races direct or queued ordinary admission             | One total order; admission cannot pass the Save's notice attempt            | Covered unit                                    |
 
 ## Existing Evidence Catalog
 
@@ -802,75 +897,86 @@ for each atomic requirement and records any required complementary tier.
 
 | Provisional case ID            | Existing test source and title                                                                                                                            | Requirements                |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| TLV5-L03.01-CORE-UNIT-01       | `server/ledger/__tests__/service.test.js`: `commits producer events synchronously and notifies after publish returns`                                     | L03.01                      |
-| TLV5-L03.02-CORE-UNIT-01       | `server/__tests__/server-event-wiring.test.js`: `broadcasts committed rows before terminal-driven lifecycle state`                                        | L03.02                      |
-| TLV5-L07.01-CORE-UNIT-01       | `server/ledger/__tests__/service.test.js`: `uses the sink object as the ownership fence`                                                                  | L07.01                      |
-| TLV5-L05.03-CORE-UNIT-01       | `server/ledger/__tests__/service.test.js`: `commits named late output after an accepted run terminal`                                                     | L05.03                      |
-| TLV5-L05.04-CORE-UNIT-01       | `server/ledger/__tests__/service.test.js`: `ignores stale terminals while retaining late content and session facts`                                       | L05.04                      |
-| TLV5-L06.07-CORE-UNIT-01       | `server/ledger/__tests__/service.test.js`: `accepts only active-run nonblank notices as durable display-only rows`                                        | L06.07                      |
+| TLV5-L03.01-CORE-UNIT-01       | `server/controller/ledger/__tests__/service.test.js`: `commits producer events synchronously and notifies after publish returns`                                     | L03.01                      |
+| TLV5-L03.02-CORE-UNIT-01       | `server/controller/__tests__/server-event-wiring.test.js`: `broadcasts committed rows before terminal-driven lifecycle state`                                        | L03.02                      |
+| TLV5-L07.01-CORE-UNIT-01       | `server/controller/ledger/__tests__/service.test.js`: `uses the sink object as the ownership fence`                                                                  | L07.01                      |
+| TLV5-L05.03-CORE-UNIT-01       | `server/controller/ledger/__tests__/service.test.js`: `commits named late output after an accepted run terminal`                                                     | L05.03                      |
+| TLV5-L05.04-CORE-UNIT-01       | `server/controller/ledger/__tests__/service.test.js`: `ignores stale terminals while retaining late content and session facts`                                       | L05.04                      |
+| TLV5-L06.07-CORE-UNIT-01       | `server/controller/ledger/__tests__/service.test.js`: `accepts only active-run nonblank notices as durable display-only rows`                                        | L06.07                      |
 | TLV5-L06.07-OPENCODE-SCRIPTED-01 | `integration-tests/tests/server/opencode-provider-failures.test.ts`: the real pinned OpenCode binary exposes one durable titled retry advisory and recovers without duplicate user or native rows | L06.07 |
 | TLV5-CHAT-ROW.01-CONTRACT-01   | `common/__tests__/chat-row-contracts.test.js`: `parses every chat row style without trimming content`; supporting cases lock title and response validation | CHAT-ROW.01 |
-| TLV5-CHAT-ROW.02-STORE-UNIT-01 | `server/ledger/__tests__/store.test.js`: `appends and deduplicates chat rows without fencing`                                                            | CHAT-ROW.02 |
-| TLV5-CHAT-ROW.03-READ-FOLDS-CORE-UNIT-01 | `server/ledger/__tests__/read-fold-matrix.test.js`: `keeps every CLI row style presentation-only across ledger folds`                        | CHAT-ROW.03, L01.02 |
-| TLV5-CHAT-ROW.04-RELOAD-INTERLEAVING-CORE-UNIT-01 | `server/ledger/__tests__/reload.test.js`: `holds the shared mutation lock through reload cleanup`                                        | CHAT-ROW.04 |
+| TLV5-CHAT-ROW.02-STORE-UNIT-01 | `server/controller/ledger/__tests__/store.test.js`: `appends and deduplicates chat rows without fencing`                                                            | CHAT-ROW.02 |
+| TLV5-CHAT-ROW.03-READ-FOLDS-CORE-UNIT-01 | `server/controller/ledger/__tests__/read-fold-matrix.test.js`: `keeps every CLI row style presentation-only across ledger folds`                        | CHAT-ROW.03, L01.02 |
+| TLV5-CHAT-ROW.04-RELOAD-INTERLEAVING-CORE-UNIT-01 | `server/controller/ledger/__tests__/reload.test.js`: `holds the shared mutation lock through reload cleanup`                                        | CHAT-ROW.04 |
 | TLV5-CHAT-ROW.05-SERVER-01     | `integration-tests/tests/server/garcon-cli-add-row.test.ts`: `persists presentation-only rows without creating agent work`                              | CHAT-ROW.05 |
 | TLV5-CHAT-ROW.06-CHROMIUM-01   | `integration-tests/tests/chromium/chat-row-visibility.test.ts`: `updates active and background clients and replays each row exactly once`               | CHAT-ROW.06 |
-| TLV5-CHAT-ROW.07-SHARE-UNIT-01 | `server/chats/__tests__/share-transcript.test.js`: `formats notice and error rows without losing content`; `web/src/lib/components/chat/__tests__/SharedChatPage.test.ts`: `renders CLI provenance while retaining generic notice and error paths` | CHAT-ROW.07, L01.03 |
-| TLV5-L04.04-CORE-UNIT-01       | `server/ledger/__tests__/store.test.js`: `deduplicates a committed submission without redispatching it`                                                   | L04.04                      |
-| TLV5-L02.01-STORE-UNIT-01      | `server/ledger/__tests__/store.test.js`: `commits atomic batches with dense view-local ordinals`                                                          | L02.01                      |
-| TLV5-L08.02-STORE-UNIT-01      | `server/ledger/__tests__/store.test.js`: `atomically deletes the replaced view when promoting staging`                                                    | L08.02                      |
-| TLV5-L11.04-STORE-UNIT-01      | `server/ledger/__tests__/store.test.js`: `attributes an eviction close failure and retries that handle on shutdown`                                       | L11.04                      |
+| TLV5-CHAT-ROW.07-SHARE-UNIT-01 | `server/controller/chats/__tests__/share-transcript.test.js`: `formats notice and error rows without losing content`; `web/src/lib/components/chat/__tests__/SharedChatPage.test.ts`: `renders CLI provenance while retaining generic notice and error paths` | CHAT-ROW.07, L01.03 |
+| TLV5-L04.04-CORE-UNIT-01       | `server/controller/ledger/__tests__/store.test.js`: `deduplicates a committed submission without redispatching it`                                                   | L04.04                      |
+| TLV5-L02.01-STORE-UNIT-01      | `server/controller/ledger/__tests__/store.test.js`: `commits atomic batches with dense view-local ordinals`                                                          | L02.01                      |
+| TLV5-L08.02-STORE-UNIT-01      | `server/controller/ledger/__tests__/store.test.js`: `atomically deletes the replaced view when promoting staging`                                                    | L08.02                      |
+| TLV5-L11.04-STORE-UNIT-01      | `server/controller/ledger/__tests__/store.test.js`: `attributes an eviction close failure and retries that handle on shutdown`                                       | L11.04                      |
 | TLV5-L11.05-SERVER-01          | `integration-tests/tests/server/transcript-write-fence-isolation.test.ts`: `keeps durable history readable after a write failure`                         | L11.05                      |
-| TLV5-L11.05-STORE-UNIT-02      | `server/ledger/__tests__/store.test.js`: `preserves a write fence across LRU eviction`                                                                     | L11.05                      |
-| TLV5-L11.05-STORE-UNIT-03      | `server/ledger/__tests__/store.test.js`: `rejects a handoff checkpoint after a write failure`                                                              | L11.05, HANDOFF.01          |
-| TLV5-L11.05-HANDOFF-CORE-UNIT-01 | `server/agents/__tests__/agent-handoff-service.test.js`: `does not persist an ownership decision when the ledger is write-fenced`                        | L11.05, HANDOFF.01          |
-| TLV5-L11.05-RELOAD-CORE-UNIT-01 | `server/ledger/__tests__/reload.test.js`: `reconciles an ambiguously committed cutover`                                                                    | L11.05, L08.02              |
-| TLV5-L11.06-STORE-UNIT-01      | `server/ledger/__tests__/store.test.js`: `does not fence an evicted chat after a passive checkpoint failure`                                                | L11.06                      |
-| TLV5-L11.06-STORE-UNIT-02      | `server/ledger/__tests__/store.test.js`: `completes chat deletion after a passive checkpoint failure`                                                       | L11.06                      |
-| TLV5-L09.03-CORE-STATIC-01     | `server/ledger/__tests__/native-activity-page-reader.test.js`: production scheduling has exactly one activation-history call site and no runtime pre-resume hook | L09.03 |
-| TLV5-L09.03-CORE-UNIT-01       | `server/ledger/__tests__/native-activity-page-reader.test.js`: newest history returns before its advisory probe is scheduled | L09.03 |
-| TLV5-L09.03-CORE-UNIT-02       | `server/ledger/__tests__/native-activity-page-reader.test.js`: earlier, background, and failed history reads schedule nothing | L09.03 |
-| TLV5-L09.03-ROUTE-UNIT-01      | `server/routes/__tests__/chats-messages.test.js`: only a newest-history request may carry activation and earlier activation is rejected | L09.03 |
-| TLV5-L09.03-RUNTIME-UNIT-01    | `server/agents/__tests__/runtime-router-seed.test.js`: native resume has no native-activity scheduling dependency | L09.03 |
-| TLV5-L09.03-SNAPSHOT-ROUTE-UNIT-01 | `server/routes/__tests__/chat-snapshot.test.js`: bounded background snapshots do not activate the probe | L09.03 |
-| TLV5-L09.03-WEB-BACKGROUND-01  | `web/src/lib/chat/transcript/__tests__/background-transcript-loader.test.ts`: background visible-demand paging carries no activation purpose | L09.03 |
-| TLV5-L09.03-WEB-PREVIEW-01     | `web/src/lib/chat/transcript/__tests__/chat-window-preview-store.test.ts`: Chat-window preview paging carries no activation purpose | L09.03 |
+| TLV5-L11.05-STORE-UNIT-02      | `server/controller/ledger/__tests__/store.test.js`: `preserves a write fence across LRU eviction`                                                                     | L11.05                      |
+| TLV5-L11.05-STORE-UNIT-03      | `server/controller/ledger/__tests__/store.test.js`: `rejects a handoff checkpoint after a write failure`                                                              | L11.05, HANDOFF.01          |
+| TLV5-L11.05-HANDOFF-CORE-UNIT-01 | `server/controller/agents/__tests__/agent-handoff-service.test.js`: `does not persist an ownership decision when the ledger is write-fenced`                        | L11.05, HANDOFF.01          |
+| TLV5-L11.05-RELOAD-CORE-UNIT-01 | `server/controller/ledger/__tests__/reload.test.js`: `reconciles an ambiguously committed cutover`                                                                    | L11.05, L08.02              |
+| TLV5-L11.06-STORE-UNIT-01      | `server/controller/ledger/__tests__/store.test.js`: `does not fence an evicted chat after a passive checkpoint failure`                                                | L11.06                      |
+| TLV5-L11.06-STORE-UNIT-02      | `server/controller/ledger/__tests__/store.test.js`: `completes chat deletion after a passive checkpoint failure`                                                       | L11.06                      |
+| TLV5-L09.03-CORE-STATIC-01     | `server/controller/ledger/__tests__/native-activity-page-reader.test.js`: production scheduling has exactly one activation-history call site and no runtime pre-resume hook | L09.03 |
+| TLV5-L09.03-CORE-UNIT-01       | `server/controller/ledger/__tests__/native-activity-page-reader.test.js`: newest history returns before its advisory probe is scheduled | L09.03 |
+| TLV5-L09.03-CORE-UNIT-02       | `server/controller/ledger/__tests__/native-activity-page-reader.test.js`: earlier, background, and failed history reads schedule nothing | L09.03 |
+| TLV5-L09.03-ROUTE-UNIT-01      | `server/controller/routes/__tests__/chats-messages.test.js`: only a newest-history request may carry activation and earlier activation is rejected | L09.03 |
+| TLV5-L09.03-RUNTIME-UNIT-01    | `server/controller/agents/__tests__/runtime-router-seed.test.js`: native resume has no native-activity scheduling dependency | L09.03 |
+| TLV5-L09.03-SNAPSHOT-ROUTE-UNIT-01 | `server/controller/routes/__tests__/chat-snapshot.test.js`: bounded background snapshots do not activate the probe | L09.03 |
+| TLV5-L09.03-WEB-BACKGROUND-01  | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: `fills a rendered panel across hidden raw budgets without activation` | L09.03 |
+| TLV5-L09.03-WEB-PREVIEW-01     | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: `fills a rendered panel across hidden raw budgets without activation` | L09.03 |
 | TLV5-L09.03-WEB-UNIT-01        | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: only active newest visible demand is marked across hidden raw budgets | L09.03 |
-| TLV5-L09.04-CORE-UNIT-01       | `server/ledger/__tests__/native-activity.test.js`: every changed agent, view, session ordinal/ref, or provider ordinal/timestamp supersedes and fences the old attempt | L09.04 |
-| TLV5-L09.04-CORE-UNIT-02       | `server/ledger/__tests__/native-activity.test.js`: ineligible, failed, execution-owned, invalid, unavailable, and timed-out probes emit nothing | L09.04 |
-| TLV5-L09.04-STORE-UNIT-01      | `server/ledger/__tests__/native-activity.test.js`: the provider watermark is qualified by both ordinal and timestamp | L09.04 |
-| TLV5-L09.05-CORE-UNIT-01       | `server/ledger/__tests__/native-activity.test.js`: a newer tail emits repeatable transient warnings without mutating the ledger or retaining completed state | L09.05 |
+| TLV5-L09.04-CORE-UNIT-01       | `server/controller/ledger/__tests__/native-activity.test.js`: every changed agent, view, session ordinal/ref, or provider ordinal/timestamp supersedes and fences the old attempt | L09.04 |
+| TLV5-L09.04-CORE-UNIT-02       | `server/controller/ledger/__tests__/native-activity.test.js`: ineligible, failed, execution-owned, invalid, unavailable, and timed-out probes emit nothing | L09.04 |
+| TLV5-L09.04-STORE-UNIT-01      | `server/controller/ledger/__tests__/native-activity.test.js`: the provider watermark is qualified by both ordinal and timestamp | L09.04 |
+| TLV5-L09.05-CORE-UNIT-01       | `server/controller/ledger/__tests__/native-activity.test.js`: a newer tail emits repeatable transient warnings without mutating the ledger or retaining completed state | L09.05 |
 | TLV5-L09.05-SERVER-01          | `integration-tests/tests/server/native-transcript-reload.test.ts`: external rows remain absent through transient warning delivery and enter the transcript only through explicit Reload | L09.05, L08.04 |
-| TLV5-L01.02-CORE-EXPORT-01     | `server/ledger/__tests__/read-fold-matrix.test.js`: the canonical all-kind fixture projects exact user-export membership, categories, durable ordinals, session exclusion, terminal inclusion, and provider-metadata privacy | L01.02 |
-| TLV5-L01.02-CORE-MATRIX-01     | `server/ledger/__tests__/read-fold-matrix.test.js`: one all-kind fixture projects ordinary and quarantine notices, late/repeated content, switch, permission, session, and terminal rows exactly across rendering, context, carryover, snapshot, search, preview, and broadcast | L01.02 |
-| TLV5-CHAT-ID-DISCOVERY.01-CORE-UNIT-01 | `server/ledger/__tests__/service.test.js`: a leading marker atomically commits cleaned provider output followed by hidden request evidence before synchronous delivery starts | CHAT-ID-DISCOVERY.01 |
-| TLV5-CHAT-ID-DISCOVERY.01-STORE-RESTART-01 | `server/ledger/__tests__/store.test.js`: a ledger-private request row survives close and reopen with its original timestamp and ordinal | CHAT-ID-DISCOVERY.01 |
-| TLV5-CHAT-ID-DISCOVERY.02-CORE-MATRIX-01 | `server/ledger/__tests__/read-fold-matrix.test.js`: the hidden request is excluded from rendering, export, conversation, search, resend, and frozen folds while qualifying for native activity | CHAT-ID-DISCOVERY.02 |
-| TLV5-CHAT-ID-DISCOVERY.03-IMPORT-UNIT-01 | `server/ledger/__tests__/imported-drafts.test.js`: native request markers become hidden request rows and exact disclosure inputs become one public typed notice rather than user conversation | CHAT-ID-DISCOVERY.03 |
-| TLV5-CHAT-ID-DISCOVERY.04-CORE-CONTROL-UNIT-01 | `server/chat-execution/__tests__/control-input-delivery.test.js`: one emitting-run steer permits one direct fallback only after definitive non-delivery and exact-attempt settlement | CHAT-ID-DISCOVERY.04 |
-| TLV5-CHAT-ID-DISCOVERY.04-CORE-HIDDEN-RUN-UNIT-01 | `server/chat-execution/__tests__/chat-execution-coordinator.test.js`: idle control delivery schedules a direct server-control turn without user-input admission and returns before provider completion | CHAT-ID-DISCOVERY.04 |
-| TLV5-CHAT-ID-DISCOVERY.04-CORE-RECURSION-UNIT-01 | `server/chats/__tests__/chat-id-discovery-controller.test.js`: the control turn and later uncorrelated markers remain fenced while a marker from another correlated run stays eligible | CHAT-ID-DISCOVERY.04 |
+| TLV5-L01.02-CORE-EXPORT-01     | `server/controller/ledger/__tests__/read-fold-matrix.test.js`: the canonical all-kind fixture projects exact user-export membership, categories, durable ordinals, session exclusion, terminal inclusion, and provider-metadata privacy | L01.02 |
+| TLV5-L01.02-CORE-MATRIX-01     | `server/controller/ledger/__tests__/read-fold-matrix.test.js`: one all-kind fixture projects ordinary and quarantine notices, late/repeated content, switch, permission, session, and terminal rows exactly across rendering, context, carryover, snapshot, search, preview, and broadcast | L01.02 |
+| TLV5-CHAT-ID-DISCOVERY.01-CORE-UNIT-01 | `server/controller/ledger/__tests__/service.test.js`: a leading marker atomically commits cleaned provider output followed by hidden request evidence before synchronous delivery starts | CHAT-ID-DISCOVERY.01 |
+| TLV5-CHAT-ID-DISCOVERY.01-STORE-RESTART-01 | `server/controller/ledger/__tests__/store.test.js`: a ledger-private request row survives close and reopen with its original timestamp and ordinal | CHAT-ID-DISCOVERY.01 |
+| TLV5-CHAT-ID-DISCOVERY.02-CORE-MATRIX-01 | `server/controller/ledger/__tests__/read-fold-matrix.test.js`: the hidden request is excluded from rendering, export, conversation, search, resend, and frozen folds while qualifying for native activity | CHAT-ID-DISCOVERY.02 |
+| TLV5-CHAT-ID-DISCOVERY.03-IMPORT-UNIT-01 | `server/controller/ledger/__tests__/imported-drafts.test.js`: native request markers become hidden request rows and exact disclosure inputs become one public typed notice rather than user conversation | CHAT-ID-DISCOVERY.03 |
+| TLV5-CHAT-ID-DISCOVERY.04-CORE-CONTROL-UNIT-01 | `server/controller/chat-execution/__tests__/control-input-delivery.test.js`: one emitting-run steer permits one direct fallback only after definitive non-delivery and exact-attempt settlement | CHAT-ID-DISCOVERY.04 |
+| TLV5-CHAT-ID-DISCOVERY.04-CORE-HIDDEN-RUN-UNIT-01 | `server/controller/chat-execution/__tests__/chat-execution-coordinator.test.js`: idle control delivery schedules a direct server-control turn without user-input admission and returns before provider completion | CHAT-ID-DISCOVERY.04 |
+| TLV5-CHAT-ID-DISCOVERY.04-CORE-RECURSION-UNIT-01 | `server/controller/chats/__tests__/chat-id-discovery-controller.test.js`: the control turn and later uncorrelated markers remain fenced while a marker from another correlated run stays eligible | CHAT-ID-DISCOVERY.04 |
 | TLV5-CHAT-ID-DISCOVERY.04-DIRECT-SERVER-01 | `integration-tests/tests/server/chat-lifecycle.test.ts`: a non-steering integration receives the exact disclosure in one direct control turn with one visible outcome notice | CHAT-ID-DISCOVERY.04 |
 | TLV5-CHAT-ID-DISCOVERY.05-CLAUDE-SCRIPTED-01 | `integration-tests/tests/server/claude-scripted-chat-id-discovery.test.ts`: the real Claude CLI receives the immediate disclosure steer with no synthetic ledger input | CHAT-ID-DISCOVERY.05 |
 | TLV5-CHAT-ID-DISCOVERY.05-CODEX-SCRIPTED-01 | `integration-tests/tests/server/codex-scripted-steer.test.ts`: the real Codex binary receives an immediate disclosure for each of two sequential same-run markers at active tool boundaries within one outer turn, with no synthetic ledger input | CHAT-ID-DISCOVERY.05 |
 | TLV5-CHAT-ID-DISCOVERY.05-OPENCODE-SCRIPTED-01 | `integration-tests/tests/server/opencode-scripted-steer.test.ts`: the real OpenCode binary receives the immediate disclosure at an active tool boundary with no synthetic ledger input | CHAT-ID-DISCOVERY.05 |
 | TLV5-CHAT-ID-DISCOVERY.05-PI-SCRIPTED-01 | `integration-tests/tests/server/pi-scripted-queue.test.ts`: the real Pi CLI receives the immediate disclosure at an active tool boundary with no synthetic ledger input | CHAT-ID-DISCOVERY.05 |
 | TLV5-CHAT-ID-DISCOVERY.06-CLAUDE-SCRIPTED-01 | `integration-tests/tests/server/claude-scripted-chat-id-discovery.test.ts`: disabled discovery strips the marker, records the error, and sends no provider disclosure | CHAT-ID-DISCOVERY.06 |
-| TLV5-CHAT-ID-DISCOVERY.06-CORE-UNIT-01 | `server/chats/__tests__/chat-id-discovery-controller.test.js`: disabled discovery commits one typed failure and does not invoke delivery | CHAT-ID-DISCOVERY.06 |
+| TLV5-CHAT-ID-DISCOVERY.06-CORE-UNIT-01 | `server/controller/chats/__tests__/chat-id-discovery-controller.test.js`: disabled discovery commits one typed failure and does not invoke delivery | CHAT-ID-DISCOVERY.06 |
 | TLV5-CHAT-ID-DISCOVERY.07-WEB-UNIT-01 | `web/src/lib/components/chat/__tests__/TranscriptNoticeRow.test.ts`: typed generic discovery failure renders with the error event-card variant | CHAT-ID-DISCOVERY.07 |
+| TLV5-PREAMBLE.01-CONTRACT-01 | `common/__tests__/transcript-notice-contract.test.js`: immutable preamble title snapshots round-trip while top-level and nested private fields are rejected | PREAMBLE.01 |
+| TLV5-PREAMBLE.02-STORE-UNIT-01 | `server/controller/ledger/__tests__/store.test.js`: one transaction commits the title-only application notice immediately before its proof- and receipt-bearing input while the target-chat-expanded body remains transient | PREAMBLE.02 |
+| TLV5-PREAMBLE.03-SERVER-01 | `integration-tests/tests/server/preambles.test.ts` plus the scripted-boundary companion: ordered selected in-scope preambles apply exactly once and expand against the target ID at new-chat, fork, continuation, and in-place agent-switch boundaries | PREAMBLE.03 |
+| TLV5-PREAMBLE.04-NATIVE-UNIT-01 | `server/controller/ledger/__tests__/preamble-history.test.js`: exact UTF-16 code-unit receipt sanitation strips the private prefix, rejects lone-surrogate replacement, maps distinct and byte-identical evidence deterministically without a provider-visible application identifier, counts required completed-turn occurrences by signature, retries on persistence lag, rejects prefix-related signature ambiguity, and returns immutable application evidence for reconstruction | PREAMBLE.04 |
+| TLV5-PREAMBLE.05-READ-FOLDS-CORE-UNIT-01 | `server/controller/ledger/__tests__/read-fold-matrix.test.js`: the application notice stays visible and body-free while every conversational fold excludes it | PREAMBLE.05, L01.02 |
+| TLV5-PREAMBLE.06-LIGHTPANDA-01 | `integration-tests/tests/e2e/preambles.test.ts` and the preamble component suite: the SPA manages enabled and scoped catalog entries, documents `{{chat_id}}`, and renders the historical application notice adjacent to its user row | PREAMBLE.06 |
+| PREAMBLE-SELECTION.01-CONTRACT-01/02 | `common/__tests__/transcript-notice-contract.test.js`: the public update detail permits empty title snapshots, rejects private data, and round-trips through the shared notice contract | PREAMBLE.11 |
+| PREAMBLE-SELECTION.02-SERVER-01..05 | `integration-tests/tests/server/per-chat-preambles.test.ts`: registry-first Save, selected-order next-input application, explicit empty, idempotency/conflicts, unsafe-order rejection, fork inheritance, deleted-ID retention, and preview semantics cross HTTP, WebSocket, registry, and ledger boundaries | PREAMBLE.08 through PREAMBLE.12 |
+| PREAMBLE-SELECTION.03-LIGHTPANDA-01/02 | `integration-tests/tests/e2e/per-chat-preambles.test.ts`: New Chat sends explicit chat order, existing-chat Save renders its update row without provider work, the next ordinary input applies once, and the following turn is unprefixed | PREAMBLE.09 through PREAMBLE.11 |
+| PREAMBLE-SELECTION-STORE-UNIT | `server/controller/preambles/__tests__/store-v2.test.js` and `server/controller/chats/__tests__/store.test.js`: canonical generation, tombstones, lifetime/file bounds, phase-aware durability, normalized selection cloning, complete boundary binding, and field-isolated publication | PREAMBLE.07, PREAMBLE.08, PREAMBLE.10 |
+| PREAMBLE-SELECTION-SERVICE-UNIT | `server/controller/preambles/__tests__/chat-selection-service.test.js`, `server/controller/agents/__tests__/registry-session-cache.test.js`, and `server/controller/chat-execution/__tests__/queue-drainer.test.js`: Save/admission locking, partial outcomes, complete proof identity, selected-order composition, and recoverable direct/queued rejection | PREAMBLE.10, PREAMBLE.12 |
 | TLV5-L01.02-EXPORT-SERVER-01   | `integration-tests/tests/server/garcon-cli-export.test.ts`: authenticated CLI export captures succinct Markdown and XML artifacts, applies filters, preserves ordinal gaps, and writes/replaces files atomically | L01.02 |
 | TLV5-L01.02-SEARCH-LAZY-ADOPTION-SERVER-01 | `integration-tests/tests/server/transcript-search-lazy-adoption.test.ts`: first successful lazy adoption converges into an already-enabled index without a later commit, restart, toggle, or native request | L01.02, ADOPT.01 |
-| TLV5-L01.02-SEARCH-CATALOG-PRUNE-SERVICE-01 | `server/chats/search/__tests__/controller-service.test.js`: a chat adopted while a resync replacement is held remains searchable after exclusive pruning refreshes the catalog | L01.02, ADOPT.01 |
-| TLV5-PERM.05-CORE-UNIT-01      | `server/ledger/__tests__/permission-occurrence.test.js`: `applies a delayed cancellation only to its exact reused occurrence`                             | PERM.05                     |
-| TLV5-PERM.07-CORE-UNIT-01      | `server/ledger/__tests__/permission-occurrence.test.js`: `keeps permission history but restores no actionability after restart`                           | PERM.07                     |
+| TLV5-L01.02-SEARCH-CATALOG-PRUNE-SERVICE-01 | `server/controller/chats/search/__tests__/controller-service.test.js`: a chat adopted while a resync replacement is held remains searchable after exclusive pruning refreshes the catalog | L01.02, ADOPT.01 |
+| TLV5-PERM.05-CORE-UNIT-01      | `server/controller/ledger/__tests__/permission-occurrence.test.js`: `applies a delayed cancellation only to its exact reused occurrence`                             | PERM.05                     |
+| TLV5-PERM.07-CORE-UNIT-01      | `server/controller/ledger/__tests__/permission-occurrence.test.js`: `keeps permission history but restores no actionability after restart`                           | PERM.07                     |
 | TLV5-PERM.08-BROWSER-CHROMIUM-01 | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: `keeps reused permission occurrences independently actionable`                     | PERM.05, PERM.06, PERM.08  |
-| TLV5-PERM.10-CORE-UNIT-01      | `server/agents/__tests__/runtime-router-permission-retry.test.js`: retries the exact live capability after provider response failure                      | PERM.10                     |
-| TLV5-PERM.11-CORE-TRANSIENT-01 | `server/chats/__tests__/late-permission-transient.test.js`: late requested history remains durable without a transient control                            | PERM.11                     |
-| TLV5-PERM.11-NOTIFIER-UNIT-01  | `server/notifications/__tests__/late-permission-attention.test.js`: inert late permission history neither notifies nor suppresses idle attention          | PERM.11                     |
-| TLV5-PERM.11-TRANSIENT-COLLISION-UNIT-01 | `server/chats/__tests__/late-permission-transient.test.js`: an inert duplicate occurrence preserves the existing live control                  | PERM.11                     |
+| TLV5-PERM.10-CORE-UNIT-01      | `server/controller/agents/__tests__/runtime-router-permission-retry.test.js`: retries the exact live capability after provider response failure                      | PERM.10                     |
+| TLV5-PERM.11-CORE-TRANSIENT-01 | `server/controller/chats/__tests__/late-permission-transient.test.js`: late requested history remains durable without a transient control                            | PERM.11                     |
+| TLV5-PERM.11-NOTIFIER-UNIT-01  | `server/controller/notifications/__tests__/late-permission-attention.test.js`: inert late permission history neither notifies nor suppresses idle attention          | PERM.11                     |
+| TLV5-PERM.11-TRANSIENT-COLLISION-UNIT-01 | `server/controller/chats/__tests__/late-permission-transient.test.js`: an inert duplicate occurrence preserves the existing live control                  | PERM.11                     |
 | TLV5-ADOPT.04-CONTRACT-01      | `common/__tests__/transcript-notice-contract.test.js`: exact quarantine detail parser and round trip                                                      | ADOPT.04                    |
-| TLV5-ADOPT.05-CORE-MATRIX-01   | `server/ledger/__tests__/quarantine-notice.test.js`: frozen-only preservation and read-fold exclusion                                                     | ADOPT.05                    |
-| TLV5-ADOPT.06-CORE-UNIT-01     | `server/ledger/__tests__/reload.test.js`: Reload carries quarantine while dropping ordinary notices                                                       | ADOPT.06                    |
+| TLV5-ADOPT.05-CORE-MATRIX-01   | `server/controller/ledger/__tests__/quarantine-notice.test.js`: frozen-only preservation and read-fold exclusion                                                     | ADOPT.05                    |
+| TLV5-ADOPT.06-CORE-UNIT-01     | `server/controller/ledger/__tests__/reload.test.js`: Reload carries quarantine while dropping ordinary notices                                                       | ADOPT.06                    |
 | TLV5-ADOPT.01-SACS-ABSENCE-01  | `integration-tests/tests/sacs/legacy-history-adoption.test.ts`: every legacy-capable non-directory-scoped scripted driver treats a missing supported source as empty while preserving the exact session row and registry binding | ADOPT.01, ADOPT.07       |
 | TLV5-ADOPT.01-SACS-OPENCODE-ABSENCE-01 | `integration-tests/tests/sacs/legacy-history-adoption.test.ts`: OpenCode adopts a valid empty view only for a chat that records no session | ADOPT.01, ADOPT.07       |
 | TLV5-ADOPT.02-SERVER-FAIL-CLOSED-01 | `integration-tests/tests/sacs/legacy-history-adoption.test.ts`: provider read failure returns typed HTTP failure, creates no view, isolates another chat, and retries | ADOPT.02, ADOPT.07  |
@@ -891,7 +997,7 @@ for each atomic requirement and records any required complementary tier.
 | TLV5-ADOPT.07-CURSOR-UNIT-01   | `server-agents/cursor/src/__tests__/legacy-history-import.test.js`: Cursor rejects an incomplete user text part in a valid store and retries the same repaired store | ADOPT.07                |
 | TLV5-ADOPT.07-CURSOR-READ-FAILURE-UNIT-01 | `server-agents/cursor/src/__tests__/legacy-history-import.test.js`: Cursor distinguishes positive absence from unreadable store failure and retries the same repaired store | ADOPT.07 |
 | TLV5-ADOPT.07-INTERFACE-NEGATIVE-01 | `server-agents/interface/src/testing/__tests__/conformance.test.ts`: interface conformance rejects omission of the nullable legacy facet                 | ADOPT.07, L12.03            |
-| TLV5-ADOPT.07-DIRECT-STATIC-01 | `server/ledger/__tests__/adoption-architecture.test.js`: Direct keeps native JSONL, Reload, and session access provider-owned while exposing no legacy importer | ADOPT.07, L12.01 |
+| TLV5-ADOPT.07-DIRECT-STATIC-01 | `server/controller/ledger/__tests__/adoption-architecture.test.js`: Direct keeps native JSONL, Reload, and session access provider-owned while exposing no legacy importer | ADOPT.07, L12.01 |
 | TLV5-ADOPT.08-SACS-CAPABILITY-01 | `integration-tests/tests/sacs/legacy-history-adoption.test.ts`: the scripted roster declares native import independently from legacy import and native-session codecs | ADOPT.08, L12.03 |
 | TLV5-ADOPT.08-SACS-NATIVE-MISSING-01 | `integration-tests/tests/sacs/legacy-history-adoption.test.ts`: every legacy-capable scripted integration with a native import facet rejects a missing selected source without cutover | ADOPT.08 |
 | TLV5-ADOPT.08-SACS-NATIVE-READ-FAILURE-01 | `integration-tests/tests/sacs/legacy-history-adoption.test.ts`: every legacy-capable scripted native importer rejects unreadable selected evidence and preserves the view | ADOPT.08 |
@@ -906,22 +1012,22 @@ for each atomic requirement and records any required complementary tier.
 | TLV5-ADOPT.08-CURSOR-NATIVE-UNIT-01 | `server-agents/cursor/src/__tests__/legacy-history-import.test.js`: Cursor rejects an incomplete selected-session user record, then retries the same repaired store as valid empty | ADOPT.08 |
 | TLV5-ADOPT.08-OPENCODE-NATIVE-UNIT-01 | `server-agents/opencode/src/agents/opencode/__tests__/history-loader.test.js`: OpenCode's native facet rejects missing/non-string user and assistant text plus assistant reasoning payloads, accepts either reasoning string carrier even when the other is non-string plus empty strings/housekeeping, and retries valid empty on the same source | ADOPT.08 |
 | TLV5-ADOPT.08-NATIVE-WRAPPER-UNIT-01 | `server-agents/common/src/native-session/__tests__/native-history-import.test.ts`: shared import wrapper preserves valid-empty and selected-source failure outcomes | ADOPT.08 |
-| TLV5-ADOPT.08-RELOAD-CORE-UNIT-01 | `server/ledger/__tests__/reload.test.js`: selected-native failure preserves the exact current view and rows | ADOPT.08 |
-| TLV5-ADOPT.08-RELOAD-CORE-UNIT-02 | `server/ledger/__tests__/reload.test.js`: successfully opened validly empty native source cuts over | ADOPT.08 |
-| TLV5-ADOPT.08-NATIVE-SEED-SANITATION-UNIT-01 | `server/ledger/__tests__/native-history-seed.test.js`: invalid native seed evidence fails before draft creation | ADOPT.08 |
-| TLV5-ADOPT.08-NATIVE-FORK-CORE-UNIT-01 | `server/chats/__tests__/fork-chat.test.js`: selected native history failure discards the fork without registry publication or fallback feed | ADOPT.08 |
+| TLV5-ADOPT.08-RELOAD-CORE-UNIT-01 | `server/controller/ledger/__tests__/reload.test.js`: selected-native failure preserves the exact current view and rows | ADOPT.08 |
+| TLV5-ADOPT.08-RELOAD-CORE-UNIT-02 | `server/controller/ledger/__tests__/reload.test.js`: successfully opened validly empty native source cuts over | ADOPT.08 |
+| TLV5-ADOPT.08-NATIVE-SEED-SANITATION-UNIT-01 | `server/controller/ledger/__tests__/native-history-seed.test.js`: invalid native seed evidence fails before draft creation | ADOPT.08 |
+| TLV5-ADOPT.08-NATIVE-FORK-CORE-UNIT-01 | `server/controller/chats/__tests__/fork-chat.test.js`: selected native history failure discards the fork without registry publication or fallback feed | ADOPT.08 |
 | TLV5-FORK.01-OPENCODE-UNIT-01 | `server-agents/opencode/src/agents/opencode/__tests__/forking.test.js`: the OpenCode facet resolves exclusive message boundaries from part and message anchors, forks the tip for a last-message anchor, refuses unpersisted anchors as not settled, stays unmaterialized only for sessionless whole-chat forks, retargets preserved seed receipts, and deletes the forked session on discard | FORK.01, FORK.03 |
 | TLV5-FORK.01-SACS-CAPABILITY-01 | `integration-tests/tests/sacs/native-forking.test.ts`: the scripted roster declares the native-forking facet for exactly the native-fork providers | FORK.01 |
 | TLV5-FORK.01-SACS-NOTSETTLED-01 | `integration-tests/tests/sacs/native-forking.test.ts`: every native-fork driver returns the retryable not-settled refusal for an unsettled point and succeeds as a sessionless handoff fork only with consent | FORK.01, FORK.02, FORK.04 |
 | TLV5-FORK.03-SACS-POINT-01 | `integration-tests/tests/sacs/native-forking.test.ts`: every native-fork driver seeds exactly the prefix from the forked native session, binds a distinct session, resumes independently, and leaves the source untouched | FORK.03 |
-| TLV5-ADOPT.09-CARRYOVER-UNIT-01 | `server/chats/__tests__/carryover-transcript-store.test.js`: a small injected cap distinguishes the filtered model projection from the complete lossless frozen source | ADOPT.09 |
-| TLV5-ADOPT.09-FROZEN-CONVERSATION-UNIT-01 | `server/ledger/__tests__/imported-drafts.test.js`: frozen user identity and provider-rendered rows map exactly with null provider metadata | ADOPT.09 |
-| TLV5-ADOPT.09-FROZEN-DRAFT-UNIT-01 | `server/ledger/__tests__/imported-drafts.test.js`: `AgentSwitchMessage` maps to a durable `agent-switch` draft rather than `provider-row` | ADOPT.09 |
-| TLV5-ADOPT.09-FROZEN-NOTICE-UNIT-01 | `server/ledger/__tests__/imported-drafts.test.js`: frozen projection preserves only the typed quarantine notice while dropping action-bearing and actionless ordinary notices, quarantine-like untyped text, and permission lifecycle presentation | ADOPT.09 |
-| TLV5-ADOPT.09-SERVER-STATIC-01 | `server/ledger/__tests__/adoption-architecture.test.js`: server genesis wiring uses the lossless carryover source and never the capped model projection | ADOPT.09 |
+| TLV5-ADOPT.09-CARRYOVER-UNIT-01 | `server/controller/chats/__tests__/carryover-transcript-store.test.js`: a small injected cap distinguishes the filtered model projection from the complete lossless frozen source | ADOPT.09 |
+| TLV5-ADOPT.09-FROZEN-CONVERSATION-UNIT-01 | `server/controller/ledger/__tests__/imported-drafts.test.js`: frozen user identity and provider-rendered rows map exactly with null provider metadata | ADOPT.09 |
+| TLV5-ADOPT.09-FROZEN-DRAFT-UNIT-01 | `server/controller/ledger/__tests__/imported-drafts.test.js`: `AgentSwitchMessage` maps to a durable `agent-switch` draft rather than `provider-row` | ADOPT.09 |
+| TLV5-ADOPT.09-FROZEN-NOTICE-UNIT-01 | `server/controller/ledger/__tests__/imported-drafts.test.js`: frozen projection preserves only the typed quarantine notice while dropping action-bearing and actionless ordinary notices, quarantine-like untyped text, and permission lifecycle presentation | ADOPT.09 |
+| TLV5-ADOPT.09-SERVER-STATIC-01 | `server/controller/ledger/__tests__/adoption-architecture.test.js`: server genesis wiring uses the lossless carryover source and never the capped model projection | ADOPT.09 |
 | TLV5-ADOPT.09-SERVER-MULTI-SEGMENT-01 | `integration-tests/tests/server/carryover-bootstrap-migration.test.ts`: pre-V5 multi-segment adoption preserves exact rendered order and durable ownership-boundary kinds | ADOPT.09 |
-| TLV5-ADOPT.10-RUN-ROUTE-UNIT-01 | `server/routes/__tests__/chats-command-routes.test.js`: command-admission adoption failure maps to typed retryable POST `/chats/run` without scheduling or command side effects, then retries | ADOPT.10 |
-| TLV5-ADOPT.10-SOURCE-FAILURE-ROUTE-UNIT-01 | `server/routes/__tests__/chats-messages.test.js`: a source-message sentinel reaches neither the structured adoption warning, propagated integration error or cause, route logger, nor HTTP error | ADOPT.10 |
+| TLV5-ADOPT.10-RUN-ROUTE-UNIT-01 | `server/controller/routes/__tests__/chats-command-routes.test.js`: command-admission adoption failure maps to typed retryable POST `/chats/run` without scheduling or command side effects, then retries | ADOPT.10 |
+| TLV5-ADOPT.10-SOURCE-FAILURE-ROUTE-UNIT-01 | `server/controller/routes/__tests__/chats-messages.test.js`: a source-message sentinel reaches neither the structured adoption warning, propagated integration error or cause, route logger, nor HTTP error | ADOPT.10 |
 | TLV5-ADOPT.11-CODEX-DISCOVERED-UNIT-01 | `server-agents/codex/src/agents/codex/__tests__/transcript.test.js`: a mismatched discovered rollout fails legacy import and the repaired candidate retries | ADOPT.11 |
 | TLV5-ADOPT.11-CODEX-STORED-UNIT-01 | `server-agents/codex/src/agents/codex/__tests__/transcript.test.js`: ENOENT plus discovery miss is positive absence; ENOTDIR and invalid stored metadata reject a valid discovery fallback and retry from the same repaired reference | ADOPT.11 |
 | TLV5-ADOPT.11-CURSOR-PREFERRED-UNIT-01 | `server-agents/cursor/src/__tests__/legacy-history-import.test.js`: an invalid preferred ACP store blocks fallback until the preferred candidate is repaired or removed | ADOPT.11 |
@@ -934,34 +1040,29 @@ for each atomic requirement and records any required complementary tier.
 | TLV5-A12-PI-SCRIPTED-01        | `integration-tests/tests/server/pi-scripted-persistence.test.ts`: Pi output lost before core acceptance or native persistence is not synthesized after crash/restart | A12 |
 | TLV5-A13-SERVER-HANDOFF-01     | `integration-tests/tests/server/native-transcript-reload.test.ts`: old-owner native activity appended after handoff cannot enter the frozen prefix on later Reload | A13 |
 | TLV5-PERM.04-CODEX-SCRIPTED-01 | `integration-tests/tests/server/codex-producer-routing.test.ts`: `keeps reused native approval ids bound to their exact occurrences`                      | PERM.04, PERM.05            |
-| TLV5-L10.01-CODEX-STATIC-01    | `server-agents/codex/src/agents/codex/app-server/__tests__/architecture.test.js`: live runtime does not import the history loader                         | L10.01, R3                  |
-| TLV5-R03-CODEX-SCRIPTED-01     | `integration-tests/tests/server/codex-scripted-interrupt.test.ts`: `imports a long native tool tail before exactly one final assistant message`           | L02.02, L10.01              |
-| TLV5-SEARCH.01-CORE-UNIT-01    | `server/chats/search/__tests__/controller.test.js`: `indexes repeated ordinary commits only as ordered suffixes`                                          | R5                          |
-| TLV5-SEARCH.02-CORE-UNIT-01    | `server/chats/search/__tests__/controller.test.js`: `absorbs a rejected indexing job and continues same-chat and cross-chat queues`                       | R6, L11.03                  |
-| TLV5-SEARCH.02-RESYNC-SERVICE-UNIT-01 | `server/chats/search/__tests__/controller-service.test.js`: rejected chat-A replacements during startup and worker resync remain per-chat while chat B stays searchable | SEARCH.02, L11.03 |
-| TLV5-SEARCH.02-SERVICE-UNIT-01 | `server/chats/search/__tests__/controller-service.test.js`: a held chat-A acknowledgement permits chat B to finish, preserves A ordering, and gives prune an exclusive barrier | SEARCH.02, L11.03 |
-| TLV5-SEARCH.05-CORE-UNIT-01    | `server-agents/common/src/search/__tests__/transcript-search.test.ts`: index health is qualified by the current view and authoritative frontier | SEARCH.05 |
-| TLV5-SEARCH.05-SERVICE-UNIT-01 | `server/chats/search/__tests__/controller-service.test.js`: terminal failure records bounded failed state and acknowledged full repair clears it | SEARCH.05 |
-| TLV5-SEARCH.05-ZERO-ROW-CORE-UNIT-01 | `server-agents/common/src/search/__tests__/transcript-search.test.ts`: a valid zero-searchable-row view is indexed at its frontier and later same-view content remains searchable | SEARCH.05, L01.02 |
+| TLV5-L10.01-CODEX-STATIC-01    | `server-agents/codex/src/agents/codex/app-server/__tests__/architecture.test.js`: `does not load complete native history during live execution`                  | L10.01, R3                  |
+| TLV5-R03-CODEX-SCRIPTED-01     | `integration-tests/tests/server/codex-scripted-interrupt.test.ts`: `imports a long legacy native tool tail before exactly one final assistant message`    | L02.02, L10.01              |
+| TLV5-SEARCH.01-CORE-01         | `server/controller/chats/search/__tests__/controller.test.js`: `commits use one ordered append frame`                                                                 | R5                          |
+| TLV5-SEARCH.02-CORE-01         | `server/controller/chats/search/__tests__/controller.test.js`: `indexing failures do not block later chat work`                                                      | R6, L11.03                  |
 | TLV5-HANDOFF.05-SERVER-01      | `integration-tests/tests/server/repeated-agent-handoff.test.ts`: `recovers one pending handoff while another chat remains fenced`                         | R8, L11.03                  |
 | TLV5-L11.01-SERVER-01          | `integration-tests/tests/server/transcript-corruption-isolation.test.ts`: `fences only the chat whose SQLite ledger is corrupt`                           | L11.01                      |
-| TLV5-L11.01-STORE-UNIT-02      | `server/ledger/__tests__/store.test.js`: `read-fences a query failure raised inside a write workflow`                                                      | L11.01                      |
-| TLV5-L11.01-STORE-UNIT-03      | `server/ledger/__tests__/store.test.js`: `preserves a read fence across LRU eviction`                                                                       | L11.01                      |
-| TLV5-L11.01-VIEW-READER-UNIT-01 | `server/ledger/__tests__/view-reader.test.js`: paging, replay, and rendering snapshots translate a ledger fence to one fixed non-retryable degraded-history error | L11.01 |
-| TLV5-L11.01-WS-CONTRACT-01     | `server/ws/__tests__/chat-contracts.test.js`: replay serializes a fixed non-retryable fence response without the underlying cause | L11.01 |
-| TLV5-L11.01-SHARE-ROUTE-UNIT-01 | `server/routes/__tests__/shares.test.js`: share capture returns a fixed safe domain response when rendering-snapshot access is fenced | L11.01 |
+| TLV5-L11.01-STORE-UNIT-02      | `server/controller/ledger/__tests__/store.test.js`: `read-fences a query failure raised inside a write workflow`                                                      | L11.01                      |
+| TLV5-L11.01-STORE-UNIT-03      | `server/controller/ledger/__tests__/store.test.js`: `preserves a read fence across LRU eviction`                                                                       | L11.01                      |
+| TLV5-L11.01-VIEW-READER-UNIT-01 | `server/controller/ledger/__tests__/view-reader.test.js`: paging, replay, and rendering snapshots translate a ledger fence to one fixed non-retryable degraded-history error | L11.01 |
+| TLV5-L11.01-WS-CONTRACT-01     | `server/controller/ws/__tests__/chat-contracts.test.js`: replay serializes a fixed non-retryable fence response without the underlying cause | L11.01 |
+| TLV5-L11.01-SHARE-ROUTE-UNIT-01 | `server/controller/routes/__tests__/shares.test.js`: share capture returns a fixed safe domain response when rendering-snapshot access is fenced | L11.01 |
 | TLV5-REPLAY.01-SERVER-01       | `integration-tests/tests/server/reconnect-transcript.test.ts`: `replays fifty thousand mixed rows in bounded fixed-watermark pages`                       | REPLAY.01 through REPLAY.05 |
 | TLV5-UX.11-CHROMIUM-REPLAY-01  | `integration-tests/tests/chromium/reconnect-transcript-replay.test.ts`: `keeps an expanded detached reading interval through bounded reconnect replay`    | REPLAY.05, UX.11            |
 | TLV5-REPLAY.06-WEB-UNIT-01     | `web/src/lib/ws/__tests__/reconnect-coordinator.test.ts`: `abandons a partial replay on disconnect and restarts with a fresh watermark`                   | REPLAY.06                   |
 | TLV5-REPLAY.06-COMPACT-CHROMIUM-01 | `integration-tests/tests/chromium/reconnect-transcript-replay.test.ts`: an expanded detached compact transcript closes with its continuation held, restarts at the applied cursor with a fresh watermark, and applies every addressed row once without HTTP snapshot fallback | REPLAY.06, UX.11 |
-| TLV5-PAGE.08-SERVER-UNIT-01    | `server/ledger/__tests__/view-reader.test.js`: one request performs one clamped raw scan and returns its visible fold plus raw continuation               | PAGE.08                     |
-| TLV5-PAGE.08-SERVER-UNIT-02    | `server/ledger/__tests__/view-reader.test.js`: an ordinal-one boundary performs one empty raw scan and reports ceiling zero with no continuation          | PAGE.08                     |
+| TLV5-PAGE.08-SERVER-UNIT-01    | `server/controller/ledger/__tests__/view-reader.test.js`: one request performs one clamped raw scan and returns its visible fold plus raw continuation               | PAGE.08                     |
+| TLV5-PAGE.08-SERVER-UNIT-02    | `server/controller/ledger/__tests__/view-reader.test.js`: an ordinal-one boundary performs one empty raw scan and reports ceiling zero with no continuation          | PAGE.08                     |
 | TLV5-PAGE.08-WEB-CONTRACT-01   | `web/src/lib/api/__tests__/chats-contract.test.ts`: a request beyond the watermark accepts the clamped raw ceiling and exact continuation                 | PAGE.08                     |
-| TLV5-PAGE.09-SERVER-UNIT-01    | `server/ledger/__tests__/view-reader.test.js`: one hidden-only raw page returns no messages and advances without a presentation scan loop                 | PAGE.09                     |
-| TLV5-PAGE.09-WEB-BACKGROUND-01 | `web/src/lib/chat/transcript/__tests__/background-transcript-loader.test.ts`: background newest loading crosses two hidden raw budgets and installs the aggregated bounded snapshot once | PAGE.09 |
+| TLV5-PAGE.09-SERVER-UNIT-01    | `server/controller/ledger/__tests__/view-reader.test.js`: one hidden-only raw page returns no messages and advances without a presentation scan loop                 | PAGE.09                     |
+| TLV5-PAGE.09-WEB-BACKGROUND-01 | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: `fills a rendered panel across hidden raw budgets without activation` | PAGE.09 |
 | TLV5-PAGE.09-WEB-CONTRACT-01   | `web/src/lib/api/__tests__/chats-contract.test.ts`: the client contract accepts an empty presented page with a strict raw continuation                    | PAGE.09                     |
-| TLV5-PAGE.09-WEB-WINDOW-PREVIEW-01 | `web/src/lib/chat/transcript/__tests__/chat-window-preview-store.test.ts`: window-preview loading crosses two hidden raw budgets before installing its visible target | PAGE.09                  |
-| TLV5-PAGE.09-WEB-STATIC-01     | `web/src/lib/chat/transcript/__tests__/transcript-retention-architecture.logic.test.ts`: active, background, and window-preview newest paths call the shared visible-demand helper | PAGE.09, supplementary |
+| TLV5-PAGE.09-WEB-WINDOW-PREVIEW-01 | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: `fills a rendered panel across hidden raw budgets without activation` | PAGE.09                  |
+| TLV5-PAGE.09-WEB-STATIC-01     | `web/src/lib/chat/transcript/__tests__/transcript-retention-architecture.logic.test.ts`: `routes rendered-panel snapshots through visible-demand paging` | PAGE.09, supplementary |
 | TLV5-PAGE.09-WEB-STORAGE-01    | `web/src/lib/chat/transcript/__tests__/chat-transcript-cache.test.ts`: cache hydration preserves the raw earlier continuation independently of visible rows | PAGE.09                  |
 | TLV5-PAGE.09-WEB-UNIT-01       | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: one earlier action aggregates fifty sparse bounded pages before one interval mutation with the exact cursor | PAGE.09 |
 | TLV5-PAGE.09-WEB-UNIT-02       | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: switch invalidation restores the bounded tail and resumes from its raw cursor      | PAGE.09, UX.17              |
@@ -969,18 +1070,23 @@ for each atomic requirement and records any required complementary tier.
 | TLV5-PAGE.09-WEB-UNIT-04       | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: active newest loading crosses two trailing hidden raw budgets before installing the visible target | PAGE.09 |
 | TLV5-PAGE.10-WEB-CONTRACT-01   | `web/src/lib/api/__tests__/chats-contract.test.ts`: null, zero, stalled, and hasMore-inconsistent raw continuations reject                               | PAGE.10                     |
 | TLV5-PAGE.10-WEB-UNIT-01       | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: a stalled hidden continuation fails before changing the loaded interval           | PAGE.10                     |
-| TLV5-UX.01-CHROMIUM-01         | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: `preserves virtual transcript geometry across paging, appends, and scale`           | R4                          |
+| TLV5-UX.01-CHROMIUM-01         | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: `preserves virtual transcript geometry across paging, appends, and workspace resizing` | R4                          |
 | TLV5-UX.06-COMPACT-TOUCH-01    | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: compact touch prepend cases                                                         | R4                          |
 | TLV5-UX.06-WIDE-TOUCH-01       | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: wide touch prepend cases                                                            | R4                          |
 | TLV5-UX.08-CHROMIUM-01         | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: `renders mixed paged transcripts in exact ledger order on compact and wide layouts` | L02.03, final-row order     |
+| TLV5-UX.08-WEB-GROUP-01        | `web/src/lib/components/chat/__tests__/conversation-feed-virtual-items.test.ts`: collapsed summaries index every member and expansion restores individual order | UX.08 client projection |
 | TLV5-UX.17-WEB-STATIC-01       | `web/src/lib/chat/transcript/__tests__/transcript-retention-architecture.logic.test.ts`: timer and history-pruned machinery are absent                    | R4 timer architecture, supplementary |
 | TLV5-UX.17-WEB-UNIT-01         | `web/src/lib/chat/transcript/__tests__/conversation-scroll-controller.test.ts`: an active earlier-page request retains both loaded edges beyond 180 seconds | R4 active reader            |
 | TLV5-UX.17-WEB-UNIT-02         | `web/src/lib/chat/transcript/__tests__/conversation-scroll-controller.test.ts`: viewport-owned programmatic scrolling retains both loaded edges           | R4 active reader            |
 | TLV5-UX.17-WEB-UNIT-03         | `web/src/lib/chat/transcript/__tests__/conversation-scroll-controller.test.ts`: a bottom-pinned expanded interval survives beyond the retired timer       | R4 timer discriminator      |
-| TLV5-UX.17-WEB-UNIT-04         | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: switching discards expansion and restores the exact bounded tail with earlier paging available | R4 switch restoration |
+| TLV5-UX.17-WEB-UNIT-04         | `web/src/lib/chat/transcript/__tests__/active-transcript-state.test.ts`: direct cold activation restores the exact bounded tail with earlier paging available | R4 cold restoration |
+| TLV5-UX.18-WEB-STORE-01       | `web/src/lib/chat/transcript/__tests__/inactive-transcript-window-store.test.ts`: whole-window count, message, payload, and stale-view limits | UX.18 memory bounds |
+| TLV5-UX.18-WEB-REGISTRY-01    | `web/src/lib/chat/conversation/__tests__/conversation-panel-registry.test.ts`: rapid warm switching restores the expanded interval, while invalidation and combination-off use the cold cache | UX.18 restoration |
+| TLV5-UX.18-WEB-REPLAY-01      | `web/src/lib/ws/__tests__/reconnect-coordinator.test.ts`: parked windows receive ordered replay and buffer concurrent live rows | UX.18 replay |
+| TLV5-UX.18-CHROMIUM-01        | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: cold compressed history fills, then repeated warm returns show context without earlier-page requests | UX.18 browser |
 | TLV5-UX.17-COMPACT-CHROMIUM-01 | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: compact live-edge expansion survives the retired delay and later growth in canonical order with the final row visible | R4 compact geometry |
 | TLV5-UX.17-WIDE-CHROMIUM-01    | `integration-tests/tests/chromium/transcript-virtualization.test.ts`: wide live-edge expansion survives the retired delay and later growth in canonical order with the final row visible    | R4 wide geometry    |
-| TLV5-OPENCODE.01-SCRIPTED-01   | `integration-tests/tests/server/opencode-scripted-compaction.test.ts`: threshold compaction continues with only user-facing output and pinned markers    | OPENCODE.01                 |
+| TLV5-OPENCODE.01-SCRIPTED-01   | `integration-tests/tests/server/opencode-scripted-compaction.test.ts`: threshold compaction shows a boundary and pins native markers              | OPENCODE.01                 |
 | TLV5-OPENCODE.02-STATIC-01     | `server-agents/opencode/src/agents/opencode/__tests__/autocompaction-architecture.test.js`: compaction stays enabled with no plugin or session-latest route | OPENCODE.02              |
 | TLV5-PAGE.07-LIGHTPANDA-01     | `integration-tests/tests/e2e/transcript-scrolling.test.ts`: `pages earlier history while keeping the virtual DOM bounded`                                 | PAGE.05, PAGE.07            |
 
@@ -988,7 +1094,7 @@ for each atomic requirement and records any required complementary tier.
 
 The remaining `Partial` and `Missing` provider-routing, native-probe, browser,
 failure-injection, and accepted-loss rows are explicit catalog or
-nightly follow-up. They do not block dogfood or the active Revision 22 release
+nightly follow-up. They do not block dogfood or the active Revision 29 release
 gate unless a current release red promotes one into that gate. Their statements
 remain here so later coverage cannot silently weaken or disappear.
 
@@ -1106,7 +1212,7 @@ registered cases and gaps promoted by a current release red enter those gates.
 
 ### Release Acceptance
 
-- Every case assigned to the active Revision 22 release gate, including any
+- Every case assigned to the active Revision 29 release gate, including any
   gap promoted by a current release red, reports pass with no undocumented skip.
 - Both exact Codex rollout replays report the expected final row and tail order.
 - The complete validation command sequence is recorded with environment data.
@@ -1120,6 +1226,8 @@ The next documentation pass should:
   gap;
 - split any test that currently claims unrelated obligations;
 - record negative-control commits for production regressions;
-- decide whether Safari is a supported environment before adding a WebKit tier.
+- decide whether Safari is a supported environment before adding a WebKit tier;
+- restore an executable case for TLV5-SEARCH.05, which has had no registered
+  case since the v9 search index rewrite in PR #528.
 
 No production change is required to complete the remaining catalog work.

@@ -11,6 +11,7 @@ import { AcpAgentRuntime } from '../../shared/acp-agent-runtime.js';
 import { CursorAcpEventConverter } from '../cursor-acp-event-converter.js';
 import { createCursorAcpPolicy } from '../cursor-acp-policy.js';
 import { runSingleQuery } from '../run-single-query.js';
+import { extractGarconCommands } from '../../../../../../common/garcon-commands.js';
 
 const TEST_CURSOR_CONFIG = {
   binary: () => 'cursor-agent',
@@ -150,7 +151,7 @@ function createAcpHarness(options = {}) {
       resolveWriteWaiters(message);
 
       if (message.method === 'initialize') {
-        emit({
+        const initialize = () => emit({
           jsonrpc: '2.0',
           id: message.id,
           result: {
@@ -161,6 +162,8 @@ function createAcpHarness(options = {}) {
             },
           },
         });
+        if (options.initializeGate) void options.initializeGate.then(initialize);
+        else initialize();
         return;
       }
 
@@ -360,6 +363,111 @@ function createRuntimeHarness(options = {}) {
 }
 
 describe('Cursor ACP runtime', () => {
+  it('returns typed project-path refusals and permits retry after the active turn', async () => {
+    const { acp, runtime } = createRuntimeHarness();
+    const published = collectOperation('run-path-refusal');
+    const request = {
+      chatId: 'chat-1',
+      agentSessionId: 'cursor-session',
+      previousProjectPath: '/tmp/project',
+      nextProjectPath: '/next',
+    };
+    try {
+      await runtime.startSession(startRequest({ operation: published.operation }));
+      await acp.waitForClientMethod('session/prompt');
+      await expect(runtime.prepareProjectPathUpdate({ ...request, chatId: 'other-chat' }))
+        .rejects.toMatchObject({ code: 'SESSION_BUSY', message: 'Chat ID mismatch' });
+      await expect(runtime.prepareProjectPathUpdate(request))
+        .rejects.toMatchObject({ code: 'SESSION_BUSY', message: 'Session cursor-session is already running' });
+      expect(acp.killCount()).toBe(0);
+
+      acp.finishPrompt();
+      await published.waitForEvent((event) => event.type === 'run-ended');
+      await expect(runtime.prepareProjectPathUpdate(request)).resolves.toBeUndefined();
+      expect(acp.killCount()).toBe(1);
+    } finally {
+      runtime.shutdown();
+    }
+  });
+
+  it('closes a cold reconnect cancelled by chat deletion before registration', async () => {
+    const connected = deferred();
+    const { acp, runtime } = createRuntimeHarness({ initializeGate: connected.promise });
+    const admission = new AbortController();
+    const markStarted = mock();
+    const pending = runtime.runTurn(startRequest({
+      agentSessionId: 'cursor-session',
+      executionAdmission: { signal: admission.signal, markStarted },
+    }));
+    try {
+      await acp.waitForClientMethod('initialize');
+      admission.abort(new Error('chat deleted'));
+      runtime.releaseSession('chat-1', 'cursor-session');
+      connected.resolve();
+      await expect(pending).rejects.toThrow('chat deleted');
+      expect(acp.instance(0).killed).toBe(true);
+      expect(acp.writes.some((message) => message.method === 'session/load')).toBe(false);
+      expect(acp.writes.some((message) => message.method === 'session/prompt')).toBe(false);
+      expect(markStarted).not.toHaveBeenCalled();
+    } finally {
+      runtime.shutdown();
+    }
+  });
+
+  it.each(['idle', 'active'])('releases an %s session without closing another chat', async (phase) => {
+    const { acp, runtime } = createRuntimeHarness({ sessionIds: ['session-a', 'session-b'] });
+    const published = collectOperation('run-release');
+    try {
+      await runtime.startSession(startRequest({ operation: published.operation }));
+      await acp.instance(0).waitForClientMethod('session/prompt');
+      if (phase === 'idle') {
+        acp.instance(0).finishPrompt();
+        await published.waitForEvent((event) => event.type === 'run-ended');
+      }
+      await runtime.startSession(startRequest({ chatId: 'chat-2' }));
+      await acp.instance(1).waitForClientMethod('session/prompt');
+      runtime.releaseSession('wrong-chat', 'session-a');
+      runtime.releaseSession('chat-1', null);
+      expect(acp.killCount()).toBe(0);
+      runtime.releaseSession('chat-1', 'session-a');
+      runtime.releaseSession('chat-1', 'session-a');
+      expect(acp.instance(0).killed).toBe(true);
+      expect(acp.instance(1).killed).toBe(false);
+      expect(runtime.isRunning('session-b')).toBe(true);
+    } finally {
+      runtime.shutdown();
+    }
+  });
+
+  it('publishes split assistant action envelopes intact for provider-neutral extraction', async () => {
+    const { acp, runtime } = createRuntimeHarness();
+    const published = collectOperation('run-actions');
+    const content = '<garcon-start-agent ref="child" agent="cursor" model="default">Synthetic child.</garcon-start-agent>\n<garcon-resume-agent ref="followup" chat-id="1111111111111111">Synthetic followup.</garcon-resume-agent>\n<garcon-schedule every="5m" />';
+    try {
+      await runtime.startSession(startRequest({ operation: published.operation }));
+      await acp.waitForClientMethod('session/prompt');
+      for (const text of [content.slice(0, 27), content.slice(27)]) {
+        acp.sessionUpdate({ sessionUpdate: 'agent_message_chunk', content: { text } });
+      }
+      acp.finishPrompt();
+      await published.waitForEvent((event) => event.type === 'run-ended');
+      const messages = publishedMessages(published.events).filter((message) => message.type === 'assistant-message');
+      expect(messages).toHaveLength(1);
+      expect(messages[0].content).toBe(content);
+      expect(published.events.at(-1).finalResponse).toEqual({ type: 'text', text: content });
+      const parsed = extractGarconCommands(messages[0]);
+      expect(parsed.issues).toEqual([]);
+      expect(parsed.message).toBeNull();
+      expect(parsed.commands).toMatchObject([
+        { type: 'start-agent', agentId: 'cursor', prompt: 'Synthetic child.' },
+        { type: 'resume-agent', ref: 'followup', chatId: '1111111111111111', prompt: 'Synthetic followup.' },
+        { type: 'schedule', intervalMinutes: 5, body: '' },
+      ]);
+    } finally {
+      runtime.shutdown();
+    }
+  });
+
   it('advertises Cursor parameterized model support during ACP initialization', async () => {
     const { acp, runtime } = createRuntimeHarness();
     await runtime.startSession(startRequest());
@@ -852,10 +960,9 @@ describe('Cursor ACP runtime', () => {
     });
 
     const answered = {
-      outcome: {
-        outcome: 'answered',
-        answers: [{ questionId: 'q1', selectedOptionIds: ['agent'] }],
-      },
+      type: 'ask-user-question-response',
+      outcome: 'answered',
+      answers: [{ questionId: 'q1', selectedOptionIds: ['agent'] }],
     };
     const permission = await operation.waitForEvent((event) => event.type === 'permission');
     expect(permission.lifecycle.requestedTool).toBeInstanceOf(CursorAskQuestionToolUseMessage);
@@ -863,7 +970,12 @@ describe('Cursor ACP runtime', () => {
     await permission.decision.respond({ allow: true, response: answered });
 
     const response = await acp.waitForWrite((message) => message.id === 'question-1' && message.result);
-    expect(response.result).toEqual(answered);
+    expect(response.result).toEqual({
+      outcome: {
+        outcome: 'answered',
+        answers: [{ questionId: 'q1', selectedOptionIds: ['agent'] }],
+      },
+    });
 
     acp.finishPrompt();
     runtime.shutdown();

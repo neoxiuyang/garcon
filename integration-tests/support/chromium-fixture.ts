@@ -10,7 +10,7 @@ import {
 import { withTimeout } from './deferred.js';
 import { requireCurrentWebBuild } from './web-build-gate.js';
 
-const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const ARTIFACT_ROOT = join(REPO_ROOT, 'integration-tests', 'artifacts', 'chromium');
 const FIXTURE_SETUP_TIMEOUT_MS = 25_000;
 const SCENARIO_TIMEOUT_MS = 120_000;
@@ -26,7 +26,16 @@ export interface ChromiumFixture {
   context: BrowserContext;
   page: Page;
   browserErrors: string[];
+  // Chromium reports a failed resource load without its URL, so failures are listed with it.
+  readonly failedResponses: readonly string[];
   assertNoBrowserErrors(): void;
+}
+
+export interface ChromiumFixtureOptions extends IntegrationFixtureOptions {
+  // Playwright request interception can miss requests from pages the app's service worker
+  // controls, and the worker claims open pages at an arbitrary point after load, so only
+  // tests that exercise the worker allow it.
+  serviceWorkers?: 'allow' | 'block';
 }
 
 const fixturesOwningBrowsers = new WeakSet<ChromiumFixture>();
@@ -43,10 +52,24 @@ export async function closeChromiumBrowser(browser: Browser): Promise<void> {
   );
 }
 
+export async function authenticateChromiumContext(
+  context: BrowserContext,
+  integration: IntegrationFixture,
+): Promise<void> {
+  const authToken = integration.garcon.authToken;
+  if (!authToken) throw new Error('Chromium fixture requires an authenticated controller.');
+  await context.addInitScript((authToken) => {
+    if (location.hostname === '127.0.0.1' && !globalThis.localStorage.getItem('bearer-token')) {
+      globalThis.localStorage.setItem('bearer-token', authToken);
+    }
+  }, authToken);
+}
+
 export async function createChromiumFixture(
-  integrationOptions: IntegrationFixtureOptions = {},
+  options: ChromiumFixtureOptions = {},
   sharedBrowser?: Browser,
 ): Promise<ChromiumFixture> {
+  const { serviceWorkers = 'block', ...integrationOptions } = options;
   await requireCurrentWebBuild();
   const integration = await createIntegrationFixture(integrationOptions);
   let browser: Browser | null = null;
@@ -56,7 +79,9 @@ export async function createChromiumFixture(
     browser = sharedBrowser ?? (await launchChromiumBrowser());
     context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
+      serviceWorkers,
     });
+    await authenticateChromiumContext(context, integration);
     await context.addInitScript(() => {
       const key = 'pref_local_settings';
       try {
@@ -80,15 +105,24 @@ export async function createChromiumFixture(
     page.on('console', (message) => {
       if (message.type() === 'error') browserErrors.push(`console.error: ${message.text()}`);
     });
+    const failedResponses: string[] = [];
+    page.on('response', (response) => {
+      if (response.status() < 400) return;
+      failedResponses.push(`${response.status()} ${response.request().method()} ${response.url()}`);
+    });
     const fixture: ChromiumFixture = {
       integration,
       browser,
       context,
       page,
       browserErrors,
+      failedResponses,
       assertNoBrowserErrors() {
         if (browserErrors.length > 0) {
-          throw new Error(`Unexpected browser errors:\n${browserErrors.join('\n')}`);
+          const responses = failedResponses.length > 0
+            ? `\nFailed responses:\n${failedResponses.join('\n')}`
+            : '';
+          throw new Error(`Unexpected browser errors:\n${browserErrors.join('\n')}${responses}`);
         }
       },
     };
@@ -134,6 +168,7 @@ async function writeDiagnostics(
             : String(error),
         url: fixture.page.url(),
         browserErrors: fixture.browserErrors,
+        failedResponses: fixture.failedResponses,
         details: await details?.(fixture).catch(() => null),
         integration: fixture.integration.diagnostics(),
       },
@@ -188,11 +223,11 @@ export async function withChromiumFixture<T>(
   testName: string,
   run: (fixture: ChromiumFixture, markPhase: MarkPhase) => Promise<T>,
   diagnostics?: (fixture: ChromiumFixture) => Promise<unknown>,
-  integrationOptions: IntegrationFixtureOptions = {},
+  options: ChromiumFixtureOptions = {},
   sharedBrowser?: Browser,
 ): Promise<T> {
   const fixture = await withTimeout(
-    createChromiumFixture(integrationOptions, sharedBrowser),
+    createChromiumFixture(options, sharedBrowser),
     FIXTURE_SETUP_TIMEOUT_MS,
     () => `Chromium fixture setup timed out for ${testName}.`,
   );

@@ -24,6 +24,7 @@ import {
   parseExecutionControlServerInstanceId,
 } from './chat-execution-control';
 import type { RemoteSettingsSnapshot } from './settings';
+import { parseExecutors, type ExecutorSnapshot } from './executors';
 import type { ErrorCode } from './error-codes';
 import { normalizeRemoteSettingsSnapshot } from './settings';
 import {
@@ -35,9 +36,23 @@ import {
   type SnippetsInvalidationReason,
 } from './snippets';
 import {
+  isPreamblesInvalidationReason,
+  type PreamblesInvalidationReason,
+} from './preambles';
+import {
   isTranscriptSearchStatusV1,
   type TranscriptSearchStatusV1,
 } from './chat-search';
+import { InvalidChatIdError, parseChatId } from './chat-id';
+import {
+  CHAT_BOARD_INVALIDATION_REASONS,
+  type ChatBoardInvalidationReason,
+} from './chat-boards';
+import {
+  isProjectUnavailableReason,
+  type ProjectUnavailableReason,
+} from './project-resolution';
+import { isRecord } from './json';
 
 export class ChatMessagesMessage {
   readonly type = 'chat-messages' as const;
@@ -89,6 +104,27 @@ export class ChatTransientFeedMutationMessage implements ChatTransientFeedMutati
     public transcriptViewId: string,
     public transientRevision: number,
     public mutation: ChatTransientFeedMutation['mutation'],
+  ) {}
+}
+
+export const CHAT_RELOAD_PHASES = ['preparing', 'reading', 'saving'] as const;
+export type ChatReloadPhase = typeof CHAT_RELOAD_PHASES[number];
+
+export interface ChatReloadProgress {
+  readonly phase: ChatReloadPhase;
+  // Native history rows read so far, or the total being saved.
+  readonly rows: number;
+}
+
+// Sent at least once a second while a reload runs, so the client can tell a
+// long reload from a lost one.
+export class ChatReloadProgressMessage implements ChatReloadProgress {
+  readonly type = 'chat-reload-progress' as const;
+  constructor(
+    public clientRequestId: string,
+    public chatId: string,
+    public phase: ChatReloadPhase,
+    public rows: number,
   ) {}
 }
 
@@ -144,7 +180,6 @@ export class ChatProjectPathUpdatedMessage {
     public projectPath: string,
     public effectiveProjectKey: string,
     public previousProjectPath: string,
-    public previousEffectiveProjectKey: string | null,
   ) {}
 }
 
@@ -153,7 +188,6 @@ export interface ChatProjectPathUpdatedPayload {
   projectPath: string;
   effectiveProjectKey: string;
   previousProjectPath: string;
-  previousEffectiveProjectKey: string | null;
 }
 
 export class ChatSessionStoppedMessage {
@@ -183,10 +217,44 @@ export class ChatExecutionControlUpdatedMessage {
 
 const CHAT_OPERATIONAL_NOTICE_TYPES = ['info', 'warning', 'error'] as const;
 export type ChatOperationalNoticeType = (typeof CHAT_OPERATIONAL_NOTICE_TYPES)[number];
+export type ChatOperationalNoticeDetail =
+  | { readonly type: 'carryover-compaction-started' }
+  | { readonly type: 'native-transcript-drift' }
+  | {
+    readonly type: 'project-unavailable';
+    readonly projectPath: string;
+    readonly reason: ProjectUnavailableReason;
+  };
 
 function isChatOperationalNoticeType(value: unknown): value is ChatOperationalNoticeType {
   return typeof value === 'string'
     && (CHAT_OPERATIONAL_NOTICE_TYPES as readonly string[]).includes(value);
+}
+
+function parseChatOperationalNoticeDetail(value: unknown): ChatOperationalNoticeDetail | null {
+  if (!isRecord(value)) return null;
+
+  switch (value.type) {
+    case 'carryover-compaction-started':
+    case 'native-transcript-drift':
+      return Object.keys(value).length === 1 ? { type: value.type } : null;
+    case 'project-unavailable':
+      if (
+        Object.keys(value).length !== 3
+        || typeof value.projectPath !== 'string'
+        || !value.projectPath.trim()
+        || !isProjectUnavailableReason(value.reason)
+      ) {
+        return null;
+      }
+      return {
+        type: value.type,
+        projectPath: value.projectPath,
+        reason: value.reason,
+      };
+    default:
+      return null;
+  }
 }
 
 // Process-only advisory overlay for the chat feed. Notices never enter the
@@ -198,6 +266,7 @@ export class ChatOperationalNoticeMessage {
     public noticeType: ChatOperationalNoticeType,
     public content: string,
     public timestamp: string,
+    public detail?: ChatOperationalNoticeDetail,
   ) {}
 }
 
@@ -264,6 +333,7 @@ export const CHAT_LIST_INVALIDATION_REASONS = [
   'tags-updated',
   'chats-reordered',
   'agent-handoff',
+  'execution-settings-updated',
 ] as const;
 
 export type ChatListInvalidationReason =
@@ -286,9 +356,31 @@ export class ChatListRefreshRequestedMessage {
   ) {}
 }
 
+export class ChatBoardsInvalidatedMessage {
+  readonly type = 'chat-boards-invalidated' as const;
+  constructor(
+    public revision: number,
+    public reason: ChatBoardInvalidationReason,
+  ) {}
+}
+
+export class TicketsInvalidatedMessage {
+  readonly type = 'tickets-invalidated' as const;
+  constructor(public revision: number) {}
+}
+
 export class SettingsChangedMessage {
   readonly type = 'settings-changed' as const;
   constructor(public settings: RemoteSettingsSnapshot) {}
+}
+
+export class ApiProvidersInvalidatedMessage {
+  readonly type = 'api-providers-invalidated' as const;
+}
+
+export class ExecutorsChangedMessage {
+  readonly type = 'executors-changed' as const;
+  constructor(readonly executors: readonly ExecutorSnapshot[]) {}
 }
 
 export class TranscriptSearchStatusMessage {
@@ -306,6 +398,20 @@ export class SnippetsInvalidatedMessage {
   constructor(public reason: SnippetsInvalidationReason) {}
 }
 
+export class PreamblesInvalidatedMessage {
+  readonly type = 'preambles-invalidated' as const;
+  constructor(public reason: PreamblesInvalidationReason) {}
+}
+
+// Body-free per-chat invalidation; distinct from workspace catalog invalidation.
+export class ChatPreamblesInvalidatedMessage {
+  readonly type = 'chat-preambles-invalidated' as const;
+  constructor(
+    public chatId: string,
+    public revision: number,
+  ) {}
+}
+
 export type ClientRequestErrorCode = Extract<
   ErrorCode,
   | 'MISSING_CHAT_ID'
@@ -316,6 +422,7 @@ export type ClientRequestErrorCode = Extract<
   | 'HISTORY_LOAD_FAILED'
   | 'STALE_TRANSCRIPT_VIEW'
   | 'REQUEST_TIMEOUT'
+  | 'REQUEST_CANCELLED'
   | 'INTERNAL_ERROR'
 >;
 
@@ -328,6 +435,7 @@ const CLIENT_REQUEST_ERROR_CODES: readonly ClientRequestErrorCode[] = [
   'HISTORY_LOAD_FAILED',
   'STALE_TRANSCRIPT_VIEW',
   'REQUEST_TIMEOUT',
+  'REQUEST_CANCELLED',
   'INTERNAL_ERROR',
 ];
 
@@ -353,6 +461,7 @@ export type ServerWsMessage =
   | ChatSubscribedMessage
   | ChatTranscriptReplacedMessage
   | ChatTransientFeedMutationMessage
+  | ChatReloadProgressMessage
   | ChatReloadedMessage
   | AgentRunFinishedMessage
   | AgentRunFailedMessage
@@ -369,10 +478,16 @@ export type ServerWsMessage =
   | ChatSessionDeletedWsMessage
   | ChatReadUpdatedV1Message
   | ChatListRefreshRequestedMessage
+  | ChatBoardsInvalidatedMessage
+  | TicketsInvalidatedMessage
   | SettingsChangedMessage
+  | ApiProvidersInvalidatedMessage
+  | ExecutorsChangedMessage
   | TranscriptSearchStatusMessage
   | ScheduledPromptsInvalidatedMessage
   | SnippetsInvalidatedMessage
+  | PreamblesInvalidatedMessage
+  | ChatPreamblesInvalidatedMessage
   | ClientRequestErrorMessage;
 
 export type EventKey = ServerWsMessage['type'];
@@ -560,6 +675,14 @@ export function parseServerWsMessage(
           )
         : null;
     }
+    case 'chat-reload-progress': {
+      const clientRequestId = requiredStr(data.clientRequestId);
+      const chatId = requiredStr(data.chatId);
+      const rows = nonNegativeInt(data.rows);
+      const phase = CHAT_RELOAD_PHASES.find((candidate) => candidate === data.phase);
+      if (!clientRequestId || !chatId || rows === null || !phase) return null;
+      return new ChatReloadProgressMessage(clientRequestId, chatId, phase, rows);
+    }
     case 'chat-reloaded': {
       const clientRequestId = requiredStr(data.clientRequestId);
       const chatId = requiredStr(data.chatId);
@@ -652,19 +775,12 @@ export function parseServerWsMessage(
       const projectPath = requiredStr(data.projectPath);
       const effectiveProjectKey = requiredStr(data.effectiveProjectKey);
       const previousProjectPath = requiredStr(data.previousProjectPath);
-      const previousEffectiveProjectKey = data.previousEffectiveProjectKey;
-      if (
-        previousEffectiveProjectKey !== null &&
-        typeof previousEffectiveProjectKey !== 'string'
-      )
-        return null;
       return chatId && projectPath && effectiveProjectKey && previousProjectPath
         ? new ChatProjectPathUpdatedMessage(
             chatId,
             projectPath,
             effectiveProjectKey,
             previousProjectPath,
-            previousEffectiveProjectKey,
           )
         : null;
     }
@@ -700,9 +816,22 @@ export function parseServerWsMessage(
       const chatId = requiredStr(data.chatId);
       const content = requiredStr(data.content);
       const noticeType = data.noticeType;
-      return chatId && content && isChatOperationalNoticeType(noticeType)
-        ? new ChatOperationalNoticeMessage(chatId, noticeType, content, str(data.timestamp))
-        : null;
+      if (!chatId || !content || !isChatOperationalNoticeType(noticeType)) return null;
+
+      let detail: ChatOperationalNoticeDetail | undefined;
+      if (data.detail !== undefined) {
+        const parsedDetail = parseChatOperationalNoticeDetail(data.detail);
+        if (!parsedDetail) return null;
+        detail = parsedDetail;
+      }
+
+      return new ChatOperationalNoticeMessage(
+        chatId,
+        noticeType,
+        content,
+        str(data.timestamp),
+        detail,
+      );
     }
     case 'reconnect-state': {
       const processing = chatProcessingSnapshotResult(data.processing);
@@ -774,9 +903,35 @@ export function parseServerWsMessage(
         ? new ChatListRefreshRequestedMessage(reason, chatId)
         : null;
     }
+    case 'chat-boards-invalidated': {
+      if (
+        Object.keys(data).length !== 3
+        || !Object.hasOwn(data, 'revision')
+        || !Object.hasOwn(data, 'reason')
+      ) return null;
+      const revision = nonNegativeInt(data.revision);
+      const reason = typeof data.reason === 'string'
+        && (CHAT_BOARD_INVALIDATION_REASONS as readonly string[]).includes(data.reason)
+        ? data.reason as ChatBoardInvalidationReason
+        : null;
+      return revision !== null && reason
+        ? new ChatBoardsInvalidatedMessage(revision, reason)
+        : null;
+    }
+    case 'tickets-invalidated': {
+      if (Object.keys(data).length !== 2 || !Object.hasOwn(data, 'revision')) return null;
+      const revision = nonNegativeInt(data.revision);
+      return revision !== null ? new TicketsInvalidatedMessage(revision) : null;
+    }
     case 'settings-changed': {
       const settings = normalizeRemoteSettingsSnapshot(data.settings);
       return settings ? new SettingsChangedMessage(settings) : null;
+    }
+    case 'api-providers-invalidated':
+      return Object.keys(data).length === 1 ? new ApiProvidersInvalidatedMessage() : null;
+    case 'executors-changed': {
+      const executors = parseExecutors(data.executors);
+      return executors ? new ExecutorsChangedMessage(executors) : null;
     }
     case 'transcript-search-status':
       return isTranscriptSearchStatusV1(data.status)
@@ -790,6 +945,18 @@ export function parseServerWsMessage(
     case 'snippets-invalidated': {
       return isSnippetsInvalidationReason(data.reason)
         ? new SnippetsInvalidatedMessage(data.reason)
+        : null;
+    }
+    case 'preambles-invalidated': {
+      return isPreamblesInvalidationReason(data.reason)
+        ? new PreamblesInvalidatedMessage(data.reason)
+        : null;
+    }
+    case 'chat-preambles-invalidated': {
+      const chatId = canonicalChatId(data.chatId);
+      const revision = nonNegativeInt(data.revision);
+      return chatId && revision !== null
+        ? new ChatPreamblesInvalidatedMessage(chatId, revision)
         : null;
     }
     case 'client-request-error': {
@@ -818,5 +985,14 @@ export function parseServerWsMessage(
     }
     default:
       return null;
+  }
+}
+
+function canonicalChatId(value: unknown): string | null {
+  try {
+    return parseChatId(value);
+  } catch (error) {
+    if (error instanceof InvalidChatIdError) return null;
+    throw error;
   }
 }

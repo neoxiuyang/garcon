@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
+import { ApiError } from '$lib/api/client.js';
+import { saveText } from '$lib/api/files.js';
+import { gitProjectInvalidations } from '$lib/git/surface/git-project-invalidation.svelte.js';
 import { createAppShellStore } from '$lib/stores/app-shell.svelte.js';
 import { createChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
-import { createGhCapabilityStore } from '$lib/stores/gh-capability.svelte.js';
+import { createGhCapabilityStore } from '$lib/git/pull-requests/gh-capability.svelte.js';
 import {
 	createLocalSettingsStore,
 	type LocalSettingsStore,
@@ -11,8 +14,21 @@ import { createModelCatalogStore } from '$lib/agents/model-catalog-store.svelte.
 import { createNavigationStore } from '$lib/stores/navigation.svelte.js';
 import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
 import type { PrimaryWsConnectionPort } from '$lib/ws/connection.svelte.js';
+import type { ChatListEntry } from '$shared/chat-list';
+import type { ProjectTarget } from '$shared/project-resolution';
 import type { WorkspaceWindowId } from '$lib/workspace/surface-types.js';
-import { windowIdOfSurface, windowNodeById } from '../window-tree.js';
+import { createChatBoardInvalidationHub } from '$lib/chat-board/catalog/chat-board-invalidation-hub.js';
+import { TicketsInvalidationHub } from '$lib/tickets/catalog/tickets-invalidation-hub.js';
+import { windowNodeById } from '../window-tree.js';
+import type { FileLocation } from '$lib/files/navigation/file-navigation-store.svelte.js';
+import { FILE_SHORTCUT_COMMANDS } from '../workspace-shortcuts.js';
+import { FileSession } from '$lib/files/sessions/__tests__/file-session-fixture.js';
+import type { FileDocumentState } from '$lib/files/documents/file-document-state.svelte.js';
+import { CodeEditorController } from '$lib/files/editor/code-editor-controller.svelte.js';
+import {
+	MIN_WINDOW_WIDTH_PX,
+	WORKSPACE_RESIZE_BOUND_SAFETY_PX,
+} from '../window-geometry-policy.js';
 import {
 	createWorkspaceServices,
 	resolveConfiguredFilePlacement,
@@ -33,6 +49,7 @@ vi.mock('$lib/api/files.js', async (importOriginal) => {
 			}) => ({
 				success: true as const,
 				identity: {
+					executorId: 'local',
 					canonicalFileRootPath: projectPath ?? '/workspace',
 					normalizedRelativePath: relativePath,
 				},
@@ -43,43 +60,95 @@ vi.mock('$lib/api/files.js', async (importOriginal) => {
 			path: `/workspace/${filePath}`,
 			revision: `v1:${filePath}`,
 		})),
+		saveText: vi.fn<typeof actual.saveText>(async ({ projectPath, filePath }) => ({
+			success: true,
+			path: `${projectPath}/${filePath}`,
+			message: 'saved',
+			revision: 'v1:saved',
+		})),
 	};
 });
+
+const projectResolutionApiMocks = vi.hoisted(() => ({ resolveProject: vi.fn() }));
+
+vi.mock('$lib/api/project-resolution.js', () => ({
+	resolveProject: projectResolutionApiMocks.resolveProject,
+}));
 
 const DEFAULT_WINDOW: WorkspaceWindowId = 'window-main';
 const OTHER_WINDOW: WorkspaceWindowId = 'window-2';
 
-function assembleWorkspaceServices(localSettings: LocalSettingsStore): {
+function makeChatEntry(overrides: Partial<ChatListEntry> = {}): ChatListEntry {
+	return {
+		id: '1788698026082000',
+		parentChat: null,
+		agentId: 'codex',
+		agentOwnershipEpoch: 'epoch-1',
+		model: 'default',
+		permissionMode: 'default',
+		thinkingMode: 'none',
+		agentSettings: { ownerId: 'codex', schemaVersion: 1, values: {} },
+		title: 'Project chat',
+		projectPath: '/workspace/project',
+		orderGroup: 'normal',
+		tags: [],
+		activity: {
+			createdAt: '2026-09-06T00:00:00.000Z',
+			lastActivityAt: '2026-09-06T00:00:00.000Z',
+			lastReadAt: '2026-09-06T00:00:00.000Z',
+		},
+		preview: { lastMessage: 'Initial preview' },
+		isPinned: false,
+		isArchived: false,
+		isActive: false,
+		isProcessing: false,
+		processingPhase: null,
+		canReloadFromNativeHistory: false,
+		isUnread: false,
+		...overrides,
+	};
+}
+
+function assembleWorkspaceServices(
+	localSettings: LocalSettingsStore,
+	clientId: string | null = 'test-client',
+): {
 	services: WorkspaceServices;
 	ghCapability: ReturnType<typeof createGhCapabilityStore>;
+	chatSessions: ReturnType<typeof createChatSessionsStore>;
+	notifications: ReturnType<typeof createNotificationsStore>;
 } {
+	const notifications = createNotificationsStore();
 	const ghCapability = createGhCapabilityStore();
-	ghCapability.hasChecked = true;
-	ghCapability.available = true;
+	const chatSessions = createChatSessionsStore();
+	ghCapability.forExecutor('local').hasChecked = true;
+	ghCapability.forExecutor('local').available = true;
 	const ws = {
 		isConnected: false,
 		sendMessage: () => false,
 		addMessageConsumer: () => () => undefined,
 		onConnectionChange: () => () => undefined,
 	} satisfies PrimaryWsConnectionPort;
-	return {
-		services: createWorkspaceServices({
-			appShell: createAppShellStore(),
-			chatSessions: createChatSessionsStore(),
-			ghCapability,
-			localSettings,
-			modelCatalog: createModelCatalogStore(),
-			navigation: createNavigationStore(),
-			notifications: createNotificationsStore(),
-			terminalIdentity: { clientId: 'test-client' },
-			ws,
-			getRouteIdentity: () => '/',
-			onTerminalLauncherDismissed: () => {},
-			isTerminalLauncherDismissed: () => false,
-			workspaceLayoutRaw: null,
-		}),
+	const services = createWorkspaceServices({
+		localProjectBasePath: () => '/workspace',
+		appShell: createAppShellStore(),
+		chatBoardInvalidations: createChatBoardInvalidationHub(),
+		ticketsInvalidations: new TicketsInvalidationHub(),
+		chatSessions,
 		ghCapability,
-	};
+		localSettings,
+		modelCatalog: createModelCatalogStore(),
+		navigation: createNavigationStore(),
+		notifications,
+		terminalIdentity: { clientId },
+		ws,
+		getRouteIdentity: () => '/',
+		onTerminalLauncherDismissed: () => {},
+		isTerminalLauncherDismissed: () => false,
+		workspaceLayoutRaw: null,
+	});
+	if (clientId) void services.files.initializeRecovery('test-user');
+	return { services, ghCapability, chatSessions, notifications };
 }
 
 describe('createWorkspaceServices', () => {
@@ -91,6 +160,403 @@ describe('createWorkspaceServices', () => {
 		services = null;
 		rootLocalSettings?.destroy();
 		rootLocalSettings = null;
+		projectResolutionApiMocks.resolveProject.mockReset();
+		vi.mocked(saveText).mockClear();
+		gitProjectInvalidations.pruneExecutors(new Set());
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	it.each([
+		{ root: '/workspace', relativePath: 'notes/todo.md', outcome: 'saved' },
+		{ root: '/workspace', relativePath: 'repo-b/src/file.ts', outcome: 'saved' },
+		{ root: '/workspace', relativePath: 'repo-b/src/file.ts', outcome: 'unknown' },
+		{ root: '/', relativePath: 'repo-b/src/file.ts', outcome: 'saved' },
+		{ root: 'C:/workspace', relativePath: 'repo-b/src/file.ts', outcome: 'saved' },
+	])(
+		'refreshes all visible Git projects on the saved file host: $root/$relativePath ($outcome)',
+		async ({ root, relativePath, outcome }) => {
+			rootLocalSettings = createLocalSettingsStore();
+			({ services } = assembleWorkspaceServices(rootLocalSettings));
+			const executorId = '22222222-2222-4222-8222-222222222222';
+			const session = new FileSession(
+				{ executorId, canonicalFileRootPath: root, normalizedRelativePath: relativePath },
+				'file-save',
+			);
+			session.loadedRevision = 'v1:loaded';
+			session.document.applyUserEdit('changed');
+			vi.spyOn(services.files, 'get').mockReturnValue(session);
+			const repoA = `${root === '/' ? '' : root}/repo-a`;
+			const repoB = `${root === '/' ? '' : root}/repo-b`;
+			const projects = [
+				{ executorId, projectPath: repoA, isProcessing: false },
+				{ executorId, projectPath: repoB, isProcessing: false },
+				{ executorId: 'local', projectPath: repoB, isProcessing: false },
+			];
+			services.gitQuickSummary.visibleProjects = projects;
+			const refresh = vi
+				.spyOn(services.gitQuickSummary, 'scheduleRefreshFor')
+				.mockReturnValue(undefined);
+			if (outcome === 'unknown') {
+				vi.mocked(saveText).mockRejectedValueOnce(
+					new ApiError(502, 'Save unconfirmed', 'FILE_SAVE_OUTCOME_UNKNOWN'),
+				);
+			}
+
+			await expect(services.files.save(session.id)).resolves.toBe(outcome === 'saved');
+			expect(saveText).toHaveBeenCalledOnce();
+			expect(saveText).toHaveBeenCalledWith(
+				expect.objectContaining({ executorId, filePath: relativePath }),
+				expect.anything(),
+			);
+			expect(gitProjectInvalidations.version(executorId)).toBeGreaterThan(0);
+			expect(gitProjectInvalidations.version('local')).toBe(0);
+			expect(refresh.mock.calls).toEqual([
+				[projects[0], 'invalidation', 100],
+				[projects[1], 'invalidation', 100],
+			]);
+		},
+	);
+
+	it.each(['known', 'back', 'forward'] as const)(
+		'opens %s file locations in the command context window',
+		async (action) => {
+			rootLocalSettings = createLocalSettingsStore();
+			({ services } = assembleWorkspaceServices(rootLocalSettings));
+			await services.files.initializeRecovery('test-user');
+			const location: FileLocation = {
+				key: '["/workspace","first.md"]',
+				executorId: 'local',
+				canonicalFileRootPath: '/workspace',
+				normalizedRelativePath: 'first.md',
+				displayPath: 'first.md',
+				revision: null,
+				line: 1,
+				column: 1,
+				viewPreference: 'preview',
+				timestamp: 1,
+			};
+			const context = { viewId: null, surfaceId: 'singleton:files' };
+			const open = vi.spyOn(services.files, 'open').mockResolvedValue(null);
+			if (action === 'known') {
+				vi.spyOn(services.commands, 'context').mockReturnValue(context);
+				await services.commands.openLocation(location);
+			} else {
+				const navigation = services.files.navigation!;
+				navigation.record(location);
+				navigation.record({
+					...location,
+					key: '["/workspace","second.md"]',
+					normalizedRelativePath: 'second.md',
+					displayPath: 'second.md',
+				});
+				if (action === 'forward') {
+					navigation.back();
+					navigation.completeNavigation(true);
+				}
+				await services.commands.execute(`file.navigate-${action}`, context);
+			}
+			expect(open).toHaveBeenCalledWith(expect.objectContaining({ origin: 'window-files' }));
+		},
+	);
+
+	it.each([true, false])(
+		'copies file locations through the clipboard fallback: %s',
+		async (copied) => {
+			rootLocalSettings = createLocalSettingsStore();
+			const assembled = assembleWorkspaceServices(rootLocalSettings);
+			services = assembled.services;
+			const session = new FileSession(
+				{ executorId: 'local', canonicalFileRootPath: '/workspace', normalizedRelativePath: 'file.ts' },
+				'command-copy',
+			);
+			vi.spyOn(services.files, 'get').mockReturnValue(session);
+			vi.spyOn(navigator, 'clipboard', 'get').mockReturnValue(undefined!);
+			const descriptor = Object.getOwnPropertyDescriptor(document, 'execCommand');
+			const copy = vi.fn(() => {
+				expect((document.activeElement as HTMLTextAreaElement).value).toBe('file.ts:1:1');
+				return copied;
+			});
+			Object.defineProperty(document, 'execCommand', { configurable: true, value: copy });
+			try {
+				await expect(
+					services.commands.execute('file.copy-location', {
+						viewId: session.id,
+						surfaceId: `file:${session.id}`,
+					}),
+				).resolves.toBe(copied);
+				expect(copy).toHaveBeenCalledWith('copy');
+				expect(assembled.notifications.items.at(-1)).toMatchObject({
+					tone: copied ? 'info' : 'error',
+					message: copied ? 'Copied to clipboard' : 'Could not copy file location.',
+				});
+			} finally {
+				if (descriptor) Object.defineProperty(document, 'execCommand', descriptor);
+				else Reflect.deleteProperty(document, 'execCommand');
+			}
+		},
+	);
+
+	it('refreshes Files on the mutated host after a Git mutation', async () => {
+		rootLocalSettings = createLocalSettingsStore();
+		({ services } = assembleWorkspaceServices(rootLocalSettings));
+		const executorId = '22222222-2222-4222-8222-222222222222';
+		const refreshTree = vi.spyOn(services.singletonSurfaces.files(), 'refreshForExecutorChange');
+		const checkDocuments = vi.spyOn(services.files, 'checkExecutorFreshness');
+		vi.spyOn(services.gitQuickSummary, 'refreshFor').mockResolvedValue(undefined);
+
+		await services.gitMutations.run({
+			executorId,
+			surfaceId: 'singleton:git',
+			effectiveProjectKey: '/repo',
+			projectPath: '/repo',
+			execute: async () => undefined,
+		});
+
+		expect(refreshTree).toHaveBeenCalledWith(executorId);
+		expect(checkDocuments).toHaveBeenCalledWith(executorId);
+		expect(gitProjectInvalidations.version(executorId)).toBeGreaterThan(0);
+	});
+
+	it('keeps the current file command port and reports chat append outcomes', async () => {
+		rootLocalSettings = createLocalSettingsStore();
+		const assembled = assembleWorkspaceServices(rootLocalSettings);
+		services = assembled.services;
+		const session = new FileSession(
+			{ executorId: 'local', canonicalFileRootPath: '/workspace', normalizedRelativePath: 'file.ts' },
+			'command-chat',
+		);
+		vi.spyOn(services.files, 'get').mockReturnValue(session);
+		const context = { viewId: session.id, surfaceId: `file:${session.id}` };
+		const obsolete = vi.fn(() => 'unavailable' as const);
+		const removeObsolete = services.commands.registerFileSurface(session.id, {
+			appendToChatDraft: obsolete,
+		});
+		const append = vi.fn<import('$lib/chat/composer/chat-draft-append.js').ChatDraftAppend>(
+			() => 'appended',
+		);
+		const removeCurrent = services.commands.registerFileSurface(session.id, {
+			appendToChatDraft: append,
+		});
+		removeObsolete();
+		expect(services.commands.isEnabled('file.send-to-chat', context)).toBe(true);
+		await expect(services.commands.execute('file.send-to-chat', context)).resolves.toBe(true);
+		expect(obsolete).not.toHaveBeenCalled();
+		expect(append).toHaveBeenCalledWith('`file.ts`');
+		expect(assembled.notifications.items.at(-1)?.message).toBe('Added to chat draft.');
+		append.mockReturnValue('duplicate');
+		await expect(services.commands.execute('file.send-to-chat', context)).resolves.toBe(true);
+		expect(assembled.notifications.items.at(-1)?.message).toBe('Already in chat draft.');
+		append.mockReturnValue('unavailable');
+		await expect(services.commands.execute('file.send-to-chat', context)).resolves.toBe(false);
+		expect(assembled.notifications.items.at(-1)).toMatchObject({
+			tone: 'error',
+			message: 'Open a chat composer first.',
+		});
+		expect(assembled.notifications.items.filter((item) => item.tone === 'info')).toHaveLength(1);
+		removeCurrent();
+		expect(services.commands.isEnabled('file.send-to-chat', context)).toBe(false);
+	});
+
+	it('disables history commands at boundaries and while opening a target', async () => {
+		rootLocalSettings = createLocalSettingsStore();
+		({ services } = assembleWorkspaceServices(rootLocalSettings));
+		await services.files.initializeRecovery('test-user');
+		const navigation = services.files.navigation!;
+		expect(services.commands.isEnabled('file.navigate-back')).toBe(false);
+		expect(services.commands.isEnabled('file.navigate-forward')).toBe(false);
+		const location: FileLocation = {
+			key: 'first',
+			executorId: 'local',
+			canonicalFileRootPath: '/workspace',
+			normalizedRelativePath: 'first.ts',
+			displayPath: 'first.ts',
+			revision: null,
+			line: 1,
+			column: 1,
+			viewPreference: 'source',
+			timestamp: 0,
+		};
+		navigation.record(location);
+		navigation.record({ ...location, key: 'second', normalizedRelativePath: 'second.ts' });
+		const opened = Promise.withResolvers<null>();
+		vi.spyOn(services.files, 'open').mockReturnValue(opened.promise);
+		expect(services.commands.isEnabled('file.navigate-back')).toBe(true);
+		const pending = services.commands.execute('file.navigate-back');
+		expect(services.commands.isEnabled('file.navigate-back')).toBe(false);
+		expect(services.commands.isEnabled('file.navigate-forward')).toBe(false);
+		opened.resolve(null);
+		await pending;
+		expect(services.commands.isEnabled('file.navigate-back')).toBe(true);
+	});
+
+	it('queues Reveal after the Files surface opens even before its tree is ready', async () => {
+		rootLocalSettings = createLocalSettingsStore();
+		({ services } = assembleWorkspaceServices(rootLocalSettings));
+		const session = new FileSession(
+			{ executorId: 'local', canonicalFileRootPath: '/workspace', normalizedRelativePath: 'file.ts' },
+			'command-reveal',
+		);
+		vi.spyOn(services.files, 'get').mockReturnValue(session);
+		const attached = Promise.withResolvers<void>();
+		vi.spyOn(services.coordinator, 'openSingleton').mockReturnValue(attached.promise);
+		const controller = services.singletonSurfaces.files();
+		const reveal = vi.spyOn(controller, 'revealFile');
+		const pending = services.commands.execute('file.reveal-active', {
+			viewId: session.id,
+			surfaceId: `file:${session.id}`,
+		});
+		expect(reveal).not.toHaveBeenCalled();
+		attached.resolve();
+		await pending;
+		expect(controller.tree.readyResponse).toBeNull();
+		expect(reveal).toHaveBeenCalledWith('/workspace', 'file.ts', 'local');
+	});
+
+	it.each(['before-open', 'while-opening'])('reports unavailable Reveal without retargeting Files (%s)', async (when) => {
+		rootLocalSettings = createLocalSettingsStore();
+		const assembled = assembleWorkspaceServices(rootLocalSettings);
+		services = assembled.services;
+		const session = new FileSession(
+			{ executorId: 'remote', canonicalFileRootPath: '/workspace', normalizedRelativePath: 'file.ts' },
+			'command-reveal-unavailable',
+		);
+		vi.spyOn(services.files, 'get').mockReturnValue(session);
+		const available = vi.spyOn(session.document, 'executorAvailable', 'get').mockReturnValue(when !== 'before-open');
+		const attached = Promise.withResolvers<void>();
+		const open = vi.spyOn(services.coordinator, 'openSingleton').mockReturnValue(attached.promise);
+		const controller = services.singletonSurfaces.files();
+		const reveal = vi.spyOn(controller, 'revealFile');
+		const pending = services.commands.execute('file.reveal-active', {
+			viewId: session.id, surfaceId: `file:${session.id}`,
+		});
+		available.mockReturnValue(false);
+		attached.resolve();
+		await expect(pending).resolves.toBe(false);
+		expect(open).toHaveBeenCalledTimes(when === 'before-open' ? 0 : 1);
+		expect(reveal).not.toHaveBeenCalled();
+		expect(controller.tree.executorId).toBe('local');
+		expect(assembled.notifications.items).toMatchObject([
+			{ tone: 'error', message: 'Files are unavailable on this executor.' },
+		]);
+	});
+
+	it('opens a side view from the command context window', async () => {
+		rootLocalSettings = createLocalSettingsStore();
+		({ services } = assembleWorkspaceServices(rootLocalSettings));
+		const session = new FileSession(
+			{ executorId: 'local', canonicalFileRootPath: '/workspace', normalizedRelativePath: 'file.ts' },
+			'command-side',
+		);
+		vi.spyOn(services.files, 'get').mockReturnValue(session);
+		const open = vi.spyOn(services.files, 'openToSide').mockResolvedValue(null);
+		await expect(
+			services.commands.execute('file.open-to-side', {
+				viewId: session.id,
+				surfaceId: 'singleton:files',
+			}),
+		).resolves.toBe(true);
+		expect(open).toHaveBeenCalledWith(session.id, 'window-files');
+	});
+
+	it('uses the write-admission policy for palette and shortcut Save commands', async () => {
+		rootLocalSettings = createLocalSettingsStore();
+		({ services } = assembleWorkspaceServices(rootLocalSettings));
+		const session = new FileSession(
+			{ executorId: 'local', canonicalFileRootPath: '/workspace', normalizedRelativePath: 'file.ts' },
+			'command-save',
+		);
+		session.rendererMode = 'code';
+		session.loading = false;
+		session.dirty = true;
+		session.loadedRevision = 'v1:loaded';
+		vi.spyOn(services.files, 'get').mockReturnValue(session);
+		const save = vi.spyOn(services.files, 'save').mockResolvedValue(true);
+		const context = { viewId: session.id, surfaceId: `file:${session.id}` };
+		expect(services.commands.isEnabled('file.save', context)).toBe(true);
+		await expect(services.commands.execute('file.save', context)).resolves.toBe(true);
+		expect(save).toHaveBeenCalledOnce();
+
+		for (const guard of [
+			{ dirty: false },
+			{ loading: true },
+			{ refreshing: true },
+			{ readOnly: true },
+			{ mixedLineEndings: true },
+			{ loadedRevision: null },
+			{ saving: true },
+		] satisfies Partial<FileDocumentState>[]) {
+			const original = Object.fromEntries(
+				Object.keys(guard).map((key) => [key, Reflect.get(session.document, key)]),
+			);
+			Object.assign(session.document, guard);
+			expect(services.commands.isEnabled('file.save', context), JSON.stringify(guard)).toBe(false);
+			await expect(services.commands.execute('file.save', context)).resolves.toBe(false);
+			Object.assign(session.document, original);
+		}
+		expect(save).toHaveBeenCalledOnce();
+	});
+
+	it('uses editor admission for every palette and shortcut editor command', async () => {
+		rootLocalSettings = createLocalSettingsStore();
+		({ services } = assembleWorkspaceServices(rootLocalSettings));
+		const session = new FileSession(
+			{ executorId: 'local', canonicalFileRootPath: '/workspace', normalizedRelativePath: 'file.txt' },
+			'command-editor',
+		);
+		session.content = 'local text';
+		const controller = new CodeEditorController(session, {
+			editorThemeId: 'standard-light',
+			wordWrap: false,
+			showLineNumbers: true,
+			fontSize: 14,
+		});
+		session.editor = controller;
+		vi.spyOn(services.files, 'get').mockReturnValue(session);
+		const host = document.createElement('div');
+		document.body.append(host);
+		const context = { viewId: session.id, surfaceId: `file:${session.id}` };
+		const commands = services.commands.commands.filter((command) => command.category === 'Editor');
+		try {
+			for (const command of commands) expect(command.isEnabled(context)).toBe(false);
+			controller.attach(host);
+			const run = vi.spyOn(controller, 'run');
+			for (const guard of [
+				{ readOnly: true },
+				{ refreshing: true },
+				{ mixedLineEndings: true },
+			] satisfies Partial<FileDocumentState>[]) {
+				const original = Object.fromEntries(
+					Object.keys(guard).map((key) => [key, Reflect.get(session.document, key)]),
+				);
+				Object.assign(session.document, guard);
+				for (const command of commands) {
+					const permitted = [
+						'editor.find',
+						'editor.go-to-line',
+						'editor.go-to-matching-bracket',
+						'editor.fold',
+						'editor.unfold',
+						'editor.fold-all',
+						'editor.unfold-all',
+						'editor.select-next-occurrence',
+					].includes(command.id);
+					expect(command.isEnabled(context), command.id).toBe(permitted);
+					if (!permitted)
+						await expect(services.commands.execute(command.id, context)).resolves.toBe(false);
+				}
+				Object.assign(session.document, original);
+			}
+			expect(run).not.toHaveBeenCalled();
+			for (const saving of [false, true]) {
+				session.document.saving = saving;
+				for (const command of commands) expect(command.isEnabled(context), command.id).toBe(true);
+			}
+		} finally {
+			controller.dispose();
+			session.dispose();
+			host.remove();
+		}
 	});
 
 	it.each([
@@ -148,44 +614,6 @@ describe('createWorkspaceServices', () => {
 		localSettings.destroy();
 	});
 
-	it('routes new-window file opens through the assembled registry and coordinator', async () => {
-		localStorage.clear();
-		rootLocalSettings = createLocalSettingsStore();
-		rootLocalSettings.set('textEditorOpenPlacement', 'new-window');
-		({ services } = assembleWorkspaceServices(rootLocalSettings));
-
-		const opening = services.files.open({
-			fileRootPath: '/workspace',
-			relativePath: 'from-main.ts',
-			mode: 'code',
-			origin: 'window-main',
-			reason: 'user-open',
-		});
-		await vi.waitFor(() => {
-			const snapshot = services!.layout.snapshot;
-			const fileSurface = Object.keys(snapshot.surfaces).find((id) => id.startsWith('file:'));
-			expect(fileSurface).toBeDefined();
-			const windowId = windowIdOfSurface(snapshot.desktopRoot, fileSurface!);
-			expect(windowId).not.toBeNull();
-			expect(windowId).not.toBe('window-main');
-		});
-		const snapshot = services.layout.snapshot;
-		const placedSurfaceId = Object.keys(snapshot.surfaces).find((id) => id.startsWith('file:'))!;
-		const windowId = windowIdOfSurface(snapshot.desktopRoot, placedSurfaceId)!;
-		services.surfaceFrames.register(placedSurfaceId, windowId, {
-			element: document.createElement('div'),
-			attachRetainedRenderer: () => {},
-			focusPrimary: () => {},
-		});
-		const opened = await opening;
-		if (!opened) throw new Error('Expected file to open');
-		await vi.waitFor(() => {
-			expect(windowNodeById(services!.layout.snapshot.desktopRoot, windowId)?.tabs.activeId).toBe(
-				placedSurfaceId,
-			);
-		});
-	});
-
 	it('assembles the coordinator and keeps root-owned domain bindings reactive', async () => {
 		rootLocalSettings = createLocalSettingsStore();
 		rootLocalSettings.showQuickCommitTray = false;
@@ -202,15 +630,232 @@ describe('createWorkspaceServices', () => {
 		expect(services.workspaceInteractionGate).toBeDefined();
 		expect(services.surfaceFrames).toBeDefined();
 		expect(services.shortcuts).toBeDefined();
+		const commandIds = services.commands.commands.map((command) => command.id);
+		expect(new Set(commandIds).size).toBe(commandIds.length);
+		for (const [, commandId] of FILE_SHORTCUT_COMMANDS) {
+			expect(commandIds).toContain(commandId);
+		}
+		expect(services.singletonSurfaces.filesIfPresent()).toBeNull();
+		expect(services.commands.knownFileLocations).toEqual([]);
+		expect(services.singletonSurfaces.filesIfPresent()).toBeNull();
 		expect(services.gitQuickSummary.isEnabled).toBe(false);
-		expect(services.singletonSurfaces.pullRequests().capabilityState).toBe('available');
+		const pullRequests = services.singletonSurfaces.pullRequests();
+		await tick();
+		expect(pullRequests.capabilityState).toBe('available');
 
 		rootLocalSettings.showQuickCommitTray = true;
-		ghCapability.available = false;
+		ghCapability.forExecutor('local').available = false;
 		await tick();
 
 		expect(services.gitQuickSummary.isEnabled).toBe(true);
 		expect(services.singletonSurfaces.pullRequests().capabilityState).toBe('unavailable');
+	});
+
+	it('assembles before terminal identity is ready without secure-context-only randomUUID', () => {
+		const unavailable = vi.spyOn(crypto, 'randomUUID').mockImplementation(() => {
+			throw new TypeError('crypto.randomUUID is unavailable');
+		});
+		try {
+			rootLocalSettings = createLocalSettingsStore();
+			({ services } = assembleWorkspaceServices(rootLocalSettings, null));
+			expect(services.files).toBeDefined();
+			expect(unavailable).not.toHaveBeenCalled();
+		} finally {
+			unavailable.mockRestore();
+		}
+	});
+
+	it('does not resolve the selected project again for record-only chat updates', async () => {
+		projectResolutionApiMocks.resolveProject.mockImplementation(async (target: ProjectTarget) => ({
+			target,
+			resolution: { kind: 'available' as const, effectiveProjectKey: target.projectPath },
+		}));
+		rootLocalSettings = createLocalSettingsStore();
+		rootLocalSettings.showQuickCommitTray = false;
+		const assembled = assembleWorkspaceServices(rootLocalSettings);
+		services = assembled.services;
+		const entry = makeChatEntry();
+		assembled.chatSessions.upsertServerChat(entry);
+		assembled.chatSessions.setSelectedChatId(entry.id);
+		await vi.waitFor(() => expect(projectResolutionApiMocks.resolveProject).toHaveBeenCalledOnce());
+		assembled.chatSessions.patchPreview(entry.id, 'Streaming preview');
+		assembled.chatSessions.patchActivity(entry.id, '2026-09-06T00:00:01.000Z');
+		assembled.chatSessions.applyProcessingEvent(entry.id, 'running');
+		await tick();
+
+		expect(projectResolutionApiMocks.resolveProject).toHaveBeenCalledOnce();
+	});
+
+	it('disposes retained project resolution when its chat is removed', async () => {
+		let resolutionSignal: AbortSignal | undefined;
+		projectResolutionApiMocks.resolveProject.mockImplementation(
+			(_target: ProjectTarget, signal: AbortSignal) => {
+				resolutionSignal = signal;
+				return new Promise((_resolve, reject) => {
+					signal.addEventListener(
+						'abort',
+						() => reject(new DOMException('Aborted', 'AbortError')),
+						{ once: true },
+					);
+				});
+			},
+		);
+		rootLocalSettings = createLocalSettingsStore();
+		const assembled = assembleWorkspaceServices(rootLocalSettings);
+		services = assembled.services;
+		const entry = makeChatEntry();
+		assembled.chatSessions.upsertServerChat(entry);
+		const lease = services.projectResolution.retain({
+			kind: 'chat',
+			chatId: entry.id,
+			projectPath: entry.projectPath,
+		});
+		const resolution = lease.resolve();
+		await vi.waitFor(() => expect(resolutionSignal).toBeDefined());
+
+		assembled.chatSessions.removeChat(entry.id);
+		expect(resolutionSignal?.aborted).toBe(true);
+		await resolution;
+
+		expect(lease.snapshot).toEqual({ kind: 'unchecked' });
+		lease.release();
+	});
+
+	it('renews demanded resolution after an A/B/A binding change in one reactive flush', async () => {
+		projectResolutionApiMocks.resolveProject.mockImplementation(async (target: ProjectTarget) => ({
+			target,
+			resolution: { kind: 'available' as const, effectiveProjectKey: target.projectPath },
+		}));
+		rootLocalSettings = createLocalSettingsStore();
+		rootLocalSettings.showQuickCommitTray = true;
+		const assembled = assembleWorkspaceServices(rootLocalSettings);
+		services = assembled.services;
+		const entry = makeChatEntry({ projectPath: '/workspace/a' });
+		assembled.chatSessions.upsertServerChat(entry);
+		assembled.chatSessions.setSelectedChatId(entry.id);
+		await vi.waitFor(() => expect(projectResolutionApiMocks.resolveProject).toHaveBeenCalledOnce());
+
+		assembled.chatSessions.patchChat(entry.id, { projectPath: '/workspace/b' });
+		assembled.chatSessions.patchChat(entry.id, { projectPath: '/workspace/a' });
+
+		await vi.waitFor(() =>
+			expect(projectResolutionApiMocks.resolveProject).toHaveBeenCalledTimes(2),
+		);
+		expect(
+			projectResolutionApiMocks.resolveProject.mock.calls.map(
+				([requested]) => requested.projectPath,
+			),
+		).toEqual(['/workspace/a', '/workspace/a']);
+	});
+
+	it('keeps a resolved destination when an old binding requests a metadata refresh', async () => {
+		const oldTarget = {
+			kind: 'chat',
+			chatId: '1788698026082000',
+			projectPath: '/workspace/old-project',
+		} as const;
+		const destination = { ...oldTarget, projectPath: '/workspace/new-project' } as const;
+		const oldResult = Promise.withResolvers<never>();
+		projectResolutionApiMocks.resolveProject.mockImplementation(
+			async (requested: ProjectTarget) => {
+				if (requested.projectPath === oldTarget.projectPath) return oldResult.promise;
+				return {
+					target: requested,
+					resolution: {
+						kind: 'available' as const,
+						effectiveProjectKey: '/real/new-project',
+					},
+				};
+			},
+		);
+		rootLocalSettings = createLocalSettingsStore();
+		const assembled = assembleWorkspaceServices(rootLocalSettings);
+		services = assembled.services;
+		assembled.chatSessions.upsertServerChat(makeChatEntry({ projectPath: oldTarget.projectPath }));
+		const refresh = vi
+			.spyOn(assembled.chatSessions, 'quietRefreshChats')
+			.mockResolvedValue(undefined);
+		const oldLease = services.projectResolution.retain(oldTarget);
+		const destinationLease = services.projectResolution.retain(destination);
+		const oldPending = oldLease.resolve();
+		await destinationLease.resolve();
+
+		oldResult.reject(new ApiError(409, 'changed', 'PROJECT_PATH_CHANGED'));
+		await oldPending;
+
+		expect(oldLease.snapshot).toEqual({ kind: 'request-failed', message: 'changed' });
+		expect(destinationLease.snapshot).toEqual({
+			kind: 'available',
+			effectiveProjectKey: '/real/new-project',
+		});
+		expect(refresh).toHaveBeenCalledOnce();
+		oldLease.release();
+		destinationLease.release();
+	});
+
+	it('skips binding refresh after the declared path has already changed', async () => {
+		projectResolutionApiMocks.resolveProject.mockRejectedValue(
+			new ApiError(409, 'changed', 'PROJECT_PATH_CHANGED'),
+		);
+		rootLocalSettings = createLocalSettingsStore();
+		const assembled = assembleWorkspaceServices(rootLocalSettings);
+		services = assembled.services;
+		assembled.chatSessions.upsertServerChat(makeChatEntry({ projectPath: '/workspace/new' }));
+		const refresh = vi.spyOn(assembled.chatSessions, 'quietRefreshChats');
+		const lease = services.projectResolution.retain({
+			kind: 'chat',
+			chatId: '1788698026082000',
+			projectPath: '/workspace/old',
+		});
+
+		await lease.resolve();
+
+		expect(refresh).not.toHaveBeenCalled();
+		lease.release();
+	});
+
+	it('coalesces binding refreshes while reconciliation is pending', async () => {
+		projectResolutionApiMocks.resolveProject.mockRejectedValue(
+			new ApiError(409, 'changed', 'PROJECT_PATH_CHANGED'),
+		);
+		rootLocalSettings = createLocalSettingsStore();
+		const assembled = assembleWorkspaceServices(rootLocalSettings);
+		services = assembled.services;
+		assembled.chatSessions.upsertServerChat(makeChatEntry({ projectPath: '/workspace/project' }));
+		const pendingRefresh = Promise.withResolvers<void>();
+		const refresh = vi
+			.spyOn(assembled.chatSessions, 'quietRefreshChats')
+			.mockReturnValue(pendingRefresh.promise);
+		const lease = services.projectResolution.retain({
+			kind: 'chat',
+			chatId: '1788698026082000',
+			projectPath: '/workspace/project',
+		});
+
+		await lease.resolve();
+		await lease.retry();
+
+		expect(refresh).toHaveBeenCalledOnce();
+		pendingRefresh.resolve();
+		await pendingRefresh.promise;
+		lease.release();
+	});
+
+	it('resolves partition bounds from the shared host measurement', async () => {
+		rootLocalSettings = createLocalSettingsStore();
+		({ services } = assembleWorkspaceServices(rootLocalSettings));
+		const hostWidth = 1200;
+		services.hostGeometry.size = { width: hostWidth, height: 500 };
+		await services.coordinator.openChatInNewWindow('chat-2');
+		const root = services.layout.snapshot.desktopRoot;
+		if (root.type !== 'partition') throw new Error('Expected partition root');
+		const requiredWidth = MIN_WINDOW_WIDTH_PX + WORKSPACE_RESIZE_BOUND_SAFETY_PX;
+
+		expect(services.coordinator.resolvePartitionRatioBounds(root.id)).toEqual({
+			min: requiredWidth / (hostWidth * 0.5),
+			max: 1 - requiredWidth / hostWidth,
+			adjustable: true,
+		});
 	});
 
 	it('cancels root-owned window drag before a main-inert transition', () => {

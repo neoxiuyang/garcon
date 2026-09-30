@@ -7,7 +7,7 @@ import {
 	type ScheduledPrompt,
 } from '$shared/scheduled-prompts';
 import type { SessionAgentId } from '$lib/types/app';
-import type { ModelOption } from '$lib/agents/model-catalog-store.svelte';
+import type { ModelCatalogStore, ModelOption } from '$lib/agents/model-catalog-store.svelte';
 import {
 	findModelForSelection,
 	modelValueForSelection,
@@ -16,6 +16,11 @@ import {
 
 interface CatalogOverrides {
 	getModels?(agentId: string): ModelOption[];
+	getPermissionModes?: ModelCatalogStore['getPermissionModes'];
+	getThinkingModes?: ModelCatalogStore['getThinkingModes'];
+	refreshIfStale?(): Promise<void>;
+	isValidated?: boolean;
+	error?: string | null;
 }
 
 function createForm(
@@ -35,11 +40,16 @@ function createForm(
 		endpointId?: string | null,
 	): ModelOption | null => findModelForSelection(getModels(agentId), model, endpointId);
 	const modelCatalog = {
+		forExecutor() { return this; },
+		get isValidated() { return catalogOverrides.isValidated ?? true; },
+		get error() { return catalogOverrides.error ?? null; },
+		isRefreshing: false,
+		refreshIfStale: catalogOverrides.refreshIfStale ?? vi.fn(async () => {}),
 		getSelectableAgents: () => selectableAgentIds(),
 		getModels,
 		getDefaultModel: () => 'gpt-5',
-		getPermissionModes: () => ['default', 'acceptEdits'],
-		getThinkingModes: () => ['none', 'high'],
+		getPermissionModes: catalogOverrides.getPermissionModes ?? (() => ['default', 'acceptEdits']),
+		getThinkingModes: catalogOverrides.getThinkingModes ?? (() => ['none', 'high']),
 		getAgentSettingsDescriptors: () => [],
 		getDefaultAgentSettings: (agentId: string) => ({
 			ownerId: agentId,
@@ -75,12 +85,13 @@ function existingPrompt(schedule: ScheduledPrompt['schedule']): ScheduledPrompt 
 }
 
 function newChatPrompt(
-	target: Extract<ScheduledPrompt['target'], { type: 'new-chat' }>,
+	target: Omit<Extract<ScheduledPrompt['target'], { type: 'new-chat' }>, 'preambleChoice'> &
+		Partial<Pick<Extract<ScheduledPrompt['target'], { type: 'new-chat' }>, 'preambleChoice'>>,
 ): ScheduledPrompt {
 	return {
 		id: 'prompt-new-chat',
 		schedule: { type: 'once', nextRunAt: '2030-01-02T09:00:00.000Z' },
-		target,
+		target: { preambleChoice: { mode: 'defaults' }, ...target },
 		prompt: 'Continue the work',
 		createdAt: '2029-01-01T00:00:00.000Z',
 		updatedAt: '2029-01-01T00:00:00.000Z',
@@ -88,6 +99,124 @@ function newChatPrompt(
 }
 
 describe('ScheduledPromptFormState', () => {
+	it('does not restore the old scheduled target over edits made during catalog discovery', async () => {
+		const discovery = Promise.withResolvers<void>();
+		const form = createForm(undefined, undefined, {
+			refreshIfStale: () => discovery.promise,
+			getModels: () => [
+				{ value: 'gpt-5', label: 'Saved remote model' },
+				{ value: 'local-model', label: 'Local model' },
+			],
+		});
+		form.startup.validatePath = vi.fn();
+		const initializing = form.initialize(newChatPrompt({
+			type: 'new-chat', executorId: '22222222-2222-4222-8222-222222222222',
+			agentId: 'codex', projectPath: '/remote/project', model: 'gpt-5',
+			apiProviderId: null, modelEndpointId: null, modelProtocol: null,
+			permissionMode: 'acceptEdits', thinkingMode: 'high', agentSettingsById: {}, tags: [],
+		}));
+		await vi.waitFor(() => expect(form.startup.executorId).not.toBe('local'));
+		form.startup.selectExecutor('local');
+		form.startup.projectPath = '/local/explicit-edit';
+		form.startup.selectModel('local-model');
+		form.startup.setPermissionMode('default');
+		form.startup.setThinkingMode('none');
+		form.startup.chatTags = ['edited'];
+		discovery.resolve();
+		await initializing;
+		form.startup.settingsLoaded = true;
+		form.startup.validationStatus = 'valid';
+		expect(form.buildDefinition(new Date('2029-12-01T00:00:00Z'))?.target).toMatchObject({
+			projectPath: '/local/explicit-edit', model: 'local-model',
+			permissionMode: 'default', thinkingMode: 'none', tags: ['edited'],
+		});
+		expect(form.startup.executorId).toBe('local');
+		form.dispose();
+	});
+
+	it('restores saved execution modes before a cold executor catalog arrives', async () => {
+		const discovery = Promise.withResolvers<void>();
+		let loaded = false;
+		const form = createForm(undefined, undefined, {
+			refreshIfStale: () => discovery.promise,
+			get isValidated() { return loaded; },
+			getModels: () => loaded ? [{ value: 'gpt-5', label: 'Saved model' }] : [],
+			getPermissionModes: () => loaded ? ['default', 'acceptEdits'] : [],
+			getThinkingModes: () => loaded ? ['none', 'high'] : [],
+		});
+		form.startup.validatePath = vi.fn();
+		await form.initialize(newChatPrompt({
+			type: 'new-chat', executorId: '22222222-2222-4222-8222-222222222222',
+			agentId: 'codex', projectPath: '/remote/project', model: 'gpt-5',
+			apiProviderId: null, modelEndpointId: null, modelProtocol: null,
+			permissionMode: 'acceptEdits', thinkingMode: 'high', agentSettingsById: {}, tags: [],
+		}));
+		form.startup.settingsLoaded = true;
+		form.startup.validationStatus = 'valid';
+		expect(form.startup.permissionMode).toBe('acceptEdits');
+		expect(form.startup.thinkingMode).toBe('high');
+		expect(form.canSave).toBe(false);
+		loaded = true;
+		discovery.resolve();
+		await discovery.promise;
+		expect(form.buildDefinition(new Date('2029-12-01T00:00:00Z'))?.target).toMatchObject({
+			permissionMode: 'acceptEdits', thinkingMode: 'high', model: 'gpt-5',
+		});
+		form.dispose();
+	});
+
+	it.each(['local', '22222222-2222-4222-8222-222222222222'])('requires a validated catalog for a cached %s new-chat target', (executorId) => {
+		const catalog: CatalogOverrides = { isValidated: true };
+		const form = createForm(undefined, undefined, catalog);
+		form.startup.executorId = executorId;
+		form.startup.settingsLoaded = true;
+		form.startup.validationStatus = 'valid';
+		form.startup.agentId = 'codex';
+		form.startup.projectPath = '/workspace/project';
+		form.startup.selectedModelsByAgent = { codex: 'gpt-5' };
+		form.date = '2030-01-02';
+		form.time = '09:00';
+		form.prompt = 'Synthetic scheduled prompt';
+		const now = new Date('2030-01-01T00:00:00.000Z');
+		expect(form.canSave).toBe(true);
+		expect(form.buildDefinition(now)).not.toBeNull();
+
+		catalog.isValidated = false;
+		expect(form.startup.resolvedModelSelection).not.toBeNull();
+		expect(form.startup.modelSelectionPending).toBe(true);
+		expect(form.canSave).toBe(false);
+		expect(form.buildDefinition(now)).toBeNull();
+
+		catalog.error = 'Failed to fetch model catalog: 503';
+		expect(form.startup.modelSelectionError).toBe(catalog.error);
+		expect(form.canSave).toBe(false);
+		expect(form.buildDefinition(now)).toBeNull();
+
+		catalog.isValidated = true;
+		catalog.error = null;
+		expect(form.canSave).toBe(true);
+		expect(form.buildDefinition(now)?.prompt).toBe('Synthetic scheduled prompt');
+	});
+
+	it('builds new schedules with execution-time preamble defaults', () => {
+		const form = createForm();
+		form.targetType = 'new-chat';
+		form.startup.settingsLoaded = true;
+		form.startup.validationStatus = 'valid';
+		form.startup.agentId = 'codex';
+		form.startup.projectPath = '/workspace/project';
+		form.startup.selectedModelsByAgent = { codex: 'gpt-5' };
+		form.date = '2030-01-02';
+		form.time = '09:00';
+		form.prompt = 'Review the project';
+
+		const definition = form.buildDefinition(new Date('2030-01-01T00:00:00.000Z'));
+
+		expect(definition?.target).toMatchObject({
+			type: 'new-chat',
+			preambleChoice: { mode: 'defaults' },
+		});
+	});
 	it('rejects ineligible agents for new-chat targets', () => {
 		let selectableAgentIds: readonly SessionAgentId[] = ['claude', 'codex'];
 		const form = createForm(new Set(['123']), () => selectableAgentIds);
@@ -158,7 +287,7 @@ describe('ScheduledPromptFormState', () => {
 		expect(definition.schedule.firstRunAtUtc).toBe(new Date(2030, 0, 1, 9, 0, 0, 0).toISOString());
 	});
 
-	it('builds hourly and daily intervals through one hourly contract', () => {
+	it('builds minute, hourly and daily intervals through one minute contract', () => {
 		const form = createForm();
 		form.scheduleType = 'recurring';
 		form.targetType = 'existing-chat';
@@ -169,18 +298,54 @@ describe('ScheduledPromptFormState', () => {
 		const now = new Date(2030, 0, 1, 8, 0, 0, 0);
 
 		const hourly = form.buildDefinition(now);
-		expect(hourly?.schedule).toMatchObject({ type: 'recurring', intervalHours: 6 });
+		expect(hourly?.schedule).toMatchObject({ type: 'recurring', intervalMinutes: 360 });
 
 		form.intervalUnit = 'days';
 		form.intervalAmount = 2;
 		const daily = form.buildDefinition(now);
-		expect(daily?.schedule).toMatchObject({ type: 'recurring', intervalHours: 48 });
+		expect(daily?.schedule).toMatchObject({ type: 'recurring', intervalMinutes: 2880 });
 
 		form.intervalAmount = 3_651;
 		expect(form.buildDefinition(now)).toBeNull();
 
 		form.intervalAmount = 1.5;
 		expect(form.buildDefinition(now)).toBeNull();
+
+		form.intervalUnit = 'minutes';
+		for (const intervalMinutes of [1, 5, 90, 3650 * 1440]) {
+			form.intervalAmount = intervalMinutes;
+			expect(form.buildDefinition(now)?.schedule).toMatchObject({ intervalMinutes });
+		}
+		for (const invalid of [0, 1.5, 3650 * 1440 + 1]) {
+			form.intervalAmount = invalid;
+			expect(form.buildDefinition(now)).toBeNull();
+		}
+	});
+
+	it('hydrates 90 minutes exactly and preserves UTC anchors when units change', async () => {
+		const form = createForm();
+		const nextRunAt = '2030-01-02T09:00:00.000Z';
+		const endAt = '2030-01-03T10:00:00.000Z';
+		await form.initialize(
+			existingPrompt({ type: 'recurring', intervalMinutes: 90, nextRunAt, endAt }),
+		);
+		expect(form.intervalUnit).toBe('minutes');
+		expect(form.intervalAmount).toBe(90);
+		const now = new Date('2030-01-01T00:00:00.000Z');
+		expect(form.buildDefinition(now)?.schedule).toEqual({
+			type: 'recurring',
+			intervalMinutes: 90,
+			firstRunAtUtc: nextRunAt,
+			endAtUtc: endAt,
+		});
+		form.intervalUnit = 'hours';
+		form.intervalAmount = 2;
+		expect(form.buildDefinition(now)?.schedule).toEqual({
+			type: 'recurring',
+			intervalMinutes: 120,
+			firstRunAtUtc: nextRunAt,
+			endAtUtc: endAt,
+		});
 	});
 
 	it('preserves an unchanged recurring UTC end instant', async () => {
@@ -188,7 +353,7 @@ describe('ScheduledPromptFormState', () => {
 		const nextRunAt = new Date(2030, 0, 2, 9, 0, 0, 0).toISOString();
 		const endAt = new Date(2030, 0, 10, 10, 0, 0, 0).toISOString();
 		await form.initialize(
-			existingPrompt({ type: 'recurring', intervalHours: 48, nextRunAt, endAt }),
+			existingPrompt({ type: 'recurring', intervalMinutes: 2880, nextRunAt, endAt }),
 		);
 
 		const definition = form.buildDefinition(new Date(2030, 0, 1, 8, 0, 0, 0));
@@ -197,7 +362,7 @@ describe('ScheduledPromptFormState', () => {
 		if (definition?.schedule.type !== 'recurring') throw new Error('Expected recurring schedule');
 		expect(form.intervalUnit).toBe('days');
 		expect(form.intervalAmount).toBe(2);
-		expect(definition.schedule.intervalHours).toBe(48);
+		expect(definition.schedule.intervalMinutes).toBe(2880);
 		expect(definition.schedule.endAtUtc).toBe(endAt);
 	});
 
@@ -205,16 +370,43 @@ describe('ScheduledPromptFormState', () => {
 		const form = createForm();
 		const nextRunAt = new Date(2030, 0, 2, 9, 0, 0, 0).toISOString();
 		await form.initialize(
-			existingPrompt({ type: 'recurring', intervalHours: 5, nextRunAt, endAt: null }),
+			existingPrompt({ type: 'recurring', intervalMinutes: 300, nextRunAt, endAt: null }),
 		);
 
 		expect(form.intervalUnit).toBe('hours');
 		expect(form.intervalAmount).toBe(5);
 		expect(form.buildDefinition(new Date(2030, 0, 1, 8, 0, 0, 0))?.schedule).toMatchObject({
 			type: 'recurring',
-			intervalHours: 5,
+			intervalMinutes: 300,
 			firstRunAtUtc: nextRunAt,
 		});
+	});
+
+	it('keeps the saved remote endpoint after failed discovery and retry during schedule editing', async () => {
+		const catalog: CatalogOverrides = {
+			isValidated: false, error: 'Discovery failed',
+			getModels: () => [
+				{ value: 'gpt-5', label: 'Default' },
+				{ value: 'endpoint:saved', rawModel: 'saved', label: 'Saved', endpointId: 'endpoint', apiProviderId: 'provider', protocol: 'openai-compatible' },
+			],
+		};
+		const form = createForm(new Set(), () => ['claude'], catalog);
+		form.startup.validatePath = vi.fn();
+		const target = {
+			type: 'new-chat' as const, executorId: '22222222-2222-4222-8222-222222222222',
+			agentId: 'claude', projectPath: '/worker', model: 'saved',
+			apiProviderId: 'provider', modelEndpointId: 'endpoint', modelProtocol: 'openai-compatible' as const,
+			permissionMode: 'default' as const, thinkingMode: 'none' as const, agentSettingsById: {}, tags: [],
+		};
+		await form.initialize(newChatPrompt(target));
+		expect(form.startup.modelSelectionError).toBe('Discovery failed');
+		catalog.isValidated = true;
+		catalog.error = null;
+		form.startup.validateAllModelsAgainstLive();
+		form.startup.settingsLoaded = true;
+		form.startup.validationStatus = 'valid';
+		expect(form.buildDefinition(new Date('2029-12-01T00:00:00Z'))?.target).toMatchObject(target);
+		form.dispose();
 	});
 
 	it('blocks a stale endpoint target until another model is explicitly selected', async () => {
@@ -433,6 +625,10 @@ describe('ScheduledPromptFormState', () => {
 	});
 
 	it('hydrates and rebuilds new-chat tags when editing a scheduled prompt', async () => {
+		const orderedPreambleIds = [
+			'00000000-0000-4000-8000-000000000002',
+			'00000000-0000-4000-8000-000000000001',
+		];
 		const form = createForm();
 		form.startup.selectAgent = vi.fn();
 		form.startup.setPermissionMode = vi.fn();
@@ -456,6 +652,7 @@ describe('ScheduledPromptFormState', () => {
 					codex: { ownerId: 'codex', schemaVersion: 1, values: {} },
 				},
 				tags: ['qa', 'review-needed'],
+				preambleChoice: { mode: 'explicit', orderedPreambleIds },
 			},
 			prompt: 'Review the project',
 			createdAt: '2029-01-01T00:00:00.000Z',
@@ -465,6 +662,10 @@ describe('ScheduledPromptFormState', () => {
 		await form.initialize(scheduledPrompt);
 
 		expect(form.startup.chatTags).toEqual(['qa', 'review-needed']);
+		expect(form.startup.preambles.choice).toEqual({
+			mode: 'explicit',
+			orderedPreambleIds,
+		});
 		form.startup.settingsLoaded = true;
 		form.startup.validationStatus = 'valid';
 		form.startup.agentId = 'codex';
@@ -473,6 +674,7 @@ describe('ScheduledPromptFormState', () => {
 		expect(definition?.target).toMatchObject({
 			type: 'new-chat',
 			tags: ['qa', 'review-needed'],
+			preambleChoice: { mode: 'explicit', orderedPreambleIds },
 		});
 	});
 });

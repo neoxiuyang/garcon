@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	buildRouterStores,
 	type ConversationRouterStoreDeps,
-} from '../conversation-router-adapter.svelte';
+} from '../conversation-router-adapter.svelte.ts';
 import { ActiveTranscriptState } from '$lib/chat/transcript/active-transcript-state.svelte.js';
 import { AgentState } from '../agent-state.svelte';
 import { ConversationLifecycleState } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
@@ -22,8 +22,6 @@ function chatRecord(overrides: Partial<ChatSessionRecord> = {}): ChatSessionReco
 	return {
 		id: 'chat-1',
 		projectPath: '/repo',
-		effectiveProjectKey: '/repo',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: 'Chat 1',
 		agentId: 'claude',
@@ -82,7 +80,6 @@ function depsFor(selectedChat: ChatSessionRecord | null): ConversationRouterStor
 			selectedChat,
 			selectedChatId: selectedChat?.id ?? null,
 			order: selectedChat ? [selectedChat.id] : [],
-			hasChat: (chatId) => chatId === selectedChat?.id,
 			patchPreview: vi.fn(),
 			patchActivity: vi.fn(),
 			patchChat: vi.fn(),

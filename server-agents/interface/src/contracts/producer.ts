@@ -2,7 +2,14 @@ import type { PermissionDecisionPayload } from '@garcon/common/chat-command-cont
 import type { ChatMessage, ToolUseChatMessage } from '@garcon/common/chat-types';
 import type { JsonObject } from '@garcon/common/json';
 import type { NativeSeedReceipt } from '@garcon/common/transcript-seed';
+import type { AgentExecutionHandle } from './execution-v5.js';
 import type { AgentNativeSessionRef } from './transcript.js';
+import type {
+  AgentPermissionResponseRef,
+  AgentProducerBinding,
+  AgentResourceScope,
+  ExecutorCallOptions,
+} from './resources.js';
 
 export interface AgentProducedRow {
   readonly message: ChatMessage;
@@ -49,7 +56,7 @@ export type AgentProviderPermissionLifecycle = Exclude<
 
 export interface AgentPermissionResponseCapability {
   readonly permissionOccurrenceId: string;
-  respond(decision: PermissionDecisionPayload): Promise<void>;
+  readonly response: AgentPermissionResponseRef;
 }
 
 type AgentPermissionRequestedEvent = {
@@ -71,6 +78,34 @@ export interface AgentRunFailureDetail {
   readonly message?: string;
 }
 
+export interface AgentFinalResponse {
+  readonly type: 'text';
+  readonly text: string;
+}
+
+export type AgentRunEndedEvent =
+  | {
+      readonly type: 'run-ended';
+      readonly runId: string;
+      readonly outcome: 'finished';
+      readonly finalResponse?: AgentFinalResponse;
+      readonly error?: never;
+    }
+  | {
+      readonly type: 'run-ended';
+      readonly runId: string;
+      readonly outcome: 'failed';
+      readonly error?: AgentRunFailureDetail;
+      readonly finalResponse?: never;
+    }
+  | {
+      readonly type: 'run-ended';
+      readonly runId: string;
+      readonly outcome: 'interrupted';
+      readonly error?: never;
+      readonly finalResponse?: never;
+    };
+
 export type AgentProducerEvent =
   | { readonly type: 'rows'; readonly rows: readonly AgentProducedRow[] }
   | { readonly type: 'session'; readonly session: AgentEstablishedSession }
@@ -85,13 +120,44 @@ export type AgentProducerEvent =
       readonly content: string;
       readonly title?: string;
     }
-  | {
-      readonly type: 'run-ended';
-      readonly runId: string;
-      readonly outcome: 'finished' | 'failed' | 'interrupted';
-      readonly error?: AgentRunFailureDetail;
-    };
+  | AgentRunEndedEvent;
 
 export interface AgentProducerSink {
   publish(event: AgentProducerEvent): void;
+}
+
+export interface AgentProducerNotification {
+  readonly binding: AgentProducerBinding;
+  readonly event: AgentProducerEvent
+    | { readonly type: 'started'; readonly runId: string }
+    | { readonly type: 'publication-failed'; readonly error: AgentRunFailureDetail }
+    // Some of a remote binding's output could not be delivered: the executor dropped
+    // it under retention pressure, or the controller could not read it.
+    | { readonly type: 'publication-gap' }
+    // The outcome of a remote start, resume, or compaction whose reply was lost
+    // with its executor session: the run's handle, or why it did not start.
+    | { readonly type: 'launch-settled'; readonly runId: string; readonly handle: AgentExecutionHandle; readonly error?: never }
+    | { readonly type: 'launch-settled'; readonly runId: string; readonly error: AgentRunFailureDetail; readonly handle?: never };
+}
+
+export interface AgentProducers {
+  readonly scope: AgentResourceScope;
+  bind(request: {
+    readonly binding: AgentProducerBinding;
+    readonly chatId: string;
+  }, options?: ExecutorCallOptions): Promise<void>;
+  // Closes the binding and best-effort aborts active work, never a completed operation.
+  // A start still pending at closure rejects with STALE_RESOURCE.
+  close(binding: AgentProducerBinding, options?: ExecutorCallOptions): Promise<void>;
+  // Drops publication and denies permissions without aborting native work.
+  detach(binding: AgentProducerBinding): void;
+  // Listeners are process-local; remote adapters dispatch the fixed event channel here.
+  subscribe(listener: (notification: AgentProducerNotification) => void): () => void;
+}
+
+export interface AgentPermissions {
+  respond(request: {
+    readonly response: AgentPermissionResponseRef;
+    readonly decision: PermissionDecisionPayload;
+  }, options?: ExecutorCallOptions): Promise<void>;
 }

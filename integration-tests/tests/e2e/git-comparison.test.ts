@@ -161,11 +161,11 @@ describe('Lightpanda Git comparison', () => {
           try {
             const parsed = JSON.parse(raw) as {
               version?: unknown;
-              entries?: Array<{ chatId?: unknown }>;
+              entries?: Array<{ chatId?: unknown; executorId?: unknown }>;
             };
             return (
-              parsed.version === 2 &&
-              parsed.entries?.some((entry) => entry.chatId === chatId) === true
+              parsed.version === 3 &&
+              parsed.entries?.some((entry) => entry.executorId === 'local' && entry.chatId === chatId) === true
             );
           } catch {
             return false;
@@ -261,11 +261,11 @@ describe('Lightpanda Git comparison', () => {
           try {
             const parsed = JSON.parse(raw) as {
               version?: unknown;
-              projectEntries?: Array<{ projectPath?: unknown }>;
+              projectEntries?: Array<{ projectPath?: unknown; executorId?: unknown }>;
             };
             return (
-              parsed.version === 2 &&
-              parsed.projectEntries?.some((entry) => entry.projectPath === projectPath) === true
+              parsed.version === 3 &&
+              parsed.projectEntries?.some((entry) => entry.executorId === 'local' && entry.projectPath === projectPath) === true
             );
           } catch {
             return false;
@@ -342,6 +342,7 @@ describe('Lightpanda Git comparison', () => {
       await writeFile(join(project, 'z-visible-only.txt'), 'tail after\n', 'utf8');
 
       const app = new SpaDriver(fixture.page, fixture.integration);
+      await app.setViewport(1_440, 900);
       await app.open();
       await fixture.waitForSpaWebSocket();
       await app.startOpenAiDirectChat('git-comparison-seed');
@@ -526,6 +527,7 @@ describe('Lightpanda Git comparison', () => {
       await runGit(project, ['commit', '-am', 'feature']);
 
       const app = new SpaDriver(fixture.page, fixture.integration);
+      await app.setViewport(1_440, 900);
       await app.open();
       await fixture.waitForSpaWebSocket();
       await app.startOpenAiDirectChat('git-revision-freshness-seed');

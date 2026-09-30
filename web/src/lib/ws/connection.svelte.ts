@@ -7,6 +7,7 @@ import { webSocketProtocolsForAuth } from '$shared/ws-auth';
 import type { PrimaryWsClientMessage } from '$shared/ws-protocol';
 import { createRandomId } from '$lib/utils/random-id';
 import { reconnectDelayMs } from './reconnect-policy';
+import { WsRequestError } from './ws-request-error';
 import {
 	parseServerWsMessage,
 	WsPongMessage,
@@ -22,6 +23,7 @@ const HEARTBEAT_TIMEOUT_MS = 6_000;
 const HEARTBEAT_JITTER_MS = 1_500;
 const CONNECTION_STABILITY_MS = 10_000;
 const CONNECT_ATTEMPT_DEDUPE_MS = 2_000;
+const CONNECT_ATTEMPT_TIMEOUT_MS = 10_000;
 
 export interface WsMessage {
 	data: Record<string, unknown>;
@@ -39,6 +41,7 @@ export type WsConnectionIssue =
 	| 'browser-offline'
 	| 'browser-online'
 	| 'visibility-visible'
+	| 'connect-timeout'
 	| 'connect-threw'
 	| 'missing-auth'
 	| 'manual-disconnect';
@@ -78,11 +81,26 @@ export interface PrimaryWsConnectionPort {
 	onConnectionChange(listener: WsConnectionListener): () => void;
 }
 
+export interface WsRequestProgress {
+	/** Frame type that reports progress for the request's clientRequestId. */
+	readonly type: string;
+	/** Fails the request once neither progress nor a response arrives for this long. */
+	readonly idleTimeoutMs: number;
+	readonly onProgress: (data: Record<string, unknown>) => void;
+}
+
+export interface WsProgressRequest<T> {
+	readonly clientRequestId: string;
+	readonly response: Promise<T>;
+}
+
 interface PendingRequest {
 	resolve: (data: Record<string, unknown>) => void;
 	reject: (error: Error) => void;
 	timer: ReturnType<typeof setTimeout>;
+	expire: () => void;
 	context: WsMessageContext;
+	progress: WsRequestProgress | null;
 }
 
 const INITIAL_CONNECTION_STATUS: WsConnectionStatus = {
@@ -120,6 +138,7 @@ export class WsConnection {
 	#cursors = new Set<DrainCursor>();
 	#trimOffset = 0;
 	#reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+	#connectTimeout: ReturnType<typeof setTimeout> | null = null;
 	#stabilityTimeout: ReturnType<typeof setTimeout> | null = null;
 	#reconnectAttempts = 0;
 	#destroyed = false;
@@ -215,6 +234,7 @@ export class WsConnection {
 
 			websocket.onopen = () => {
 				if (!this.#isCurrentSocket(websocket)) return;
+				this.#clearConnectTimeout();
 				const now = Date.now();
 				this.#lastInboundAt = now;
 				this.#connectStartedAt = null;
@@ -244,12 +264,24 @@ export class WsConnection {
 					const rid = data.clientRequestId as string | undefined;
 					if (rid && this.#pendingRequests.has(rid)) {
 						const pending = this.#pendingRequests.get(rid)!;
+						if (pending.progress && data.type === pending.progress.type) {
+							clearTimeout(pending.timer);
+							pending.timer = setTimeout(pending.expire, pending.progress.idleTimeoutMs);
+							pending.progress.onProgress(data);
+							return;
+						}
 						this.#consumeMessage(data, pending.context);
 						this.#pendingRequests.delete(rid);
 						clearTimeout(pending.timer);
 
 						if (data.type === 'client-request-error') {
-							pending.reject(new Error(`${String(data.code)}: ${String(data.message)}`));
+							pending.reject(
+								new WsRequestError(
+									String(data.code),
+									String(data.message),
+									data.retryable === true,
+								),
+							);
 						} else {
 							pending.resolve(data);
 						}
@@ -293,6 +325,8 @@ export class WsConnection {
 				});
 				this.#setConnectionStatus({ reason: 'socket-error' });
 			};
+
+			this.#scheduleConnectTimeout(websocket);
 		} catch (error) {
 			console.error('Error creating WebSocket connection:', error);
 			const episodeId = this.#beginOutage();
@@ -375,6 +409,7 @@ export class WsConnection {
 
 	#handleSocketClosed(reason: WsConnectionIssue): void {
 		const episodeId = this.#beginOutage();
+		this.#clearConnectTimeout();
 		this.#clearStabilityTimeout();
 		this.#suspendHeartbeat();
 		this.#setConnected(false);
@@ -426,24 +461,43 @@ export class WsConnection {
 
 	/** Sends a request and returns a Promise resolved by a matching clientRequestId response. */
 	sendRequest<T = Record<string, unknown>>(msg: object, timeoutMs = 10_000): Promise<T> {
-		return this.#sendRequest(msg, timeoutMs, {});
+		return this.#sendRequest<T>(msg, timeoutMs, {}, null).response;
 	}
 
-	#sendRequest<T>(msg: object, timeoutMs: number, context: WsMessageContext): Promise<T> {
+	/**
+	 * Sends a long-running request whose liveness comes from correlated progress
+	 * frames instead of a fixed deadline.
+	 */
+	sendProgressRequest<T = Record<string, unknown>>(
+		msg: object,
+		progress: WsRequestProgress,
+	): WsProgressRequest<T> {
+		return this.#sendRequest<T>(msg, progress.idleTimeoutMs, {}, progress);
+	}
+
+	#sendRequest<T>(
+		msg: object,
+		timeoutMs: number,
+		context: WsMessageContext,
+		progress: WsRequestProgress | null,
+	): WsProgressRequest<T> {
 		const clientRequestId = generateRequestId();
 		const payload = { ...(msg as Record<string, unknown>), clientRequestId };
 
-		return new Promise<T>((resolve, reject) => {
-			const timer = setTimeout(() => {
+		const response = new Promise<T>((resolve, reject) => {
+			const expire = () => {
 				this.#pendingRequests.delete(clientRequestId);
 				reject(new Error(`WS request timed out: ${String((msg as Record<string, unknown>).type)}`));
-			}, timeoutMs);
+			};
+			const timer = setTimeout(expire, timeoutMs);
 
 			this.#pendingRequests.set(clientRequestId, {
 				resolve: resolve as (data: Record<string, unknown>) => void,
 				reject,
 				timer,
+				expire,
 				context,
+				progress,
 			});
 
 			if (!this.sendMessage(payload)) {
@@ -452,6 +506,7 @@ export class WsConnection {
 				reject(new Error('WebSocket not connected'));
 			}
 		});
+		return { clientRequestId, response };
 	}
 
 	async requestProcessingSnapshot(
@@ -461,7 +516,8 @@ export class WsConnection {
 			{ type: 'ws-ping', sentAt: Date.now() },
 			HEARTBEAT_TIMEOUT_MS,
 			{ processingSnapshotSource: source },
-		);
+			null,
+		).response;
 		const parsed = parseServerWsMessage(raw);
 		if (!(parsed instanceof WsPongMessage)) {
 			console.error('[WsConnection] Malformed processing snapshot response', { source });
@@ -507,6 +563,7 @@ export class WsConnection {
 
 	#closeExisting(options: { rejectPending?: boolean } = {}): void {
 		this.#clearReconnectTimeout();
+		this.#clearConnectTimeout();
 		this.#clearStabilityTimeout();
 		this.#suspendHeartbeat();
 		if (options.rejectPending) this.#rejectAllPending();
@@ -573,7 +630,9 @@ export class WsConnection {
 		}, delayMs);
 	}
 
-	async #sendHeartbeat(): Promise<void> {
+	// One missed pong can be a briefly busy server; only a second consecutive
+	// miss, with nothing else received meanwhile, treats the socket as dead.
+	async #sendHeartbeat(retryingMissedPong = false): Promise<void> {
 		if (this.#heartbeatInFlight || !this.isConnected || this.#destroyed) return;
 		const generation = this.#heartbeatGeneration;
 		this.#heartbeatInFlight = true;
@@ -588,6 +647,10 @@ export class WsConnection {
 			if (this.#destroyed || !this.isConnected) return;
 			if (this.#lastInboundAt !== null && Date.now() - this.#lastInboundAt < HEARTBEAT_TIMEOUT_MS) {
 				this.#scheduleHeartbeat(this.#nextHeartbeatDelay());
+				return;
+			}
+			if (!retryingMissedPong) {
+				void this.#sendHeartbeat(true);
 				return;
 			}
 			this.#forceReconnect('heartbeat-timeout', { reconnectNow: true });
@@ -694,6 +757,32 @@ export class WsConnection {
 		if (this.#reconnectTimeout !== null) {
 			clearTimeout(this.#reconnectTimeout);
 			this.#reconnectTimeout = null;
+		}
+	}
+
+	#scheduleConnectTimeout(socket: WebSocket): void {
+		this.#clearConnectTimeout();
+		this.#connectTimeout = setTimeout(() => {
+			this.#connectTimeout = null;
+			if (
+				this.#destroyed ||
+				!this.#isCurrentSocket(socket) ||
+				socket.readyState !== WebSocket.CONNECTING
+			)
+				return;
+
+			console.warn('WebSocket connection attempt timed out');
+			const episodeId = this.#beginOutage();
+			this.#rejectAllPending();
+			this.#closeExisting({ rejectPending: false });
+			this.#scheduleReconnect('connect-timeout', episodeId);
+		}, CONNECT_ATTEMPT_TIMEOUT_MS);
+	}
+
+	#clearConnectTimeout(): void {
+		if (this.#connectTimeout !== null) {
+			clearTimeout(this.#connectTimeout);
+			this.#connectTimeout = null;
 		}
 	}
 

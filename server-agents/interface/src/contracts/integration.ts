@@ -7,7 +7,6 @@ import type {
   AgentCommands,
   AgentEndpoints,
   AgentCompaction,
-  AgentGoals,
   AgentLifecycle,
   AgentMigration,
   AgentSettings,
@@ -16,10 +15,12 @@ import type {
 } from './services.js';
 import type { AgentNativeFork } from './native-fork.js';
 import type {
+  AgentConfigurationValidation,
   AgentProjectPathUpdates,
   AgentSessionConfigurationUpdates,
 } from './execution.js';
 import type { AgentExecutionV5 } from './execution-v5.js';
+import type { AgentPermissions, AgentProducers } from './producer.js';
 import type {
   AgentHistoryImport,
   AgentNativeActivityProbe,
@@ -30,6 +31,8 @@ export interface AgentIntegration {
   readonly descriptor: AgentDescriptor;
   readonly attachments: AgentAttachments | null;
   readonly execution: AgentExecutionV5;
+  readonly producers: AgentProducers;
+  readonly permissions: AgentPermissions;
   readonly catalog: AgentCatalog;
   readonly settings: AgentSettings;
   readonly lifecycle: AgentLifecycle;
@@ -39,13 +42,13 @@ export interface AgentIntegration {
   readonly compaction: AgentCompaction | null;
   readonly forking: AgentNativeFork | null;
   readonly steering: AgentSteering | null;
-  readonly goals: AgentGoals | null;
   readonly endpoints: AgentEndpoints | null;
   readonly singleQuery: AgentSingleQuery | null;
   readonly legacyHistoryImport: AgentHistoryImport | null;
   readonly nativeHistoryImport: AgentHistoryImport | null;
   readonly nativeActivity: AgentNativeActivityProbe | null;
   readonly nativeSessions: AgentNativeSessionAccess | null;
+  readonly configurationValidation: AgentConfigurationValidation | null;
   readonly sessionConfiguration: AgentSessionConfigurationUpdates | null;
   readonly projectPathUpdates: AgentProjectPathUpdates | null;
 }

@@ -6,8 +6,6 @@ function makeChat(overrides: Partial<ChatSessionRecord> = {}): ChatSessionRecord
 	return {
 		id: 'chat-1',
 		projectPath: '/tmp/project',
-		effectiveProjectKey: '/tmp/project',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: 'Chat',
 		agentId: 'claude',
@@ -54,6 +52,8 @@ describe('ChatActionDialogsState', () => {
 			currentName: 'New chat',
 		});
 		expect(dialogs.chatProjectPathDialog).toEqual({
+			status: chat.status,
+			agentOwnershipEpoch: chat.agentOwnershipEpoch,
 			chatId: chat.id,
 			chatTitle: 'New chat',
 			currentProjectPath: '/workspace/repo',
@@ -67,7 +67,8 @@ describe('ChatActionDialogsState', () => {
 		expect(dialogs.tagDialog).toEqual({
 			chatId: chat.id,
 			chatTitle: 'New chat',
-			tags: ['review'],
+			baseTags: ['review'],
+			editingTags: ['review'],
 		});
 		expect(dialogs.shareChatDialog).toEqual({ chatId: chat.id, chatTitle: 'New chat' });
 	});

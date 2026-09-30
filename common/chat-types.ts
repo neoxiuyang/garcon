@@ -45,7 +45,8 @@ export interface ChatImage {
 
 export { CHAT_STOP_OUTCOMES, isAbortAcknowledged, isStopSatisfied } from './chat-stop.js';
 export type { ChatStopIntent, ChatStopOutcome } from './chat-stop.js';
-export const CHAT_PROCESSING_PHASES = ['running', 'stopping'] as const;
+// `reconnecting` is a running turn whose remote executor link dropped and may resume.
+export const CHAT_PROCESSING_PHASES = ['running', 'stopping', 'reconnecting'] as const;
 export type ChatProcessingPhase = typeof CHAT_PROCESSING_PHASES[number];
 
 export interface ChatProcessingEntry {
@@ -70,7 +71,7 @@ export interface TodoItem {
 }
 
 // Lightweight coercion for already-serialized TodoItem arrays.
-// Agent-specific normalization lives in server/agents/shared/normalize-util.
+// Agent-specific normalization lives in server/controller/agents/shared/normalize-util.
 export function coerceTodoItems(raw: unknown): TodoItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const items: TodoItem[] = [];
@@ -736,6 +737,8 @@ export class AgentSwitchMessage {
     public toAgentId: string,
     public fromModel?: string,
     public toModel?: string,
+    public fromExecutorId?: string,
+    public toExecutorId?: string,
   ) {}
 }
 
@@ -1236,6 +1239,8 @@ export function parseChatMessage(data: Record<string, unknown>): ChatMessage | n
         str(data.toAgentId),
         asOptionalString(data.fromModel),
         asOptionalString(data.toModel),
+        asOptionalString(data.fromExecutorId),
+        asOptionalString(data.toExecutorId),
       );
     default:
       return null;

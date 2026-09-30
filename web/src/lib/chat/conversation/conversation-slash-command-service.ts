@@ -1,9 +1,10 @@
-import { compactChat, forkChat, type ForkChatParams } from '$lib/api/chats.js';
+import { compactChat } from '$lib/api/chats.js';
 import { ApiError } from '$lib/api/client.js';
 import { scheduleChatPrompt } from '$lib/api/scheduled-prompts.js';
 import type { ChatImage } from '$shared/chat-types';
 import type { ChatListEntry } from '$shared/chat-list';
 import type { ApiProtocol } from '$shared/api-providers';
+import { effectiveExecutorId } from '$shared/executors';
 import { resolveConversationModelSelection } from './conversation-model-selection.js';
 import {
 	steerSubmissionRejection,
@@ -16,7 +17,6 @@ import { parseForkCommand } from '$lib/chat/composer/fork-command.js';
 import { parseHandoffCommand } from '$lib/chat/composer/handoff-command.js';
 import {
 	parseCompactCommand,
-	isGoalCommand,
 	parseMoveChatBoundaryCommand,
 	parseRenameCommand,
 	parseScheduleInCommand,
@@ -46,11 +46,22 @@ import {
 	selectForkAtMessage,
 	type ForkAtMessageSelection,
 } from '$lib/chat/actions/fork-at-message-action.js';
+import {
+	forkFailureNotice,
+	isHandoffForkConfirmationError,
+	requestChatFork,
+} from '$lib/chat/actions/fork-chat-request.js';
+import type { ForkChatResponse } from '$shared/chat-command-contracts';
 import type { TranscriptMessage } from '$shared/chat-view';
 import type { ConversationSubmissionOutcome } from './conversation-submission-outcome.js';
 import * as m from '$lib/paraglide/messages.js';
 import type { ReorderChatResponse } from '$shared/chat-order-contracts';
-import { normalizeTags } from '$shared/tags';
+import type {
+	ApplyChatTagDeltaRequest,
+	ChatTagsMutationResponse,
+} from '$shared/chat-tag-mutations';
+import type { ChatTagReconciliationKind } from '$lib/chat/sessions/chat-sessions-contract.js';
+import { ChatTagMutationBlockedError } from '$lib/chat/sessions/chat-tag-mutation-result.js';
 
 interface SlashCommandSessions {
 	selectedChatId: string | null;
@@ -60,7 +71,8 @@ interface SlashCommandSessions {
 		chatId: string,
 		boundary: 'top' | 'bottom',
 	): Promise<ReorderChatResponse | null>;
-	setChatTags(chatId: string, tags: string[]): Promise<boolean>;
+	tagReconciliationKind(chatId: string): ChatTagReconciliationKind;
+	applyChatTagDelta(request: ApplyChatTagDeltaRequest): Promise<ChatTagsMutationResponse>;
 	upsertServerChat(entry: ChatListEntry): void;
 	setSelectedChatId(chatId: string | null): void;
 }
@@ -71,11 +83,7 @@ interface SlashCommandChatState {
 	isUserScrolledUp: boolean;
 	getCursor(): { transcriptViewId: string; lastOrdinal: number };
 	appendLocalNotice(noticeType: LocalNoticeType, content: string): void;
-	appendLocalNoticeForChat(
-		chatId: string,
-		noticeType: LocalNoticeType,
-		content: string,
-	): void;
+	appendLocalNoticeForChat(chatId: string, noticeType: LocalNoticeType, content: string): void;
 	noticeRevisionForChat(chatId: string): number;
 	clearLocalNoticesForChat(chatId: string, throughRevision?: number): void;
 }
@@ -120,7 +128,6 @@ interface SlashCommandModelCatalog {
 	supportsFork(agentId: SessionAgentId): boolean;
 	supportsForkWhileRunning(agentId: SessionAgentId): boolean;
 	supportsSteering(agentId: SessionAgentId): boolean;
-	supportsGoals(agentId: SessionAgentId): boolean;
 }
 
 export interface ConversationSlashCommandDeps {
@@ -129,7 +136,7 @@ export interface ConversationSlashCommandDeps {
 	composerState: SlashCommandComposerState;
 	agentState: SlashCommandAgentState;
 	lifecycle: SlashCommandLifecycle;
-	modelCatalog: SlashCommandModelCatalog;
+	modelCatalogForExecutor(executorId: string): SlashCommandModelCatalog;
 	navigation: { navigateToChat?(chatId: string): void };
 	refetchTranscript?: (chatId: string) => Promise<void>;
 	// Asks the user whether to continue when the provider cannot materialize a native fork.
@@ -144,7 +151,6 @@ export type SlashCommandSubmissionResolution =
 			outcome: ConversationSubmissionOutcome | Promise<ConversationSubmissionOutcome>;
 	  }
 	| { kind: 'steer'; content: string }
-	| { kind: 'goal-control'; content: string }
 	| { kind: 'continue'; content: string };
 
 export class ConversationSlashCommandService {
@@ -163,9 +169,8 @@ export class ConversationSlashCommandService {
 		text: string;
 		images: File[];
 		ownsComposer: boolean;
-		handoffPending: boolean;
 	}): SlashCommandSubmissionResolution {
-		const { chatId, chat, text, images, ownsComposer, handoffPending } = input;
+		const { chatId, chat, text, images, ownsComposer } = input;
 		const rename = parseRenameCommand(text);
 		if (rename) {
 			return {
@@ -199,14 +204,14 @@ export class ConversationSlashCommandService {
 		}
 
 		const agentId = chat.agentId as SessionAgentId;
+		const modelCatalog = this.deps.modelCatalogForExecutor(effectiveExecutorId(chat.executorId));
 		const steer = parseSteerCommand(text);
 		if (steer.kind !== 'not-command') {
 			const prompt = steer.kind === 'valid' ? steer.prompt : '';
 			const rejection = steerSubmissionRejection({
 				prompt,
-				supportsSteering: this.deps.modelCatalog.supportsSteering(agentId),
+				supportsSteering: modelCatalog.supportsSteering(agentId),
 				attachmentCount: images.length,
-				handoffPending,
 			});
 			if (rejection) {
 				this.deps.chatState.appendLocalNotice('error', steerSubmissionRejectionNotice(rejection));
@@ -215,29 +220,13 @@ export class ConversationSlashCommandService {
 			return { kind: 'steer', content: prompt };
 		}
 
-		if (
-			isGoalCommand(text) &&
-			chat.status === 'running' &&
-			chat.isProcessing &&
-			this.deps.modelCatalog.supportsGoals(agentId)
-		) {
-			if (images.length > 0) {
-				this.deps.chatState.appendLocalNotice(
-					'error',
-					m.chat_notice_queue_attachments_unavailable(),
-				);
-				return { kind: 'handled', outcome: 'rejected' };
-			}
-			return { kind: 'goal-control', content: text };
-		}
-
-		if (this.deps.modelCatalog.supportsFork(agentId)) {
+		if (modelCatalog.supportsFork(agentId)) {
 			const fork = parseForkCommand(text);
 			if (fork) {
 				if (
 					chat.status === 'running' &&
 					chat.isProcessing &&
-					!this.deps.modelCatalog.supportsForkWhileRunning(agentId)
+					!modelCatalog.supportsForkWhileRunning(agentId)
 				) {
 					this.deps.chatState.appendLocalNotice('error', m.chat_notice_cannot_fork_processing());
 					return { kind: 'handled', outcome: 'rejected' };
@@ -441,19 +430,13 @@ export class ConversationSlashCommandService {
 			: null;
 
 		return this.#enqueueTagMutation(chatId, async () => {
-			const currentTags = normalizeTags(deps.sessions.byId[chatId]?.tags ?? chat.tags);
-			const requested = new Set(command.tags);
-			const nextTags =
-				command.action === 'add'
-					? normalizeTags([...currentTags, ...command.tags])
-					: currentTags.filter((tag) => !requested.has(tag));
-			const changedTags =
-				command.action === 'add'
-					? nextTags.filter((tag) => !currentTags.includes(tag))
-					: currentTags.filter((tag) => !nextTags.includes(tag));
-			const updated =
-				changedTags.length === 0 ? true : await deps.sessions.setChatTags(chatId, nextTags);
-			if (!updated) {
+			let mutation: ChatTagsMutationResponse;
+			try {
+				mutation = await deps.sessions.applyChatTagDelta({
+					chatId,
+					...(command.action === 'add' ? { addTags: command.tags } : { removeTags: command.tags }),
+				});
+			} catch (error) {
 				this.#restoreComposerIfUntouched({
 					chatId,
 					ownsComposer,
@@ -461,8 +444,14 @@ export class ConversationSlashCommandService {
 					images: previousImages,
 					clearedContentRevision,
 				});
+				deps.chatState.appendLocalNoticeForChat(
+					chatId,
+					'error',
+					tagMutationFailureNotice(error, deps.sessions.tagReconciliationKind(chatId)),
+				);
 				return 'rejected';
 			}
+			const changedTags = command.action === 'add' ? mutation.addedTags : mutation.removedTags;
 
 			if (deps.chatState.activeChatId === chatId) {
 				const content =
@@ -696,13 +685,16 @@ export class ConversationSlashCommandService {
 
 			const forkChatId = createClientChatId();
 			const model = sourceChat.model ?? deps.agentState.model;
-			const selection = resolveConversationModelSelection({
-				agentId: sourceChat.agentId,
-				model,
-				apiProviderId: sourceChat.apiProviderId ?? null,
-				modelEndpointId: sourceChat.modelEndpointId ?? null,
-				modelProtocol: sourceChat.modelProtocol ?? null,
-			}, deps.modelCatalog);
+			const selection = resolveConversationModelSelection(
+				{
+					agentId: sourceChat.agentId,
+					model,
+					apiProviderId: sourceChat.apiProviderId ?? null,
+					modelEndpointId: sourceChat.modelEndpointId ?? null,
+					modelProtocol: sourceChat.modelProtocol ?? null,
+				},
+				deps.modelCatalogForExecutor(effectiveExecutorId(sourceChat.executorId)),
+			);
 			const submission = this.acceptedInputs.fork({
 				sourceChatId,
 				chatId: forkChatId,
@@ -761,14 +753,18 @@ export class ConversationSlashCommandService {
 			);
 			return;
 		}
+		this.deps.chatState.appendLocalNoticeForChat(
+			sourceChatId,
+			'progress',
+			m.chat_notice_forking_chat(),
+		);
+		const progressNoticeRevision = this.deps.chatState.noticeRevisionForChat(sourceChatId);
 		try {
 			await this.#performForkOnly(sourceChatId, upToOrdinal, source);
 		} catch (error) {
-			this.deps.chatState.appendLocalNoticeForChat(
-				sourceChatId,
-				'error',
-				forkFailureNotice(error),
-			);
+			this.deps.chatState.appendLocalNoticeForChat(sourceChatId, 'error', forkFailureNotice(error));
+		} finally {
+			this.deps.chatState.clearLocalNoticesForChat(sourceChatId, progressNoticeRevision);
 		}
 	}
 
@@ -792,18 +788,16 @@ export class ConversationSlashCommandService {
 		if (upToOrdinal !== undefined && !selection) {
 			throw new Error(m.chat_notice_fork_message_no_longer_available());
 		}
-		let result: Awaited<ReturnType<typeof forkChat>> | null;
+		let result: ForkChatResponse | null;
 		try {
-			result = await this.#requestFork({
-				sourceChatId,
-				chatId,
-				...(selection ? forkPointParams(selection) : {}),
-			});
+			result = await requestChatFork(
+				{ sourceChatId, chatId, ...(selection ? forkPointParams(selection) : {}) },
+				this.deps.confirmHandoffFork,
+			);
 		} catch (error) {
 			const defaultRefetch = this.deps.refetchTranscript;
 			const refetchTranscript =
-				source?.refetchTranscript ??
-				(defaultRefetch ? () => defaultRefetch(sourceChatId) : null);
+				source?.refetchTranscript ?? (defaultRefetch ? () => defaultRefetch(sourceChatId) : null);
 			if (!selection || !isStaleForkPointError(error) || !refetchTranscript) {
 				throw error;
 			}
@@ -818,11 +812,10 @@ export class ConversationSlashCommandService {
 				selection,
 			);
 			if (!remapped) throw error;
-			result = await this.#requestFork({
-				sourceChatId,
-				chatId,
-				...forkPointParams(remapped),
-			});
+			result = await requestChatFork(
+				{ sourceChatId, chatId, ...forkPointParams(remapped) },
+				this.deps.confirmHandoffFork,
+			);
 		}
 		if (!result) return null;
 		this.deps.sessions.upsertServerChat(result.chat);
@@ -830,19 +823,6 @@ export class ConversationSlashCommandService {
 		this.deps.sessions.setSelectedChatId(result.chat.id);
 		this.deps.navigation.navigateToChat?.(result.chat.id);
 		return result.chat;
-	}
-
-	// The server refuses a fork it cannot materialize natively rather than silently downgrading, so
-	// the refusal doubles as the probe: the user decides, and consent repeats the same request.
-	// Returns null when the user declines, which is an answer rather than a failure.
-	async #requestFork(params: ForkChatParams): Promise<Awaited<ReturnType<typeof forkChat>> | null> {
-		try {
-			return await forkChat(params);
-		} catch (error) {
-			if (!isHandoffForkConfirmationError(error) || !this.deps.confirmHandoffFork) throw error;
-			if (!(await this.deps.confirmHandoffFork())) return null;
-			return forkChat({ ...params, allowHandoffFork: true });
-		}
 	}
 
 	async #submitForkOnlyCommand(
@@ -858,9 +838,13 @@ export class ConversationSlashCommandService {
 			}
 			return 'accepted';
 		} catch (error) {
-			this.#restoreComposer(sourceChatId, previousText, previousImages, clearedRevision);
+			// An unconfirmed fork may already exist; restoring the command would invite a second one.
+			const outcomeUnknown = error instanceof CommandOutcomeUnknownError;
+			if (!outcomeUnknown) {
+				this.#restoreComposer(sourceChatId, previousText, previousImages, clearedRevision);
+			}
 			this.deps.chatState.appendLocalNotice('error', forkFailureNotice(error));
-			return 'rejected';
+			return outcomeUnknown ? 'unknown' : 'rejected';
 		}
 	}
 
@@ -894,19 +878,25 @@ function isStaleForkPointError(error: unknown): error is ApiError {
 	return error instanceof ApiError && error.errorCode === 'STALE_TRANSCRIPT_VIEW';
 }
 
-function isHandoffForkConfirmationError(error: unknown): error is ApiError {
-	return error instanceof ApiError && error.errorCode === 'TRANSCRIPT_NOT_YET_PERSISTED';
-}
-
-function forkFailureNotice(error: unknown): string {
-	return m.chat_notice_failed_fork_chat({ detail: errorDetail(error) });
-}
-
 function moveChatNotice(boundary: 'top' | 'bottom', changed: boolean): string {
 	if (boundary === 'top') {
 		return changed ? m.chat_notice_move_top_success() : m.chat_notice_move_top_unchanged();
 	}
 	return changed ? m.chat_notice_move_bottom_success() : m.chat_notice_move_bottom_unchanged();
+}
+
+function tagMutationFailureNotice(error: unknown, kind: ChatTagReconciliationKind): string {
+	if (error instanceof ChatTagMutationBlockedError) return m.chat_tags_mutation_blocked();
+	switch (kind) {
+		case 'durability':
+			return m.chat_tags_confirmation_unknown();
+		case 'committed-refresh':
+			return m.chat_tags_refresh_required();
+		case 'conflict-refresh':
+			return m.chat_tags_conflict_refresh_required();
+		case null:
+			return m.notifications_update_chat_tags_failed();
+	}
 }
 
 function scheduleInErrorMessage(error: ScheduleInCommandError): string {

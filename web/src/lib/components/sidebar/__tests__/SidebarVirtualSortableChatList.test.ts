@@ -50,8 +50,6 @@ function makeChat(index: number, overrides: Partial<ChatSessionRecord> = {}): Ch
 	return {
 		id: `chat-${index}`,
 		projectPath: '/tmp/project',
-		effectiveProjectKey: '/tmp/project',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: `Chat ${index}`,
 		agentId: 'claude',
@@ -131,6 +129,7 @@ function makeProjectHeader(
 		type: 'project-header',
 		key: `project:${sidebarProjectKey(projectPath)}`,
 		projectKey: sidebarProjectKey(projectPath),
+		collapseKey: sidebarProjectKey(projectPath),
 		projectPath,
 		count,
 		chatIds,
@@ -269,7 +268,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode,
 			},
 			onSortChatOrder: vi.fn(),
@@ -288,7 +287,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -340,7 +339,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 			collapsedProjectKeys: new Set([sidebarProjectKey('/tmp/project-a')]),
@@ -367,7 +366,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -389,7 +388,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: true,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -413,7 +412,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: true,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -459,7 +458,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'recent',
 			},
 		});
@@ -487,12 +486,63 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'recent',
 			},
 		});
 
 		expect(readVirtualRowOrder()).toEqual(['chat-1', 'chat-3', 'chat-0', 'chat-2']);
+	});
+
+	it('sorts only pinned chats oldest-first when pins are added at the bottom', () => {
+		const chats = [
+			makeChat(0, {
+				status: 'running',
+				isPinned: true,
+				lastActivityAt: '2025-04-01T00:00:00.000Z',
+			}),
+			makeChat(1, {
+				status: 'running',
+				lastActivityAt: '2025-01-01T00:00:00.000Z',
+			}),
+			makeChat(2, {
+				status: 'running',
+				isPinned: true,
+				lastActivityAt: '2025-02-01T00:00:00.000Z',
+			}),
+			makeChat(3, {
+				status: 'running',
+				lastActivityAt: '2025-05-01T00:00:00.000Z',
+			}),
+			makeChat(4, {
+				status: 'running',
+				isArchived: true,
+				lastActivityAt: '2025-06-01T00:00:00.000Z',
+			}),
+			makeChat(5, {
+				status: 'running',
+				isArchived: true,
+				lastActivityAt: '2025-03-01T00:00:00.000Z',
+			}),
+		];
+
+		render(SidebarChatListHost, {
+			chats,
+			displayOptions: {
+				grouping: 'none',
+				sortMode: 'recent',
+				pinnedInsertPosition: 'bottom',
+			},
+		});
+
+		expect(readVirtualRowOrder()).toEqual([
+			'chat-2',
+			'chat-0',
+			'chat-3',
+			'chat-1',
+			'chat-4',
+			'chat-5',
+		]);
 	});
 
 	it('keeps collapsed activity sections expandable across the reconciled reorder pass', async () => {
@@ -515,7 +565,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			grouping: 'project-and-activity',
 			inactivityDuration: '3-days',
 			groupNestedProjectPaths: false,
-			chatItemLayout: 'default',
+			chatItemLayout: 'detailed',
 			sortMode: 'manual',
 		} as const;
 		let collapsedProjectKeys = new Set<string>();
@@ -543,26 +593,45 @@ describe('SidebarVirtualSortableChatList', () => {
 
 		expect(readVirtualRowOrder()).toEqual([
 			'inactive',
+			'/tmp/project-a',
 			'chat-0',
+			'/tmp/project-b',
 			'chat-1',
 			'archived',
 			'chat-2',
 		]);
 
 		await fireEvent.click(sectionHeader('inactive'));
-		await view.rerender({ chats, displayOptions, collapsedProjectKeys, onToggleProjectCollapsed: toggleCollapsed });
+		await view.rerender({
+			chats,
+			displayOptions,
+			collapsedProjectKeys,
+			onToggleProjectCollapsed: toggleCollapsed,
+		});
 		expect(readVirtualRowOrder()).toEqual(['inactive', 'archived', 'chat-2']);
 
 		await fireEvent.click(sectionHeader('archived'));
-		await view.rerender({ chats, displayOptions, collapsedProjectKeys, onToggleProjectCollapsed: toggleCollapsed });
+		await view.rerender({
+			chats,
+			displayOptions,
+			collapsedProjectKeys,
+			onToggleProjectCollapsed: toggleCollapsed,
+		});
 		expect(readVirtualRowOrder()).toEqual(['inactive', 'archived']);
 
 		await fireEvent.click(sectionHeader('inactive'));
 		await fireEvent.click(sectionHeader('archived'));
-		await view.rerender({ chats, displayOptions, collapsedProjectKeys, onToggleProjectCollapsed: toggleCollapsed });
+		await view.rerender({
+			chats,
+			displayOptions,
+			collapsedProjectKeys,
+			onToggleProjectCollapsed: toggleCollapsed,
+		});
 		expect(readVirtualRowOrder()).toEqual([
 			'inactive',
+			'/tmp/project-a',
 			'chat-0',
+			'/tmp/project-b',
 			'chat-1',
 			'archived',
 			'chat-2',
@@ -666,7 +735,7 @@ describe('SidebarVirtualSortableChatList', () => {
 		]);
 	});
 
-	it.each(['project-and-activity', 'activity'] as const)(
+	it.each(['project-and-activity', 'activity', 'status'] as const)(
 		'preserves the metadata-free single-line layout for %s grouping',
 		(grouping) => {
 			const projectPath = '/tmp/inactive-project';
@@ -707,7 +776,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'recent',
 			},
 		});
@@ -728,7 +797,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -754,7 +823,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -854,7 +923,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -885,7 +954,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -936,7 +1005,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -985,7 +1054,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -1030,7 +1099,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 		});
@@ -1338,7 +1407,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'recent',
 			},
 			onRegisterReorder: (value) => (registered.reorder = value),
@@ -1392,7 +1461,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'none',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'recent',
 			},
 			onRegisterReorder: (value) => (registered.reorder = value),
@@ -1728,7 +1797,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 			onPersistReorder: persist,
@@ -1773,7 +1842,7 @@ describe('SidebarVirtualSortableChatList', () => {
 			displayOptions: {
 				grouping: 'project',
 				groupNestedProjectPaths: false,
-				chatItemLayout: 'default',
+				chatItemLayout: 'detailed',
 				sortMode: 'manual',
 			},
 			onPersistReorder: persist,
@@ -1900,6 +1969,8 @@ describe('SidebarVirtualSortableChatList', () => {
 
 	it('suppresses document text selection while a touch long press is pending', async () => {
 		vi.useFakeTimers();
+		const setBodyStyleProperty = vi.spyOn(document.body.style, 'setProperty');
+		const removeBodyStyleProperty = vi.spyOn(document.body.style, 'removeProperty');
 
 		render(SidebarVirtualSortableChatListHost, {
 			rows: makeRows(20),
@@ -1914,9 +1985,9 @@ describe('SidebarVirtualSortableChatList', () => {
 			changedTouches: [touchAt(1, 20, 44)],
 		});
 		expect(document.body.style.getPropertyValue('user-select')).toBe('none');
-		expect(document.body.style.getPropertyValue('-webkit-user-select')).toBe('none');
-		expect(document.body.style.getPropertyValue('-webkit-touch-callout')).toBe('none');
 		expect(document.documentElement.style.getPropertyValue('user-select')).toBe('none');
+		expect(setBodyStyleProperty).toHaveBeenCalledWith('-webkit-user-select', 'none');
+		expect(setBodyStyleProperty).toHaveBeenCalledWith('-webkit-touch-callout', 'none');
 		expect(row0.className).toContain('select-none');
 
 		await fireEvent.touchMove(window, {
@@ -1926,9 +1997,9 @@ describe('SidebarVirtualSortableChatList', () => {
 		await tick();
 
 		expect(document.body.style.getPropertyValue('user-select')).toBe('');
-		expect(document.body.style.getPropertyValue('-webkit-user-select')).toBe('');
-		expect(document.body.style.getPropertyValue('-webkit-touch-callout')).toBe('');
 		expect(document.documentElement.style.getPropertyValue('user-select')).toBe('');
+		expect(removeBodyStyleProperty).toHaveBeenCalledWith('-webkit-user-select');
+		expect(removeBodyStyleProperty).toHaveBeenCalledWith('-webkit-touch-callout');
 	});
 
 	it('clears existing text selection when a touch long press drag activates', async () => {

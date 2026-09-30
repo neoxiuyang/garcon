@@ -1,5 +1,5 @@
 import type { PersistedChatOrderGroup } from '$shared/chat-order-contracts';
-import { chatOrderGroupFor } from '$lib/sidebar/search/chat-order-group.js';
+import { chatOrderGroupFor } from '$shared/chat-filter-query';
 import type {
 	SidebarChatGrouping,
 	SidebarInactivityDuration,
@@ -7,10 +7,13 @@ import type {
 } from '$lib/stores/local-settings.svelte';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
 import { isSidebarChatInactive } from './chat-inactivity';
-import { sortChatsByRecencyDesc } from './chat-recency-sort';
+import { prioritizeOptimisticArchives, sortSidebarChatsByRecency } from './chat-recency-sort';
+import type { PinnedInsertPosition } from '$shared/settings';
 import { isProjectPathAncestor, normalizeProjectPath } from '$lib/utils/project-path.js';
+import { effectiveExecutorId } from '$shared/executors';
 import {
 	sidebarSectionKey,
+	sidebarSectionProjectKey,
 	type SidebarChatOrderMap,
 	type SidebarChatSection,
 	type SidebarRowModel,
@@ -41,7 +44,8 @@ function emptyOrderMap(): SidebarChatOrderMap {
 	return { pinned: [], normal: [], archived: [] };
 }
 
-export function sidebarProjectKey(projectPath: string): string {
+export function sidebarProjectKey(projectPath: string, executorId?: string | null): string {
+	if (effectiveExecutorId(executorId) !== 'local') return `executor:${JSON.stringify([executorId, projectPath])}`;
 	return projectPath ? `path:${projectPath}` : unknownProjectKey;
 }
 
@@ -75,16 +79,21 @@ const ACTIVITY_SECTIONS = [
 	'active',
 	...PROJECT_ACTIVITY_SECTIONS,
 ] as const satisfies readonly SidebarChatSection[];
+const STATUS_SECTIONS = [
+	'in-progress',
+	'ready-for-review',
+	'caught-up',
+] as const satisfies readonly SidebarChatSection[];
 
 // Active keeps pinned and normal orders independent even though both render
 // beneath one section header.
-const chatOrderListsBySection: Record<
-	SidebarChatSection,
-	readonly PersistedChatOrderGroup[]
-> = {
+const chatOrderListsBySection: Record<SidebarChatSection, readonly PersistedChatOrderGroup[]> = {
 	active: ['pinned', 'normal'],
 	inactive: ['normal'],
 	archived: ['archived'],
+	'in-progress': chatOrderLists,
+	'ready-for-review': chatOrderLists,
+	'caught-up': chatOrderLists,
 };
 
 export function sidebarActivitySection(
@@ -102,24 +111,35 @@ export function sidebarActivitySection(
 	return isSidebarChatInactive(chat, now, duration) ? 'inactive' : 'active';
 }
 
+export function sidebarStatusSection(
+	chat: Pick<ChatSessionRecord, 'isProcessing' | 'isUnread'>,
+): SidebarChatSection {
+	if (chat.isProcessing) return 'in-progress';
+	if (chat.isUnread) return 'ready-for-review';
+	return 'caught-up';
+}
+
 interface SidebarProjectGroup {
+	executorId: string;
 	projectKey: string;
 	projectPath: string;
 }
 
 interface NormalizedProjectPath {
+	executorId: string;
 	originalPath: string;
 	normalizedPath: string;
 }
 
 interface ProjectGroupingContext {
-	groupForProjectPath(projectPath: string): SidebarProjectGroup;
+	groupForProjectPath(projectPath: string, executorId?: string | null): SidebarProjectGroup;
 	distinctProjectPathCount(projectKey: string): number;
 }
 
-function exactProjectGroup(projectPath: string): SidebarProjectGroup {
+function exactProjectGroup(projectPath: string, executorId?: string | null): SidebarProjectGroup {
 	return {
-		projectKey: sidebarProjectKey(projectPath),
+		executorId: effectiveExecutorId(executorId),
+		projectKey: sidebarProjectKey(projectPath, executorId),
 		projectPath,
 	};
 }
@@ -127,7 +147,7 @@ function exactProjectGroup(projectPath: string): SidebarProjectGroup {
 function createExactProjectGroupingContext(chats: ChatSessionRecord[]): ProjectGroupingContext {
 	const distinctProjectPathsByKey = new Map<string, Set<string>>();
 	for (const chat of chats) {
-		const group = exactProjectGroup(chat.projectPath);
+		const group = exactProjectGroup(chat.projectPath, chat.executorId);
 		const distinctPaths = distinctProjectPathsByKey.get(group.projectKey) ?? new Set<string>();
 		distinctPaths.add(chat.projectPath);
 		distinctProjectPathsByKey.set(group.projectKey, distinctPaths);
@@ -145,8 +165,11 @@ function createNestedProjectGroupingContext(chats: ChatSessionRecord[]): Project
 	const projectsByNormalizedPath = new Map<string, NormalizedProjectPath>();
 	for (const chat of chats) {
 		const normalizedPath = normalizeProjectPath(chat.projectPath);
-		if (projectsByNormalizedPath.has(normalizedPath)) continue;
-		projectsByNormalizedPath.set(normalizedPath, {
+		const executorId = effectiveExecutorId(chat.executorId);
+		const key = sidebarProjectKey(normalizedPath, executorId);
+		if (projectsByNormalizedPath.has(key)) continue;
+		projectsByNormalizedPath.set(key, {
+			executorId,
 			originalPath: chat.projectPath,
 			normalizedPath,
 		});
@@ -162,25 +185,25 @@ function createNestedProjectGroupingContext(chats: ChatSessionRecord[]): Project
 		const group =
 			(project.normalizedPath &&
 				projects.find((candidate) =>
-					isProjectPathAncestor(candidate.normalizedPath, project.normalizedPath),
+					candidate.executorId === project.executorId && isProjectPathAncestor(candidate.normalizedPath, project.normalizedPath),
 				)) ||
 			project;
-		groupPathByNormalizedPath.set(project.normalizedPath, group.originalPath);
+		groupPathByNormalizedPath.set(sidebarProjectKey(project.normalizedPath, project.executorId), group.originalPath);
 	}
 
 	for (const project of projects) {
-		const groupPath = groupPathByNormalizedPath.get(project.normalizedPath) ?? project.originalPath;
-		const groupKey = sidebarProjectKey(groupPath);
+		const groupPath = groupPathByNormalizedPath.get(sidebarProjectKey(project.normalizedPath, project.executorId)) ?? project.originalPath;
+		const groupKey = sidebarProjectKey(groupPath, project.executorId);
 		const distinctProjectPaths = distinctProjectPathsByGroupKey.get(groupKey) ?? new Set<string>();
 		distinctProjectPaths.add(project.normalizedPath);
 		distinctProjectPathsByGroupKey.set(groupKey, distinctProjectPaths);
 	}
 
 	return {
-		groupForProjectPath(projectPath) {
+		groupForProjectPath(projectPath, executorId) {
 			const normalizedPath = normalizeProjectPath(projectPath);
-			const groupPath = groupPathByNormalizedPath.get(normalizedPath) ?? projectPath;
-			return exactProjectGroup(groupPath);
+			const groupPath = groupPathByNormalizedPath.get(sidebarProjectKey(normalizedPath, executorId)) ?? projectPath;
+			return exactProjectGroup(groupPath, executorId);
 		},
 		distinctProjectPathCount(projectKey) {
 			return distinctProjectPathsByGroupKey.get(projectKey)?.size ?? 0;
@@ -222,7 +245,7 @@ function projectOrderFromDisplayedChats(
 ): string[] {
 	const seen = new Map<string, ProjectOrderEntry>();
 	for (const [index, chat] of chats.entries()) {
-		const group = grouping.groupForProjectPath(chat.projectPath);
+		const group = grouping.groupForProjectPath(chat.projectPath, chat.executorId);
 		const key = group.projectKey;
 		if (seen.has(key)) continue;
 		const sortLabel = projectSortLabel(group.projectPath);
@@ -238,12 +261,22 @@ function projectOrderFromDisplayedChats(
 		.map((entry) => entry.key);
 }
 
+function sidebarProjectReorderScopeKey(
+	list: PersistedChatOrderGroup,
+	projectKey: string,
+	section?: SidebarChatSection,
+): string {
+	return section
+		? `${list}:section:${section}:project:${projectKey}`
+		: `${list}:project:${projectKey}`;
+}
+
 function createChatRow(
 	chat: ChatSessionRecord,
 	list: PersistedChatOrderGroup,
 	reorderScopeKey: string,
 	reorderScopeIds: string[],
-	group: SidebarProjectGroup = exactProjectGroup(chat.projectPath),
+	group: SidebarProjectGroup = exactProjectGroup(chat.projectPath, chat.executorId),
 	showProjectPathInGroup = false,
 ): SidebarVirtualChatRow {
 	return {
@@ -320,7 +353,29 @@ export function buildSidebarRowModel(input: SidebarRowModelInput): SidebarRowMod
 				lists: chatOrderListsBySection[section],
 				orders: input.orders,
 				byList: displayed.byId,
-				activitySectionByChatId,
+				sectionByChatId: activitySectionByChatId,
+				collapsedProjectKeys,
+				rows,
+				visibleOrders,
+				visibleChatIds,
+				reorderScopesByChatId,
+			});
+		}
+		return { rows, visibleOrders, visibleChatIds, reorderScopesByChatId, projectKeys: [] };
+	}
+
+	if (input.grouping === 'status') {
+		const statusSectionByChatId = new Map<string, SidebarChatSection>();
+		for (const chat of input.displayedChats) {
+			statusSectionByChatId.set(chat.id, sidebarStatusSection(chat));
+		}
+		for (const section of STATUS_SECTIONS) {
+			appendSidebarChatSection({
+				section,
+				lists: chatOrderListsBySection[section],
+				orders: input.orders,
+				byList: displayed.byId,
+				sectionByChatId: statusSectionByChatId,
 				collapsedProjectKeys,
 				rows,
 				visibleOrders,
@@ -340,28 +395,91 @@ export function buildSidebarRowModel(input: SidebarRowModelInput): SidebarRowMod
 		!projectActivityGrouped || activitySectionByChatId.get(chat.id) === 'active';
 
 	const projectChats = input.displayedChats.filter(inProjectGroup);
-	const projectKeys = projectOrderFromDisplayedChats(projectChats, grouping);
+	const projectKeys = appendSidebarProjectGroups({
+		projectChats,
+		grouping,
+		lists: chatOrderLists,
+		orders: input.orders,
+		byList: displayed.byId,
+		belongsToGroup: inProjectGroup,
+		collapsedProjectKeys,
+		rows,
+		visibleOrders,
+		visibleChatIds,
+		reorderScopesByChatId,
+	});
 
+	if (projectActivityGrouped) {
+		appendSidebarProjectSection({
+			section: 'inactive',
+			projectChats: input.displayedChats.filter(
+				(chat) => activitySectionByChatId.get(chat.id) === 'inactive',
+			),
+			lists: chatOrderListsBySection.inactive,
+			grouping,
+			orders: input.orders,
+			byList: displayed.byId,
+			belongsToGroup: (chat) => activitySectionByChatId.get(chat.id) === 'inactive',
+			collapsedProjectKeys,
+			rows,
+			visibleOrders,
+			visibleChatIds,
+			reorderScopesByChatId,
+		});
+		appendSidebarChatSection({
+			section: 'archived',
+			lists: chatOrderListsBySection.archived,
+			orders: input.orders,
+			byList: displayed.byId,
+			sectionByChatId: activitySectionByChatId,
+			collapsedProjectKeys,
+			rows,
+			visibleOrders,
+			visibleChatIds,
+			reorderScopesByChatId,
+		});
+	}
+
+	return { rows, visibleOrders, visibleChatIds, reorderScopesByChatId, projectKeys };
+}
+
+function appendSidebarProjectGroups(input: {
+	projectChats: ChatSessionRecord[];
+	lists: readonly PersistedChatOrderGroup[];
+	grouping: ProjectGroupingContext;
+	orders: SidebarChatOrderMap;
+	byList: Record<PersistedChatOrderGroup, Map<string, ChatSessionRecord>>;
+	belongsToGroup: (chat: ChatSessionRecord) => boolean;
+	section?: SidebarChatSection;
+	collapsedProjectKeys: ReadonlySet<string>;
+	rows: SidebarVirtualRow[];
+	visibleOrders: SidebarChatOrderMap;
+	visibleChatIds: string[];
+	reorderScopesByChatId: Map<string, string[]>;
+}): string[] {
+	const projectKeys = projectOrderFromDisplayedChats(input.projectChats, input.grouping);
 	const projectPathByKey = new Map<string, string>();
+	const projectExecutorByKey = new Map<string, string>();
 	const projectChatIdsByKey = new Map<string, string[]>();
 	const projectRowsByKey = new Map<string, SidebarVirtualChatRow[]>();
 
-	for (const chat of projectChats) {
-		const group = grouping.groupForProjectPath(chat.projectPath);
+	for (const chat of input.projectChats) {
+		const group = input.grouping.groupForProjectPath(chat.projectPath, chat.executorId);
 		const key = group.projectKey;
 		if (!projectPathByKey.has(key)) projectPathByKey.set(key, group.projectPath);
+		projectExecutorByKey.set(key, group.executorId);
 		const projectChatIds = projectChatIdsByKey.get(key) ?? [];
 		projectChatIds.push(chat.id);
 		projectChatIdsByKey.set(key, projectChatIds);
 		if (!projectRowsByKey.has(key)) projectRowsByKey.set(key, []);
 	}
 
-	for (const list of chatOrderLists) {
+	for (const list of input.lists) {
 		const scopeIdsByProject = new Map<string, string[]>();
 		for (const chatId of input.orders[list]) {
-			const chat = displayed.byId[list].get(chatId);
-			if (!chat || !inProjectGroup(chat)) continue;
-			const project = grouping.groupForProjectPath(chat.projectPath).projectKey;
+			const chat = input.byList[list].get(chatId);
+			if (!chat || !input.belongsToGroup(chat)) continue;
+			const project = input.grouping.groupForProjectPath(chat.projectPath, chat.executorId).projectKey;
 			const scopeIds = scopeIdsByProject.get(project) ?? [];
 			scopeIds.push(chatId);
 			scopeIdsByProject.set(project, scopeIds);
@@ -370,17 +488,18 @@ export function buildSidebarRowModel(input: SidebarRowModelInput): SidebarRowMod
 		for (const project of projectKeys) {
 			const scopeIds = scopeIdsByProject.get(project) ?? [];
 			for (const chatId of scopeIds) {
-				const chat = displayed.byId[list].get(chatId);
+				const chat = input.byList[list].get(chatId);
 				if (!chat) continue;
-				const group = grouping.groupForProjectPath(chat.projectPath);
-				const showProjectPathInGroup = grouping.distinctProjectPathCount(group.projectKey) > 1;
+				const group = input.grouping.groupForProjectPath(chat.projectPath, chat.executorId);
+				const showProjectPathInGroup =
+					input.grouping.distinctProjectPathCount(group.projectKey) > 1;
 				projectRowsByKey
 					.get(project)
 					?.push(
 						createChatRow(
 							chat,
 							list,
-							`${list}:project:${project}`,
+							sidebarProjectReorderScopeKey(list, project, input.section),
 							scopeIds,
 							group,
 							showProjectPathInGroup,
@@ -394,40 +513,62 @@ export function buildSidebarRowModel(input: SidebarRowModelInput): SidebarRowMod
 		const projectRows = projectRowsByKey.get(project) ?? [];
 		const projectChatIds = projectChatIdsByKey.get(project) ?? [];
 		if (projectChatIds.length === 0) continue;
-		const isCollapsed = collapsedProjectKeys.has(project);
-		rows.push({
+		const collapseKey = input.section ? sidebarSectionProjectKey(input.section, project) : project;
+		const isCollapsed = input.collapsedProjectKeys.has(collapseKey);
+		input.rows.push({
 			type: 'project-header',
-			key: `project:${project}`,
+			key: `project:${collapseKey}`,
 			projectKey: project,
+			collapseKey,
 			projectPath: projectPathByKey.get(project) ?? '',
+			executorId: projectExecutorByKey.get(project),
 			count: projectChatIds.length,
 			chatIds: projectChatIds,
 			isCollapsed,
 		});
 		if (isCollapsed) continue;
 		for (const row of projectRows) {
-			appendChatRow(rows, row, visibleOrders, visibleChatIds, reorderScopesByChatId);
+			appendChatRow(
+				input.rows,
+				row,
+				input.visibleOrders,
+				input.visibleChatIds,
+				input.reorderScopesByChatId,
+			);
 		}
 	}
 
-	if (projectActivityGrouped) {
-		for (const section of PROJECT_ACTIVITY_SECTIONS) {
-			appendSidebarChatSection({
-				section,
-				lists: chatOrderListsBySection[section],
-				orders: input.orders,
-				byList: displayed.byId,
-				activitySectionByChatId,
-				collapsedProjectKeys,
-				rows,
-				visibleOrders,
-				visibleChatIds,
-				reorderScopesByChatId,
-			});
-		}
-	}
+	return projectKeys;
+}
 
-	return { rows, visibleOrders, visibleChatIds, reorderScopesByChatId, projectKeys };
+function appendSidebarProjectSection(input: {
+	section: SidebarChatSection;
+	projectChats: ChatSessionRecord[];
+	lists: readonly PersistedChatOrderGroup[];
+	grouping: ProjectGroupingContext;
+	orders: SidebarChatOrderMap;
+	byList: Record<PersistedChatOrderGroup, Map<string, ChatSessionRecord>>;
+	belongsToGroup: (chat: ChatSessionRecord) => boolean;
+	collapsedProjectKeys: ReadonlySet<string>;
+	rows: SidebarVirtualRow[];
+	visibleOrders: SidebarChatOrderMap;
+	visibleChatIds: string[];
+	reorderScopesByChatId: Map<string, string[]>;
+}): void {
+	if (input.projectChats.length === 0) return;
+
+	const sectionKey = sidebarSectionKey(input.section);
+	input.rows.push({
+		type: 'section-header',
+		key: sectionKey,
+		section: input.section,
+		count: input.projectChats.length,
+		chatIds: input.projectChats.map((chat) => chat.id),
+		isCollapsed: input.collapsedProjectKeys.has(sectionKey),
+	});
+	if (input.collapsedProjectKeys.has(sectionKey)) return;
+
+	appendSidebarProjectGroups({ ...input, section: input.section });
 }
 
 function appendSidebarChatSection(input: {
@@ -435,7 +576,7 @@ function appendSidebarChatSection(input: {
 	lists: readonly PersistedChatOrderGroup[];
 	orders: SidebarChatOrderMap;
 	byList: Record<PersistedChatOrderGroup, Map<string, ChatSessionRecord>>;
-	activitySectionByChatId: Map<string, SidebarChatSection>;
+	sectionByChatId: Map<string, SidebarChatSection>;
 	collapsedProjectKeys: ReadonlySet<string>;
 	rows: SidebarVirtualRow[];
 	visibleOrders: SidebarChatOrderMap;
@@ -447,7 +588,7 @@ function appendSidebarChatSection(input: {
 	const memberIds: string[] = [];
 	for (const list of input.lists) {
 		for (const chat of input.byList[list].values()) {
-			if (input.activitySectionByChatId.get(chat.id) === input.section) {
+			if (input.sectionByChatId.get(chat.id) === input.section) {
 				memberIds.push(chat.id);
 			}
 		}
@@ -467,7 +608,7 @@ function appendSidebarChatSection(input: {
 
 	for (const list of input.lists) {
 		const scopeIds = input.orders[list].filter(
-			(chatId) => input.activitySectionByChatId.get(chatId) === input.section,
+			(chatId) => input.sectionByChatId.get(chatId) === input.section,
 		);
 		for (const chatId of scopeIds) {
 			const chat = input.byList[list].get(chatId);
@@ -479,7 +620,7 @@ function appendSidebarChatSection(input: {
 					list,
 					`${list}:section:${input.section}`,
 					scopeIds,
-					exactProjectGroup(chat.projectPath),
+					exactProjectGroup(chat.projectPath, chat.executorId),
 					true,
 				),
 				input.visibleOrders,
@@ -507,13 +648,23 @@ export function buildSidebarDisplayChatIds(input: {
 	currentTime: Date;
 	inactivityDuration: SidebarInactivityDuration;
 	sortMode: SidebarSortMode;
+	pinnedInsertPosition: PinnedInsertPosition;
+	isChatOptimisticallyArchived?: (chatId: string) => boolean;
+	optimisticArchiveOrder?: readonly ChatSessionRecord[];
 	groupNestedProjectPaths?: boolean;
 	collapsedProjectKeys?: ReadonlySet<string>;
 }): string[] {
-	const displayedChats =
+	const sortedChats =
 		input.sortMode === 'recent'
-			? sortChatsByRecencyDesc(input.displayedChats)
+			? sortSidebarChatsByRecency(input.displayedChats, input.pinnedInsertPosition)
 			: input.displayedChats;
+	const displayedChats = input.isChatOptimisticallyArchived
+		? prioritizeOptimisticArchives(
+				sortedChats,
+				input.optimisticArchiveOrder ?? input.displayedChats,
+				input.isChatOptimisticallyArchived,
+			)
+		: sortedChats;
 	const orders = buildSidebarChatOrderMap(displayedChats);
 	return buildSidebarRowModel({
 		displayedChats,

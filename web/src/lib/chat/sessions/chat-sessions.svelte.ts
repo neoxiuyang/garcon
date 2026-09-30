@@ -3,308 +3,116 @@
 // AppShell's local chats array and NavigationStore's selectedChat snapshot.
 
 import {
-	normalizePermissionMode,
-	normalizeThinkingMode,
-} from '$shared/chat-modes';
-import type { AgentSettingsEnvelope } from '$shared/agent-integration';
-import { createEmptyAgentSettings, normalizeAgentSettings } from '$shared/agent-settings';
-import { stableJsonStringify } from '$shared/json';
-import {
 	deleteChat as deleteChatApi,
+	applyChatTagDelta as applyChatTagDeltaApi,
 	generateChatTitle,
+	getChatTagConflictResponse,
 	listChats,
+	recoverChatTags as recoverChatTagsApi,
+	replaceChatTags as replaceChatTagsApi,
 	reorderChat as reorderChatApi,
-	setChatTags as setChatTagsApi,
 	setLastSelectedChat,
+	transitionChatTags as transitionChatTagsApi,
+	toggleArchive as toggleArchiveApi,
+	type ToggleArchiveResponse,
 } from '$lib/api/chats.js';
+import { ApiError } from '$lib/api/client.js';
 import { updateSessionName } from '$lib/api/settings.js';
 import type { ChatSession } from '$lib/types/session';
 import type { ChatSessionRecord, ChatStartupConfig } from '$lib/types/chat-session';
 import * as m from '$lib/paraglide/messages.js';
-import type { ChatListEntry, ChatOrderGroup } from '$shared/chat-list';
+import type { ChatListEntry } from '$shared/chat-list';
 import type { ChatProcessingEntry, ChatProcessingPhase } from '$shared/chat-types';
+import { normalizeTags } from '$shared/tags';
 import type {
-	ChatOrderBoundary,
-	ReorderChatResponse,
-} from '$shared/chat-order-contracts';
+	ApplyChatTagDeltaRequest,
+	ChatTagsMutationResponse,
+	CommandTagMutationOutcome,
+	RecoverChatTagsResponse,
+	ReplaceChatTagsRequest,
+	TransitionChatTagsRequest,
+} from '$shared/chat-tag-mutations';
+import type { ChatOrderBoundary, ReorderChatResponse } from '$shared/chat-order-contracts';
 import {
-	chatExecutionDraftStorageKey,
-	removeLocalStorageItem,
-} from '$lib/utils/local-persistence.js';
+	ChatArchiveProjectionState,
+	type ChatArchiveProjectionOperation,
+} from './chat-archive-projection-state.svelte.js';
+import {
+	ChatProjectBindingState,
+	type ProjectPathChangedListener,
+} from './chat-project-binding-state.js';
+import {
+	ChatTagMutationBlockedError,
+	createChatTagMutationResult,
+	isUnknownChatTagOutcome,
+	sameChatTags,
+} from './chat-tag-mutation-result.js';
+import {
+	ChatTagReconciliationState,
+	type ChatTagSnapshotVersion,
+} from './chat-tag-reconciliation-state.svelte.js';
+import type {
+	ChatArchiveMutation,
+	ChatListLoadStatus,
+	ChatProcessingTransition,
+	ChatSessionsPort,
+	ChatSessionsStoreDeps,
+	ChatTagReconciliationKind,
+} from './chat-sessions-contract.js';
+import {
+	insertServerEntry,
+	normalizeExecutionFields,
+	reconcileActivityProjection,
+	sameRecord,
+	toDraftRecord,
+	toRecord,
+} from './chat-session-records.js';
 
-export interface ChatProcessingTransition {
+interface ArchiveMutationSettlement {
 	chatId: string;
-	previousPhase: ChatProcessingPhase | null;
-	phase: ChatProcessingPhase | null;
-}
-
-export interface ChatSessionsStoreDeps {
-	listChats?: typeof listChats;
-	deleteChat?: typeof deleteChatApi;
-	setLastSelectedChat?: typeof setLastSelectedChat;
-	generateChatTitle?: typeof generateChatTitle;
-	updateSessionName?: typeof updateSessionName;
-	reorderChat?: typeof reorderChatApi;
-	setChatTags?: typeof setChatTagsApi;
-	notifyError?: (message: string) => void;
-}
-
-export interface ChatSessionsPort {
-	byId: Record<string, ChatSessionRecord>;
-	order: string[];
-	selectedChatId: string | null;
-	startupByChatId: Record<string, ChatStartupConfig>;
-	readonly selectedChat: ChatSessionRecord | null;
-	setSelectedChatId(chatId: string | null): void;
-	quietRefreshChats(): Promise<void>;
-	renameChat(chatId: string, newTitle: string): Promise<boolean>;
-	moveChatToBoundary(
-		chatId: string,
-		boundary: ChatOrderBoundary,
-	): Promise<ReorderChatResponse | null>;
-	setChatTags(chatId: string, tags: string[]): Promise<boolean>;
-	hasChat(chatId: string): boolean;
-	isDraft(chatId: string): boolean;
-	patchDraftStartup(chatId: string, patch: Partial<ChatStartupConfig>): void;
-	applyStartEntry(entry: ChatListEntry): void;
-	upsertServerChat(entry: ChatListEntry): void;
-	removeChat(chatId: string): void;
-	patchPreview(chatId: string, content: string, timestamp?: string): void;
-	patchActivity(chatId: string, timestamp: string): void;
-	patchChat(chatId: string, patch: Partial<ChatSessionRecord>): void;
-	patchLastReadAt(chatId: string, lastReadAt: string): void;
-	isChatProcessing(chatId: string): boolean;
-	processingPhase(chatId: string): ChatProcessingPhase | null;
-	applyProcessingEvent(chatId: string, phase: ChatProcessingPhase | null): ChatProcessingTransition;
-	reconcileProcessing(entries: readonly ChatProcessingEntry[]): ChatProcessingTransition[];
-}
-
-function normalizeExecutionFields<
-	T extends {
-		agentId: string;
-		permissionMode?: unknown;
-		thinkingMode?: unknown;
-		agentSettings?: AgentSettingsEnvelope;
-	},
->(
-	value: T,
-): Pick<ChatSessionRecord, 'permissionMode' | 'thinkingMode' | 'agentSettings'> {
-	return {
-		permissionMode: normalizePermissionMode(value.permissionMode),
-		thinkingMode: normalizeThinkingMode(value.thinkingMode),
-		agentSettings: normalizeAgentSettings(
-			value.agentId,
-			value.agentSettings,
-			createEmptyAgentSettings(value.agentId),
-		),
-	};
-}
-
-function toRecord(session: ChatSession): ChatSessionRecord {
-	if (session.isProcessing !== (session.processingPhase !== null)) {
-		throw new Error(`Invalid processing projection for chat ${session.id}`);
-	}
-	return {
-		id: session.id,
-		parentChat: session.parentChat,
-		projectPath: session.projectPath,
-		effectiveProjectKey: session.effectiveProjectKey,
-		projectIdentityState: 'available',
-		orderGroup: session.orderGroup,
-		title: session.title,
-		agentId: session.agentId,
-		model: session.model,
-		apiProviderId: session.apiProviderId ?? null,
-		modelEndpointId: session.modelEndpointId ?? null,
-		modelProtocol: session.modelProtocol ?? null,
-		...normalizeExecutionFields(session),
-		createdAt: session.activity?.createdAt ?? null,
-		lastActivityAt: session.activity?.lastActivityAt ?? null,
-		lastReadAt: session.activity?.lastReadAt ?? null,
-		isPinned: session.isPinned,
-		isArchived: session.isArchived ?? false,
-		isProcessing: session.processingPhase !== null,
-		processingPhase: session.processingPhase,
-		canReloadFromNativeHistory: session.canReloadFromNativeHistory === true,
-		isUnread: session.isUnread ?? false,
-		status: 'running',
-		agentOwnershipEpoch: session.agentOwnershipEpoch,
-		lastMessage: session.preview?.lastMessage || undefined,
-		tags: session.tags ?? [],
-		firstMessage: session.preview?.firstMessage || undefined,
-	};
-}
-
-function arraysEqual(a: string[], b: string[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i++) {
-		if (a[i] !== b[i]) return false;
-	}
-	return true;
-}
-
-function sameParentChat(
-	left: ChatSessionRecord['parentChat'],
-	right: ChatSessionRecord['parentChat'],
-): boolean {
-	if (left === right) return true;
-	if (left === null || right === null) return false;
-	if (left.chatId !== right.chatId) return false;
-	if (left.relation === 'delegation') return right.relation === 'delegation';
-	if (right.relation === 'delegation') return false;
-	return left.relation === right.relation
-		&& left.transcriptViewId === right.transcriptViewId
-		&& left.ordinal === right.ordinal;
-}
-
-function sameRecord(a: ChatSessionRecord, b: ChatSessionRecord): boolean {
-	return (
-		a.id === b.id &&
-		sameParentChat(a.parentChat, b.parentChat) &&
-		a.projectPath === b.projectPath &&
-		a.effectiveProjectKey === b.effectiveProjectKey &&
-		a.projectIdentityState === b.projectIdentityState &&
-		a.orderGroup === b.orderGroup &&
-		a.title === b.title &&
-		a.agentId === b.agentId &&
-		a.model === b.model &&
-		a.apiProviderId === b.apiProviderId &&
-		a.modelEndpointId === b.modelEndpointId &&
-		a.modelProtocol === b.modelProtocol &&
-		a.permissionMode === b.permissionMode &&
-		a.thinkingMode === b.thinkingMode &&
-		stableJsonStringify(a.agentSettings) === stableJsonStringify(b.agentSettings) &&
-		a.createdAt === b.createdAt &&
-		a.lastActivityAt === b.lastActivityAt &&
-		a.lastReadAt === b.lastReadAt &&
-		a.isPinned === b.isPinned &&
-		a.isArchived === b.isArchived &&
-		a.isProcessing === b.isProcessing &&
-		a.processingPhase === b.processingPhase &&
-		a.canReloadFromNativeHistory === b.canReloadFromNativeHistory &&
-		a.isUnread === b.isUnread &&
-		a.status === b.status &&
-		a.agentOwnershipEpoch === b.agentOwnershipEpoch &&
-		a.lastMessage === b.lastMessage &&
-		a.firstMessage === b.firstMessage &&
-		arraysEqual(a.tags, b.tags)
-	);
-}
-
-function reconcileActivityProjection(
-	previous: ChatSessionRecord | undefined,
-	next: ChatSessionRecord,
-): void {
-	if (!previous) return;
-	let preservedLocalTimestamp = false;
-
-	if (previous.lastActivityAt && (!next.lastActivityAt || previous.lastActivityAt > next.lastActivityAt)) {
-		next.lastActivityAt = previous.lastActivityAt;
-		next.lastMessage = previous.lastMessage;
-		preservedLocalTimestamp = true;
-	} else if (previous.lastMessage && !next.lastMessage) {
-		next.lastMessage = previous.lastMessage;
-	}
-
-	if (previous.lastReadAt && (!next.lastReadAt || previous.lastReadAt > next.lastReadAt)) {
-		next.lastReadAt = previous.lastReadAt;
-		preservedLocalTimestamp = true;
-	}
-
-	if (preservedLocalTimestamp) {
-		next.isUnread = Boolean(
-			next.lastActivityAt && (!next.lastReadAt || next.lastActivityAt > next.lastReadAt),
-		);
-	}
-}
-
-function insertServerEntry(
-	order: readonly string[],
-	records: Readonly<Record<string, ChatSessionRecord>>,
-	chatId: string,
-	group: ChatOrderGroup,
-	previous: ChatSessionRecord | undefined,
-): string[] {
-	const priorIndex = order.indexOf(chatId);
-	const without = order.filter((id) => id !== chatId && Boolean(records[id]));
-	if (previous?.status !== 'draft' && previous?.orderGroup === group && priorIndex >= 0) {
-		without.splice(Math.min(priorIndex, without.length), 0, chatId);
-		return without;
-	}
-
-	const groupRank: Record<ChatOrderGroup, number> = {
-		pinned: 0,
-		orphan: 1,
-		normal: 2,
-		archived: 3,
-	};
-	const draftCount = without.findIndex((id) => records[id]?.status !== 'draft');
-	const serverStart = draftCount === -1 ? without.length : draftCount;
-	let insertionIndex = serverStart;
-	while (insertionIndex < without.length) {
-		const record = records[without[insertionIndex]];
-		if (!record || record.status === 'draft') {
-			insertionIndex += 1;
-			continue;
-		}
-		const recordGroup = record.orderGroup ?? 'orphan';
-		if (groupRank[recordGroup] >= groupRank[group]) break;
-		insertionIndex += 1;
-	}
-	if (group === 'normal') {
-		without.splice(insertionIndex, 0, chatId);
-		return without;
-	}
-	if (group === 'archived') {
-		without.push(chatId);
-		return without;
-	}
-	while (
-		insertionIndex < without.length &&
-		records[without[insertionIndex]]?.orderGroup === group
-	) {
-		insertionIndex += 1;
-	}
-	without.splice(insertionIndex, 0, chatId);
-	if (group !== 'orphan') return without;
-
-	const orphanIds = without.filter((id) => records[id]?.orderGroup === 'orphan');
-	orphanIds.sort((a, b) => {
-		const aCreated = records[a]?.createdAt ?? '';
-		const bCreated = records[b]?.createdAt ?? '';
-		return bCreated.localeCompare(aCreated) || a.localeCompare(b);
-	});
-	let orphanIndex = 0;
-	return without.map((id) =>
-		records[id]?.orderGroup === 'orphan' ? orphanIds[orphanIndex++] : id,
-	);
+	result: PromiseSettledResult<ToggleArchiveResponse>;
+	requiredRefreshGeneration: number;
+	serverEntryGenerationAtSettlement: number;
 }
 
 export class ChatSessionsStore implements ChatSessionsPort {
-	byId = $state<Record<string, ChatSessionRecord>>({});
-	order = $state<string[]>([]);
+	#baseById = $state.raw<Record<string, ChatSessionRecord>>({});
+	#baseOrder = $state.raw<string[]>([]);
 	selectedChatId = $state<string | null>(null);
 	lastSelectedChatId = $state<string | null>(null);
 	startupByChatId = $state<Record<string, ChatStartupConfig>>({});
 	isLoadingChats = $state(true);
-
+	chatListStatus = $state<ChatListLoadStatus>('loading');
+	chatListError = $state<string | null>(null);
 	#deps: ChatSessionsStoreDeps;
 	#inFlightFetch: Promise<void> | null = null;
 	#needsFollowUpFetch = false;
+	#nextFetchGeneration = 0;
+	#latestSuccessfulFetchGeneration = 0;
+	#nextServerEntryGeneration = 0;
+	readonly #serverEntryGenerationByChatId = new Map<string, number>();
+	readonly #serverEntryFetchGenerationByChatId = new Map<string, number>();
+	readonly #tagRecoveryByChatId = new Map<string, Promise<RecoverChatTagsResponse>>();
+	readonly #tagReconciliation = new ChatTagReconciliationState();
 	#selectionWriteInFlight = false;
 	#selectionWritePending: string | null | undefined = undefined;
 	#selectionWriteAcked: string | null = null;
 	#processingSnapshot: Map<string, ChatProcessingPhase> | null = null;
 	readonly #processingOverrides = new Map<string, ChatProcessingPhase | null>();
+	readonly #archiveProjection = new ChatArchiveProjectionState();
+	readonly #projectBindings = new ChatProjectBindingState();
+
+	#byId = $derived.by(() => this.#archiveProjection.projectRecords(this.#baseById));
+	#order = $derived.by(() => this.#archiveProjection.projectOrder(this.#baseOrder, this.#byId));
 
 	#selectedChat = $derived.by(() => {
 		if (!this.selectedChatId) return null;
-		return this.byId[this.selectedChatId] ?? null;
+		return this.#byId[this.selectedChatId] ?? null;
 	});
 
 	#orderedChats = $derived.by(() =>
-		this.order
-			.map((id) => this.byId[id])
+		this.#order
+			.map((id) => this.#byId[id])
 			.filter((chat): chat is ChatSessionRecord => Boolean(chat)),
 	);
 
@@ -316,8 +124,37 @@ export class ChatSessionsStore implements ChatSessionsPort {
 		return this.#selectedChat;
 	}
 
+	get byId(): Record<string, ChatSessionRecord> {
+		return this.#byId;
+	}
+
+	set byId(records: Record<string, ChatSessionRecord>) {
+		this.#baseById = records;
+		this.#pruneSnapshotGenerations(records);
+	}
+
+	get order(): string[] {
+		return this.#order;
+	}
+
+	set order(chatIds: string[]) {
+		this.#baseOrder = chatIds;
+	}
+
 	get orderedChats(): ChatSessionRecord[] {
 		return this.#orderedChats;
+	}
+
+	get pendingTagMutationChatIds(): ReadonlySet<string> {
+		return this.#tagReconciliation.pendingChatIds;
+	}
+
+	get tagRecoveryRequiredChatIds(): ReadonlySet<string> {
+		return this.#tagReconciliation.recoveryRequiredChatIds;
+	}
+
+	tagReconciliationKind(chatId: string): ChatTagReconciliationKind {
+		return this.#tagReconciliation.kind(chatId);
 	}
 
 	setSelectedChatId(chatId: string | null): void {
@@ -325,17 +162,33 @@ export class ChatSessionsStore implements ChatSessionsPort {
 	}
 
 	async #runFetch(showLoading: boolean): Promise<void> {
+		const fetchGeneration = ++this.#nextFetchGeneration;
+		const initial = this.chatListStatus !== 'ready';
 		if (showLoading) this.isLoadingChats = true;
+		if (showLoading && initial) this.chatListStatus = 'loading';
 		try {
 			const fetchChats = this.#deps.listChats ?? listChats;
+			const projectPathRevisions = this.#projectBindings.captureRevisions();
+			const serverEntryGeneration = this.#nextServerEntryGeneration;
 			const res = await fetchChats();
+			// Command responses can install newer records while this snapshot is in flight.
+			if (serverEntryGeneration !== this.#nextServerEntryGeneration) {
+				this.#needsFollowUpFetch = true;
+				return;
+			}
 			this.lastSelectedChatId =
 				typeof res.lastSelectedChatId === 'string' ? res.lastSelectedChatId : null;
-			this.upsertFromServer(res.sessions ?? []);
+			this.#upsertFromServer(res.sessions ?? [], projectPathRevisions, fetchGeneration);
+			this.#tagReconciliation.settleFetch(fetchGeneration);
+			this.#latestSuccessfulFetchGeneration = fetchGeneration;
+			this.chatListStatus = 'ready';
+			this.chatListError = null;
 		} catch (err) {
 			const prefix = showLoading ? 'Failed to fetch chats' : 'Quiet refresh failed';
 			console.error(`[ChatSessionsStore] ${prefix}:`, err);
 			this.#deps.notifyError?.(m.notifications_refresh_chats_failed());
+			this.chatListError = err instanceof Error ? err.message : String(err);
+			if (initial) this.chatListStatus = 'error';
 		} finally {
 			if (showLoading) this.isLoadingChats = false;
 		}
@@ -370,6 +223,120 @@ export class ChatSessionsStore implements ChatSessionsPort {
 	/** Refreshes the chat list without changing sidebar loading state. */
 	async quietRefreshChats(): Promise<void> {
 		return this.#refresh(false);
+	}
+
+	isArchiveMutationPending(chatId: string): boolean {
+		return this.#archiveProjection.isPending(chatId);
+	}
+
+	isChatOptimisticallyArchived(chatId: string): boolean {
+		return this.#archiveProjection.isOptimisticallyArchived(chatId);
+	}
+
+	startArchivingChats(chatIds: readonly string[]): ChatArchiveMutation {
+		return this.#startArchiveMutation(chatIds, true);
+	}
+
+	startUnarchivingChats(chatIds: readonly string[]): ChatArchiveMutation {
+		return this.#startArchiveMutation(chatIds, false);
+	}
+
+	#startArchiveMutation(chatIds: readonly string[], targetArchived: boolean): ChatArchiveMutation {
+		const operation = this.#archiveProjection.admit(this.#byId, chatIds, targetArchived);
+		return {
+			chatIds: operation.chatIds,
+			completion: this.#executeArchiveMutation(operation),
+		};
+	}
+
+	async #executeArchiveMutation(operation: ChatArchiveProjectionOperation): Promise<void> {
+		if (operation.chatIds.length === 0) return;
+		const toggleRemoteArchive = this.#deps.toggleArchive ?? toggleArchiveApi;
+		const settlements = await Promise.all(
+			operation.chatIds.map((chatId) => this.#settleArchiveMutation(chatId, toggleRemoteArchive)),
+		);
+		await this.#refresh(false);
+
+		if (operation.targetArchived) {
+			this.#applyAcknowledgedArchives(settlements);
+		}
+		this.#archiveProjection.complete(operation);
+
+		for (const { chatId, result } of settlements) {
+			if (result.status === 'rejected') throw result.reason;
+			if (!result.value.success || result.value.isArchived !== operation.targetArchived) {
+				throw new Error(`Archive mutation did not reach the requested state for ${chatId}`);
+			}
+		}
+	}
+
+	async #settleArchiveMutation(
+		chatId: string,
+		toggleRemoteArchive: typeof toggleArchiveApi,
+	): Promise<ArchiveMutationSettlement> {
+		// Lets the initiating handler navigate before archive I/O begins.
+		await Promise.resolve();
+		let result: PromiseSettledResult<ToggleArchiveResponse>;
+		try {
+			const value = await toggleRemoteArchive(chatId);
+			result = { status: 'fulfilled', value };
+		} catch (reason) {
+			result = { status: 'rejected', reason };
+		}
+
+		return {
+			chatId,
+			result,
+			// Only a fetch started after this mutation settles can reconcile it.
+			requiredRefreshGeneration: this.#nextFetchGeneration + 1,
+			serverEntryGenerationAtSettlement: this.#serverEntryGenerationByChatId.get(chatId) ?? 0,
+		};
+	}
+
+	#applyAcknowledgedArchives(settlements: ArchiveMutationSettlement[]): void {
+		const archivedIds: string[] = [];
+		let nextById = this.#baseById;
+		for (const settlement of settlements) {
+			const { chatId } = settlement;
+			if (!this.#shouldApplyAcknowledgedArchive(settlement)) continue;
+			const chat = this.#baseById[chatId];
+			if (!chat) continue;
+			if (nextById === this.#baseById) nextById = { ...this.#baseById };
+			nextById[chatId] = {
+				...chat,
+				isArchived: true,
+				isPinned: false,
+				orderGroup: 'archived',
+			};
+			archivedIds.push(chatId);
+		}
+		if (archivedIds.length === 0) return;
+
+		const archivedIdSet = new Set(archivedIds);
+		const nextOrder = this.#baseOrder.filter((chatId) => !archivedIdSet.has(chatId));
+		const archivedIndex = nextOrder.findIndex(
+			(chatId) => nextById[chatId]?.orderGroup === 'archived',
+		);
+		nextOrder.splice(archivedIndex < 0 ? nextOrder.length : archivedIndex, 0, ...archivedIds);
+		this.#baseById = nextById;
+		this.#baseOrder = nextOrder;
+	}
+
+	#shouldApplyAcknowledgedArchive(settlement: ArchiveMutationSettlement): boolean {
+		if (this.#latestSuccessfulFetchGeneration >= settlement.requiredRefreshGeneration) {
+			return false;
+		}
+		const serverEntryGeneration = this.#serverEntryGenerationByChatId.get(settlement.chatId) ?? 0;
+		if (serverEntryGeneration > settlement.serverEntryGenerationAtSettlement) {
+			const sourceFetchGeneration = this.#serverEntryFetchGenerationByChatId.get(settlement.chatId);
+			if (
+				sourceFetchGeneration === undefined
+				|| sourceFetchGeneration >= settlement.requiredRefreshGeneration
+			) return false;
+		}
+
+		const { result } = settlement;
+		return result.status === 'fulfilled' && result.value.success && result.value.isArchived;
 	}
 
 	/** Deletes a chat server-side after callers apply any optimistic local removal. */
@@ -415,27 +382,199 @@ export class ChatSessionsStore implements ChatSessionsPort {
 		}
 	}
 
-	async setChatTags(chatId: string, tags: string[]): Promise<boolean> {
-		const chat = this.byId[chatId];
-		if (!chat) return false;
+	async replaceChatTags(request: ReplaceChatTagsRequest): Promise<ChatTagsMutationResponse> {
+		const chat = this.#baseById[request.chatId];
+		if (!chat) throw new Error('Chat not found');
 		if (chat.status === 'draft') {
-			this.patchDraftStartup(chatId, { tags });
-			this.patchChat(chatId, { tags });
-			return true;
+			if (!sameChatTags(chat.tags, request.expectedTags)) throw new Error('Chat tags changed');
+			const tags = normalizeTags(request.tags);
+			const result = createChatTagMutationResult(request.chatId, chat.tags, tags);
+			this.patchDraftStartup(request.chatId, { tags });
+			this.patchChat(request.chatId, { tags });
+			return result;
 		}
+		return this.#runTagMutation(
+			request.chatId,
+			() => (this.#deps.replaceChatTags ?? replaceChatTagsApi)(request),
+		);
+	}
 
-		try {
-			const setRemoteTags = this.#deps.setChatTags ?? setChatTagsApi;
-			const result = await setRemoteTags(chatId, tags);
-			if (!result.success) return false;
-			this.patchChat(chatId, { tags: result.tags });
-			await this.quietRefreshChats();
-			return true;
-		} catch (err) {
-			console.error('[ChatSessionsStore] Tag update failed:', err);
-			this.#deps.notifyError?.(m.notifications_update_chat_tags_failed());
-			return false;
+	async applyChatTagDelta(request: ApplyChatTagDeltaRequest): Promise<ChatTagsMutationResponse> {
+		const chat = this.#baseById[request.chatId];
+		if (!chat) throw new Error('Chat not found');
+		if (chat.status === 'draft') {
+			const remove = new Set(normalizeTags(request.removeTags ?? []));
+			const tags = normalizeTags([
+				...chat.tags.filter((tag) => !remove.has(tag)),
+				...normalizeTags(request.addTags ?? []),
+			]);
+			const result = createChatTagMutationResult(request.chatId, chat.tags, tags);
+			this.patchDraftStartup(request.chatId, { tags });
+			this.patchChat(request.chatId, { tags });
+			return result;
 		}
+		return this.#runTagMutation(
+			request.chatId,
+			() => (this.#deps.applyChatTagDelta ?? applyChatTagDeltaApi)(request),
+		);
+	}
+
+	transitionChatTags(request: TransitionChatTagsRequest): Promise<ChatTagsMutationResponse> {
+		if (this.#baseById[request.chatId]?.status === 'draft') {
+			return Promise.reject(new Error('Draft chats cannot be transitioned'));
+		}
+		return this.#runTagMutation(
+			request.chatId,
+			() => (this.#deps.transitionChatTags ?? transitionChatTagsApi)(request),
+		);
+	}
+
+	async recoverChatTags(chatId: string): Promise<RecoverChatTagsResponse> {
+		const existing = this.#tagRecoveryByChatId.get(chatId);
+		if (existing) return existing;
+		const chat = this.#baseById[chatId];
+		if (chat?.status === 'draft') return { success: true, chatId, tags: chat.tags };
+		const recovery = this.#recoverLatestChatTags(chatId);
+		this.#tagRecoveryByChatId.set(chatId, recovery);
+		return recovery;
+	}
+
+	async retryTagReconciliation(chatId: string): Promise<void> {
+		if (this.#tagReconciliation.recoveryRequiredChatIds.has(chatId)) {
+			await this.recoverChatTags(chatId);
+		}
+		if (this.#tagReconciliation.hasRefreshRequirement(chatId)) {
+			await this.quietRefreshChats();
+		}
+		if (this.tagReconciliationKind(chatId) !== null) {
+			throw new Error('Saved tags could not be refreshed');
+		}
+	}
+
+	async #recoverLatestChatTags(chatId: string): Promise<RecoverChatTagsResponse> {
+		try {
+			while (true) {
+				const recoveryGeneration = this.#tagReconciliation.recoveryGeneration(chatId);
+				const snapshotVersion = this.#captureTagSnapshotVersion(chatId);
+				const result = await (this.#deps.recoverChatTags ?? recoverChatTagsApi)(chatId);
+				if (this.#tagReconciliation.recoveryGeneration(chatId) !== recoveryGeneration) {
+					continue;
+				}
+				this.#tagReconciliation.clearRecovery(chatId);
+				this.#reconcileTagResponse(chatId, result.tags, snapshotVersion, 'committed');
+				return result;
+			}
+		} finally {
+			this.#tagRecoveryByChatId.delete(chatId);
+		}
+	}
+
+	async observeCommandTagMutation(
+		chatId: string,
+		outcome: CommandTagMutationOutcome,
+	): Promise<void> {
+		if (outcome.status === 'applied') {
+			await this.quietRefreshChats();
+			return;
+		}
+		if (outcome.status === 'unknown') {
+			this.#tagReconciliation.requireRecovery(chatId);
+			void this.recoverChatTags(chatId).catch(() => {});
+			return;
+		}
+		this.#deps.notifyError?.(m.notifications_update_chat_tags_failed());
+	}
+
+	reconcileAcceptedHandoffProjection(entry: ChatListEntry): void {
+		const current = this.#baseById[entry.id];
+		if (!current) {
+			this.#mergeServerEntry(entry, false);
+		} else {
+		this.patchChat(entry.id, {
+				executorId: entry.executorId ?? 'local',
+				projectPath: entry.projectPath,
+				agentId: entry.agentId as ChatSessionRecord['agentId'],
+				agentOwnershipEpoch: entry.agentOwnershipEpoch,
+				model: entry.model,
+				apiProviderId: entry.apiProviderId ?? null,
+				modelEndpointId: entry.modelEndpointId ?? null,
+				modelProtocol: entry.modelProtocol ?? null,
+				permissionMode: entry.permissionMode,
+				thinkingMode: entry.thinkingMode,
+				agentSettings: entry.agentSettings,
+			});
+			this.#serverEntryGenerationByChatId.set(entry.id, ++this.#nextServerEntryGeneration);
+			this.#serverEntryFetchGenerationByChatId.delete(entry.id);
+		}
+		void this.quietRefreshChats();
+	}
+
+	async #runTagMutation(
+		chatId: string,
+		request: () => Promise<ChatTagsMutationResponse>,
+	): Promise<ChatTagsMutationResponse> {
+		const reconciliationKind = this.#tagReconciliation.kind(chatId);
+		if (reconciliationKind) throw new ChatTagMutationBlockedError(reconciliationKind);
+		const snapshotVersion = this.#captureTagSnapshotVersion(chatId);
+		this.#tagReconciliation.beginMutation(chatId);
+		try {
+			const result = await request();
+			this.#reconcileTagResponse(chatId, result.tags, snapshotVersion, 'committed');
+			return result;
+		} catch (error) {
+			const conflict = getChatTagConflictResponse(error);
+			if (conflict) {
+				this.#reconcileTagResponse(chatId, conflict.currentTags, snapshotVersion, 'conflict');
+			} else if (
+				error instanceof ApiError &&
+				error.errorCode === 'CHAT_TAG_REVISION_CONFLICT'
+			) {
+				this.#tagReconciliation.requireRefresh(
+					chatId,
+					'conflict-refresh',
+					this.#nextFetchGeneration,
+				);
+				void this.quietRefreshChats();
+			}
+			if (isUnknownChatTagOutcome(error)) {
+				this.#tagReconciliation.requireRecovery(chatId);
+				void this.recoverChatTags(chatId).catch(() => {});
+			}
+			throw error;
+		} finally {
+			this.#tagReconciliation.endMutation(chatId);
+		}
+	}
+
+	#reconcileTagResponse(
+		chatId: string,
+		tags: readonly string[],
+		snapshotVersion: ChatTagSnapshotVersion,
+		settlement: 'committed' | 'conflict',
+	): void {
+		if (this.#tagReconciliation.hasNewerSnapshot(
+			chatId,
+			this.#serverEntryGenerationByChatId.get(chatId) ?? 0,
+			snapshotVersion,
+		)) {
+			this.#tagReconciliation.requireRefresh(
+				chatId,
+				settlement === 'committed' ? 'committed-refresh' : 'conflict-refresh',
+				this.#nextFetchGeneration,
+			);
+			void this.quietRefreshChats();
+			return;
+		}
+		this.patchChat(chatId, { tags: [...tags] });
+		this.#tagReconciliation.recordSettlement(chatId, this.#nextFetchGeneration);
+		void this.quietRefreshChats();
+	}
+
+	#captureTagSnapshotVersion(chatId: string): ChatTagSnapshotVersion {
+		return this.#tagReconciliation.captureSnapshot(
+			chatId,
+			this.#serverEntryGenerationByChatId.get(chatId) ?? 0,
+		);
 	}
 
 	async generateChatTitleFromMessage(
@@ -490,28 +629,36 @@ export class ChatSessionsStore implements ChatSessionsPort {
 
 	/** Returns true if the store contains a record for the given chat ID. */
 	hasChat(chatId: string): boolean {
-		return chatId in this.byId;
+		return chatId in this.#baseById;
 	}
 
 	/** Returns true if the chat exists and is in draft status. */
 	isDraft(chatId: string): boolean {
-		return this.byId[chatId]?.status === 'draft';
+		return this.#baseById[chatId]?.status === 'draft';
 	}
 
 	/** Merges server-fetched sessions into the store. Preserves object identity
 	 *  for unchanged records to avoid unnecessary re-renders. Drafts that the
 	 *  server now owns get their startup config cleaned up. */
 	upsertFromServer(sessions: ChatSession[]): void {
+		this.#upsertFromServer(sessions);
+	}
+
+	#upsertFromServer(
+		sessions: ChatSession[],
+		requestProjectPathRevisions?: ReadonlyMap<string, number>,
+		fetchGeneration?: number,
+	): void {
 		const nextById: Record<string, ChatSessionRecord> = {};
 		const nextOrder: string[] = [];
 		const previousServerChatIds = new Set(
-			Object.values(this.byId)
+			Object.values(this.#baseById)
 				.filter((record) => record.status !== 'draft')
 				.map((record) => record.id),
 		);
 
 		// Preserve drafts that the server doesn't know about yet.
-		for (const [id, record] of Object.entries(this.byId)) {
+		for (const [id, record] of Object.entries(this.#baseById)) {
 			if (record.status === 'draft') {
 				nextById[id] = record;
 			}
@@ -520,10 +667,12 @@ export class ChatSessionsStore implements ChatSessionsPort {
 		const startupIdsToRemove: string[] = [];
 
 		for (const session of sessions) {
-			const next = toRecord(session);
+			let next = toRecord(session);
 			next.processingPhase = this.#resolveProcessing(next.id, next.processingPhase);
 			next.isProcessing = next.processingPhase !== null;
-			const prev = this.byId[next.id];
+			const prev = this.#baseById[next.id];
+			next = this.#projectBindings.reconcileFetchedRecord(next, prev, requestProjectPathRevisions);
+			next = this.#tagReconciliation.preserveSettledTags(next, prev, fetchGeneration);
 			reconcileActivityProjection(prev, next);
 			if (prev && sameRecord(prev, next)) {
 				nextById[next.id] = prev;
@@ -531,6 +680,12 @@ export class ChatSessionsStore implements ChatSessionsPort {
 				nextById[next.id] = next;
 			}
 			nextOrder.push(next.id);
+			this.#serverEntryGenerationByChatId.set(next.id, ++this.#nextServerEntryGeneration);
+			if (fetchGeneration === undefined) {
+				this.#serverEntryFetchGenerationByChatId.delete(next.id);
+			} else {
+				this.#serverEntryFetchGenerationByChatId.set(next.id, fetchGeneration);
+			}
 
 			// Cleanup stale startup state once server has authoritative chat.
 			if (this.startupByChatId[next.id]) {
@@ -550,18 +705,20 @@ export class ChatSessionsStore implements ChatSessionsPort {
 		const serverIdSet = new Set(nextOrder);
 		for (const chatId of previousServerChatIds) {
 			if (serverIdSet.has(chatId)) continue;
+			this.#projectBindings.publish(chatId, null);
 			this.#processingOverrides.delete(chatId);
 			this.#processingSnapshot?.delete(chatId);
 		}
 		const draftOrder: string[] = [];
-		for (const id of this.order) {
+		for (const id of this.#baseOrder) {
 			if (nextById[id]?.status === 'draft' && !serverIdSet.has(id)) {
 				draftOrder.push(id);
 			}
 		}
 
-		this.byId = nextById;
-		this.order = [...draftOrder, ...nextOrder];
+		this.#baseById = nextById;
+		this.#baseOrder = [...draftOrder, ...nextOrder];
+		this.#pruneSnapshotGenerations(nextById);
 		if (this.selectedChatId && !nextById[this.selectedChatId]) {
 			this.selectedChatId = null;
 		}
@@ -574,44 +731,17 @@ export class ChatSessionsStore implements ChatSessionsPort {
 			...normalizeExecutionFields(startup),
 		};
 
-		const draft: ChatSessionRecord = {
-			id,
-			parentChat: null,
-			projectPath,
-			effectiveProjectKey: null,
-			projectIdentityState: 'pending',
-			orderGroup: null,
-			title: normalizedStartup.firstMessage.trim() || m.chat_sessions_new_session(),
-			agentId: normalizedStartup.agentId,
-			model: normalizedStartup.model,
-			apiProviderId: normalizedStartup.apiProviderId ?? null,
-			modelEndpointId: normalizedStartup.modelEndpointId ?? null,
-			modelProtocol: normalizedStartup.modelProtocol ?? null,
-			...normalizeExecutionFields(normalizedStartup),
-			createdAt: null,
-			lastActivityAt: null,
-			lastReadAt: null,
-			isPinned: false,
-			isArchived: false,
-			isProcessing: false,
-			processingPhase: null,
-			canReloadFromNativeHistory: false,
-			isUnread: false,
-			status: 'draft',
-			agentOwnershipEpoch: null,
-			tags: normalizedStartup.tags ?? [],
-			firstMessage: undefined,
-		};
+		const draft = toDraftRecord(id, projectPath, normalizedStartup, m.chat_sessions_new_session());
 
-		this.byId = { ...this.byId, [id]: draft };
-		this.order = this.order.includes(id) ? this.order : [id, ...this.order];
+		this.#baseById = { ...this.#baseById, [id]: draft };
+		this.#baseOrder = this.#baseOrder.includes(id) ? this.#baseOrder : [id, ...this.#baseOrder];
 		this.startupByChatId = { ...this.startupByChatId, [id]: normalizedStartup };
 		this.selectedChatId = id;
 	}
 
 	/** Updates startup configuration for an existing draft chat. */
 	patchDraftStartup(chatId: string, patch: Partial<ChatStartupConfig>): void {
-		const chat = this.byId[chatId];
+		const chat = this.#baseById[chatId];
 		if (!chat || chat.status !== 'draft') return;
 		const startup = this.startupByChatId[chatId];
 		if (!startup) return;
@@ -628,6 +758,7 @@ export class ChatSessionsStore implements ChatSessionsPort {
 
 	applyStartEntry(entry: ChatListEntry): void {
 		this.#mergeServerEntry(entry, true);
+		void this.quietRefreshChats();
 	}
 
 	upsertServerChat(entry: ChatListEntry): void {
@@ -636,14 +767,23 @@ export class ChatSessionsStore implements ChatSessionsPort {
 
 	#mergeServerEntry(entry: ChatListEntry, clearStartup: boolean): void {
 		const next = toRecord(entry);
-		const previous = this.byId[entry.id];
+		const previous = this.#baseById[entry.id];
+		this.#projectBindings.publishIfChanged(entry.id, previous?.projectPath, next.projectPath, previous?.executorId, next.executorId);
 		reconcileActivityProjection(previous, next);
 		next.processingPhase = this.#resolveProcessing(entry.id, next.processingPhase);
 		next.isProcessing = next.processingPhase !== null;
-		const nextById = { ...this.byId, [entry.id]: next };
-		const nextOrder = insertServerEntry(this.order, nextById, entry.id, entry.orderGroup, previous);
-		this.byId = nextById;
-		this.order = nextOrder;
+		const nextById = { ...this.#baseById, [entry.id]: next };
+		const nextOrder = insertServerEntry(
+			this.#baseOrder,
+			nextById,
+			entry.id,
+			entry.orderGroup,
+			previous,
+		);
+		this.#baseById = nextById;
+		this.#baseOrder = nextOrder;
+		this.#serverEntryGenerationByChatId.set(entry.id, ++this.#nextServerEntryGeneration);
+		this.#serverEntryFetchGenerationByChatId.delete(entry.id);
 		if ((clearStartup || previous?.status === 'draft') && this.startupByChatId[entry.id]) {
 			const startup = { ...this.startupByChatId };
 			delete startup[entry.id];
@@ -654,27 +794,39 @@ export class ChatSessionsStore implements ChatSessionsPort {
 	removeChat(chatId: string): void {
 		this.#processingOverrides.delete(chatId);
 		this.#processingSnapshot?.delete(chatId);
-		removeLocalStorageItem(chatExecutionDraftStorageKey(chatId));
-		if (!this.byId[chatId]) return;
+		this.#serverEntryFetchGenerationByChatId.delete(chatId);
+		this.#tagReconciliation.remove(chatId);
+		if (!this.#baseById[chatId]) return;
+		this.#projectBindings.publish(chatId, null);
 
-		const nextById = { ...this.byId };
+		const nextById = { ...this.#baseById };
 		delete nextById[chatId];
 
 		const nextStartup = { ...this.startupByChatId };
 		delete nextStartup[chatId];
 
-		this.byId = nextById;
+		this.#baseById = nextById;
 		this.startupByChatId = nextStartup;
-		this.order = this.order.filter((id) => id !== chatId);
+		this.#baseOrder = this.#baseOrder.filter((id) => id !== chatId);
+		this.#serverEntryGenerationByChatId.delete(chatId);
 
 		if (this.selectedChatId === chatId) {
 			this.selectedChatId = null;
 		}
 	}
 
+	#pruneSnapshotGenerations(records: Readonly<Record<string, ChatSessionRecord>>): void {
+		for (const chatId of this.#serverEntryGenerationByChatId.keys()) {
+			if (records[chatId]) continue;
+			this.#serverEntryGenerationByChatId.delete(chatId);
+			this.#serverEntryFetchGenerationByChatId.delete(chatId);
+		}
+		this.#tagReconciliation.pruneSettlements(records);
+	}
+
 	/** Patches preview text for a chat in the sidebar. */
 	patchPreview(chatId: string, content: string, timestamp?: string): void {
-		const chat = this.byId[chatId];
+		const chat = this.#baseById[chatId];
 		if (!chat) return;
 		if (timestamp && chat.lastActivityAt && timestamp < chat.lastActivityAt) return;
 		const lastActivityAt = timestamp ?? chat.lastActivityAt;
@@ -682,58 +834,66 @@ export class ChatSessionsStore implements ChatSessionsPort {
 			? Boolean(lastActivityAt && (!chat.lastReadAt || lastActivityAt > chat.lastReadAt))
 			: chat.isUnread;
 		if (
-			(chat.lastMessage || '') === content
-			&& chat.lastActivityAt === lastActivityAt
-			&& chat.isUnread === isUnread
-		) return;
-		this.byId = {
-			...this.byId,
+			(chat.lastMessage || '') === content &&
+			chat.lastActivityAt === lastActivityAt &&
+			chat.isUnread === isUnread
+		)
+			return;
+		this.#baseById = {
+			...this.#baseById,
 			[chatId]: { ...chat, lastMessage: content, lastActivityAt, isUnread },
 		};
 	}
 
 	/** Advances live activity without changing the user/assistant preview text. */
 	patchActivity(chatId: string, timestamp: string): void {
-		const chat = this.byId[chatId];
+		const chat = this.#baseById[chatId];
 		if (!chat || (chat.lastActivityAt && timestamp < chat.lastActivityAt)) return;
 		const isUnread = Boolean(!chat.lastReadAt || timestamp > chat.lastReadAt);
 		if (chat.lastActivityAt === timestamp && chat.isUnread === isUnread) return;
-		this.byId = {
-			...this.byId,
+		this.#baseById = {
+			...this.#baseById,
 			[chatId]: { ...chat, lastActivityAt: timestamp, isUnread },
 		};
 	}
 
 	/** Updates a chat record field, such as title after rename. */
 	patchChat(chatId: string, patch: Partial<ChatSessionRecord>): void {
-		const chat = this.byId[chatId];
+		const chat = this.#baseById[chatId];
 		if (!chat) return;
+		this.#projectBindings.publishIfChanged(chatId, chat.projectPath, patch.projectPath ?? chat.projectPath,
+			chat.executorId, 'executorId' in patch ? patch.executorId : chat.executorId);
 		const nextChat = {
 			...chat,
 			...patch,
 			...normalizeExecutionFields({ ...chat, ...patch }),
 		};
-		this.byId = {
-			...this.byId,
+		this.#baseById = {
+			...this.#baseById,
 			[chatId]: nextChat,
 		};
+	}
+
+	projectPathRevision(chatId: string): number {
+		return this.#projectBindings.revision(chatId);
+	}
+
+	onProjectPathChanged(listener: ProjectPathChangedListener): () => void {
+		return this.#projectBindings.subscribe(listener);
 	}
 
 	/** Applies a server-confirmed lastReadAt and recomputes isUnread locally.
 	 *  Avoids the race where the server computes isUnread from a lastActivity
 	 *  that advances during streaming, overwriting the client's optimistic false. */
 	patchLastReadAt(chatId: string, lastReadAt: string): void {
-		const chat = this.byId[chatId];
+		const chat = this.#baseById[chatId];
 		if (!chat) return;
-		const reconciledLastReadAt = chat.lastReadAt && chat.lastReadAt > lastReadAt
-			? chat.lastReadAt
-			: lastReadAt;
-		const isUnread = Boolean(
-			chat.lastActivityAt && chat.lastActivityAt > reconciledLastReadAt,
-		);
+		const reconciledLastReadAt =
+			chat.lastReadAt && chat.lastReadAt > lastReadAt ? chat.lastReadAt : lastReadAt;
+		const isUnread = Boolean(chat.lastActivityAt && chat.lastActivityAt > reconciledLastReadAt);
 		if (chat.lastReadAt === reconciledLastReadAt && chat.isUnread === isUnread) return;
-		this.byId = {
-			...this.byId,
+		this.#baseById = {
+			...this.#baseById,
 			[chatId]: { ...chat, lastReadAt: reconciledLastReadAt, isUnread },
 		};
 	}
@@ -744,7 +904,7 @@ export class ChatSessionsStore implements ChatSessionsPort {
 	}
 
 	processingPhase(chatId: string): ChatProcessingPhase | null {
-		return this.#resolveProcessing(chatId, this.byId[chatId]?.processingPhase ?? null);
+		return this.#resolveProcessing(chatId, this.#baseById[chatId]?.processingPhase ?? null);
 	}
 
 	/** Applies a WebSocket-authoritative processing event for one chat. */
@@ -754,12 +914,12 @@ export class ChatSessionsStore implements ChatSessionsPort {
 	): ChatProcessingTransition {
 		const previousPhase = this.processingPhase(chatId);
 		this.#processingOverrides.set(chatId, phase);
-		const chat = this.byId[chatId];
+		const chat = this.#baseById[chatId];
 		if (!chat) return { chatId, previousPhase, phase };
 
 		if (chat.processingPhase !== phase || chat.isProcessing !== (phase !== null)) {
-			this.byId = {
-				...this.byId,
+			this.#baseById = {
+				...this.#baseById,
 				[chatId]: { ...chat, isProcessing: phase !== null, processingPhase: phase },
 			};
 		}
@@ -771,7 +931,7 @@ export class ChatSessionsStore implements ChatSessionsPort {
 	reconcileProcessing(entries: readonly ChatProcessingEntry[]): ChatProcessingTransition[] {
 		const snapshot = new Map(entries.map((entry) => [entry.chatId, entry.phase]));
 		const chatIds = new Set([
-			...Object.keys(this.byId),
+			...Object.keys(this.#baseById),
 			...(this.#processingSnapshot?.keys() ?? []),
 			...this.#processingOverrides.keys(),
 			...snapshot.keys(),
@@ -785,7 +945,7 @@ export class ChatSessionsStore implements ChatSessionsPort {
 		this.#processingOverrides.clear();
 
 		let changed = false;
-		const nextById = { ...this.byId };
+		const nextById = { ...this.#baseById };
 
 		for (const [id, record] of Object.entries(nextById)) {
 			const phase = snapshot.get(id) ?? null;
@@ -796,7 +956,7 @@ export class ChatSessionsStore implements ChatSessionsPort {
 		}
 
 		if (changed) {
-			this.byId = nextById;
+			this.#baseById = nextById;
 		}
 		return transitions.filter((transition) => transition.previousPhase !== transition.phase);
 	}

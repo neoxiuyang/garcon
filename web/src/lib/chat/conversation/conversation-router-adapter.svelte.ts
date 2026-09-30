@@ -12,7 +12,7 @@ import type { AgentState } from '$lib/chat/conversation/agent-state.svelte.js';
 import type { ConversationLifecycleState } from '$lib/chat/conversation/conversation-lifecycle-state.svelte.js';
 import type { ConversationUiPort } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
 import type { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
-import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions.svelte.js';
+import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions-contract.js';
 import type { ResendCandidate } from '$shared/chat-view';
 import type { ChatDraftStore } from '$lib/chat/composer/chat-draft-store.svelte.js';
 import type { ConversationPanelRegistry } from './conversation-panel-registry.svelte.js';
@@ -25,7 +25,6 @@ export interface ConversationRouterStoreDeps {
 		| 'selectedChat'
 		| 'selectedChatId'
 		| 'order'
-		| 'hasChat'
 		| 'patchPreview'
 		| 'patchActivity'
 		| 'patchChat'
@@ -167,11 +166,6 @@ export function buildRouterStores(deps: ConversationRouterStoreDeps): EventRoute
 		},
 		startup: {
 			startupCoordinator: deps.startupCoordinator,
-			onExternalChatCreated: (chatId) => {
-				if (!deps.sessions.hasChat(chatId)) {
-					void deps.sessions.quietRefreshChats();
-				}
-			},
 		},
 		readState: {
 			enqueueReadReceipt: (chatId, readAt) => {

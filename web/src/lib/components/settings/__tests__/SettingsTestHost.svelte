@@ -1,25 +1,41 @@
 <script lang="ts">
+	import { setExecutorsTestContext } from '$lib/executors/__tests__/executors-test-context';
 	import Settings from '../Settings.svelte';
+	import type { ExecutorSnapshot } from '$shared/executors';
+	import type { ExecutorsStore } from '$lib/executors/executors-store.svelte';
+	import type { GhCapabilityContext } from '$lib/git/pull-requests/gh-capability.svelte';
+	import { makeTestGhCapability } from './gh-capability-test-context';
 	import {
 		setAppShell,
+		setApiProviders,
+		setExecutors,
+		setFileSessions,
 		setGhCapability,
 		setLocalSettings,
 		setModelCatalog,
 		setRemoteSettings,
+		setThemeRuntime,
 	} from '$lib/context';
 	import type { AppShellStore } from '$lib/stores/app-shell.svelte';
 	import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
+	import type { FileSessionRegistry } from '$lib/files/sessions/file-session-registry.svelte.js';
 	import {
 		LocalSettingsStore,
 		type LocalSettingsSnapshot,
 	} from '$lib/stores/local-settings.svelte.js';
 	import { onDestroy, untrack } from 'svelte';
+	import { ApiProvidersStore } from '$lib/api-providers/api-providers-store.svelte';
+	import { getThemeProfile, resolveThemeId } from '$lib/theme/themes.js';
 
 	interface SettingsTestHostProps {
 		appShell: AppShellStore;
 		remoteSettings: RemoteSettingsStore;
 		onLocalSet?: (key: string, value: unknown) => void;
 		onLocalToggle?: (key: string) => void;
+		onClearRecovery?: FileSessionRegistry['clearRecovery'];
+		executors?: readonly ExecutorSnapshot[];
+		executorStore?: ExecutorsStore;
+		ghCapability?: GhCapabilityContext;
 	}
 
 	let {
@@ -27,7 +43,15 @@
 		remoteSettings,
 		onLocalSet = () => undefined,
 		onLocalToggle = () => undefined,
+		onClearRecovery = async () => true,
+		executors,
+		executorStore,
+		ghCapability = { forExecutor: () => makeTestGhCapability() },
 	}: SettingsTestHostProps = $props();
+	untrack(() => {
+		if (executorStore) setExecutors(executorStore);
+		else setExecutorsTestContext(executors);
+	});
 	class SettingsLocalStore extends LocalSettingsStore {
 		#notifySet: (key: string, value: unknown) => void;
 		#notifyToggle: (key: string) => void;
@@ -171,23 +195,29 @@
 		},
 	};
 
-	setGhCapability({
-		available: true,
-		authenticated: true,
-		reason: 'authenticated',
-		login: 'octocat',
-		host: 'github.com',
-		isLoading: false,
-		hasChecked: true,
-		lastError: null,
-		ensureChecked: async () => {},
-		refresh: async () => {},
-	});
+	setGhCapability(untrack(() => ghCapability));
 
 	setAppShell(untrack(() => appShell));
+	setApiProviders(new ApiProvidersStore(() => {}, {
+		read: async () => ({ providers: [], assignments: { version: 1, revision: 0, assignments: {} } }),
+		assign: async () => ({ providers: [], assignments: { revision: 0, assignments: {} } }),
+		unassign: async () => ({ providers: [], assignments: { revision: 0, assignments: {} } }), delete: async () => ({ success: true }),
+	}));
+	const files: Pick<FileSessionRegistry, 'clearRecovery'> = {
+		clearRecovery: () => onClearRecovery(),
+	};
+	setFileSessions(files as FileSessionRegistry);
 	setRemoteSettings(untrack(() => remoteSettings));
 	setLocalSettings(localSettings);
+	setThemeRuntime({
+		get profile() {
+			return getThemeProfile(resolveThemeId(localSettings.themePreference, 'light'));
+		},
+	});
 	setModelCatalog({
+		forExecutor() {
+			return this;
+		},
 		version: 0,
 		apiProviderCatalog: [],
 		getModels() {
@@ -212,6 +242,9 @@
 		},
 		getDefaultModel() {
 			return 'opus';
+		},
+		getThinkingModes() {
+			return ['none'];
 		},
 		getModelForSelection(_provider: string, model: string) {
 			return model === 'opus' ? { value: 'opus', label: 'Opus' } : null;
@@ -241,4 +274,4 @@
 	onDestroy(() => localSettings.destroy());
 </script>
 
-<Settings />
+{#if appShell.showSettings}<Settings />{/if}

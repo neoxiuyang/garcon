@@ -1,9 +1,13 @@
 import { tick } from 'svelte';
+import type { CanvasController } from '$lib/chat-canvas/canvas-controller.svelte';
+import type { TicketsController } from '$lib/tickets/catalog/tickets-controller.svelte';
+import { ticketTestHarness } from '$lib/components/tickets/__tests__/ticket-test-harness';
 import { describe, expect, it, vi } from 'vitest';
 import { createWorkspaceLayoutStore, reduceWorkspaceLayout } from '../workspace-layout.svelte';
 import { WorkspaceInteractionGate } from '../workspace-interaction-gate.svelte';
 import { TransientLayerRegistry } from '../transient-layers.svelte';
-import { WorkspaceCoordinator, WorkspaceWindowLimitError } from '../workspace-coordinator.svelte';
+import { WorkspaceCoordinator } from '../workspace-coordinator.svelte';
+import { WorkspaceSplitBlockedError } from '../workspace-split-blocked-error';
 import { WorkspaceTransitionArbiter } from '../workspace-transition-arbiter';
 import {
 	chatViewSurfaceId,
@@ -15,12 +19,28 @@ import {
 import { CANONICAL_CHAT_SURFACE_ID, CANONICAL_FILES_SURFACE_ID } from '../canonical-layout';
 import { windowIdOfSurface, windowNodeById, collectWindowNodes } from '../window-tree';
 import type { TerminalMetadata } from '$shared/terminal';
-import type { TerminalAttachmentState } from '$lib/terminal/sessions/terminal-registry.svelte.js';
+import type {
+	TerminalAttachmentState,
+	TerminalRegistry,
+} from '$lib/terminal/sessions/terminal-registry.svelte.js';
 import { SurfaceFrameRegistry } from '../surface-frame-registry.svelte';
 import { SurfaceFrameBridge } from '../surface-frame-context';
-import { WorkspaceShortcutDispatcher } from '../workspace-shortcuts';
+import { WorkspaceShortcutDispatcher, type WorkspaceShortcutDeps } from '../workspace-shortcuts';
 import type { WorkspaceLayoutSnapshot } from '../surface-types';
+import type {
+	WorkspacePartitionRatioBoundsResolver,
+	WorkspaceSplitAdmissionResolver,
+} from '../window-geometry-policy';
+import { resolveUnmeasuredWorkspaceSplit } from './workspace-geometry-test-fixtures';
 import { WorkspacePresentationController } from '../workspace-presentation-controller.svelte';
+import type { ProjectTarget } from '$shared/project-resolution';
+import type {
+	ProjectResolutionLease,
+	ProjectResolutionSnapshot,
+} from '../project-resolution-store.svelte.ts';
+import type { ProjectResolver } from '../workspace-project-path-resolution';
+import { AppShellChatNavigationController } from '$lib/components/layout/app-shell-chat-navigation-controller.svelte.js';
+import { TerminalLayoutBinding } from '../terminal-layout-binding.js';
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -58,12 +78,14 @@ function windowCountOf(snapshot: WorkspaceLayoutSnapshot): number {
 
 function createHarness(
 	options: {
-		confirmDestructive?: (sessionId: string) => Promise<boolean>;
+		confirmDestructive?: (sessionId: string, reason?: string) => Promise<boolean>;
 		terminate?: (terminalId: string, requestId: string) => Promise<void>;
 		surfaceFrames?: SurfaceFrameRegistry;
 		fileEditor?: { prepareRendererTransfer(): void };
 		filePendingMutationCount?: number;
 		commitCanClose?: boolean;
+		canvas?: Pick<CanvasController, 'prepareClose'>;
+		tickets?: TicketsController;
 		pendingGitSurfaceIds?: readonly string[];
 		terminalPrepareRendererTransfer?: (terminalId: string) => void;
 		initialActiveSurfaceId?: string;
@@ -71,6 +93,10 @@ function createHarness(
 		onTerminalLauncherDismissed?: () => void;
 		failLayoutPublishAt?: number;
 		includePortableTabs?: boolean;
+		resolveSplitAdmission?: WorkspaceSplitAdmissionResolver;
+		resolvePartitionRatioBounds?: WorkspacePartitionRatioBoundsResolver;
+		currentProjectTarget?: ProjectTarget | null;
+		projectResolution?: ProjectResolver;
 	} = {},
 ) {
 	const layout = createWorkspaceLayoutStore();
@@ -109,19 +135,40 @@ function createHarness(
 		);
 	}
 	const workspaceInteractionGate = new WorkspaceInteractionGate();
+	const confirmDestructive = options.confirmDestructive ?? vi.fn(async () => true);
+	const fileCloseReleases: Array<ReturnType<typeof vi.fn>> = [];
+	const confirmDestructiveViews = vi.fn(async (sessionIds: readonly string[]) => {
+		for (const sessionId of sessionIds)
+			if (!(await confirmDestructive(sessionId, 'close'))) return false;
+		return true;
+	});
 	const files = {
-		confirmDestructive: options.confirmDestructive ?? vi.fn(async () => true),
+		confirmDestructive,
+		confirmDestructiveViews,
+		prepareDestructiveViews: vi.fn(async (sessionIds: readonly string[]) => {
+			if (!(await confirmDestructiveViews(sessionIds))) return null;
+			const release = vi.fn();
+			fileCloseReleases.push(release);
+			return release;
+		}),
 		destroy: vi.fn(),
 		get: vi.fn(() =>
 			options.fileEditor || options.filePendingMutationCount !== undefined
 				? {
 						editor: options.fileEditor ?? null,
-						pendingMutationCount: options.filePendingMutationCount ?? 0,
+						mutationGuarded: (options.filePendingMutationCount ?? 0) > 0,
 					}
 				: null,
 		),
 	};
+	let createdTerminals = 0;
+	const createTerminal = vi.fn<TerminalRegistry['create']>(
+		async () => `terminal-${++createdTerminals}`,
+	);
 	const terminals = {
+		displayName: (metadata: TerminalMetadata) =>
+			metadata.title ?? `Local ${metadata.displaySequence}`,
+		executorIdFor: vi.fn((_terminalId: string) => 'local'),
 		sessions: {} as Record<
 			string,
 			{
@@ -131,7 +178,14 @@ function createHarness(
 		>,
 		requestTermination: options.terminate ?? vi.fn(async () => undefined),
 		disposeTerminatedSession: vi.fn(),
-		create: vi.fn(),
+		async create(...args: Parameters<TerminalRegistry['create']>): Promise<string> {
+			const terminalId = await createTerminal(...args);
+			terminals.sessions[terminalId] ??= {
+				metadata: terminalMetadata(terminalId),
+				attachmentState: 'detached',
+			};
+			return terminalId;
+		},
 		pendingCreates: {} as Record<string, unknown>,
 		prepareRendererTransfer:
 			options.terminalPrepareRendererTransfer ?? vi.fn((_terminalId: string) => undefined),
@@ -146,6 +200,12 @@ function createHarness(
 	const singletons = {
 		commit,
 		commitIfPresent: () => commit,
+		chatCanvasIfPresent: () => options.canvas ?? null,
+		ticketsIfPresent: () => options.tickets ?? null,
+		tickets: () => {
+			if (!options.tickets) throw new Error('Synthetic tickets controller not configured');
+			return options.tickets;
+		},
 		setPresentationVisible: vi.fn(),
 		disposeSurface: vi.fn((kind: string) => {
 			if (kind === 'commit') commit.resetAfterClose();
@@ -167,7 +227,12 @@ function createHarness(
 	const coordinator = new WorkspaceCoordinator({
 		arbiter: new WorkspaceTransitionArbiter(layout, commitPort),
 		terminals: terminals as never,
-		workspaceContext: { current: null } as never,
+		workspaceContext: {
+			get currentTarget() {
+				return options.currentProjectTarget ?? null;
+			},
+		} as never,
+		projectResolution: options.projectResolution ?? ({ retain: vi.fn() } as never),
 		appShell: appShell as never,
 		workspaceInteractionGate,
 		transientLayers,
@@ -178,6 +243,8 @@ function createHarness(
 				options.pendingGitSurfaceIds?.includes(surfaceId) ? 1 : 0,
 		} as never,
 		surfaceFrames: options.surfaceFrames,
+		resolveSplitAdmission: options.resolveSplitAdmission ?? resolveUnmeasuredWorkspaceSplit,
+		resolvePartitionRatioBounds: options.resolvePartitionRatioBounds ?? (() => null),
 		getRouteIdentity: () => '/',
 		onLayoutChanged: options.onLayoutChanged,
 		onTerminalLauncherDismissed: options.onTerminalLauncherDismissed,
@@ -185,8 +252,9 @@ function createHarness(
 	return {
 		coordinator,
 		files,
+		fileCloseReleases,
 		layout,
-		terminals,
+		terminals: { ...terminals, create: createTerminal },
 		appShell,
 		singletons,
 		workspaceInteractionGate,
@@ -194,7 +262,227 @@ function createHarness(
 	};
 }
 
+function createShortcutDispatcher(
+	workspace: WorkspaceCoordinator,
+	transients: TransientLayerRegistry,
+	overrides: Partial<Omit<WorkspaceShortcutDeps, 'workspace' | 'transients'>> = {},
+): WorkspaceShortcutDispatcher {
+	return new WorkspaceShortcutDispatcher({
+		workspace,
+		transients,
+		appShell: {
+			openSettings: vi.fn(),
+			requestNewChat: vi.fn(),
+			openSidebarSearch: vi.fn(),
+			requestDeleteSelectedChat: vi.fn(),
+			requestRenameSelectedChat: vi.fn(),
+		},
+		navigation: { requestNavigateChatAbove: vi.fn(), requestNavigateChatBelow: vi.fn() },
+		commands: { execute: vi.fn(async () => true), isEnabled: () => true },
+		localSettings: { globalShortcuts: {} },
+		...overrides,
+	});
+}
+
+function openMenuLayer(transientLayers: TransientLayerRegistry): () => void {
+	const element = document.createElement('div');
+	document.body.append(element);
+	const unregister = transientLayers.register({
+		id: 'synthetic-menu-layer',
+		kind: 'menu',
+		modality: 'nonmodal',
+		isOpen: () => true,
+		element: () => element,
+		onEscape: () => true,
+		restoreFocus: () => {},
+	});
+	return () => {
+		unregister();
+		element.remove();
+	};
+}
+
 describe('WorkspaceCoordinator', () => {
+	it.each([false, true])('opens ticket references repeatedly with mobile=%s', async (isMobile) => {
+		const { controller } = ticketTestHarness();
+		try {
+			const { coordinator, layout } = createHarness({ tickets: controller });
+			if (isMobile) await coordinator.enterMobilePresentation();
+			const select = vi.spyOn(controller, 'select').mockImplementation(() => {});
+			for (const id of ['G-2', 'G-7', 'G-2']) await coordinator.openTicket(id);
+			expect(select.mock.calls).toEqual([['G-2'], ['G-7'], ['G-2']]);
+			expect(layout.surface('singleton:tickets')).not.toBeNull();
+			if (isMobile) expect(layout.snapshot.mobileActiveSurfaceId).toBe('singleton:tickets');
+		} finally {
+			controller.dispose();
+		}
+	});
+
+	it.each(['tab', 'window', 'other-windows'] as const)(
+		'guards retained Tickets drafts before closing %s',
+		async (kind) => {
+			const { controller } = ticketTestHarness();
+			controller.setPresentationVisible(true);
+			await controller.refresh();
+			await controller.beginCreate(null);
+			controller.createDraft!.setField('title', 'Retained synthetic draft');
+			try {
+				const { coordinator, layout, singletons } = createHarness({ tickets: controller });
+				await coordinator.openSingletonAsTab('tickets', 'window-files');
+				const close = () => {
+					if (kind === 'tab') return coordinator.closeSurface('singleton:tickets');
+					if (kind === 'window') return coordinator.closeWindow('window-files');
+					return coordinator.closeOtherWindows('window-main');
+				};
+				const canceled = close();
+				await vi.waitFor(() =>
+					expect(coordinator.closeGuardRequest?.surfaceId).toBe('singleton:tickets'),
+				);
+				coordinator.resolveCloseGuard(false);
+				expect(await canceled).toBe(false);
+				expect(layout.surface('singleton:tickets')).not.toBeNull();
+				expect(singletons.disposeSurface).not.toHaveBeenCalledWith('tickets');
+				const confirmed = close();
+				await vi.waitFor(() => expect(coordinator.closeGuardRequest).not.toBeNull());
+				coordinator.resolveCloseGuard(true);
+				expect(await confirmed).toBe(true);
+				expect(singletons.disposeSurface).toHaveBeenCalledWith('tickets');
+			} finally {
+				controller.dispose();
+			}
+		},
+	);
+	it.each(['tab', 'window', 'other-windows', 'mobile'] as const)(
+		'awaits Canvas preservation before closing %s',
+		async (kind) => {
+			const admission = deferred<(() => void) | null>();
+			const release = vi.fn();
+			const canvas = { prepareClose: vi.fn(() => admission.promise) } satisfies Pick<
+				CanvasController,
+				'prepareClose'
+			>;
+			const { coordinator, layout, singletons } = createHarness({ canvas });
+			if (kind === 'mobile') {
+				await coordinator.enterMobilePresentation();
+				await coordinator.focusMobileSingleton('chat-canvas');
+			} else await coordinator.openSingletonAsTab('chat-canvas', 'window-files');
+			let closing: Promise<boolean>;
+			if (kind === 'tab' || kind === 'mobile')
+				closing = coordinator.closeSurface('singleton:chat-canvas');
+			else if (kind === 'window') closing = coordinator.closeWindow('window-files');
+			else closing = coordinator.closeOtherWindows('window-main');
+			expect(canvas.prepareClose).toHaveBeenCalledOnce();
+			expect(layout.surface('singleton:chat-canvas')).not.toBeNull();
+			expect(singletons.disposeSurface).not.toHaveBeenCalledWith('chat-canvas');
+			admission.resolve(release);
+			expect(await closing).toBe(true);
+			expect(layout.surface('singleton:chat-canvas')).toBeNull();
+			expect(singletons.disposeSurface).toHaveBeenCalledWith('chat-canvas');
+			expect(release).toHaveBeenCalledOnce();
+		},
+	);
+
+	it.each(['tab', 'window', 'other-windows', 'mobile'] as const)(
+		'retains Canvas when preservation denies closing %s',
+		async (kind) => {
+			const canvas = { prepareClose: vi.fn(async () => null) } satisfies Pick<
+				CanvasController,
+				'prepareClose'
+			>;
+			const { coordinator, layout, singletons } = createHarness({ canvas });
+			if (kind === 'mobile') {
+				await coordinator.enterMobilePresentation();
+				await coordinator.focusMobileSingleton('chat-canvas');
+			} else await coordinator.openSingletonAsTab('chat-canvas', 'window-files');
+			let closed: boolean;
+			if (kind === 'tab' || kind === 'mobile')
+				closed = await coordinator.closeSurface('singleton:chat-canvas');
+			else if (kind === 'window') closed = await coordinator.closeWindow('window-files');
+			else closed = await coordinator.closeOtherWindows('window-main');
+			expect(closed).toBe(false);
+			expect(layout.surface('singleton:chat-canvas')).not.toBeNull();
+			expect(singletons.disposeSurface).not.toHaveBeenCalledWith('chat-canvas');
+			if (kind === 'mobile')
+				expect(layout.snapshot.mobileActiveSurfaceId).toBe('singleton:chat-canvas');
+		},
+	);
+
+	it('releases Canvas close admission when another file cancels window destruction', async () => {
+		const release = vi.fn();
+		const canvas = { prepareClose: vi.fn(async () => release) } satisfies Pick<
+			CanvasController,
+			'prepareClose'
+		>;
+		const { coordinator, layout } = createHarness({
+			canvas,
+			confirmDestructive: async () => false,
+		});
+		await coordinator.openSingletonAsTab('chat-canvas', 'window-files');
+		await coordinator.placeFileSession('edited', { type: 'window', windowId: 'window-files' });
+		expect(await coordinator.closeWindow('window-files')).toBe(false);
+		expect(release).toHaveBeenCalledOnce();
+		expect(layout.surface('singleton:chat-canvas')).not.toBeNull();
+	});
+
+	it('releases Canvas close admission after retrying failed layout publication', async () => {
+		const release = vi.fn();
+		const canvas = { prepareClose: vi.fn(async () => release) } satisfies Pick<
+			CanvasController,
+			'prepareClose'
+		>;
+		const { coordinator, layout } = createHarness({ canvas, failLayoutPublishAt: 2 });
+		await coordinator.openSingletonAsTab('chat-canvas', 'window-files');
+		await expect(coordinator.closeSurface('singleton:chat-canvas')).resolves.toBe(true);
+		expect(release).toHaveBeenCalledOnce();
+		expect(layout.surface('singleton:chat-canvas')).toBeNull();
+	});
+
+	it('reuses Chat in another window when its requested anchor no longer exists', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.showChatInCurrentWindow('chat-a');
+		await coordinator.closeWindow('window-files');
+		await expect(coordinator.openChatBeside('chat-a', 'window-files')).resolves.toBe('window-main');
+		expect(windowCountOf(layout.snapshot)).toBe(1);
+	});
+
+	it('opens alongside by reusing the existing Chat on mobile', async () => {
+		const { coordinator, layout, appShell } = createHarness();
+		await coordinator.showChatInCurrentWindow('chat-a');
+		await coordinator.openSingletonAsTab('chat-canvas', 'window-main');
+		appShell.isMobile = true;
+		await coordinator.enterMobilePresentation();
+		await expect(coordinator.openChatBeside('chat-a', 'window-main')).resolves.toBe('window-main');
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe(
+			chatViewSurfaceId('window-main'),
+		);
+	});
+
+	it('preserves the Chat and Canvas tabs when splitting alongside is blocked', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.showChatInCurrentWindow('chat-a');
+		await coordinator.openSingletonAsTab('chat-canvas', 'window-main');
+		await coordinator.enterWindowFullscreen('window-main');
+		await expect(coordinator.openChatBeside('chat-a', 'window-main')).rejects.toBeInstanceOf(
+			WorkspaceSplitBlockedError,
+		);
+		expect(layout.surface(chatViewSurfaceId('window-main'))).toMatchObject({ chatId: 'chat-a' });
+		expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe('singleton:chat-canvas');
+	});
+
+	it('rolls back a failed alongside transfer publication', async () => {
+		const { coordinator, layout } = createHarness({ failLayoutPublishAt: 3 });
+		const publication = { publish: vi.fn(), rollback: vi.fn() };
+		coordinator.registerChatSurfaceTransferPort({ prepareChatSurfaceTransfer: () => publication });
+		await coordinator.showChatInCurrentWindow('chat-a');
+		await coordinator.openSingletonAsTab('chat-canvas', 'window-main');
+		await expect(coordinator.openChatBeside('chat-a', 'window-main')).rejects.toThrow(
+			'layout publication failed',
+		);
+		expect(publication.rollback).toHaveBeenCalledOnce();
+		expect(layout.surface(chatViewSurfaceId('window-main'))).toMatchObject({ chatId: 'chat-a' });
+	});
+
 	it('places a file as a tab in the target window', async () => {
 		const { coordinator, layout } = createHarness();
 
@@ -277,14 +565,16 @@ describe('WorkspaceCoordinator', () => {
 		expect(layout.snapshot.surfaces).toBe(before.surfaces);
 	});
 
-	it('exits fullscreen when a new window opens', async () => {
+	it('blocks new windows until fullscreen exits', async () => {
 		const { coordinator, layout } = createHarness();
 		await coordinator.enterWindowFullscreen('window-main');
 
 		expect(layout.snapshot.fullscreenWindowId).toBe('window-main');
-		await coordinator.openSingletonInNewWindow('git-history');
-		expect(layout.snapshot.fullscreenWindowId).toBeNull();
-		expect(windowCountOf(layout.snapshot)).toBe(3);
+		await expect(coordinator.openSingletonInNewWindow('git-history')).rejects.toMatchObject({
+			message: 'Exit fullscreen to open a new window.',
+		});
+		expect(layout.snapshot.fullscreenWindowId).toBe('window-main');
+		expect(windowCountOf(layout.snapshot)).toBe(2);
 	});
 
 	it('keeps hidden window surfaces and controllers alive while fullscreen', async () => {
@@ -394,6 +684,47 @@ describe('WorkspaceCoordinator', () => {
 		expect(coordinator.currentWindowId).toBe(destinationWindowId);
 	});
 
+	it('activates a hidden existing Chat in its owning window before layout observers run', async () => {
+		let coordinator: WorkspaceCoordinator | null = null;
+		let observeReuse = false;
+		let observed:
+			| {
+					currentWindowId: WorkspaceWindowId;
+					focusOwner: WorkspaceCoordinator['focusOwner'];
+					composerAnchorSurfaceId: string | null;
+			  }
+			| undefined;
+		const harness = createHarness({
+			onLayoutChanged: () => {
+				if (!observeReuse || !coordinator) return;
+				observed = {
+					currentWindowId: coordinator.currentWindowId,
+					focusOwner: coordinator.focusOwner,
+					composerAnchorSurfaceId: coordinator.composerAnchorSurfaceId,
+				};
+			},
+		});
+		coordinator = harness.coordinator;
+		const { layout } = harness;
+		const mainSurfaceId = chatViewSurfaceId('window-main');
+		await coordinator.showChatInCurrentWindow('chat-a');
+		const otherWindowId = await coordinator.openChatInNewWindow('chat-b', 'window-main', 'right');
+		await coordinator.focusSurface('singleton:git');
+		await coordinator.focusSurface(chatViewSurfaceId(otherWindowId));
+		observeReuse = true;
+
+		const resolvedSurfaceId = await coordinator.showChatInCurrentWindow('chat-a');
+
+		expect(resolvedSurfaceId).toBe(mainSurfaceId);
+		expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe(mainSurfaceId);
+		expect(layout.surface(chatViewSurfaceId(otherWindowId))).toMatchObject({ chatId: 'chat-b' });
+		expect(observed).toEqual({
+			currentWindowId: 'window-main',
+			focusOwner: { kind: 'surface', surfaceId: mainSurfaceId },
+			composerAnchorSurfaceId: mainSurfaceId,
+		});
+	});
+
 	it('does not redirect an exact Chat placement when its destination is missing', async () => {
 		const { coordinator, layout } = createHarness();
 		await coordinator.showChatInCurrentWindow('chat-a');
@@ -469,6 +800,36 @@ describe('WorkspaceCoordinator', () => {
 		expect(publications[1].publish).toHaveBeenCalledOnce();
 		expect(publications[0].rollback).not.toHaveBeenCalled();
 		expect(publications[1].rollback).not.toHaveBeenCalled();
+	});
+
+	it('moves a loaded Chat beside its active Canvas tab', async () => {
+		const { coordinator, layout } = createHarness();
+		const publication = { publish: vi.fn(), rollback: vi.fn() };
+		const prepareChatSurfaceTransfer = vi.fn(() => publication);
+		coordinator.registerChatSurfaceTransferPort({ prepareChatSurfaceTransfer });
+		await coordinator.showChatInCurrentWindow('chat-a');
+		await coordinator.openSingletonAsTab('chat-canvas', 'window-main');
+		const sourceSurfaceId = chatViewSurfaceId('window-main');
+
+		const destinationWindowId = await coordinator.openChatBeside('chat-a', 'window-main', 'right');
+		const destinationSurfaceId = chatViewSurfaceId(destinationWindowId);
+
+		expect(destinationWindowId).not.toBe('window-main');
+		expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe('singleton:chat-canvas');
+		expect(layout.surface(sourceSurfaceId)).toBeNull();
+		expect(layout.surface(destinationSurfaceId)).toMatchObject({ chatId: 'chat-a' });
+		expect(
+			Object.values(layout.snapshot.surfaces).filter(
+				(surface) => surface.type === 'chat' && surface.chatId === 'chat-a',
+			),
+		).toHaveLength(1);
+		expect(prepareChatSurfaceTransfer).toHaveBeenCalledWith({
+			sourceSurfaceId,
+			destinationSurfaceId,
+			chatId: 'chat-a',
+		});
+		expect(publication.publish).toHaveBeenCalledOnce();
+		expect(publication.rollback).not.toHaveBeenCalled();
 	});
 
 	it('rolls back a Chat surface transfer when layout publication fails', async () => {
@@ -574,9 +935,47 @@ describe('WorkspaceCoordinator', () => {
 		expect(coordinator.lastFocusedSurfaceId).toBe(movedChat?.id);
 	});
 
-	it('keeps the explicit sidebar-style Chat new-window intent as a copy', async () => {
+	it('publishes a new Chat window as current before layout observers run', async () => {
+		let coordinator: WorkspaceCoordinator | null = null;
+		let observePlacement = false;
+		let observed:
+			| {
+					currentWindowId: WorkspaceWindowId;
+					focusOwner: WorkspaceCoordinator['focusOwner'];
+					composerAnchorSurfaceId: string | null;
+			  }
+			| undefined;
+		const harness = createHarness({
+			onLayoutChanged: () => {
+				if (!observePlacement || !coordinator) return;
+				observed = {
+					currentWindowId: coordinator.currentWindowId,
+					focusOwner: coordinator.focusOwner,
+					composerAnchorSurfaceId: coordinator.composerAnchorSurfaceId,
+				};
+			},
+		});
+		coordinator = harness.coordinator;
+		observePlacement = true;
+
+		const destinationWindowId = await coordinator.openChatInNewWindow(
+			'chat-a',
+			'window-main',
+			'right',
+		);
+		const destinationSurfaceId = chatViewSurfaceId(destinationWindowId);
+
+		expect(observed).toEqual({
+			currentWindowId: destinationWindowId,
+			focusOwner: { kind: 'surface', surfaceId: destinationSurfaceId },
+			composerAnchorSurfaceId: destinationSurfaceId,
+		});
+	});
+
+	it('reuses an existing Chat for a new-window request', async () => {
 		const { coordinator, layout } = createHarness();
 		await coordinator.showChatInCurrentWindow('chat-a');
+		const beforeWindowCount = windowCountOf(layout.snapshot);
 
 		const destinationWindowId = await coordinator.openChatInNewWindow(
 			'chat-a',
@@ -584,10 +983,161 @@ describe('WorkspaceCoordinator', () => {
 			'right',
 		);
 
+		expect(destinationWindowId).toBe('window-main');
+		expect(windowCountOf(layout.snapshot)).toBe(beforeWindowCount);
 		expect(layout.surface(chatViewSurfaceId('window-main'))).toMatchObject({ chatId: 'chat-a' });
-		expect(layout.surface(chatViewSurfaceId(destinationWindowId))).toMatchObject({
-			chatId: 'chat-a',
+		expect(
+			Object.values(layout.snapshot.surfaces).filter(
+				(surface) => surface.type === 'chat' && surface.chatId === 'chat-a',
+			),
+		).toHaveLength(1);
+	});
+
+	it('serializes concurrent Chat opens onto one assignment', async () => {
+		const { coordinator, layout } = createHarness();
+
+		const [firstWindowId, secondWindowId] = await Promise.all([
+			coordinator.openChatInNewWindow('chat-concurrent', 'window-main', 'right'),
+			coordinator.openChatInNewWindow('chat-concurrent', 'window-main', 'bottom'),
+		]);
+
+		expect(firstWindowId).toBe(secondWindowId);
+		expect(windowCountOf(layout.snapshot)).toBe(3);
+		expect(
+			Object.values(layout.snapshot.surfaces).filter(
+				(surface) => surface.type === 'chat' && surface.chatId === 'chat-concurrent',
+			),
+		).toHaveLength(1);
+	});
+
+	it('serializes concurrent show and new-window requests onto one assignment', async () => {
+		const { coordinator, layout } = createHarness();
+
+		const [windowId, surfaceId] = await Promise.all([
+			coordinator.openChatInNewWindow('chat-concurrent', 'window-main', 'right'),
+			coordinator.showChatInCurrentWindow('chat-concurrent'),
+		]);
+
+		expect(surfaceId).toBe(chatViewSurfaceId(windowId));
+		expect(windowCountOf(layout.snapshot)).toBe(3);
+		expect(
+			Object.values(layout.snapshot.surfaces).filter(
+				(surface) => surface.type === 'chat' && surface.chatId === 'chat-concurrent',
+			),
+		).toHaveLength(1);
+	});
+
+	it('reuses the latest Chat owner when it moves before queued placement', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.showChatInCurrentWindow('chat-a');
+
+		const opening = coordinator.openChatInNewWindow('chat-a', 'window-main', 'right');
+		layout.publish(
+			layout.revision,
+			reduceWorkspaceLayout(layout.snapshot, [
+				{
+					type: 'move-chat-to-window',
+					sourceWindowId: 'window-main',
+					destinationWindowId: 'window-files',
+				},
+			]),
+		);
+
+		await expect(opening).resolves.toBe('window-files');
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		expect(layout.surface(chatViewSurfaceId('window-main'))).toBeNull();
+		expect(layout.surface(chatViewSurfaceId('window-files'))).toMatchObject({ chatId: 'chat-a' });
+	});
+
+	it('rejects reuse when the committed Chat owner becomes reserved before placement', async () => {
+		const confirmation = deferred<boolean>();
+		const confirmDestructive = vi.fn(() => confirmation.promise);
+		const { coordinator, layout } = createHarness({ confirmDestructive });
+		await coordinator.showChatInCurrentWindow('chat-a');
+		const otherWindowId = await coordinator.openChatInNewWindow('chat-b', 'window-main', 'right');
+		await coordinator.placeFileSession('reserved-file', {
+			type: 'window',
+			windowId: 'window-main',
 		});
+
+		const placement = coordinator.showChatInWindow('chat-a', otherWindowId);
+		const closing = coordinator.closeWindow('window-main');
+		expect(confirmDestructive).toHaveBeenCalledWith('reserved-file', 'close');
+
+		await expect(placement).rejects.toMatchObject({ message: 'Failed to open view' });
+		expect(layout.surface(chatViewSurfaceId('window-main'))).toMatchObject({ chatId: 'chat-a' });
+		expect(layout.surface(chatViewSurfaceId(otherWindowId))).toMatchObject({ chatId: 'chat-b' });
+		confirmation.resolve(false);
+		await expect(closing).resolves.toBe(false);
+	});
+
+	it('reuses an existing Chat despite fullscreen new-window admission', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.showChatInCurrentWindow('chat-a');
+		await coordinator.enterWindowFullscreen('window-files');
+
+		const destinationWindowId = await coordinator.openChatInNewWindow(
+			'chat-a',
+			'window-files',
+			'right',
+		);
+
+		expect(destinationWindowId).toBe('window-main');
+		expect(layout.snapshot.fullscreenWindowId).toBeNull();
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+	});
+
+	it('uses the planner-resolved Chat destination on mobile without adding a window', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.enterMobilePresentation();
+
+		const destinationWindowId = await coordinator.openChatInNewWindow('chat-mobile');
+
+		expect(destinationWindowId).toBe('window-main');
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		expect(layout.snapshot.mobileActiveSurfaceId).toBe(chatViewSurfaceId('window-main'));
+		expect(layout.surface(chatViewSurfaceId('window-main'))).toMatchObject({
+			chatId: 'chat-mobile',
+		});
+	});
+
+	it('does not add a desktop window when Chat placement queues behind mobile entry', async () => {
+		const { coordinator, layout } = createHarness();
+
+		const enterMobile = coordinator.enterMobilePresentation();
+		const placement = coordinator.openChatInNewWindow('chat-mobile', 'window-main', 'right');
+		const [, destinationWindowId] = await Promise.all([enterMobile, placement]);
+
+		expect(destinationWindowId).toBe('window-main');
+		expect(coordinator.isMobile).toBe(true);
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		expect(layout.snapshot.mobileActiveSurfaceId).toBe(chatViewSurfaceId('window-main'));
+		expect(layout.surface(chatViewSurfaceId('window-main'))).toMatchObject({
+			chatId: 'chat-mobile',
+		});
+	});
+
+	it('reuses the owning desktop Chat tab across mobile entry and return', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.showChatInCurrentWindow('chat-a');
+		const otherWindowId = await coordinator.openChatInNewWindow('chat-b', 'window-main', 'right');
+		await coordinator.enterWindowFullscreen(otherWindowId);
+		await coordinator.enterMobilePresentation();
+
+		const destinationWindowId = await coordinator.openChatInNewWindow('chat-a');
+
+		expect(destinationWindowId).toBe('window-main');
+		expect(layout.snapshot.fullscreenWindowId).toBeNull();
+		expect(layout.snapshot.mobileActiveSurfaceId).toBe(chatViewSurfaceId('window-main'));
+		expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe(
+			chatViewSurfaceId('window-main'),
+		);
+
+		await coordinator.exitMobilePresentation();
+		expect(coordinator.currentWindowId).toBe('window-main');
+		expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe(
+			chatViewSurfaceId('window-main'),
+		);
 	});
 
 	it('keeps a sole-tab directional Chat move as a no-op', async () => {
@@ -719,7 +1269,9 @@ describe('WorkspaceCoordinator', () => {
 
 	it('destroys a mobile file session and returns to Chat when it is closed', async () => {
 		const confirmDestructive = vi.fn(async () => true);
-		const { coordinator, files, layout, appShell } = createHarness({ confirmDestructive });
+		const { coordinator, files, fileCloseReleases, layout, appShell } = createHarness({
+			confirmDestructive,
+		});
 		await coordinator.enterMobilePresentation();
 		await coordinator.placeFileSession('mobile-file');
 		const surfaceId = fileSurfaceId('mobile-file');
@@ -734,6 +1286,26 @@ describe('WorkspaceCoordinator', () => {
 		expect(layout.snapshot.mobileActiveSurfaceId).toBe(CANONICAL_CHAT_SURFACE_ID);
 		expect(coordinator.lastFocusedSurfaceId).toBe(CANONICAL_CHAT_SURFACE_ID);
 		expect(appShell.requestComposerFocus).toHaveBeenCalledOnce();
+		expect(fileCloseReleases).toHaveLength(1);
+		expect(fileCloseReleases[0]).toHaveBeenCalledOnce();
+	});
+
+	it('releases file close admission when layout publication fails', async () => {
+		const { coordinator, files, fileCloseReleases, layout } = createHarness({
+			failLayoutPublishAt: 2,
+		});
+		await coordinator.placeFileSession('publication-failure', {
+			type: 'window',
+			windowId: 'window-main',
+		});
+		const surfaceId = fileSurfaceId('publication-failure');
+
+		await expect(coordinator.closeSurface(surfaceId)).resolves.toBe(true);
+
+		expect(layout.surface(surfaceId)).toBeNull();
+		expect(files.destroy).toHaveBeenCalledWith('publication-failure');
+		expect(fileCloseReleases).toHaveLength(1);
+		expect(fileCloseReleases[0]).toHaveBeenCalledOnce();
 	});
 
 	it('keeps a dirty mobile file visible when destructive Close is cancelled', async () => {
@@ -752,15 +1324,12 @@ describe('WorkspaceCoordinator', () => {
 		expect(layout.snapshot.mobileActiveSurfaceId).toBe(surfaceId);
 	});
 
-	it('restores the dialog return surface when an inactive popped-out file closes', async () => {
+	it('restores the dialog return surface when a file dialog closes', async () => {
 		const { coordinator, appShell, layout } = createHarness();
 		await coordinator.placeFileSession('inactive-dialog', {
-			type: 'window',
-			windowId: 'window-main',
+			type: 'dialog',
 		});
 		const surfaceId = fileSurfaceId('inactive-dialog');
-		await coordinator.focusChat();
-		await expect(coordinator.popOutFile(surfaceId)).resolves.toBe(true);
 		expect(coordinator.focusOwner).toEqual({
 			kind: 'surface',
 			surfaceId: CANONICAL_CHAT_SURFACE_ID,
@@ -1229,6 +1798,75 @@ describe('WorkspaceCoordinator', () => {
 		});
 	});
 
+	it('focuses the presented surface when a responsive handoff settles', async () => {
+		const { coordinator, appShell } = createHarness();
+		appShell.requestComposerFocus.mockClear();
+
+		await coordinator.enterMobilePresentation();
+
+		await vi.waitFor(() => expect(appShell.requestComposerFocus).toHaveBeenCalledOnce());
+	});
+
+	it.each(['enter', 'exit'] as const)(
+		'leaves an open menu focused when a responsive %s handoff settles',
+		async (direction) => {
+			const { coordinator, appShell, transientLayers } = createHarness();
+			if (direction === 'exit') await coordinator.enterMobilePresentation();
+			const closeMenuLayer = openMenuLayer(transientLayers);
+			appShell.requestComposerFocus.mockClear();
+
+			try {
+				if (direction === 'enter') await coordinator.enterMobilePresentation();
+				else await coordinator.exitMobilePresentation();
+				await tick();
+				await tick();
+
+				expect(coordinator.isMobile).toBe(direction === 'enter');
+				expect(appShell.requestComposerFocus).not.toHaveBeenCalled();
+			} finally {
+				closeMenuLayer();
+			}
+		},
+	);
+
+	it.each([false, true])(
+		'settles a responsive handoff without stealing focus from a menu opened while it runs (layered=%s)',
+		async (layered) => {
+			const frames = new SurfaceFrameRegistry();
+			const { coordinator, layout, transientLayers } = createHarness({ surfaceFrames: frames });
+			const focusingDesktop = coordinator.focusSurface('singleton:git');
+			await vi.waitFor(() => expect(coordinator.frameVersion('singleton:git')).toBe(1));
+			frames.register('singleton:git', 'window-main', {
+				element: document.createElement('div'),
+				attachRetainedRenderer: vi.fn(),
+				focusPrimary: vi.fn(),
+			});
+			await focusingDesktop;
+
+			const entering = coordinator.enterMobilePresentation();
+			await vi.waitFor(() => expect(coordinator.frameVersion('singleton:git')).toBe(2));
+			// The mobile frame is still unregistered, so the handoff waits here with its layout
+			// already published: the window where a user can open a menu the deferred focus would steal.
+			expect(layout.snapshot.mobileActiveSurfaceId).toBe('singleton:git');
+			const closeMenuLayer = layered ? openMenuLayer(transientLayers) : null;
+			try {
+				const focusPrimary = vi.fn();
+				frames.register('singleton:git', 'mobile', {
+					element: document.createElement('div'),
+					attachRetainedRenderer: vi.fn(),
+					focusPrimary,
+				});
+				await entering;
+				await tick();
+				await tick();
+
+				expect(focusPrimary).toHaveBeenCalledTimes(layered ? 0 : 1);
+			} finally {
+				closeMenuLayer?.();
+			}
+		},
+	);
+
 	it('honors the newest responsive request when breakpoint changes overlap', async () => {
 		const { coordinator, appShell } = createHarness();
 
@@ -1241,13 +1879,14 @@ describe('WorkspaceCoordinator', () => {
 		expect(appShell.isMobile).toBe(false);
 	});
 
-	it.each(['git-history', 'git-compare'] as const)(
+	it.each(['git-history', 'git-compare', 'chat-map', 'chat-canvas', 'pull-requests'] as const)(
 		'closes mobile-only %s and returns to Chat',
 		async (kind) => {
 			const { coordinator, layout, singletons } = createHarness();
+			const surfaceId = `singleton:${kind}`;
+			if (layout.surface(surfaceId)) await coordinator.closeSurface(surfaceId);
 			await coordinator.enterMobilePresentation();
 			await coordinator.focusMobileSingleton(kind);
-			const surfaceId = `singleton:${kind}`;
 
 			expect(layout.snapshot.mobileActiveSurfaceId).toBe(surfaceId);
 			expect(layout.snapshot.mobileOnlySurfaceIds).toContain(surfaceId);
@@ -1256,6 +1895,8 @@ describe('WorkspaceCoordinator', () => {
 			expect(layout.surface(surfaceId)).toBeNull();
 			expect(layout.snapshot.mobileActiveSurfaceId).toBe(CANONICAL_CHAT_SURFACE_ID);
 			expect(singletons.disposeSurface).toHaveBeenCalledWith(kind);
+			await coordinator.focusMobileSingleton(kind);
+			expect(layout.snapshot.mobileActiveSurfaceId).toBe(surfaceId);
 		},
 	);
 
@@ -1368,17 +2009,96 @@ describe('WorkspaceCoordinator', () => {
 		expect(gitVisibility.at(-1)).toEqual(['git', false]);
 	});
 
-	it('does not route shortcuts through a stale hidden surface owner', () => {
-		const { coordinator, transientLayers, appShell, files } = createHarness();
-		coordinator.focusOwner = { kind: 'surface', surfaceId: 'singleton:pull-requests' };
-		const dispatcher = new WorkspaceShortcutDispatcher({
-			workspace: coordinator,
-			transients: transientLayers,
-			appShell: appShell as never,
-			navigation: {} as never,
-			files: files as never,
-			localSettings: { globalShortcuts: {} },
+	it('routes configurable file shortcuts through the command registry', async () => {
+		const { coordinator, transientLayers } = createHarness();
+		await coordinator.placeFileSession('shortcut-file', {
+			type: 'window',
+			windowId: 'window-main',
 		});
+		coordinator.focusOwner = {
+			kind: 'surface',
+			surfaceId: fileSurfaceId('shortcut-file'),
+		};
+		const execute = vi.fn(async () => true);
+		const dispatcher = createShortcutDispatcher(coordinator, transientLayers, {
+			commands: { execute, isEnabled: () => true },
+			localSettings: { globalShortcuts: { 'file-save': { key: 'k', ctrl: true } } },
+		});
+		const event = new KeyboardEvent('keydown', {
+			key: 'k',
+			ctrlKey: true,
+			cancelable: true,
+		});
+
+		dispatcher.handle(event);
+
+		expect(event.defaultPrevented).toBe(true);
+		expect(execute).toHaveBeenCalledWith('file.save', {
+			viewId: 'shortcut-file',
+			surfaceId: fileSurfaceId('shortcut-file'),
+		});
+	});
+
+	it('routes core editor shortcuts through the command registry', async () => {
+		const { coordinator, transientLayers } = createHarness();
+		await coordinator.placeFileSession('shortcut-file', {
+			type: 'window',
+			windowId: 'window-main',
+		});
+		coordinator.focusOwner = {
+			kind: 'surface',
+			surfaceId: fileSurfaceId('shortcut-file'),
+		};
+		const execute = vi.fn(async () => true);
+		const dispatcher = createShortcutDispatcher(coordinator, transientLayers, {
+			commands: { execute, isEnabled: () => true },
+		});
+		const event = new KeyboardEvent('keydown', {
+			key: 'ArrowDown',
+			altKey: true,
+			cancelable: true,
+		});
+
+		dispatcher.handle(event);
+
+		expect(event.defaultPrevented).toBe(true);
+		expect(execute).toHaveBeenCalledWith('editor.move-line-down', {
+			viewId: 'shortcut-file',
+			surfaceId: fileSurfaceId('shortcut-file'),
+		});
+	});
+
+	it('leaves composing editor shortcuts to the input method', async () => {
+		const { coordinator, transientLayers } = createHarness();
+		await coordinator.placeFileSession('shortcut-file', {
+			type: 'window',
+			windowId: 'window-main',
+		});
+		coordinator.focusOwner = {
+			kind: 'surface',
+			surfaceId: fileSurfaceId('shortcut-file'),
+		};
+		const execute = vi.fn(async () => true);
+		const dispatcher = createShortcutDispatcher(coordinator, transientLayers, {
+			commands: { execute, isEnabled: () => true },
+		});
+		const event = new KeyboardEvent('keydown', {
+			key: 'ArrowDown',
+			altKey: true,
+			cancelable: true,
+		});
+		Object.defineProperty(event, 'isComposing', { value: true });
+
+		dispatcher.handle(event);
+
+		expect(event.defaultPrevented).toBe(false);
+		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('does not route shortcuts through a stale hidden surface owner', () => {
+		const { coordinator, transientLayers } = createHarness();
+		coordinator.focusOwner = { kind: 'surface', surfaceId: 'singleton:pull-requests' };
+		const dispatcher = createShortcutDispatcher(coordinator, transientLayers);
 		const handler = vi.fn(() => true);
 		dispatcher.registerSurface('singleton:pull-requests', handler);
 
@@ -1388,18 +2108,13 @@ describe('WorkspaceCoordinator', () => {
 	});
 
 	it('routes chat navigation shortcuts within a main-inert chat list', () => {
-		const { coordinator, transientLayers, appShell, files } = createHarness();
+		const { coordinator, transientLayers } = createHarness();
 		const requestNavigateChatBelow = vi.fn();
-		const dispatcher = new WorkspaceShortcutDispatcher({
-			workspace: coordinator,
-			transients: transientLayers,
-			appShell: appShell as never,
+		const dispatcher = createShortcutDispatcher(coordinator, transientLayers, {
 			navigation: {
 				requestNavigateChatAbove: vi.fn(),
 				requestNavigateChatBelow,
-			} as never,
-			files: files as never,
-			localSettings: { globalShortcuts: {} },
+			},
 		});
 		const chatList = document.createElement('div');
 		chatList.dataset.workspaceChatList = '';
@@ -1481,6 +2196,73 @@ describe('WorkspaceCoordinator', () => {
 		await expect(placement).resolves.toBe('placed');
 		await focusGit;
 		expect(layout.surface(surfaceId)).not.toBeNull();
+	});
+
+	it('keeps newer Chat reuse and navigation when an older Chat presentation settles', async () => {
+		const frames = new SurfaceFrameRegistry();
+		const { coordinator, layout, appShell } = createHarness({ surfaceFrames: frames });
+		await coordinator.showChatInCurrentWindow('chat-a');
+		const chatBWindowId = await coordinator.openChatInNewWindow('chat-b', 'window-main', 'right');
+		const chatBSurfaceId = chatViewSurfaceId(chatBWindowId);
+		await coordinator.enterWindowFullscreen(chatBWindowId);
+		appShell.requestComposerFocus.mockClear();
+		let selectedChatId: string | null = 'chat-b';
+		const navigateToChat = vi.fn(async () => undefined);
+		const navigationComposerFocus = vi.fn();
+		const requestSidebarRecenter = vi.fn();
+		const chatNavigation = new AppShellChatNavigationController({
+			routeChatId: 'chat-b',
+			get selectedChatId() {
+				return selectedChatId;
+			},
+			isLoadingChats: false,
+			get currentWindowId() {
+				return coordinator.currentWindowId;
+			},
+			get focusedChatId() {
+				return coordinator.focusedChatId;
+			},
+			hasChat: (chatId) => chatId === 'chat-a' || chatId === 'chat-b',
+			showChatInCurrentWindow: (chatId) => coordinator.showChatInCurrentWindow(chatId),
+			setSelectedChatId: (chatId) => {
+				selectedChatId = chatId;
+			},
+			navigateToChat,
+			navigateToBareRoute: vi.fn(async () => undefined),
+			requestComposerFocus: navigationComposerFocus,
+			requestSidebarRecenter,
+			reportOpenError: vi.fn(),
+			reportDeleteError: vi.fn(),
+		});
+
+		const focusChatA = chatNavigation.showChatInCurrentWindow('chat-a', { navigate: true });
+		await vi.waitFor(() => {
+			expect(layout.snapshot.fullscreenWindowId).toBeNull();
+			expect(coordinator.currentWindowId).toBe('window-main');
+			expect(coordinator.frameVersion('singleton:files')).toBe(1);
+		});
+
+		await coordinator.showChatInCurrentWindow('chat-b');
+		expect(coordinator.currentWindowId).toBe(chatBWindowId);
+		appShell.requestComposerFocus.mockClear();
+
+		frames.register('singleton:files', 'window-files', {
+			element: document.createElement('div'),
+			attachRetainedRenderer: vi.fn(),
+			focusPrimary: vi.fn(),
+		});
+		await focusChatA;
+		await tick();
+
+		expect(coordinator.currentWindowId).toBe(chatBWindowId);
+		expect(coordinator.lastFocusedSurfaceId).toBe(chatBSurfaceId);
+		expect(coordinator.focusOwner).toEqual({ kind: 'surface', surfaceId: chatBSurfaceId });
+		expect(coordinator.composerAnchorSurfaceId).toBe(chatBSurfaceId);
+		expect(appShell.requestComposerFocus).not.toHaveBeenCalled();
+		expect(selectedChatId).toBe('chat-b');
+		expect(navigateToChat).not.toHaveBeenCalled();
+		expect(navigationComposerFocus).not.toHaveBeenCalled();
+		expect(requestSidebarRecenter).not.toHaveBeenCalled();
 	});
 
 	it('keeps a later Chat focus when an older file presentation settles', async () => {
@@ -1586,6 +2368,18 @@ describe('WorkspaceCoordinator', () => {
 			surfaceId: 'singleton:files',
 		});
 		expect(coordinator.composerAnchorSurfaceId).toBe(CANONICAL_CHAT_SURFACE_ID);
+	});
+
+	it('advances focus ownership only when the focused surface identity changes', () => {
+		const { coordinator } = createHarness();
+		const initialRevision = coordinator.focusOwnerRevision;
+
+		coordinator.noteSurfaceFocus(CANONICAL_CHAT_SURFACE_ID);
+		expect(coordinator.focusOwnerRevision).toBe(initialRevision);
+
+		coordinator.noteChatListFocus();
+		coordinator.noteSurfaceFocus(CANONICAL_CHAT_SURFACE_ID);
+		expect(coordinator.focusOwnerRevision).toBe(initialRevision + 2);
 	});
 
 	it('updates command ownership on pointerdown and defers Chat anchoring until click', () => {
@@ -1697,17 +2491,25 @@ describe('WorkspaceCoordinator', () => {
 	it('cycles focus across windows with the window focus shortcut', async () => {
 		const { coordinator, layout } = createHarness();
 		await coordinator.openSingletonInNewWindow('git-history');
-		const focusSurface = vi.spyOn(coordinator, 'focusSurface').mockResolvedValue();
+		const destinationWindowId = coordinator.windowOf('singleton:git-history');
+		if (!destinationWindowId) throw new Error('Expected Git History window');
+		const filesWindowId = coordinator.windowOf(CANONICAL_FILES_SURFACE_ID);
+		if (!filesWindowId) throw new Error('Expected Files window');
+		const activateWindow = vi.spyOn(coordinator, 'activateWindow');
 		coordinator.focusOwner = { kind: 'surface', surfaceId: CANONICAL_CHAT_SURFACE_ID };
+		const revision = layout.revision;
 
 		coordinator.cycleWindowFocus();
-		expect(focusSurface).toHaveBeenLastCalledWith('singleton:git-history');
+		expect(activateWindow).toHaveBeenLastCalledWith(destinationWindowId);
+		expect(layout.revision).toBe(revision);
 
 		coordinator.cycleWindowFocus({ kind: 'surface', surfaceId: 'singleton:git-history' });
-		expect(focusSurface).toHaveBeenLastCalledWith('singleton:files');
+		expect(activateWindow).toHaveBeenLastCalledWith(filesWindowId);
+		expect(layout.revision).toBe(revision);
 
-		coordinator.cycleWindowFocus({ kind: 'surface', surfaceId: 'singleton:files' });
-		expect(focusSurface).toHaveBeenLastCalledWith(CANONICAL_CHAT_SURFACE_ID);
+		coordinator.cycleWindowFocus({ kind: 'surface', surfaceId: CANONICAL_FILES_SURFACE_ID });
+		expect(activateWindow).toHaveBeenLastCalledWith('window-main');
+		expect(layout.revision).toBe(revision);
 		expect(layout.snapshot.fullscreenWindowId).toBeNull();
 	});
 
@@ -1715,12 +2517,41 @@ describe('WorkspaceCoordinator', () => {
 		const { coordinator, layout } = createHarness();
 		await coordinator.openSingletonInNewWindow('git-history');
 		await coordinator.enterWindowFullscreen('window-main');
-		const focusSurface = vi.spyOn(coordinator, 'focusSurface').mockResolvedValue();
+		const activateWindow = vi.spyOn(coordinator, 'activateWindow');
 
 		coordinator.cycleWindowFocus({ kind: 'surface', surfaceId: CANONICAL_CHAT_SURFACE_ID });
 
-		expect(focusSurface).not.toHaveBeenCalled();
+		expect(activateWindow).not.toHaveBeenCalled();
 		expect(layout.snapshot.fullscreenWindowId).toBe('window-main');
+	});
+
+	it('skips windows whose active surface is reserved while cycling', async () => {
+		const confirmation = deferred<boolean>();
+		const { coordinator } = createHarness({
+			confirmDestructive: () => confirmation.promise,
+			fileEditor: { prepareRendererTransfer: vi.fn() },
+		});
+		await coordinator.placeFileSession('reserved-file', {
+			type: 'new-window',
+			anchorWindowId: 'window-main',
+		});
+		const fileId = fileSurfaceId('reserved-file');
+		const fileWindowId = coordinator.windowOf(fileId);
+		if (!fileWindowId) throw new Error('Expected File window');
+		await coordinator.openSingletonInNewWindow('git-history', fileWindowId);
+		const availableWindowId = coordinator.windowOf('singleton:git-history');
+		if (!availableWindowId) throw new Error('Expected Git History window');
+
+		const close = coordinator.closeSurface(fileId);
+		await vi.waitFor(() => expect(coordinator.isSurfaceCloseBlocked(fileId)).toBe(true));
+		const activateWindow = vi.spyOn(coordinator, 'activateWindow');
+
+		coordinator.cycleWindowFocus({ kind: 'surface', surfaceId: CANONICAL_CHAT_SURFACE_ID });
+
+		expect(activateWindow).toHaveBeenCalledOnce();
+		expect(activateWindow).toHaveBeenCalledWith(availableWindowId);
+		confirmation.resolve(false);
+		await expect(close).resolves.toBe(false);
 	});
 
 	it('does not navigate window tabs from the chat list or mobile presentation', async () => {
@@ -1734,6 +2565,49 @@ describe('WorkspaceCoordinator', () => {
 		coordinator.focusOwner = { kind: 'surface', surfaceId: CANONICAL_CHAT_SURFACE_ID };
 		expect(coordinator.focusNextTabInFocusedWindow()).toBe(false);
 		expect(layout.snapshot.mobileActiveSurfaceId).toBe(CANONICAL_CHAT_SURFACE_ID);
+	});
+
+	it('rechecks and clamps partition ratios inside the serialized commit', async () => {
+		let min = 0.4;
+		let max = 0.6;
+		let adjustable = true;
+		const resolver = vi.fn<WorkspacePartitionRatioBoundsResolver>((snapshot, partitionId) => {
+			const root = snapshot.desktopRoot;
+			if (root.type !== 'partition' || root.id !== partitionId) return null;
+			return { currentRatio: root.ratio, bounds: { min, max, adjustable } };
+		});
+		const { coordinator, layout } = createHarness({ resolvePartitionRatioBounds: resolver });
+		await coordinator.openSingletonInNewWindow('git-history');
+		const root = layout.snapshot.desktopRoot;
+		if (root.type !== 'partition') throw new Error('Expected partition root');
+		const initialRatio = root.ratio;
+
+		await coordinator.setPartitionRatio(root.id, 0.9);
+		expect(layout.snapshot.desktopRoot).toMatchObject({ ratio: 0.6 });
+		expect(resolver).toHaveBeenLastCalledWith(
+			expect.objectContaining({ desktopRoot: expect.objectContaining({ ratio: initialRatio }) }),
+			root.id,
+		);
+
+		min = 0.6;
+		max = 0.6;
+		adjustable = false;
+		const revision = layout.revision;
+		await coordinator.setPartitionRatio(root.id, 0.2);
+
+		expect(layout.revision).toBe(revision);
+		expect(layout.snapshot.desktopRoot).toMatchObject({ ratio: 0.6 });
+	});
+
+	it('drops stale partition resize events', async () => {
+		const { coordinator, layout } = createHarness({
+			resolvePartitionRatioBounds: () => null,
+		});
+		const revision = layout.revision;
+
+		await coordinator.setPartitionRatio('partition-missing', 0.7);
+
+		expect(layout.revision).toBe(revision);
 	});
 
 	it('switches a terminal tab in place and swaps an already placed target', async () => {
@@ -1855,6 +2729,128 @@ describe('WorkspaceCoordinator', () => {
 		expect(terminals.requestTermination).not.toHaveBeenCalled();
 	});
 
+	it.each(['window', 'replace'] as const)(
+		'captures the source terminal host/directory for %s creation',
+		async (mode) => {
+			const { coordinator, layout, terminals } = createHarness();
+			terminals.executorIdFor.mockReturnValue('remote');
+			terminals.sessions.one = {
+				metadata: { ...terminalMetadata('one'), initialWorkingDirectory: '/remote/project' },
+				attachmentState: 'attached',
+			};
+			terminals.create.mockResolvedValue('two');
+			layout.publish(
+				layout.revision,
+				reduceWorkspaceLayout(layout.snapshot, [
+					{
+						type: 'register-surface',
+						surface: { id: terminalSurfaceId('one'), type: 'terminal', terminalId: 'one' },
+						windowId: 'window-main',
+					},
+					{
+						type: 'activate-window-tab',
+						windowId: 'window-main',
+						surfaceId: terminalSurfaceId('one'),
+					},
+				]),
+			);
+			expect(coordinator.terminalCreationExecutorIdFor('window-main')).toBe('remote');
+			if (mode === 'window') await coordinator.createTerminal('window-main');
+			else await coordinator.createTerminalReplacing('one');
+			expect(terminals.create).toHaveBeenCalledWith(
+				'/remote/project',
+				expect.any(String),
+				'remote',
+			);
+		},
+	);
+
+	it('uses the destination base when an existing terminal chooses a different host', async () => {
+		const { coordinator, layout, terminals } = createHarness();
+		terminals.executorIdFor.mockReturnValue('remote');
+		terminals.sessions.one = { metadata: terminalMetadata('one'), attachmentState: 'attached' };
+		terminals.create.mockResolvedValue('two');
+		layout.publish(
+			layout.revision,
+			reduceWorkspaceLayout(layout.snapshot, [
+				{
+					type: 'register-surface',
+					surface: { id: terminalSurfaceId('one'), type: 'terminal', terminalId: 'one' },
+					windowId: 'window-main',
+				},
+				{
+					type: 'activate-window-tab',
+					windowId: 'window-main',
+					surfaceId: terminalSurfaceId('one'),
+				},
+			]),
+		);
+		await coordinator.createTerminal('window-main', 'synthetic-create', 'local');
+		expect(terminals.create).toHaveBeenCalledWith(null, expect.any(String), 'local');
+	});
+
+	it.each([undefined, 'remote'])(
+		'uses the visible mobile terminal directory for command creation on %s',
+		async (executorId) => {
+			const { coordinator, layout, terminals } = createHarness();
+			terminals.executorIdFor.mockImplementation((id) =>
+				id === 'remote-terminal' ? 'remote' : 'local',
+			);
+			for (const id of ['remote-terminal', 'local-terminal']) {
+				terminals.sessions[id] = {
+					metadata: { ...terminalMetadata(id), initialWorkingDirectory: `/${id}/project` },
+					attachmentState: 'attached',
+				};
+				await coordinator.openTerminalSession(id, 'window-main');
+			}
+			await coordinator.enterMobilePresentation();
+			await coordinator.switchTerminalSurface('local-terminal', 'remote-terminal');
+			expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe(
+				terminalSurfaceId('local-terminal'),
+			);
+			expect(layout.snapshot.mobileActiveSurfaceId).toBe(terminalSurfaceId('remote-terminal'));
+			expect(coordinator.terminalCreationExecutorId).toBe('remote');
+			terminals.create.mockResolvedValue('new-terminal');
+			await coordinator.createTerminalInAvailableSpace('command-menu:new-terminal', executorId);
+			expect(terminals.create).toHaveBeenCalledWith(
+				'/remote-terminal/project',
+				expect.any(String),
+				'remote',
+			);
+		},
+	);
+
+	it.each([
+		{ firstExecutor: undefined, retryExecutor: 'local' },
+		{ firstExecutor: 'local', retryExecutor: undefined },
+	])(
+		'retains create identity when direct/menu selection changes $firstExecutor to $retryExecutor',
+		async ({ firstExecutor, retryExecutor }) => {
+			const { coordinator, terminals } = createHarness();
+			terminals.create
+				.mockImplementationOnce(
+					async (directory: string | null, requestId: string, executorId = 'local') => {
+						terminals.pendingCreates[requestId] = {
+							requestedInitialWorkingDirectory: directory,
+							executorId,
+						};
+						throw new Error('Lost response');
+					},
+				)
+				.mockImplementationOnce(async (_directory: string | null, requestId: string) => {
+					delete terminals.pendingCreates[requestId];
+					return 'recovered-terminal';
+				});
+			await expect(
+				coordinator.createTerminalInAvailableSpace('entry-point', firstExecutor),
+			).rejects.toThrow('Lost response');
+			await expect(
+				coordinator.createTerminalInAvailableSpace('entry-point', retryExecutor),
+			).resolves.toBe('recovered-terminal');
+			expect(terminals.create.mock.calls[1]).toEqual(terminals.create.mock.calls[0]);
+		},
+	);
+
 	it('opens a singleton in a new window and focuses it', async () => {
 		const { coordinator, layout } = createHarness();
 
@@ -1895,10 +2891,13 @@ describe('WorkspaceCoordinator', () => {
 		await coordinator.openSingletonInNewWindow('git-history');
 		await coordinator.openSingletonInNewWindow('git-compare');
 		await coordinator.openSingletonInNewWindow('files');
-		expect(windowCountOf(layout.snapshot)).toBe(4);
+		for (let index = 4; index < 8; index++) {
+			await coordinator.openChatInNewWindow(`capacity-chat-${index}`, 'window-main', 'bottom');
+		}
+		expect(windowCountOf(layout.snapshot)).toBe(8);
 
 		await expect(coordinator.openSingletonInNewWindow('commit')).rejects.toBeInstanceOf(
-			WorkspaceWindowLimitError,
+			WorkspaceSplitBlockedError,
 		);
 		expect(layout.surface('singleton:commit')).toBeNull();
 	});
@@ -1909,12 +2908,100 @@ describe('WorkspaceCoordinator', () => {
 		await coordinator.openSingletonInNewWindow('git-history');
 		await coordinator.openSingletonInNewWindow('git-compare');
 		await coordinator.openSingletonInNewWindow('files');
-		expect(windowCountOf(layout.snapshot)).toBe(4);
+		for (let index = 4; index < 8; index++) {
+			await coordinator.openChatInNewWindow(`capacity-chat-${index}`, 'window-main', 'bottom');
+		}
+		expect(windowCountOf(layout.snapshot)).toBe(8);
 
 		await expect(
 			coordinator.moveTabToNewWindow(chatViewSurfaceId('window-main'), 'window-main', 'right'),
-		).rejects.toBeInstanceOf(WorkspaceWindowLimitError);
+		).rejects.toBeInstanceOf(WorkspaceSplitBlockedError);
 		expect(layout.surface(chatViewSurfaceId('window-main'))).toMatchObject({ chatId: 'chat-a' });
+	});
+
+	it('applies the shared geometry denial to every new-window planner', async () => {
+		const resolveSplitAdmission = vi.fn<WorkspaceSplitAdmissionResolver>(() => ({
+			allowed: false,
+			reason: 'too-small',
+		}));
+		const { coordinator, layout, terminals } = createHarness({ resolveSplitAdmission });
+		terminals.create.mockResolvedValue('terminal-blocked');
+
+		await expect(
+			coordinator.openChatInNewWindow('chat-blocked', 'window-main', 'left'),
+		).rejects.toMatchObject({ message: 'Not enough space to split this window.' });
+		await expect(
+			coordinator.openSingletonInNewWindow('git-history', 'window-main'),
+		).rejects.toBeInstanceOf(WorkspaceSplitBlockedError);
+		await expect(
+			coordinator.placeFileSession('file-blocked', {
+				type: 'new-window',
+				anchorWindowId: 'window-main',
+			}),
+		).rejects.toBeInstanceOf(WorkspaceSplitBlockedError);
+		await expect(
+			coordinator.createTerminalInNewWindow('window-main', 'command-menu:new-terminal'),
+		).rejects.toBeInstanceOf(WorkspaceSplitBlockedError);
+		expect(terminals.create).not.toHaveBeenCalled();
+		await expect(
+			coordinator.moveTabToNewWindow('singleton:git', 'window-main', 'bottom'),
+		).rejects.toBeInstanceOf(WorkspaceSplitBlockedError);
+
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		expect(resolveSplitAdmission).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({
+				targetWindowId: 'window-main',
+				edge: 'bottom',
+				movingSurfaceId: 'singleton:git',
+			}),
+		);
+	});
+
+	it('lets a keyed terminal retry recover an existing placement after admission closes', async () => {
+		let admissionOpen = true;
+		const resolveSplitAdmission = vi.fn<WorkspaceSplitAdmissionResolver>(() =>
+			admissionOpen ? { allowed: true } : { allowed: false, reason: 'too-small' },
+		);
+		const { coordinator, layout, terminals } = createHarness({ resolveSplitAdmission });
+		const requestIds: string[] = [];
+		terminals.create
+			.mockImplementationOnce(async (_directory: string | null, requestId: string) => {
+				requestIds.push(requestId);
+				terminals.pendingCreates[requestId] = {};
+				throw new Error('network lost');
+			})
+			.mockImplementationOnce(async (_directory: string | null, requestId: string) => {
+				requestIds.push(requestId);
+				delete terminals.pendingCreates[requestId];
+				return 'terminal-recovered';
+			});
+
+		await expect(
+			coordinator.createTerminalInNewWindow('window-main', 'command-menu:new-terminal'),
+		).rejects.toThrow('network lost');
+
+		const surfaceId = terminalSurfaceId('terminal-recovered');
+		layout.publish(
+			layout.revision,
+			reduceWorkspaceLayout(layout.snapshot, [
+				{
+					type: 'register-surface',
+					surface: { id: surfaceId, type: 'terminal', terminalId: 'terminal-recovered' },
+					windowId: 'window-main',
+				},
+			]),
+		);
+		admissionOpen = false;
+
+		await expect(
+			coordinator.createTerminalInNewWindow('window-main', 'command-menu:new-terminal'),
+		).resolves.toBe('terminal-recovered');
+
+		expect(requestIds[1]).toBe(requestIds[0]);
+		expect(resolveSplitAdmission).toHaveBeenCalledTimes(1);
+		expect(terminals.requestTermination).not.toHaveBeenCalled();
+		expect(windowIdOfSurface(layout.snapshot.desktopRoot, surfaceId)).toBe('window-main');
 	});
 
 	it('coalesces concurrent singleton opens into one placement', async () => {
@@ -1978,6 +3065,18 @@ describe('WorkspaceCoordinator', () => {
 		);
 	});
 
+	it('treats a sole non-Chat tab moved beside its own window as an identity no-op', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.openSingletonInNewWindow('files');
+		const sourceWindowId = windowIdOfSurface(layout.snapshot.desktopRoot, 'singleton:files')!;
+		const before = layout.snapshot;
+
+		await coordinator.moveTabToNewWindow('singleton:files', sourceWindowId, 'left');
+
+		expect(layout.snapshot).toBe(before);
+		expect(windowIdOfSurface(layout.snapshot.desktopRoot, 'singleton:files')).toBe(sourceWindowId);
+	});
+
 	it('derives the Terminal launcher only while first-run layout is still canonical', async () => {
 		const canonical = createHarness({ includePortableTabs: false });
 		await canonical.coordinator.reconcileTerminals([], { deriveLauncher: true });
@@ -2001,6 +3100,54 @@ describe('WorkspaceCoordinator', () => {
 		expect(windowTabs(layout.snapshot, 'window-main').order).toContain(terminalSurfaceId('one'));
 		expect(windowTabs(layout.snapshot, 'window-main').order).toContain(terminalSurfaceId('two'));
 		expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe(CANONICAL_CHAT_SURFACE_ID);
+	});
+
+	it('reconciles concurrent executor inventories against the latest placement without resurrecting tabs', async () => {
+		const { coordinator, layout, terminals } = createHarness();
+		const local = ['local-placed', 'local-hidden'];
+		const remote = ['remote-placed', 'remote-hidden'];
+		const offline = ['offline-placed', 'offline-hidden'];
+		terminals.executorIdFor.mockImplementation((id: string) => id.split('-')[0]);
+		for (const id of [...local, ...remote, ...offline]) {
+			terminals.sessions[id] = { metadata: terminalMetadata(id), attachmentState: 'detached' };
+			await coordinator.openTerminalSession(id, 'window-main');
+			if (id.endsWith('-hidden')) await coordinator.closeSurface(terminalSurfaceId(id));
+		}
+		const binding = new TerminalLayoutBinding({
+			restoreSource: 'valid',
+			workspace: coordinator,
+			isLauncherDismissed: () => false,
+			onError(error) {
+				throw error;
+			},
+		});
+		for (const id of [...local, ...remote]) delete terminals.sessions[id];
+		binding.handleSuccessfulList([], 'local');
+		binding.handleSuccessfulList([], 'remote');
+		await vi.waitFor(() => {
+			for (const id of [...local, ...remote]) {
+				expect(layout.surface(terminalSurfaceId(id))).toBeNull();
+				expect(layout.snapshot.unplacedTerminalIds).not.toContain(id);
+			}
+		});
+		expect(layout.surface(terminalSurfaceId(offline[0]))).not.toBeNull();
+		expect(layout.snapshot.unplacedTerminalIds).toContain(offline[1]);
+		binding.destroy();
+	});
+
+	it('does not restore a terminal removed after its executor inventory queued layout reconciliation', async () => {
+		const { coordinator, layout, terminals } = createHarness();
+		const id = 'local-race';
+		terminals.sessions[id] = { metadata: terminalMetadata(id), attachmentState: 'detached' };
+		await coordinator.openTerminalSession(id, 'window-main');
+		const reconciling = coordinator.reconcileTerminals([id], {
+			executorId: 'local',
+			deriveLauncher: false,
+		});
+		delete terminals.sessions[id];
+		await reconciling;
+		expect(layout.surface(terminalSurfaceId(id))).toBeNull();
+		expect(layout.snapshot.unplacedTerminalIds).not.toContain(id);
 	});
 
 	it('returns to an inactive Chat when mobile terminal reconciliation removes the active tab', async () => {
@@ -2071,6 +3218,106 @@ describe('WorkspaceCoordinator', () => {
 		);
 	});
 
+	it('coalesces a keyed terminal create while project resolution is pending', async () => {
+		const target = {
+			kind: 'chat' as const,
+			chatId: 'chat-1',
+			projectPath: '/workspace',
+		};
+		const projectReady = deferred<void>();
+		let snapshot: ProjectResolutionSnapshot = { kind: 'resolving' };
+		const lease = {
+			target,
+			get snapshot() {
+				return snapshot;
+			},
+			resolve: vi.fn(async () => {
+				await projectReady.promise;
+				snapshot = { kind: 'available', effectiveProjectKey: '/workspace' };
+			}),
+			retry: vi.fn(),
+			release: vi.fn(),
+		} satisfies ProjectResolutionLease;
+		const projectResolution = { retain: vi.fn(() => lease) } satisfies ProjectResolver;
+		const { coordinator, terminals, layout } = createHarness({
+			currentProjectTarget: target,
+			projectResolution,
+		});
+		terminals.create.mockResolvedValue('terminal-coalesced');
+
+		const first = coordinator.createTerminal('window-main', 'workspace-window:window-main');
+		const second = coordinator.createTerminal('window-main', 'workspace-window:window-main');
+		await vi.waitFor(() => expect(lease.resolve).toHaveBeenCalledOnce());
+		expect(projectResolution.retain).toHaveBeenCalledOnce();
+		expect(terminals.create).not.toHaveBeenCalled();
+
+		projectReady.resolve();
+		await expect(Promise.all([first, second])).resolves.toEqual([
+			'terminal-coalesced',
+			'terminal-coalesced',
+		]);
+
+		expect(terminals.create).toHaveBeenCalledOnce();
+		expect(lease.release).toHaveBeenCalledOnce();
+		expect(windowTabs(layout.snapshot, 'window-main').order).toContain(
+			terminalSurfaceId('terminal-coalesced'),
+		);
+	});
+
+	it('retries an ambiguous terminal create with its captured project path', async () => {
+		const target = {
+			kind: 'chat' as const,
+			chatId: 'chat-1',
+			projectPath: '/workspace/project-a',
+		};
+		const lease = {
+			target,
+			snapshot: {
+				kind: 'available' as const,
+				effectiveProjectKey: '/workspace/project-a',
+			},
+			resolve: vi
+				.fn()
+				.mockResolvedValueOnce(undefined)
+				.mockRejectedValueOnce(new Error('unavailable')),
+			retry: vi.fn(),
+			release: vi.fn(),
+		} satisfies ProjectResolutionLease;
+		const projectResolution = { retain: vi.fn(() => lease) } satisfies ProjectResolver;
+		const { coordinator, terminals } = createHarness({
+			currentProjectTarget: target,
+			projectResolution,
+		});
+		const requests: Array<{ projectPath: string | null; requestId: string }> = [];
+		terminals.create
+			.mockImplementationOnce(async (projectPath: string | null, requestId: string) => {
+				requests.push({ projectPath, requestId });
+				terminals.pendingCreates[requestId] = {
+					requestedInitialWorkingDirectory: projectPath,
+				};
+				throw new TypeError('Lost terminal response');
+			})
+			.mockImplementationOnce(async (projectPath: string | null, requestId: string) => {
+				requests.push({ projectPath, requestId });
+				delete terminals.pendingCreates[requestId];
+				return 'terminal-recovered';
+			});
+
+		await expect(
+			coordinator.createTerminal('window-main', 'workspace-window:window-main'),
+		).rejects.toThrow('Lost terminal response');
+		await expect(
+			coordinator.createTerminal('window-main', 'workspace-window:window-main'),
+		).resolves.toBe('terminal-recovered');
+
+		expect(requests).toEqual([
+			{ projectPath: '/workspace/project-a', requestId: requests[0]?.requestId },
+			{ projectPath: '/workspace/project-a', requestId: requests[0]?.requestId },
+		]);
+		expect(projectResolution.retain).toHaveBeenCalledOnce();
+		expect(lease.resolve).toHaveBeenCalledOnce();
+	});
+
 	it.each(['current window', 'new window'] as const)(
 		'keeps a terminal session when its %s surface closes before presentation settles',
 		async (destination) => {
@@ -2113,10 +3360,7 @@ describe('WorkspaceCoordinator', () => {
 			let coordinator: WorkspaceCoordinator | null = null;
 			let closeOnPublish = false;
 			let closing: Promise<boolean> | null = null;
-			const presentSurface = vi.spyOn(
-				WorkspacePresentationController.prototype,
-				'presentSurface',
-			);
+			const presentSurface = vi.spyOn(WorkspacePresentationController.prototype, 'presentSurface');
 			try {
 				const harness = createHarness({
 					onLayoutChanged: (snapshot) => {
@@ -2132,7 +3376,9 @@ describe('WorkspaceCoordinator', () => {
 					attachmentState: 'attached',
 				};
 				await coordinator.openTerminalSession(terminalId, 'window-main');
-				await coordinator.enterWindowFullscreen('window-main');
+				if (destination === 'current window') {
+					await coordinator.enterWindowFullscreen('window-main');
+				}
 				presentSurface.mockClear();
 				terminals.create.mockResolvedValue(terminalId);
 				closeOnPublish = true;
@@ -2408,22 +3654,6 @@ describe('WorkspaceCoordinator', () => {
 		expect(terminals.disposeTerminatedSession).toHaveBeenCalledWith(terminalId);
 	});
 
-	it('reserves a dialog source while a dirty collision is pending', async () => {
-		const confirmation = deferred<boolean>();
-		const confirmDestructive = vi.fn(() => confirmation.promise);
-		const { coordinator, layout } = createHarness({ confirmDestructive });
-		await coordinator.placeFileSession('dialog', { type: 'dialog' });
-		await coordinator.placeFileSession('source', { type: 'window', windowId: 'window-main' });
-
-		const popOut = coordinator.popOutFile(fileSurfaceId('source'));
-		await vi.waitFor(() => expect(confirmDestructive).toHaveBeenCalledOnce());
-		await expect(coordinator.closeSurface(fileSurfaceId('source'))).resolves.toBe(false);
-		expect(windowTabs(layout.snapshot, 'window-main').order).toContain(fileSurfaceId('source'));
-
-		confirmation.resolve(false);
-		await expect(popOut).resolves.toBe(false);
-	});
-
 	it('transfers a dialog renderer through mobile and back to the dialog frame', async () => {
 		const frames = new SurfaceFrameRegistry();
 		const editor = { prepareRendererTransfer: vi.fn() };
@@ -2473,5 +3703,238 @@ describe('WorkspaceCoordinator', () => {
 		expect(editor.prepareRendererTransfer).toHaveBeenCalledTimes(2);
 		expect(attachMobile).toHaveBeenCalledOnce();
 		expect(attachDialog).toHaveBeenCalledOnce();
+	});
+});
+describe('space-aware generic placement', () => {
+	const onlyBelow: WorkspaceSplitAdmissionResolver = (_snapshot, { edge }) =>
+		edge === 'bottom' ? { allowed: true } : { allowed: false, reason: 'too-small' };
+
+	it('opens a singleton below when the anchor is too narrow to split right', async () => {
+		const { coordinator, layout } = createHarness({
+			includePortableTabs: false,
+			resolveSplitAdmission: onlyBelow,
+		});
+		await coordinator.openSingletonInNewWindow('git', 'window-main');
+		const root = layout.snapshot.desktopRoot;
+		expect(root.type).toBe('partition');
+		if (root.type !== 'partition') throw new Error('Expected partition');
+		const column = root.children[0];
+		expect(column.type).toBe('partition');
+		if (column.type !== 'partition') throw new Error('Expected nested partition');
+		expect(column.direction).toBe('vertical');
+		expect(column.children[1].type).toBe('window');
+	});
+
+	it.each(['too-small', 'resource-ceiling', 'fullscreen'] as const)(
+		'opens a generic view as a tab on %s, without changing explicit new-window behavior',
+		async (reason) => {
+			const { coordinator, layout } = createHarness({
+				includePortableTabs: false,
+				resolveSplitAdmission: () => ({ allowed: false, reason }),
+			});
+			await expect(coordinator.openSingletonInNewWindow('git')).rejects.toThrow(
+				WorkspaceSplitBlockedError,
+			);
+			const count = windowCountOf(layout.snapshot);
+			await coordinator.openSingleton('git');
+			expect(windowCountOf(layout.snapshot)).toBe(count);
+			expect(layout.surface('singleton:git')).not.toBeNull();
+			await coordinator.openSingleton('git');
+			expect(windowCountOf(layout.snapshot)).toBe(count);
+		},
+	);
+
+	it('places configured new-window files below the anchor when right is unavailable', async () => {
+		const { coordinator, layout } = createHarness({ resolveSplitAdmission: onlyBelow });
+		await coordinator.placeFileSession('file-direction', {
+			type: 'new-window',
+			anchorWindowId: 'window-main',
+		});
+		expect(windowCountOf(layout.snapshot)).toBe(3);
+		expect(
+			windowIdOfSurface(layout.snapshot.desktopRoot, fileSurfaceId('file-direction')),
+		).not.toBe('window-main');
+	});
+
+	it('places a new terminal below the anchor when right is unavailable', async () => {
+		const { coordinator, layout } = createHarness({ resolveSplitAdmission: onlyBelow });
+		const terminalId = await coordinator.createTerminalInNewWindow('window-main');
+		expect(windowCountOf(layout.snapshot)).toBe(3);
+		expect(windowIdOfSurface(layout.snapshot.desktopRoot, terminalSurfaceId(terminalId))).not.toBe(
+			'window-main',
+		);
+	});
+});
+describe('generic terminal creation', () => {
+	it('creates one terminal tab when splitting is denied', async () => {
+		const { coordinator, layout, terminals } = createHarness({
+			resolveSplitAdmission: () => ({ allowed: false, reason: 'too-small' }),
+		});
+		const terminalId = await coordinator.createTerminalInAvailableSpace('generic-terminal');
+		expect(terminals.create).toHaveBeenCalledOnce();
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		expect(windowIdOfSurface(layout.snapshot.desktopRoot, terminalSurfaceId(terminalId))).toBe(
+			'window-main',
+		);
+	});
+	it('does not turn genuine terminal failures into another creation attempt', async () => {
+		const { coordinator, terminals } = createHarness();
+		terminals.create.mockRejectedValue(new Error('Terminal unavailable'));
+		await expect(coordinator.createTerminalInAvailableSpace()).rejects.toThrow(
+			'Terminal unavailable',
+		);
+		expect(terminals.create).toHaveBeenCalledOnce();
+	});
+});
+
+describe('closing all other windows', () => {
+	it('keeps the requested window and active tab while releasing other windows together', async () => {
+		const { coordinator, layout, files, terminals } = createHarness({ includePortableTabs: false });
+		await coordinator.placeFileSession('other-file', { type: 'window', windowId: 'window-main' });
+		const terminalId = 'close-others-running';
+		terminals.sessions[terminalId] = {
+			metadata: terminalMetadata(terminalId),
+			attachmentState: 'attached',
+		};
+		await coordinator.openTerminalSession(terminalId, 'window-files');
+		await coordinator.openChatInNewWindow('kept-chat', 'window-main', 'bottom');
+		const keptWindowId = coordinator.currentWindowId;
+		const activeId = windowTabs(layout.snapshot, keptWindowId).activeId;
+		expect(coordinator.isOtherWindowsCloseBlocked(keptWindowId)).toBe(false);
+		await expect(coordinator.closeOtherWindows(keptWindowId)).resolves.toBe(true);
+		expect(collectWindowNodes(layout.snapshot.desktopRoot).map((window) => window.id)).toEqual([
+			keptWindowId,
+		]);
+		expect(windowTabs(layout.snapshot, keptWindowId).activeId).toBe(activeId);
+		expect(coordinator.currentWindowId).toBe(keptWindowId);
+		expect(files.destroy).toHaveBeenCalledWith('other-file');
+		expect(layout.snapshot.unplacedTerminalIds).toContain(terminalId);
+		expect(terminals.requestTermination).not.toHaveBeenCalled();
+		expect(coordinator.isOtherWindowsCloseBlocked(keptWindowId)).toBe(true);
+	});
+
+	it('does not close any windows when a later file confirmation is canceled', async () => {
+		const confirmDestructive = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+		const { coordinator, layout, files } = createHarness({ confirmDestructive });
+		await coordinator.placeFileSession('first', { type: 'window', windowId: 'window-main' });
+		await coordinator.placeFileSession('second', { type: 'window', windowId: 'window-files' });
+		await coordinator.openChatInNewWindow('kept-chat', 'window-main', 'bottom');
+		const before = layout.snapshot;
+		await expect(coordinator.closeOtherWindows(coordinator.currentWindowId)).resolves.toBe(false);
+		expect(confirmDestructive).toHaveBeenCalledTimes(2);
+		expect(layout.snapshot).toBe(before);
+		expect(files.destroy).not.toHaveBeenCalled();
+	});
+
+	it('protects the last Chat view, missing windows, and the only window', async () => {
+		const { coordinator, layout } = createHarness({ includePortableTabs: false });
+		const before = layout.snapshot;
+		expect(coordinator.isOtherWindowsCloseBlocked('window-files')).toBe(true);
+		await expect(coordinator.closeOtherWindows('window-files')).resolves.toBe(false);
+		await expect(coordinator.closeOtherWindows('window-missing')).resolves.toBe(false);
+		expect(layout.snapshot).toBe(before);
+		await coordinator.closeOtherWindows('window-main');
+		await expect(coordinator.closeOtherWindows('window-main')).resolves.toBe(false);
+	});
+
+	it('reserves every window while confirming and honors Commit draft cancellation', async () => {
+		const { coordinator, layout, singletons } = createHarness();
+		await coordinator.openSingletonInNewWindow('commit');
+		singletons.commit.retainedDraftCount = 1;
+		const before = layout.snapshot;
+		const closing = coordinator.closeOtherWindows('window-main');
+		await vi.waitFor(() => expect(coordinator.closeGuardRequest).not.toBeNull());
+		expect(coordinator.isOtherWindowsCloseBlocked('window-main')).toBe(true);
+		await expect(coordinator.closeOtherWindows('window-main')).resolves.toBe(false);
+		coordinator.resolveCloseGuard(false);
+		await expect(closing).resolves.toBe(false);
+		expect(layout.snapshot).toBe(before);
+		expect(singletons.commit.discardDrafts).not.toHaveBeenCalled();
+		expect(coordinator.isOtherWindowsCloseBlocked('window-main')).toBe(false);
+	});
+
+	it('blocks the whole operation while a file mutation is pending', async () => {
+		const { coordinator, layout, files } = createHarness({ filePendingMutationCount: 1 });
+		await coordinator.placeFileSession('pending', { type: 'window', windowId: 'window-files' });
+		const before = layout.snapshot;
+		expect(coordinator.isOtherWindowsCloseBlocked('window-main')).toBe(true);
+		await expect(coordinator.closeOtherWindows('window-main')).resolves.toBe(false);
+		expect(layout.snapshot).toBe(before);
+		expect(files.confirmDestructive).not.toHaveBeenCalled();
+	});
+});
+
+describe('responsive window merging', () => {
+	it('keeps the current tab, transfers files and terminals, and never invokes close guards', async () => {
+		const { coordinator, layout, files, terminals } = createHarness({ includePortableTabs: false });
+		await coordinator.openChatInNewWindow('other-chat', 'window-main', 'bottom');
+		const chatWindowId = coordinator.currentWindowId;
+		await coordinator.placeFileSession('dirty', { type: 'window', windowId: chatWindowId });
+		const terminalId = await coordinator.createTerminal(chatWindowId);
+		await coordinator.focusSurface(CANONICAL_CHAT_SURFACE_ID);
+		const selected = windowTabs(layout.snapshot, 'window-main').activeId;
+		await expect(coordinator.fitWindowsToHost(() => ({ width: 300, height: 200 }))).resolves.toBe(
+			true,
+		);
+		expect(windowCountOf(layout.snapshot)).toBe(1);
+		expect(coordinator.currentWindowId).toBe('window-main');
+		expect(windowTabs(layout.snapshot, 'window-main').activeId).toBe(selected);
+		expect(windowTabs(layout.snapshot, 'window-main').order).toEqual(
+			expect.arrayContaining([
+				'singleton:files',
+				fileSurfaceId('dirty'),
+				terminalSurfaceId(terminalId),
+			]),
+		);
+		expect(coordinator.closeGuardRequest).toBeNull();
+		expect(files.confirmDestructive).not.toHaveBeenCalled();
+		expect(terminals.requestTermination).not.toHaveBeenCalled();
+		const revision = layout.revision;
+		await coordinator.fitWindowsToHost(() => ({ width: 2400, height: 1200 }));
+		expect(layout.revision).toBe(revision);
+		expect(windowCountOf(layout.snapshot)).toBe(1);
+	});
+	it('transfers the last Chat view into a non-Chat current window without selecting it', async () => {
+		const { coordinator, layout } = createHarness({ includePortableTabs: false });
+		await coordinator.showChatInCurrentWindow('retained-chat');
+		await coordinator.focusSurface('singleton:files');
+		const publication = { publish: vi.fn(), rollback: vi.fn() };
+		const transfer = vi.fn(() => publication);
+		coordinator.registerChatSurfaceTransferPort({ prepareChatSurfaceTransfer: transfer });
+		await coordinator.fitWindowsToHost(() => ({ width: 300, height: 200 }));
+		expect(coordinator.currentWindowId).toBe('window-files');
+		expect(windowTabs(layout.snapshot, 'window-files').activeId).toBe('singleton:files');
+		expect(layout.surface(chatViewSurfaceId('window-files'))).toMatchObject({
+			chatId: 'retained-chat',
+		});
+		expect(transfer).toHaveBeenCalledOnce();
+		expect(publication.publish).toHaveBeenCalledOnce();
+	});
+	it('does not prune fullscreen, mobile, or an unmeasured host', async () => {
+		const { coordinator, layout } = createHarness();
+		await coordinator.fitWindowsToHost(() => null);
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		await coordinator.enterWindowFullscreen('window-main');
+		await coordinator.fitWindowsToHost(() => ({ width: 1, height: 1 }));
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		await coordinator.enterMobilePresentation();
+		await coordinator.fitWindowsToHost(() => ({ width: 1, height: 1 }));
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+	});
+	it('defers a merge while a close guard owns a source and succeeds after cancellation', async () => {
+		const guard = deferred<boolean>();
+		const { coordinator, layout } = createHarness({ confirmDestructive: () => guard.promise });
+		await coordinator.placeFileSession('guarded', { type: 'window', windowId: 'window-files' });
+		const closing = coordinator.closeSurface(fileSurfaceId('guarded'));
+		await Promise.resolve();
+		await expect(coordinator.fitWindowsToHost(() => ({ width: 300, height: 200 }))).resolves.toBe(
+			false,
+		);
+		expect(windowCountOf(layout.snapshot)).toBe(2);
+		guard.resolve(false);
+		await closing;
+		await coordinator.fitWindowsToHost(() => ({ width: 300, height: 200 }));
+		expect(windowCountOf(layout.snapshot)).toBe(1);
+		expect(layout.surface(fileSurfaceId('guarded'))).not.toBeNull();
 	});
 });

@@ -6,7 +6,7 @@ import {
 	canonicalWorkspaceSnapshot,
 } from '../canonical-layout';
 import {
-	MAX_WORKSPACE_WINDOWS,
+	WORKSPACE_WINDOW_RESOURCE_CEILING,
 	TERMINAL_LAUNCHER_ID,
 	chatViewSurfaceId,
 	fileSurfaceId,
@@ -22,7 +22,7 @@ import {
 	WorkspaceLayoutStore,
 	assertWorkspaceLayoutInvariants,
 	reduceWorkspaceLayout,
-} from '../workspace-layout.svelte';
+} from '../workspace-layout.svelte.ts';
 import { collectWindowNodes, windowNodeById } from '../window-tree';
 
 function workspaceWindow(
@@ -141,21 +141,31 @@ describe('workspace layout reducer', () => {
 		);
 	});
 
-	it('allows the same chat record in different window-owned Chat views', () => {
+	it('rejects the same non-null chat assignment in different workspace windows', () => {
+		expect(() =>
+			reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+				{ type: 'set-window-chat', windowId: CANONICAL_WINDOW_ID, chatId: 'same-chat' },
+				{
+					type: 'open-chat-in-new-window',
+					chatId: 'same-chat',
+					targetWindowId: CANONICAL_WINDOW_ID,
+					edge: 'right',
+					newWindowId: 'window-two',
+					partitionId: 'partition-root',
+				},
+			]),
+		).toThrow('Chat is assigned to more than one workspace window');
+	});
+
+	it('allows several unassigned Chat views', () => {
 		const next = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
-			{ type: 'set-window-chat', windowId: CANONICAL_WINDOW_ID, chatId: 'same-chat' },
-			{
-				type: 'open-chat-in-new-window',
-				chatId: 'same-chat',
-				targetWindowId: CANONICAL_WINDOW_ID,
-				edge: 'right',
-				newWindowId: 'window-two',
-				partitionId: 'partition-root',
-			},
+			{ type: 'set-window-chat', windowId: CANONICAL_FILES_WINDOW_ID, chatId: null },
 		]);
 
-		expect(next.surfaces[CANONICAL_CHAT_SURFACE_ID]).toMatchObject({ chatId: 'same-chat' });
-		expect(next.surfaces[chatViewSurfaceId('window-two')]).toMatchObject({ chatId: 'same-chat' });
+		expect(next.surfaces[CANONICAL_CHAT_SURFACE_ID]).toMatchObject({ chatId: null });
+		expect(next.surfaces[chatViewSurfaceId(CANONICAL_FILES_WINDOW_ID)]).toMatchObject({
+			chatId: null,
+		});
 	});
 
 	it('registers, activates, reorders, and moves ordinary tabs window-locally', () => {
@@ -289,7 +299,7 @@ describe('workspace layout reducer', () => {
 					invokerSurfaceId: sourceSurfaceId,
 					invokerHost: 'window-source',
 					chatId: 'chat-a',
-					effectiveProjectKey: null,
+					projectPath: null,
 					routeIdentity: '/chat/chat-a',
 				},
 			],
@@ -473,7 +483,7 @@ describe('workspace layout reducer', () => {
 			]),
 		).toThrow('At least one Chat view');
 
-		const duplicateChat = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+		const withSecondChat = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
 			{
 				type: 'open-chat-in-new-window',
 				chatId: 'chat-b',
@@ -483,7 +493,7 @@ describe('workspace layout reducer', () => {
 				partitionId: 'partition-chat-b',
 			},
 		]);
-		const next = reduceWorkspaceLayout(duplicateChat, [
+		const next = reduceWorkspaceLayout(withSecondChat, [
 			{ type: 'remove-surface', surfaceId: CANONICAL_CHAT_SURFACE_ID },
 		]);
 		expect(next.surfaces[CANONICAL_CHAT_SURFACE_ID]).toBeUndefined();
@@ -493,9 +503,9 @@ describe('workspace layout reducer', () => {
 		]);
 	});
 
-	it('enforces the four-window cap while allowing a net-zero edge move', () => {
+	it('enforces the resource ceiling while allowing a net-zero edge move', () => {
 		let root: DesktopWorkspaceNode = workspaceWindow('window-1', [chatViewSurfaceId('window-1')]);
-		for (let index = 2; index <= MAX_WORKSPACE_WINDOWS; index += 1) {
+		for (let index = 2; index <= WORKSPACE_WINDOW_RESOURCE_CEILING; index += 1) {
 			root = partition(
 				`partition-${index}`,
 				root,
@@ -513,7 +523,7 @@ describe('workspace layout reducer', () => {
 				partitionId: 'partition-replaced',
 			},
 		]);
-		expect(collectWindowNodes(netZero.desktopRoot)).toHaveLength(MAX_WORKSPACE_WINDOWS);
+		expect(collectWindowNodes(netZero.desktopRoot)).toHaveLength(WORKSPACE_WINDOW_RESOURCE_CEILING);
 
 		const withExtraTab = reduceWorkspaceLayout(full, [
 			{
@@ -750,10 +760,7 @@ describe('workspace layout invariants', () => {
 			...canonical,
 			desktopRoot: {
 				...canonical.desktopRoot,
-				children: [
-					{ ...chatWindow, tabs: { ...chatWindow.tabs, mru: ['missing'] } },
-					filesWindow,
-				],
+				children: [{ ...chatWindow, tabs: { ...chatWindow.tabs, mru: ['missing'] } }, filesWindow],
 			},
 		};
 		expect(() => assertWorkspaceLayoutInvariants(invalidMru)).toThrow('MRU');
@@ -788,5 +795,45 @@ describe('WorkspaceLayoutStore', () => {
 		expect(store.publish(0, next)).toBe(true);
 		expect(store.revision).toBe(1);
 		expect(store.surface(CANONICAL_CHAT_SURFACE_ID)).toMatchObject({ chatId: 'chat-a' });
+	});
+});
+
+describe('window merging', () => {
+	it('moves every file tab without imposing a per-window limit or modifying descriptors', () => {
+		const files = Array.from({ length: 300 }, (_, index) => ({
+			id: fileSurfaceId('merge-' + index),
+			type: 'file' as const,
+			fileSessionId: 'merge-' + index,
+		}));
+		const base = reduceWorkspaceLayout(
+			canonicalWorkspaceSnapshot(),
+			files.map((surface) => ({
+				type: 'register-surface' as const,
+				surface,
+				windowId: 'window-files' as const,
+			})),
+		);
+		const next = reduceWorkspaceLayout(base, [
+			{ type: 'merge-window', sourceWindowId: 'window-files', destinationWindowId: 'window-main' },
+		]);
+		expect(collectWindowNodes(next.desktopRoot)).toHaveLength(1);
+		expect(next.surfaces).toEqual(base.surfaces);
+		expect(windowNodeById(next.desktopRoot, 'window-main')?.tabs.order).toHaveLength(302);
+		expect(windowNodeById(next.desktopRoot, 'window-main')?.tabs.activeId).toBe(
+			CANONICAL_CHAT_SURFACE_ID,
+		);
+		expect(next.unplacedTerminalIds).toEqual([]);
+	});
+	it('drops only extra Chat presentations and retains the destination Chat', () => {
+		const base = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
+			{ type: 'set-window-chat', windowId: 'window-main', chatId: 'retained-chat' },
+			{ type: 'set-window-chat', windowId: 'window-files', chatId: 'sidebar-chat' },
+		]);
+		const next = reduceWorkspaceLayout(base, [
+			{ type: 'merge-window', sourceWindowId: 'window-files', destinationWindowId: 'window-main' },
+		]);
+		expect(next.surfaces[CANONICAL_CHAT_SURFACE_ID]).toMatchObject({ chatId: 'retained-chat' });
+		expect(next.surfaces[chatViewSurfaceId('window-files')]).toBeUndefined();
+		expect(next.surfaces['singleton:files']).toEqual(base.surfaces['singleton:files']);
 	});
 });

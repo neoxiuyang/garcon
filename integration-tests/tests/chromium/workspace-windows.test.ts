@@ -1,20 +1,37 @@
 import { describe, expect, test } from 'bun:test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Locator, Page } from 'playwright';
-import { withChromiumFixture, type ChromiumFixture } from '../../support/chromium-fixture.js';
+import { chromium, type Locator, type Page } from 'playwright';
+import {
+  closeChromiumBrowser,
+  withChromiumFixture,
+  type ChromiumFixture,
+} from '../../support/chromium-fixture.js';
 import {
   canonicalFilesWindowId,
+  clickWorkspaceWindowAddAction,
   collapseCanonicalFilesWindow,
 } from '../../support/chromium-workspace.js';
 
 const WINDOW_SELECTOR = '[data-workspace-window-id]';
 const TWO_TRUNCATED_CLOSABLE_TABS_WIDTH = 178;
 const MAX_DROP_ZONE_NUDGE_PASSES = 3;
+const HYBRID_POINTER_BLINK_SETTINGS =
+  '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=6';
 
 function conversationPanel(page: Page, windowId: string): Locator {
   return page.locator(
     `[data-workspace-window-id="${windowId}"] [data-conversation-panel="chat-view:${windowId}"]`,
+  );
+}
+
+async function waitForCurrentWorkspaceWindow(page: Page, windowId: string): Promise<void> {
+  await page.waitForFunction(
+    (expectedWindowId) =>
+      document
+        .querySelector(`[data-workspace-window-id="${expectedWindowId}"]`)
+        ?.getAttribute('data-workspace-window-current') === 'true',
+    windowId,
   );
 }
 
@@ -79,8 +96,7 @@ async function openNewWindow(page: Page, label: string): Promise<string> {
     'data-workspace-window-active-surface',
   );
   if (!sourceWindowId) throw new Error('Current workspace window has no ID.');
-  await page.locator(`[data-workspace-window-add-trigger="${sourceWindowId}"]`).click();
-  await page.getByRole('menuitem', { name: label, exact: true }).click();
+  await clickWorkspaceWindowAddAction(page, label, sourceWindowId);
   await page.waitForFunction(
     ({ expectedWindowId, previousSurfaceId }) => {
       const workspaceWindow = document.querySelector<HTMLElement>(
@@ -127,8 +143,7 @@ async function openNewWindow(page: Page, label: string): Promise<string> {
 }
 
 async function openWindowTab(page: Page, windowId: string, label: string): Promise<void> {
-  await page.locator(`[data-workspace-window-add-trigger="${windowId}"]`).click();
-  await page.getByRole('menuitem', { name: label, exact: true }).click();
+  await clickWorkspaceWindowAddAction(page, label, windowId);
 }
 
 interface ChatTranscriptPresentation {
@@ -376,12 +391,12 @@ async function verifyWorkspaceChromeThemes(
 ): Promise<void> {
   const originalClasses = await page.evaluate(() => ({
     dark: document.documentElement.classList.contains('dark'),
-    colorblind: document.documentElement.classList.contains('colorblind'),
+    themeId: document.documentElement.dataset.theme,
   }));
   const scenarios = [
     {
+      themeId: 'classic-light',
       dark: false,
-      colorblind: false,
       titlebar: '0 0% 93%',
       active: '0 0% 84%',
       selectedTab: '0 0% 96%',
@@ -392,8 +407,8 @@ async function verifyWorkspaceChromeThemes(
       inactiveSelectedTabColor: 'rgb(224, 224, 224)',
     },
     {
+      themeId: 'colorblind-light',
       dark: false,
-      colorblind: true,
       titlebar: '0 0% 93%',
       active: '0 0% 84%',
       selectedTab: '0 0% 96%',
@@ -404,8 +419,8 @@ async function verifyWorkspaceChromeThemes(
       inactiveSelectedTabColor: 'rgb(224, 224, 224)',
     },
     {
+      themeId: 'classic-dark',
       dark: true,
-      colorblind: false,
       titlebar: '0 0% 7%',
       active: '0 0% 1%',
       selectedTab: '0 0% 18%',
@@ -416,8 +431,8 @@ async function verifyWorkspaceChromeThemes(
       inactiveSelectedTabColor: 'rgb(31, 31, 31)',
     },
     {
+      themeId: 'colorblind-dark',
       dark: true,
-      colorblind: true,
       titlebar: '0 0% 7%',
       active: '0 0% 1%',
       selectedTab: '0 0% 18%',
@@ -431,9 +446,9 @@ async function verifyWorkspaceChromeThemes(
 
   try {
     for (const scenario of scenarios) {
-      await page.evaluate(({ dark, colorblind }) => {
+      await page.evaluate(({ dark, themeId }) => {
+        document.documentElement.dataset.theme = themeId;
         document.documentElement.classList.toggle('dark', dark);
-        document.documentElement.classList.toggle('colorblind', colorblind);
       }, scenario);
       await page.waitForFunction(
         ({
@@ -526,9 +541,10 @@ async function verifyWorkspaceChromeThemes(
       });
     }
   } finally {
-    await page.evaluate(({ dark, colorblind }) => {
+    await page.evaluate(({ dark, themeId }) => {
+      if (themeId) document.documentElement.dataset.theme = themeId;
+      else delete document.documentElement.dataset.theme;
       document.documentElement.classList.toggle('dark', dark);
-      document.documentElement.classList.toggle('colorblind', colorblind);
     }, originalClasses);
   }
 }
@@ -585,9 +601,10 @@ async function dragChatToWindow(
     await page.mouse.move(sourceX + 24, sourceY, { steps: 4 });
     await page.mouse.move(targetX, targetY, { steps: 20 });
     await target.locator('[data-workspace-window-drop-layer]').waitFor({ state: 'visible' });
-    const expectedLabel = input.expectBlocked
-      ? '4 windows max'
-      : (input.expectedLabel ?? chatDropLabel(targetKind));
+    let expectedLabel = input.expectedLabel;
+    if (!expectedLabel) {
+      expectedLabel = input.expectBlocked ? 'Too small to split.' : chatDropLabel(targetKind);
+    }
     const label = target.getByText(expectedLabel, { exact: true });
     await nudgePointerUntilVisible(
       page,
@@ -633,40 +650,122 @@ async function nudgePointerUntilVisible(
   );
 }
 
-async function verifyCanonicalSeparatorClearance(
+async function verifyChatFilesSeparatorGeometry(
   page: Page,
   chatWindowId: string,
   filesWindowId: string,
+  pointerMode: 'fine-only' | 'hybrid',
 ): Promise<void> {
   const resizeHitArea = page
     .getByRole('separator', { name: 'Resize windows' })
     .first()
     .locator('[data-workspace-window-resize-hit-area]');
   const chatContent = page.locator(`[data-workspace-window-content="${chatWindowId}"]`);
+  const filesContent = page.locator(`[data-workspace-window-content="${filesWindowId}"]`);
   const composerBody = page.locator('[data-workspace-live-chat-body]');
+  const fileViewport = page.locator(
+    `[data-workspace-window-id="${filesWindowId}"] [data-file-tree-grid]`,
+  );
   const disclosure = page
     .locator(`[data-workspace-window-id="${filesWindowId}"] button.file-tree-disclosure-slot`)
     .first();
   await disclosure.waitFor({ state: 'visible' });
-  const [hitAreaBox, chatContentBox, composerBodyBox, disclosureBox] = await Promise.all([
-    resizeHitArea.boundingBox(),
-    chatContent.boundingBox(),
-    composerBody.boundingBox(),
-    disclosure.boundingBox(),
-  ]);
-  if (!hitAreaBox || !chatContentBox || !composerBodyBox || !disclosureBox) {
-    throw new Error('Missing canonical separator clearance geometry.');
+  const [hitAreaBox, chatContentBox, filesContentBox, composerBodyBox, disclosureBox] =
+    await Promise.all([
+      resizeHitArea.boundingBox(),
+      chatContent.boundingBox(),
+      filesContent.boundingBox(),
+      composerBody.boundingBox(),
+      disclosure.boundingBox(),
+    ]);
+  if (!hitAreaBox || !chatContentBox || !filesContentBox || !composerBodyBox || !disclosureBox) {
+    throw new Error('Missing Chat/Files separator geometry.');
   }
 
-  expect(hitAreaBox.width).toBeGreaterThanOrEqual(24);
-  expect(hitAreaBox.x).toBeGreaterThanOrEqual(chatContentBox.x + chatContentBox.width);
-  expect(hitAreaBox.x + hitAreaBox.width).toBeLessThan(disclosureBox.x);
+  const chatContentRight = chatContentBox.x + chatContentBox.width;
+  const hitAreaRight = hitAreaBox.x + hitAreaBox.width;
+  if (pointerMode === 'fine-only') {
+    expect(Math.abs(chatContentRight - filesContentBox.x)).toBeLessThanOrEqual(1);
+    expect(hitAreaBox.width).toBeLessThanOrEqual(6);
+    expect(hitAreaBox.x).toBeLessThan(chatContentRight);
+    expect(hitAreaRight).toBeGreaterThan(chatContentRight);
+  } else {
+    expect(Math.abs(filesContentBox.x - chatContentRight - 24)).toBeLessThanOrEqual(1);
+    expect(hitAreaBox.width).toBeGreaterThanOrEqual(24);
+    expect(Math.abs(hitAreaBox.x - chatContentRight)).toBeLessThanOrEqual(1);
+    expect(Math.abs(hitAreaRight - filesContentBox.x)).toBeLessThanOrEqual(1);
+  }
+  expect(hitAreaRight).toBeLessThan(disclosureBox.x);
   expect(Math.abs(composerBodyBox.x - chatContentBox.x)).toBeLessThanOrEqual(1);
   expect(
-    Math.abs(
-      composerBodyBox.x + composerBodyBox.width - (chatContentBox.x + chatContentBox.width),
-    ),
+    Math.abs(composerBodyBox.x + composerBodyBox.width - chatContentRight),
   ).toBeLessThanOrEqual(1);
+  expect(
+    await fileViewport.evaluate(
+      (element) => getComputedStyle(element, '::-webkit-scrollbar').width,
+    ),
+  ).toBe('12px');
+}
+
+async function verifyChatScrollbarDragDoesNotResizePartition(
+  page: Page,
+  chatWindowId: string,
+): Promise<void> {
+  const chatWindow = page.locator(`[data-workspace-window-id="${chatWindowId}"]`);
+  const feedContent = chatWindow.locator('[data-chat-feed-content]');
+  const viewportSelector =
+    `[data-workspace-window-id="${chatWindowId}"] [data-chat-scroll-viewport]`;
+  const viewport = page.locator(viewportSelector);
+  const scrollbar = chatWindow.locator('[data-chat-feed-scrollbar]');
+  const thumb = scrollbar.locator('[data-slot="scroll-area-thumb"]');
+  const separator = page.getByRole('separator', { name: 'Resize windows' }).first();
+  const resizeHitArea = separator.locator('[data-workspace-window-resize-hit-area]');
+  const initialSeparatorRatio = await separator.getAttribute('aria-valuenow');
+
+  await feedContent.evaluate((element) => {
+    element.style.minHeight = '2000px';
+  });
+  try {
+    await thumb.waitFor({ state: 'visible' });
+    // The wheel gesture unpins the feed before the test fixes the exact starting offset.
+    await viewport.hover();
+    await page.mouse.wheel(0, -100_000);
+    await viewport.evaluate((element) => element.scrollTo({ top: 0 }));
+    await page.waitForFunction(
+      (selector) => document.querySelector<HTMLElement>(selector)?.scrollTop === 0,
+      viewportSelector,
+    );
+    const initialViewportOffset = await viewport.evaluate((element) => element.scrollTop);
+    const [thumbBox, hitAreaBox] = await Promise.all([
+      thumb.boundingBox(),
+      resizeHitArea.boundingBox(),
+    ]);
+    if (!thumbBox || !hitAreaBox || !initialSeparatorRatio) {
+      throw new Error('Missing scrollbar drag geometry.');
+    }
+    expect(thumbBox.x + thumbBox.width).toBeLessThanOrEqual(hitAreaBox.x + 1);
+
+    const x = thumbBox.x + thumbBox.width / 2;
+    const y = thumbBox.y + thumbBox.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x, y + 80, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForFunction(
+      ({ selector, previousOffset }) =>
+        (document.querySelector<HTMLElement>(selector)?.scrollTop ?? 0) > previousOffset,
+      {
+        selector: viewportSelector,
+        previousOffset: initialViewportOffset,
+      },
+    );
+    expect(await separator.getAttribute('aria-valuenow')).toBe(initialSeparatorRatio);
+  } finally {
+    await feedContent.evaluate((element) => {
+      element.style.removeProperty('min-height');
+    });
+    await viewport.evaluate((element) => element.scrollTo({ top: 0 }));
+  }
 }
 
 function chatDropLabel(target: ChatDropTarget): string {
@@ -795,8 +894,329 @@ async function resizeFirstPartition(page: Page): Promise<{ value: string; persis
 }
 
 describe('Chromium workspace windows', () => {
-  test('drags Chat onto any window, blocks the cap, and persists pointer resizing', async () => {
+  test('keeps full tab titles ahead of adaptive add actions', async () => {
+    await withChromiumFixture('workspace-window-adaptive-add-actions', async (fixture) => {
+      await fixture.page.setViewportSize({ width: 1440, height: 900 });
+      await fixture.page.evaluate(() => {
+        document.documentElement.style.fontSize = '20px';
+      });
+      const chatId = await createChat(fixture, 'workspace-window-adaptive-add-actions');
+      await openChat(fixture, chatId);
+      await collapseCanonicalFilesWindow(fixture.page);
+      const windowId = await fixture.page
+        .locator('[data-workspace-window-current="true"]')
+        .getAttribute('data-workspace-window-id');
+      if (!windowId) throw new Error('Missing adaptive-action workspace window.');
+
+      const titlebar = fixture.page.locator(`[data-workspace-window-titlebar="${windowId}"]`);
+      const addControls = titlebar.locator(`[data-workspace-window-add-controls="${windowId}"]`);
+      const tabViewport = fixture.page.locator(`[data-workspace-window-tabs="${windowId}"]`);
+      const selectedTab = tabViewport.getByRole('tab');
+      expect(await selectedTab.count()).toBe(1);
+      const tabViewportBounds = await tabViewport.boundingBox();
+      if (!tabViewportBounds) throw new Error('Missing adaptive-action tab viewport bounds.');
+      await tabViewport.click({
+        button: 'right',
+        position: { x: tabViewportBounds.width - 4, y: tabViewportBounds.height / 2 },
+      });
+      const tabContextMenu = fixture.page.locator('[data-workspace-window-tab-context-menu]');
+      await tabContextMenu.waitFor({ state: 'visible' });
+      const composer = fixture.page.locator('textarea[placeholder="Reply..."]');
+      await composer.click();
+      await tabContextMenu.waitFor({ state: 'detached' });
+      expect(await composer.evaluate((element) => element === document.activeElement)).toBe(true);
+
+      await tabViewport.click({
+        button: 'right',
+        position: { x: tabViewportBounds.width - 4, y: tabViewportBounds.height / 2 },
+      });
+      await tabContextMenu.waitFor({ state: 'visible' });
+      await fixture.page.keyboard.press('Escape');
+      await tabContextMenu.waitFor({ state: 'detached' });
+      expect(await selectedTab.evaluate((element) => element === document.activeElement)).toBe(true);
+
+      await selectedTab.focus();
+      await fixture.page.keyboard.press('Shift+F10');
+      await tabContextMenu.waitFor({ state: 'visible' });
+      await fixture.page.keyboard.press('Tab');
+      await tabContextMenu.waitFor({ state: 'detached' });
+      expect(
+        await addControls
+          .locator('button')
+          .first()
+          .evaluate((element) => element === document.activeElement),
+      ).toBe(true);
+
+      await selectedTab.focus();
+      await fixture.page.keyboard.press('Shift+F10');
+      await tabContextMenu.waitFor({ state: 'visible' });
+      await fixture.page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
+      const renameDialog = fixture.page.locator('[data-slot="dialog-content"]');
+      await renameDialog.waitFor({ state: 'visible' });
+      expect(
+        await renameDialog.evaluate((element) => element.contains(document.activeElement)),
+      ).toBe(true);
+      await fixture.page.keyboard.press('Escape');
+      await renameDialog.waitFor({ state: 'detached' });
+
+      await clickWorkspaceWindowAddAction(fixture.page, 'Open Chat Map', windowId);
+      await fixture.page.waitForFunction(
+        (expectedWindowId) =>
+          document.querySelectorAll(
+            `[data-workspace-window-tabs="${expectedWindowId}"] [role="tab"]`,
+          ).length === 2,
+        windowId,
+      );
+
+      await fixture.page.waitForFunction((expectedWindowId) => {
+        const workspaceWindow = document.querySelector<HTMLElement>(
+          `[data-workspace-window-id="${expectedWindowId}"]`,
+        );
+        return (
+          workspaceWindow
+            ?.querySelector('[data-workspace-window-tabs]')
+            ?.getAttribute('data-workspace-tab-label-mode') === 'full' &&
+          (workspaceWindow?.querySelectorAll('[data-workspace-window-add-inline]').length ?? 0) > 2
+        );
+      }, windowId);
+      const wideInlineCount = await addControls
+        .locator('[data-workspace-window-add-inline]')
+        .count();
+      expect(wideInlineCount).toBeGreaterThan(2);
+      expect(await addControls.locator('[data-workspace-window-add-trigger]').count()).toBe(0);
+      expect(
+        await addControls.evaluate((element) => {
+          const control = element.querySelector<HTMLElement>('button');
+          return {
+            controlWidth: control?.getBoundingClientRect().width,
+            gap: Number.parseFloat(getComputedStyle(element).columnGap),
+          };
+        }),
+      ).toEqual({ controlWidth: 28, gap: 2 });
+
+      await titlebar.evaluate((element) => {
+        const header = element as HTMLElement;
+        const tabViewport = header.querySelector<HTMLElement>('[data-workspace-window-tabs]');
+        const actionControls = header.querySelector<HTMLElement>(
+          '[data-workspace-window-add-controls]',
+        );
+        const measuredTabs = [
+          ...header.querySelectorAll<HTMLElement>('[data-window-tab-measure-id]'),
+        ];
+        if (!tabViewport || !actionControls || measuredTabs.length === 0) {
+          throw new Error('Adaptive title-bar measurements are incomplete.');
+        }
+        const naturalTabWidth = measuredTabs.reduce(
+          (width, tab, index) =>
+            width +
+            tab.getBoundingClientRect().width +
+            (index > 0 ? Number.parseFloat(getComputedStyle(tabViewport).columnGap) : 0),
+          0,
+        );
+        const fixedWidth =
+          header.getBoundingClientRect().width -
+          tabViewport.getBoundingClientRect().width -
+          actionControls.getBoundingClientRect().width;
+        const inlineButton = actionControls.querySelector<HTMLElement>(
+          '[data-workspace-window-add-inline]',
+        );
+        if (!inlineButton) throw new Error('Adaptive title bar has no inline action to measure.');
+        const controlWidth = inlineButton.getBoundingClientRect().width;
+        const controlGap = Number.parseFloat(getComputedStyle(actionControls).columnGap);
+        const twoInlineActionsAndMenuWidth = controlWidth * 3 + controlGap * 2;
+        header.style.width = `${Math.ceil(fixedWidth + naturalTabWidth + twoInlineActionsAndMenuWidth + 1)}px`;
+      });
+      await fixture.page.waitForFunction((expectedWindowId) => {
+        const workspaceWindow = document.querySelector<HTMLElement>(
+          `[data-workspace-window-id="${expectedWindowId}"]`,
+        );
+        return (
+          workspaceWindow
+            ?.querySelector('[data-workspace-window-tabs]')
+            ?.getAttribute('data-workspace-tab-label-mode') === 'full' &&
+          workspaceWindow?.querySelectorAll('[data-workspace-window-add-inline]').length === 2 &&
+          workspaceWindow?.querySelector('[data-workspace-window-add-trigger]') !== null
+        );
+      }, windowId);
+
+      const inlineLabels = await addControls
+        .locator('[data-workspace-window-add-inline]')
+        .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('aria-label')));
+      await addControls.locator('[data-workspace-window-add-trigger]').click();
+      const menu = fixture.page.locator(`[data-workspace-window-add-menu="${windowId}"]`);
+      const menuLabels = await menu
+        .getByRole('menuitem')
+        .evaluateAll((items) => items.map((item) => item.textContent?.trim() ?? ''));
+      expect(menuLabels).toHaveLength(wideInlineCount - 2);
+      expect(menuLabels.some((label) => inlineLabels.includes(label))).toBe(false);
+
+      const promotedMenuAction = menu.getByRole('menuitem').first();
+      const promotedActionId = await promotedMenuAction.getAttribute(
+        'data-workspace-window-add-action',
+      );
+      if (!promotedActionId) throw new Error('Overflow action has no stable identity.');
+      await menu.press('Home');
+      expect(
+        await promotedMenuAction.evaluate((element) => element === document.activeElement),
+      ).toBe(true);
+      await titlebar.evaluate((element) => {
+        const header = element as HTMLElement;
+        header.style.width = `${header.getBoundingClientRect().width + 30}px`;
+      });
+      await fixture.page.waitForFunction(
+        ({ expectedActionId, expectedWindowId }) => {
+          const workspaceWindow = document.querySelector<HTMLElement>(
+            `[data-workspace-window-id="${expectedWindowId}"]`,
+          );
+          const promotedControl = workspaceWindow?.querySelector<HTMLElement>(
+            `[data-workspace-window-add-inline][data-workspace-window-add-action="${expectedActionId}"]`,
+          );
+          return (
+            promotedControl === document.activeElement &&
+            workspaceWindow?.querySelectorAll('[data-workspace-window-add-inline]').length === 3 &&
+            workspaceWindow?.querySelector('[data-workspace-window-add-trigger]') !== null
+          );
+        },
+        { expectedActionId: promotedActionId, expectedWindowId: windowId },
+      );
+      await menu.waitFor({ state: 'detached' });
+      await fixture.page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+      );
+      expect(
+        await addControls
+          .locator(`[data-workspace-window-add-action="${promotedActionId}"]`)
+          .evaluate((element) => element === document.activeElement),
+      ).toBe(true);
+
+      await titlebar.evaluate((element) => {
+        const header = element as HTMLElement;
+        header.style.width = `${header.getBoundingClientRect().width - 30}px`;
+      });
+      await fixture.page.waitForFunction((expectedWindowId) => {
+        const workspaceWindow = document.querySelector<HTMLElement>(
+          `[data-workspace-window-id="${expectedWindowId}"]`,
+        );
+        return (
+          workspaceWindow?.querySelectorAll('[data-workspace-window-add-inline]').length === 2 &&
+          workspaceWindow?.querySelector('[data-workspace-window-add-trigger]') !== null
+        );
+      }, windowId);
+      await addControls.locator('[data-workspace-window-add-trigger]').click();
+      const retainedMenuAction = menu.getByRole('menuitem').nth(1);
+      const retainedActionId = await retainedMenuAction.getAttribute(
+        'data-workspace-window-add-action',
+      );
+      if (!retainedActionId) throw new Error('Retained overflow action has no stable identity.');
+      await retainedMenuAction.hover({ position: { x: 2, y: 10 } });
+      await menu.press('Home');
+      await fixture.page.keyboard.press('ArrowDown');
+      expect(
+        await retainedMenuAction.evaluate((element) => element === document.activeElement),
+      ).toBe(true);
+      await titlebar.evaluate((element) => {
+        const header = element as HTMLElement;
+        header.style.width = `${header.getBoundingClientRect().width + 30}px`;
+      });
+      await fixture.page.waitForFunction(
+        ({ expectedActionId, expectedWindowId }) => {
+          const workspaceWindow = document.querySelector<HTMLElement>(
+            `[data-workspace-window-id="${expectedWindowId}"]`,
+          );
+          const openMenu = [
+            ...document.querySelectorAll<HTMLElement>('[data-workspace-window-add-menu]'),
+          ].find(
+            (element) =>
+              element.dataset.workspaceWindowAddMenu === expectedWindowId &&
+              element.dataset.state === 'open',
+          );
+          const retainedAction = openMenu?.querySelector<HTMLElement>(
+            `[data-workspace-window-add-action="${expectedActionId}"]`,
+          );
+          return (
+            retainedAction === document.activeElement &&
+            workspaceWindow?.querySelectorAll('[data-workspace-window-add-inline]').length === 3 &&
+            workspaceWindow?.querySelector('[data-workspace-window-add-trigger]') !== null
+          );
+        },
+        { expectedActionId: retainedActionId, expectedWindowId: windowId },
+      );
+      await fixture.page.keyboard.press('Escape');
+      await menu.waitFor({ state: 'detached' });
+
+      await titlebar.evaluate((element) => (element as HTMLElement).style.removeProperty('width'));
+      await fixture.page.waitForFunction(
+        ({ expectedCount, expectedWindowId }) => {
+          const workspaceWindow = document.querySelector<HTMLElement>(
+            `[data-workspace-window-id="${expectedWindowId}"]`,
+          );
+          return (
+            workspaceWindow?.querySelectorAll('[data-workspace-window-add-inline]').length ===
+              expectedCount &&
+            workspaceWindow?.querySelector('[data-workspace-window-add-trigger]') === null
+          );
+        },
+        { expectedCount: wideInlineCount, expectedWindowId: windowId },
+      );
+      fixture.assertNoBrowserErrors();
+    });
+  });
+
+  test('keeps sole-tab submenu traversal relative to the selected tab', async () => {
+    await withChromiumFixture('workspace-window-sole-tab-submenu-focus', async (fixture) => {
+      const chatId = await createChat(fixture, 'workspace-window-sole-tab-submenu-focus');
+      await openChat(fixture, chatId);
+      await collapseCanonicalFilesWindow(fixture.page);
+      const terminalWindowId = await openNewWindow(fixture.page, 'New Terminal');
+      const terminalWindow = fixture.page.locator(
+        `[data-workspace-window-id="${terminalWindowId}"]`,
+      );
+      const selectedTab = terminalWindow.getByRole('tab');
+      const firstAddControl = terminalWindow
+        .locator('[data-workspace-window-add-controls] button')
+        .first();
+      const contextMenu = fixture.page.locator('[data-workspace-window-tab-context-menu]');
+
+      expect(await selectedTab.count()).toBe(1);
+      await selectedTab.focus();
+      await fixture.page.keyboard.press('Shift+F10');
+      await contextMenu.waitFor({ state: 'visible' });
+      await fixture.page.getByRole('menuitem', { name: /Font size/ }).hover();
+      const fontSizeOption = fixture.page.getByRole('menuitemradio').first();
+      await fontSizeOption.waitFor({ state: 'visible' });
+      await fontSizeOption.focus();
+      await fixture.page.keyboard.press('Tab');
+      await contextMenu.waitFor({ state: 'detached' });
+      expect(await firstAddControl.evaluate((element) => element === document.activeElement)).toBe(
+        true,
+      );
+
+      await selectedTab.focus();
+      await fixture.page.keyboard.press('Shift+Tab');
+      const previousTabStop = fixture.page.locator(':focus');
+      await previousTabStop.evaluate((element) => {
+        element.setAttribute('data-sole-tab-previous-focus', '');
+      });
+      await selectedTab.focus();
+      await fixture.page.keyboard.press('Shift+F10');
+      await contextMenu.waitFor({ state: 'visible' });
+      await fixture.page.getByRole('menuitem', { name: /Font size/ }).hover();
+      await fontSizeOption.waitFor({ state: 'visible' });
+      await fontSizeOption.focus();
+      await fixture.page.keyboard.press('Shift+Tab');
+      await contextMenu.waitFor({ state: 'detached' });
+      expect(
+        await fixture.page
+          .locator('[data-sole-tab-previous-focus]')
+          .evaluate((element) => element === document.activeElement),
+      ).toBe(true);
+      fixture.assertNoBrowserErrors();
+    }, undefined, { serverEnvironment: { GARCON_TERMINAL_SHELL: '/usr/bin/cat' } });
+  });
+
+  test('drags Chat onto any window, enforces split geometry, and persists pointer resizing', async () => {
     await withChromiumFixture('workspace-window-native-dnd-resize', async (fixture, markPhase) => {
+      await fixture.page.setViewportSize({ width: 1440, height: 900 });
       await createGitFixture(fixture.integration.dirs.project);
       await mkdir(join(fixture.integration.dirs.project, 'src'));
       await writeFile(
@@ -810,7 +1230,15 @@ describe('Chromium workspace windows', () => {
         'workspace-window-chat-a-with-a-deliberately-long-title-for-tab-measurement',
       );
       const chatB = await createChat(fixture, 'workspace-window-chat-b');
+      const chatC = await createChat(fixture, 'workspace-window-chat-c');
+      const chatD = await createChat(fixture, 'workspace-window-chat-d');
       await openChat(fixture, chatA);
+      await fixture.page.locator('.workspace-host-region').waitFor();
+      expect(
+        await fixture.page
+          .locator('.workspace-host-region')
+          .evaluate((element) => element.getBoundingClientRect().width),
+      ).toBe(1120);
       await fixture.page
         .locator(`[data-sidebar-virtual-row="${chatB}"]`)
         .waitFor({ state: 'visible' });
@@ -819,11 +1247,18 @@ describe('Chromium workspace windows', () => {
         .getAttribute('data-workspace-window-id');
       if (!chatWindowId) throw new Error('Missing initial Chat window.');
       const filesWindowId = await canonicalFilesWindowId(fixture.page);
-      markPhase('verifying canonical separator clearance');
-      await verifyCanonicalSeparatorClearance(fixture.page, chatWindowId, filesWindowId);
+      markPhase('verifying canonical separator geometry');
+      await verifyChatFilesSeparatorGeometry(
+        fixture.page,
+        chatWindowId,
+        filesWindowId,
+        'fine-only',
+      );
       expect(await fixture.page.locator('[data-workspace-window-focus-ring]').count()).toBe(0);
       expect(
-        await fixture.page.locator(`[data-workspace-window-add-trigger="${chatWindowId}"]`).count(),
+        await fixture.page
+          .locator(`[data-workspace-window-add-controls="${chatWindowId}"]`)
+          .count(),
       ).toBe(1);
       expect(
         await fixture.page
@@ -879,6 +1314,7 @@ describe('Chromium workspace windows', () => {
         'move-new-right',
         'move-new-top',
         'move-new-bottom',
+        'close-other-windows',
         'close-tab',
       ]);
       expect(
@@ -969,14 +1405,25 @@ describe('Chromium workspace windows', () => {
         .getByText('echo:workspace-window-chat-b', { exact: true })
         .waitFor();
 
-      markPhase('replacing an occupied Chat with a sidebar Chat center drop');
+      markPhase('reusing an existing Chat from an occupied center drop');
       await dragChatToWindow(fixture.page, {
         chatId: chatA,
         windowId: filesWindowId,
         target: 'center',
-        expectedLabel: 'Replace existing chat',
+        expectedLabel: 'Show existing chat',
       });
-      await conversationPanel(fixture.page, filesWindowId)
+      await fixture.page.waitForFunction(
+        ({ expectedWindowId, unchangedWindowId }) =>
+          document
+            .querySelector('[data-workspace-window-current="true"]')
+            ?.getAttribute('data-workspace-window-id') === expectedWindowId &&
+          document
+            .querySelector(`[data-workspace-window-id="${unchangedWindowId}"]`)
+            ?.getAttribute('data-workspace-window-active-surface') ===
+            `chat-view:${unchangedWindowId}`,
+        { expectedWindowId: movedChatWindowId, unchangedWindowId: filesWindowId },
+      );
+      await conversationPanel(fixture.page, movedChatWindowId)
         .getByText(
           'echo:workspace-window-chat-a-with-a-deliberately-long-title-for-tab-measurement',
           { exact: true },
@@ -1041,10 +1488,10 @@ describe('Chromium workspace windows', () => {
           .getAttribute('data-workspace-window-active-surface'),
       ).toBe('singleton:files');
 
-      markPhase('opening a fourth window with a sidebar Chat copy');
+      markPhase('opening a fourth window with an unassigned sidebar Chat');
       await dragChatToWindow(fixture.page, {
-        chatId: chatA,
-        windowId: filesWindowId,
+        chatId: chatC,
+        windowId: edgeChatWindowId,
         target: 'bottom',
       });
       await fixture.page.waitForFunction(
@@ -1092,9 +1539,9 @@ describe('Chromium workspace windows', () => {
         filesWindowId,
       );
 
-      markPhase('blocking Chat edge drag at four windows');
+      markPhase('blocking Chat edge drag when the target is too small');
       await dragChatToWindow(fixture.page, {
-        chatId: chatB,
+        chatId: chatD,
         windowId: filesWindowId,
         expectBlocked: true,
       });
@@ -1103,6 +1550,330 @@ describe('Chromium workspace windows', () => {
 
       fixture.assertNoBrowserErrors();
     });
+  });
+
+  test('protects split scrollbars on hybrid-pointer desktops', async () => {
+    const browser = await chromium.launch({
+      headless: true,
+      args: [HYBRID_POINTER_BLINK_SETTINGS],
+    });
+    try {
+      await withChromiumFixture(
+        'workspace-window-hybrid-pointer-resize',
+        async (fixture, markPhase) => {
+          await fixture.page.setViewportSize({ width: 1440, height: 900 });
+          await mkdir(join(fixture.integration.dirs.project, 'src'));
+          await writeFile(
+            join(fixture.integration.dirs.project, 'src', 'workspace.ts'),
+            'export const workspace = true;\n',
+            'utf8',
+          );
+          const chatId = await createChat(fixture, 'workspace-window-hybrid-pointer');
+          await openChat(fixture, chatId);
+          const chatWindowId = await fixture.page
+            .locator('[data-workspace-window-current="true"]')
+            .getAttribute('data-workspace-window-id');
+          if (!chatWindowId) throw new Error('Missing hybrid-pointer Chat window.');
+          const filesWindowId = await canonicalFilesWindowId(fixture.page);
+
+          markPhase('verifying hybrid pointer capabilities');
+          expect(
+            await fixture.page.evaluate(() => ({
+              primaryFine: matchMedia('(pointer: fine)').matches,
+              availableFine: matchMedia('(any-pointer: fine)').matches,
+              availableCoarse: matchMedia('(any-pointer: coarse)').matches,
+            })),
+          ).toEqual({ primaryFine: true, availableFine: true, availableCoarse: true });
+
+          markPhase('verifying protected separator and scrollbar drag');
+          await verifyChatFilesSeparatorGeometry(
+            fixture.page,
+            chatWindowId,
+            filesWindowId,
+            'hybrid',
+          );
+          await verifyChatScrollbarDragDoesNotResizePartition(fixture.page, chatWindowId);
+          fixture.assertNoBrowserErrors();
+        },
+        undefined,
+        {},
+        browser,
+      );
+    } finally {
+      await closeChromiumBrowser(browser);
+    }
+  });
+
+  test('closes all other windows from the menu and persists the kept window', async () => {
+    await withChromiumFixture('workspace-close-other-windows', async (fixture) => {
+      const { page } = fixture;
+      await page.setViewportSize({ width: 1600, height: 900 });
+      await createGitFixture(fixture.integration.dirs.project);
+      const chatId = await createChat(fixture, 'Synthetic close-other-windows fixture');
+      await openChat(fixture, chatId);
+      const keptWindowId = await page
+        .locator('[data-workspace-window-current="true"]')
+        .getAttribute('data-workspace-window-id');
+      if (!keptWindowId) throw new Error('Missing kept window');
+      await page
+        .locator('textarea[placeholder="Reply..."]')
+        .fill('Retained window draft');
+      await page.keyboard.press('Control+p');
+      await page.getByRole('combobox').fill('Switch to Git');
+      await page.getByRole('option', { name: /^Switch to Git/ }).click();
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-workspace-window-id]').length === 3,
+      );
+      await page
+        .locator(`[data-workspace-window-menu-trigger="${keptWindowId}"]`)
+        .click();
+      const action = page.getByRole('menuitem', {
+        name: 'Close all other windows',
+        exact: true,
+      });
+      expect(
+        await action.evaluate((element) =>
+          element.previousElementSibling?.getAttribute(
+            'data-workspace-window-tab-action',
+          ),
+        ),
+      ).toBe('move-new-bottom');
+      await action.click();
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-workspace-window-id]').length === 1,
+      );
+      expect(
+        await page
+          .locator('[data-workspace-window-current="true"]')
+          .getAttribute('data-workspace-window-id'),
+      ).toBe(keptWindowId);
+      expect(await page.locator('textarea[placeholder="Reply..."]').inputValue()).toBe(
+        'Retained window draft',
+      );
+      await page.waitForFunction(() => {
+        const raw = localStorage.getItem('workspace_layout_v2');
+        return raw !== null && JSON.parse(raw).root.type === 'window';
+      });
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.locator('[data-workspace-window-id]').waitFor();
+      expect(await page.locator('[data-workspace-window-id]').count()).toBe(1);
+      expect(
+        await page
+          .locator('[data-workspace-window-id]')
+          .getAttribute('data-workspace-window-id'),
+      ).toBe(keptWindowId);
+      await page
+        .locator(`[data-workspace-window-menu-trigger="${keptWindowId}"]`)
+        .click();
+      expect(
+        await page
+          .getByRole('menuitem', { name: 'Close all other windows', exact: true })
+          .getAttribute('aria-disabled'),
+      ).toBe('true');
+      fixture.assertNoBrowserErrors();
+    });
+  });
+
+  test('merges undersized windows and persists the surviving layout without moving focus', async () => {
+    await withChromiumFixture('workspace-window-pruning', async (fixture, markPhase) => {
+      const { page } = fixture;
+      await page.setViewportSize({ width: 1600, height: 900 });
+      await createGitFixture(fixture.integration.dirs.project);
+      const chatId = await createChat(fixture, 'synthetic-pruning-chat');
+      await openChat(fixture, chatId);
+      const current = page.locator('[data-workspace-window-current="true"]');
+      const id = await current.getAttribute('data-workspace-window-id');
+      await current.evaluate((element) =>
+        element.setAttribute('data-pruning-survivor', 'true'),
+      );
+      const composer = page.locator('textarea[placeholder="Reply..."]');
+      await composer.fill('Synthetic draft retained after pruning');
+      const filesId = await canonicalFilesWindowId(page);
+      markPhase('merging after resize settles');
+      await page.setViewportSize({ width: 800, height: 900 });
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-workspace-window-id]').length === 1,
+      );
+      expect(await current.getAttribute('data-workspace-window-id')).toBe(id);
+      expect(await current.getAttribute('data-pruning-survivor')).toBe('true');
+      expect(await composer.inputValue()).toBe('Synthetic draft retained after pruning');
+      expect(
+        await composer.evaluate((element) => document.activeElement === element),
+      ).toBe(true);
+      expect(
+        await page.locator('[data-workspace-window-id="' + filesId + '"]').count(),
+      ).toBe(0);
+      expect(await page.getByRole('tab', { name: 'Files', exact: true }).count()).toBe(1);
+      expect(await page.locator('[data-workspace-compact-switcher]').count()).toBe(0);
+      expect(await page.getByRole('separator', { name: 'Resize windows' }).count()).toBe(
+        0,
+      );
+      await page.waitForFunction(() => {
+        const raw = localStorage.getItem('workspace_layout_v2');
+        return raw !== null && JSON.parse(raw).root.type === 'window';
+      });
+      markPhase('growing and reloading do not recreate windows');
+      await page.setViewportSize({ width: 1600, height: 900 });
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.locator('[data-workspace-window-id]').waitFor();
+      expect(await page.locator('[data-workspace-window-id]').count()).toBe(1);
+      expect(
+        await page
+          .locator('[data-workspace-window-id]')
+          .getAttribute('data-workspace-window-id'),
+      ).toBe(id);
+      fixture.assertNoBrowserErrors();
+    });
+  });
+
+  test('moves the last Chat into the current Files window without losing its draft', async () => {
+    await withChromiumFixture(
+      'workspace-window-pruning-chat-transfer',
+      async (fixture) => {
+        const { page } = fixture;
+        await page.setViewportSize({ width: 1600, height: 900 });
+        await createGitFixture(fixture.integration.dirs.project);
+        const chatId = await createChat(fixture, 'synthetic-pruning-transfer-chat');
+        await openChat(fixture, chatId);
+        await page
+          .locator('textarea[placeholder="Reply..."]')
+          .fill('Draft survives Chat transfer');
+        const filesId = await canonicalFilesWindowId(page);
+        await page.locator(`[data-workspace-window-titlebar="${filesId}"]`).click({
+          position: { x: 20, y: 3 },
+        });
+        await page.setViewportSize({ width: 800, height: 900 });
+        await page.waitForFunction(
+          () => document.querySelectorAll('[data-workspace-window-id]').length === 1,
+        );
+        const survivor = page.locator('[data-workspace-window-current="true"]');
+        expect(await survivor.getAttribute('data-workspace-window-id')).toBe(filesId);
+        expect(await survivor.getAttribute('data-workspace-window-active-surface')).toBe(
+          'singleton:files',
+        );
+        await page
+          .locator(`[role="tab"][aria-controls="${filesId}-panel-chat-view:${filesId}"]`)
+          .click();
+        await page.waitForFunction(
+          () =>
+            document.querySelector<HTMLTextAreaElement>(
+              'textarea[placeholder="Reply..."]',
+            )?.value === 'Draft survives Chat transfer',
+        );
+        fixture.assertNoBrowserErrors();
+      },
+    );
+  });
+
+  test('clamps parent resizing before nested windows cross the minimum size', async () => {
+    await withChromiumFixture(
+      'workspace-window-nested-resize-bounds',
+      async (fixture, markPhase) => {
+        await fixture.page.setViewportSize({ width: 2240, height: 900 });
+        await createGitFixture(fixture.integration.dirs.project);
+        const chatId = await createChat(fixture, 'workspace-window-nested-resize-bounds');
+        await openChat(fixture, chatId);
+
+        markPhase('creating three nested horizontal windows');
+        const filesWindowId = await canonicalFilesWindowId(fixture.page);
+        await fixture.page
+          .locator(`[data-workspace-window-titlebar="${filesWindowId}"]`)
+          .click({ position: { x: 3, y: 3 } });
+        await waitForCurrentWorkspaceWindow(fixture.page, filesWindowId);
+        await openNewWindow(fixture.page, 'Open Git Workbench');
+        await fixture.page.waitForFunction(
+          () => document.querySelectorAll('[data-workspace-window-id]').length === 3,
+        );
+        const host = fixture.page.locator('.workspace-host-region');
+        expect(await host.evaluate((element) => element.getBoundingClientRect().width)).toBe(1920);
+        const verticalResizers = fixture.page.locator(
+          '[role="separator"][aria-label="Resize windows"][aria-orientation="vertical"]',
+        );
+        expect(await verticalResizers.count()).toBe(2);
+        const resizerPositions = await verticalResizers.evaluateAll((resizers) =>
+          resizers.map((resizer, index) => ({ index, left: resizer.getBoundingClientRect().left })),
+        );
+        const rootResizerIndex = resizerPositions.sort((left, right) => left.left - right.left)[0]
+          ?.index;
+        if (rootResizerIndex === undefined) throw new Error('Missing root workspace resizer.');
+        const rootResizer = verticalResizers.nth(rootResizerIndex);
+        await fixture.page.waitForFunction(() => {
+          const raw = localStorage.getItem('workspace_layout_v2');
+          if (!raw) return false;
+          let windowCount = 0;
+          const visit = (node: unknown): void => {
+            if (!node || typeof node !== 'object') return;
+            const candidate = node as { type?: unknown; children?: unknown[] };
+            if (candidate.type === 'window') {
+              windowCount += 1;
+              return;
+            }
+            candidate.children?.forEach(visit);
+          };
+          visit((JSON.parse(raw) as { root?: unknown }).root);
+          return windowCount === 3;
+        });
+        const initialPersisted = await fixture.page.evaluate(() =>
+          localStorage.getItem('workspace_layout_v2'),
+        );
+        if (!initialPersisted) throw new Error('Workspace layout was not persisted.');
+
+        markPhase('dragging the parent partition to its nested minimum');
+        const rootBounds = await rootResizer.boundingBox();
+        if (!rootBounds) throw new Error('Root workspace resizer has no bounds.');
+        const rootMaximum = await rootResizer.getAttribute('aria-valuemax');
+        if (!rootMaximum) throw new Error('Root workspace resizer has no maximum.');
+        await fixture.page.mouse.move(
+          rootBounds.x + rootBounds.width / 2,
+          rootBounds.y + rootBounds.height / 2,
+        );
+        await fixture.page.mouse.down();
+        await fixture.page.mouse.move(rootBounds.x + 1000, rootBounds.y + rootBounds.height / 2, {
+          steps: 20,
+        });
+        await fixture.page.mouse.up();
+        await fixture.page.waitForFunction(
+          ({ expectedIndex, expectedMaximum }) =>
+            document
+              .querySelectorAll(
+                '[role="separator"][aria-label="Resize windows"][aria-orientation="vertical"]',
+              )
+              [expectedIndex]?.getAttribute('aria-valuenow') === expectedMaximum,
+          { expectedIndex: rootResizerIndex, expectedMaximum: rootMaximum },
+        );
+        const clampedWidths = await fixture.page
+          .locator(WINDOW_SELECTOR)
+          .evaluateAll((windows) =>
+            windows.map((workspaceWindow) => workspaceWindow.getBoundingClientRect().width),
+          );
+        expect(Math.floor(Math.min(...clampedWidths))).toBeGreaterThanOrEqual(240);
+        expect(await workspaceWindowIds(fixture.page)).toHaveLength(3);
+        await fixture.page.waitForFunction(
+          (previous) => localStorage.getItem('workspace_layout_v2') !== previous,
+          initialPersisted,
+        );
+        const resizedPersisted = await fixture.page.evaluate(() =>
+          localStorage.getItem('workspace_layout_v2'),
+        );
+
+        markPhase('restoring the bounded nested ratio');
+        await fixture.page.reload({ waitUntil: 'domcontentloaded' });
+        await fixture.page.waitForFunction(
+          () => document.querySelectorAll('[data-workspace-window-id]').length === 3,
+        );
+        const restoredWidths = await fixture.page
+          .locator(WINDOW_SELECTOR)
+          .evaluateAll((windows) =>
+            windows.map((workspaceWindow) => workspaceWindow.getBoundingClientRect().width),
+          );
+        expect(Math.floor(Math.min(...restoredWidths))).toBeGreaterThanOrEqual(240);
+        expect(await workspaceWindowIds(fixture.page)).toHaveLength(3);
+        expect(await fixture.page.evaluate(() => localStorage.getItem('workspace_layout_v2'))).toBe(
+          resizedPersisted,
+        );
+        fixture.assertNoBrowserErrors();
+      },
+    );
   });
 
   test('reveals and isolates inline close controls on multiplexed tabs', async () => {
@@ -1159,11 +1930,12 @@ describe('Chromium workspace windows', () => {
       await fileTab.focus();
       await waitForCloseOpacity('1');
       await fixture.page.keyboard.press('Tab');
-      expect(
-        await fixture.page
-          .locator(`[data-workspace-window-add-trigger="${windowId}"]`)
-          .evaluate((element) => document.activeElement === element),
-      ).toBe(true);
+      const firstAddControl = fixture.page
+        .locator(`[data-workspace-window-add-controls="${windowId}"] button`)
+        .first();
+      expect(await firstAddControl.evaluate((element) => document.activeElement === element)).toBe(
+        true,
+      );
       await fixture.page.keyboard.press('Shift+Tab');
       expect(await fileTab.evaluate((element) => document.activeElement === element)).toBe(true);
 
@@ -1342,7 +2114,9 @@ describe('Chromium workspace windows', () => {
       await terminalTab.hover();
       await closeButton.click();
       await closeButton.waitFor({ state: 'detached' });
-      await fixture.page.locator(`[data-workspace-window-add-trigger="${windowId}"]`).click();
+      await fixture.page
+        .locator(`[data-workspace-window-add-terminal-trigger="${windowId}"]`)
+        .click();
       await fixture.page
         .getByRole('menuitem', { name: terminalLabel, exact: true })
         .waitFor({ state: 'visible' });

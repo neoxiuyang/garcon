@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GARCON_WS_AUTH_PROTOCOL_PREFIX, GARCON_WS_PROTOCOL } from '$shared/ws-auth';
 import type { ChatProcessingEntry, ChatProcessingPhase } from '$shared/chat-types';
-import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions.svelte';
+import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions-contract';
 import { ChatProcessingReconciler } from '../chat-processing-reconciler.svelte';
 import { WsConnection } from '../connection.svelte';
 
@@ -594,7 +594,7 @@ describe('WsConnection', () => {
 		connection.disconnect();
 	});
 
-	it('forces reconnect when a heartbeat pong is not received', async () => {
+	it('forces reconnect when two consecutive heartbeat pongs are not received', async () => {
 		const connection = new WsConnection();
 
 		connection.connect('token');
@@ -603,6 +603,14 @@ describe('WsConnection', () => {
 
 		await vi.advanceTimersByTimeAsync(15_000);
 		expect(lastSentPayload(first)).toMatchObject({ type: 'ws-ping' });
+		const firstPing = lastSentPayload(first).clientRequestId;
+
+		await vi.advanceTimersByTimeAsync(6_000);
+		await flushPromises();
+
+		expect(first.close).not.toHaveBeenCalled();
+		expect(lastSentPayload(first)).toMatchObject({ type: 'ws-ping' });
+		expect(lastSentPayload(first).clientRequestId).not.toBe(firstPing);
 
 		await vi.advanceTimersByTimeAsync(6_000);
 		await flushPromises();
@@ -620,6 +628,35 @@ describe('WsConnection', () => {
 			`${GARCON_WS_AUTH_PROTOCOL_PREFIX}stored-token`,
 		]);
 
+		connection.disconnect();
+	});
+
+	it('keeps the socket when the retry after a missed pong is answered', async () => {
+		const connection = new WsConnection();
+		connection.connect('token');
+		const socket = mockSockets[0];
+		socket.open();
+
+		await vi.advanceTimersByTimeAsync(15_000);
+		await vi.advanceTimersByTimeAsync(6_000);
+		await flushPromises();
+		const retry = lastSentPayload(socket);
+		expect(retry).toMatchObject({ type: 'ws-ping' });
+		socket.message({
+			type: 'ws-pong',
+			clientRequestId: retry.clientRequestId,
+			sentAt: retry.sentAt,
+			serverTime: '2026-06-17T00:00:00.000Z',
+			serverInstanceId: 'server-instance-test',
+			processing: { outcome: 'snapshot', chats: [] },
+		});
+		await flushPromises();
+		await vi.advanceTimersByTimeAsync(6_000);
+		await flushPromises();
+
+		expect(socket.close).not.toHaveBeenCalled();
+		expect(connection.isConnected).toBe(true);
+		expect(mockSockets).toHaveLength(1);
 		connection.disconnect();
 	});
 
@@ -646,7 +683,8 @@ describe('WsConnection', () => {
 		expect(connection.isConnected).toBe(true);
 		expect(mockSockets).toHaveLength(1);
 
-		await vi.advanceTimersByTimeAsync(21_000);
+		// The next heartbeat and its retry both go unanswered.
+		await vi.advanceTimersByTimeAsync(27_000);
 		await flushPromises();
 		expect(first.close).toHaveBeenCalledOnce();
 		expect(mockSockets).toHaveLength(2);
@@ -782,6 +820,99 @@ describe('WsConnection', () => {
 		connection.disconnect();
 	});
 
+	it('keeps a progress request alive while correlated progress arrives', async () => {
+		const connection = new WsConnection();
+		connection.connect('token');
+		const socket = mockSockets[0];
+		socket.open();
+		const onProgress = vi.fn();
+
+		const request = connection.sendProgressRequest(
+			{ type: 'chat-reload', chatId: 'chat-1' },
+			{ type: 'chat-reload-progress', idleTimeoutMs: 30_000, onProgress },
+		);
+		expect(lastSentPayload(socket)).toMatchObject({
+			type: 'chat-reload',
+			clientRequestId: request.clientRequestId,
+		});
+		let settled = false;
+		void request.response.then(() => {
+			settled = true;
+		});
+		for (let second = 0; second < 90; second += 10) {
+			await vi.advanceTimersByTimeAsync(10_000);
+			socket.message({
+				type: 'chat-reload-progress',
+				clientRequestId: request.clientRequestId,
+				chatId: 'chat-1',
+				phase: 'reading',
+				rows: second,
+			});
+		}
+		expect(settled).toBe(false);
+		expect(onProgress).toHaveBeenCalledTimes(9);
+
+		socket.message({ type: 'chat-reloaded', clientRequestId: request.clientRequestId });
+		await expect(request.response).resolves.toMatchObject({ type: 'chat-reloaded' });
+		connection.disconnect();
+	});
+
+	it('fails a progress request once progress stops for the idle timeout', async () => {
+		const connection = new WsConnection();
+		connection.connect('token');
+		const socket = mockSockets[0];
+		socket.open();
+
+		// Shorter than the heartbeat interval, so only the request can expire.
+		const request = connection.sendProgressRequest(
+			{ type: 'chat-reload', chatId: 'chat-1' },
+			{ type: 'chat-reload-progress', idleTimeoutMs: 5_000, onProgress: vi.fn() },
+		);
+		const outcome = request.response.catch((error: unknown) => error);
+		try {
+			await vi.advanceTimersByTimeAsync(4_999);
+			socket.message({ type: 'chat-reload-progress', clientRequestId: request.clientRequestId });
+			await vi.advanceTimersByTimeAsync(4_999);
+			let expired = false;
+			void outcome.then(() => {
+				expired = true;
+			});
+			await flushPromises();
+			expect(expired).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+
+			expect(await outcome).toMatchObject({ message: 'WS request timed out: chat-reload' });
+		} finally {
+			connection.disconnect();
+		}
+	});
+
+	it('rejects correlated request errors with their structured code', async () => {
+		const connection = new WsConnection();
+		connection.connect('token');
+		const socket = mockSockets[0];
+		socket.open();
+
+		const request = connection.sendRequest({ type: 'chat-reload', chatId: 'chat-1' });
+		const { clientRequestId } = lastSentPayload(socket);
+		socket.message({
+			type: 'client-request-error',
+			clientRequestId,
+			requestType: 'chat-reload',
+			code: 'REQUEST_CANCELLED',
+			message: 'Reload cancelled',
+			retryable: true,
+		});
+
+		await expect(request).rejects.toMatchObject({
+			name: 'WsRequestError',
+			code: 'REQUEST_CANCELLED',
+			retryable: true,
+			message: 'REQUEST_CANCELLED: Reload cancelled',
+		});
+		connection.disconnect();
+	});
+
 	it('abandons offline sockets and reconnects immediately when the browser returns online', () => {
 		const connection = new WsConnection();
 
@@ -873,6 +1004,133 @@ describe('WsConnection', () => {
 
 		expect(stale.close).toHaveBeenCalledOnce();
 		expect(mockSockets).toHaveLength(2);
+		connection.disconnect();
+	});
+
+	it('retries when a connection attempt never settles', async () => {
+		vi.setSystemTime(0);
+		const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		const connection = new WsConnection();
+		connection.connect('token');
+		mockSockets[0].open();
+		mockSockets[0].closeFromServer();
+		await vi.advanceTimersByTimeAsync(250);
+		const stalled = mockSockets[1];
+
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		expect(stalled.close).toHaveBeenCalledOnce();
+		expect(connection.connectionStatus).toMatchObject({
+			phase: 'reconnecting',
+			reason: 'connect-timeout',
+			episodeId: 1,
+			reconnectAttempt: 2,
+			nextRetryAt: 11_050,
+			lastDisconnectedAt: 0,
+		});
+		expect(mockSockets).toHaveLength(2);
+
+		await vi.advanceTimersByTimeAsync(800);
+		expect(mockSockets).toHaveLength(3);
+		expect(warning).toHaveBeenCalledWith('WebSocket connection attempt timed out');
+		connection.disconnect();
+	});
+
+	it('defers a timed-out connection attempt while hidden until the page is visible', async () => {
+		let visibilityState: DocumentVisibilityState = 'visible';
+		vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibilityState);
+		vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		const connection = new WsConnection();
+		connection.connect('token');
+		const stalled = mockSockets[0];
+
+		visibilityState = 'hidden';
+		document.dispatchEvent(new Event('visibilitychange'));
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		expect(stalled.close).toHaveBeenCalledOnce();
+		expect(connection.connectionStatus).toMatchObject({
+			phase: 'reconnecting',
+			reason: 'connect-timeout',
+			nextRetryAt: null,
+		});
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(mockSockets).toHaveLength(1);
+
+		visibilityState = 'visible';
+		document.dispatchEvent(new Event('visibilitychange'));
+		expect(mockSockets).toHaveLength(2);
+		connection.disconnect();
+	});
+
+	it('clears the connect watchdog on disconnect', async () => {
+		const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		const connection = new WsConnection();
+		connection.connect('token');
+		await vi.advanceTimersByTimeAsync(5_000);
+
+		connection.disconnect();
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		expect(mockSockets).toHaveLength(1);
+		expect(mockSockets[0].close).toHaveBeenCalledOnce();
+		expect(connection.connectionStatus.phase).toBe('destroyed');
+		expect(warning).not.toHaveBeenCalledWith('WebSocket connection attempt timed out');
+	});
+
+	it('clears the connect watchdog when a replacement attempt starts', async () => {
+		vi.setSystemTime(0);
+		const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		const connection = new WsConnection();
+		connection.connect('token');
+		await vi.advanceTimersByTimeAsync(5_000);
+
+		connection.connect('token');
+		const replacement = mockSockets[1];
+		expect(mockSockets[0].close).toHaveBeenCalledOnce();
+
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(replacement.close).not.toHaveBeenCalled();
+		expect(connection.connectionStatus.phase).toBe('connecting');
+
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(replacement.close).toHaveBeenCalledOnce();
+		expect(warning).toHaveBeenCalledWith('WebSocket connection attempt timed out');
+		expect(connection.connectionStatus).toMatchObject({
+			phase: 'reconnecting',
+			reason: 'connect-timeout',
+			episodeId: 0,
+			reconnectAttempt: 1,
+			nextRetryAt: 15_250,
+			lastDisconnectedAt: 15_000,
+		});
+		connection.disconnect();
+	});
+
+	it('preserves the failed phase when a timed-out attempt outlives missing auth', async () => {
+		vi.setSystemTime(0);
+		vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		const connection = new WsConnection();
+		connection.connect('token');
+		await vi.advanceTimersByTimeAsync(5_000);
+
+		connection.connect(null);
+		expect(connection.connectionStatus).toMatchObject({
+			phase: 'failed',
+			reason: 'missing-auth',
+		});
+
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(mockSockets[0].close).toHaveBeenCalledOnce();
+		expect(connection.connectionStatus).toMatchObject({
+			phase: 'failed',
+			reason: 'connect-timeout',
+			episodeId: 0,
+			reconnectAttempt: 1,
+			nextRetryAt: 10_250,
+			lastDisconnectedAt: 5_000,
+		});
+		expect(mockSockets).toHaveLength(1);
 		connection.disconnect();
 	});
 });

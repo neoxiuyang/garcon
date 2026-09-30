@@ -33,31 +33,33 @@
 	import { chatViewSurfaceId } from '$lib/workspace/surface-types.js';
 	import ComposerSnippetPalette from './ComposerSnippetPalette.svelte';
 	import AgentSettingsControls from './AgentSettingsControls.svelte';
+	import NewChatPreambleControls from '../preambles/NewChatPreambleControls.svelte';
 	import ChatTagEditor from './ChatTagEditor.svelte';
 	import ChatTagToggleButton from './ChatTagToggleButton.svelte';
 	import {
 		getLocalSettings,
 		getAppShell,
 		getModelCatalog,
+		getExecutors,
 		getRemoteSettings,
 		getChatSessions,
 		getNotifications,
+		getPreambles,
 		getSnippets,
 		getTransientLayers,
 		getWorkspaceLayout,
 	} from '$lib/context';
 	import * as m from '$lib/paraglide/messages.js';
-	import DirectoryBrowser from './DirectoryBrowser.svelte';
+	import ProjectPathField from './ProjectPathField.svelte';
 	import ProjectPinnedPathList from './ProjectPinnedPathList.svelte';
-	import ProjectPinnedPathToggleButton from './ProjectPinnedPathToggleButton.svelte';
 	import GitWorktreePickerModal from '$lib/components/git/GitWorktreePickerModal.svelte';
 	import Loader2 from '@lucide/svelte/icons/loader-2';
-	import Check from '@lucide/svelte/icons/check';
 	import FileText from '@lucide/svelte/icons/file-text';
 	import FileVideo from '@lucide/svelte/icons/file-video';
 	import { CHAT_FILE_ATTACHMENT_MIME_TYPES } from '@garcon/common/attachments';
 	import X from '@lucide/svelte/icons/x';
 	import ComposerModelSelector from '$lib/components/model-selector/ComposerModelSelector.svelte';
+	import ExecutorSelector from '$lib/components/shared/ExecutorSelector.svelte';
 	import type {
 		ModelSelectorChange,
 		ModelSelectorMode,
@@ -69,7 +71,11 @@
 	} from '$lib/chat/composer/slash-commands.js';
 	import { SnippetExpansionController } from '$lib/snippets/snippet-expansion-controller.svelte.js';
 	import { ApiError } from '$lib/api/client.js';
-	import { snippetTemplateUsesArguments, type Snippet } from '$shared/snippets';
+	import { snippetTemplateUsesArguments } from '$shared/snippets';
+	import {
+		matchesSelectableSnippetExpansion,
+		type SelectableSnippet,
+	} from '$lib/snippets/selectable-snippet.js';
 	import { createClientChatId } from '$shared/client-chat-id';
 	import type { ChatId } from '$shared/chat-id';
 	import { transientLayerAttachment } from '$lib/workspace/transient-layer-action.js';
@@ -88,25 +94,30 @@
 
 	const localSettings = getLocalSettings();
 	const appShell = getAppShell();
-	const modelCatalog = getModelCatalog();
+	const rootModelCatalog = getModelCatalog();
+	const executors = getExecutors();
 	const remoteSettings = getRemoteSettings();
 	const sessions = getChatSessions();
 	const notifications = getNotifications();
+	const preambles = getPreambles();
 	const snippets = getSnippets();
 	const transientLayers = getTransientLayers();
 	const workspaceLayout = getWorkspaceLayout();
 	const newChatSurfaceId = $derived(chatViewSurfaceId(workspaceLayout.defaultWindowId));
-	const newChatAgentIds = $derived.by(() => {
-		const allAgentIds = modelCatalog.getSelectableAgents();
-		return localSettings.allowDirectChats ? allAgentIds : nonDirectAgentIds(allAgentIds);
-	});
-	const form = new NewChatFormState({
-		modelCatalog,
+	const form: NewChatFormState = new NewChatFormState({
+		modelCatalog: rootModelCatalog,
+		executors,
 		remoteSettings,
 		get selectableAgentIds() {
 			return newChatAgentIds;
 		},
 	});
+	const modelCatalog = $derived(rootModelCatalog.forExecutor(form.executorId));
+	function selectableAgentsForExecutor(executorId: string) {
+		const allAgentIds = rootModelCatalog.forExecutor(executorId).getSelectableAgents();
+		return localSettings.allowDirectChats ? allAgentIds : nonDirectAgentIds(allAgentIds);
+	}
+	const newChatAgentIds = $derived(selectableAgentsForExecutor(form.executorId));
 	const canAttachImages = $derived(modelCatalog.supportsImages(form.agentId, form.modelValue));
 	const fileAttachmentMimeTypes = $derived(
 		modelCatalog.fileAttachmentMimeTypes?.(form.agentId) ?? CHAT_FILE_ATTACHMENT_MIME_TYPES,
@@ -133,6 +144,7 @@
 	let isMobile = $state(false);
 	let pendingTextareaFocus = $state(true);
 	let prospectiveChatId = $state<ChatId | null>(null);
+	const initialContentReady = $derived(form.settingsLoaded);
 	const allKnownTags = $derived(
 		Array.from(new Set(sessions.orderedChats.flatMap((c) => c.tags))).sort(),
 	);
@@ -143,7 +155,7 @@
 	let expansionProjectPath = '';
 	let snippetInteractionGeneration = $state(0);
 	const snippetInteractionKey = $derived(
-		`${snippetInteractionGeneration}\u0000${form.trimmedPath}`,
+		`${snippetInteractionGeneration}\u0000${form.executorId}\u0000${form.trimmedPath}`,
 	);
 
 	const snippetPalette = new SnippetPaletteTriggerState();
@@ -157,7 +169,7 @@
 			return textareaRef;
 		},
 		get startBlocked() {
-			return !form.settingsLoaded || snippetExpansion.pending;
+			return !initialContentReady || snippetExpansion.pending;
 		},
 		closePromptSurfaces: () => snippetPalette.dismiss(),
 		resizeTextarea: autoResizeTextarea,
@@ -185,7 +197,7 @@
 		pendingTextareaFocus = true;
 		textareaFocusTimer = setTimeout(() => {
 			textareaFocusTimer = null;
-			if (textareaRef && form.settingsLoaded) {
+			if (textareaRef && initialContentReady) {
 				if (prefill) {
 					textareaRef.setSelectionRange(0, 0);
 					textareaRef.scrollTop = 0;
@@ -213,6 +225,13 @@
 		};
 	});
 
+	$effect(() => {
+		if (!form.executorReady) return;
+		const catalog = modelCatalog;
+		void catalog.version;
+		untrack(() => void catalog.refreshIfStale());
+	});
+
 	// Revalidates selected models whenever the shared model catalog updates.
 	$effect(() => {
 		void modelCatalog.version;
@@ -226,7 +245,12 @@
 
 	// Focus textarea when path validates successfully, but not while browsing.
 	$effect(() => {
-		if (form.validationStatus === 'valid' && !form.showBrowser && canFocusTextarea()) {
+		if (
+			initialContentReady &&
+			form.validationStatus === 'valid' &&
+			!form.showBrowser &&
+			canFocusTextarea()
+		) {
 			textareaRef?.focus();
 		}
 	});
@@ -234,7 +258,7 @@
 	// Defers initial textarea focus until startup defaults have loaded and the
 	// input is visible.
 	$effect(() => {
-		if (!pendingTextareaFocus || !form.settingsLoaded || form.showBrowser || !canFocusTextarea())
+		if (!pendingTextareaFocus || !initialContentReady || form.showBrowser || !canFocusTextarea())
 			return;
 		if (!textareaRef) return;
 		if (prefill) {
@@ -252,13 +276,14 @@
 	});
 
 	// Debounced path validation reacts to path changes.
+	const validationTargetKey = $derived(`${form.pathContextKey}\u0000${form.trimmedPath}`);
 	$effect(() => {
-		const projectPath = form.trimmedPath;
+		const projectPath = validationTargetKey;
 		if (projectPath !== expansionProjectPath) {
 			expansionProjectPath = projectPath;
 			snippetExpansion.cancel();
 		}
-		form.validatePath();
+		untrack(() => form.validatePath());
 	});
 
 	onDestroy(() => {
@@ -266,6 +291,7 @@
 		snippetExpansion.cancel();
 		promptRefinement.destroy();
 		form.revokeAllImageUrls();
+		form.dispose();
 	});
 
 	function openImagePicker(): void {
@@ -372,14 +398,19 @@
 	function expansionContext() {
 		const projectPath = form.trimmedPath;
 		if (projectPath) {
-			return { type: 'new-chat' as const, chatId: ensureProspectiveChatId(), projectPath };
+			return {
+				type: 'new-chat' as const,
+				chatId: ensureProspectiveChatId(),
+				projectPath,
+				executorId: form.executorId,
+			};
 		}
 		notifications.error(m.chat_new_chat_errors_project_path_required());
 		return null;
 	}
 
 	async function insertSnippet(
-		snippet: Snippet,
+		snippet: SelectableSnippet,
 		argumentsText: string,
 		range: { start: number; end: number } | null = null,
 	): Promise<SnippetInsertionResult> {
@@ -400,11 +431,9 @@
 				context,
 			});
 			if (result.kind !== 'expanded') return 'cancelled';
-			if (
-				result.response.snippetId !== snippet.id ||
-				result.response.snippetUpdatedAt !== snippet.updatedAt
-			) {
-				void snippets.refreshIfLoaded();
+			if (!matchesSelectableSnippetExpansion(snippet, result.response)) {
+				if (snippet.source === 'snippet') void snippets.refreshIfLoaded();
+				else void preambles.refreshIfLoaded();
 				notifications.error(m.snippets_changed_before_expansion());
 				await settleTextareaAfterSnippet();
 				return 'cancelled';
@@ -412,6 +441,7 @@
 			if (
 				form.trimmedPath !== projectPath ||
 				result.response.contextProjectPath !== projectPath ||
+				result.response.contextExecutorId !== form.executorId ||
 				form.firstMessage !== sourceText
 			)
 				return 'cancelled';
@@ -425,7 +455,10 @@
 			await settleTextareaAfterSnippet(replacement.caret);
 			return 'inserted';
 		} catch (error) {
-			if (error instanceof ApiError && error.status === 404) void snippets.refreshIfLoaded();
+			if (error instanceof ApiError && error.status === 404) {
+				void snippets.refreshIfLoaded();
+				void preambles.refreshIfLoaded();
+			}
 			notifications.error(m.snippets_expand_error({ detail: snippetErrorDetail(error) }));
 			await settleTextareaAfterSnippet();
 			return 'failed';
@@ -450,13 +483,17 @@
 			if (
 				form.trimmedPath !== projectPath ||
 				result.response.contextProjectPath !== projectPath ||
+				result.response.contextExecutorId !== form.executorId ||
 				form.firstMessage !== sourceText
 			)
 				return;
 			form.firstMessage = result.response.expandedText;
 			await settleTextareaAfterSnippet(result.response.expandedText.length);
 		} catch (error) {
-			if (error instanceof ApiError && error.status === 404) void snippets.refreshIfLoaded();
+			if (error instanceof ApiError && error.status === 404) {
+				void snippets.refreshIfLoaded();
+				void preambles.refreshIfLoaded();
+			}
 			notifications.error(m.snippets_expand_error({ detail: snippetErrorDetail(error) }));
 			await settleTextareaAfterSnippet();
 		}
@@ -509,7 +546,6 @@
 			return;
 		}
 		if (submitOnEnter) {
-			if (!form.canSubmit) return;
 			e.preventDefault();
 			handleSubmit();
 		}
@@ -535,19 +571,24 @@
 		surface: 'composer',
 	};
 	const modelSelectorValue = $derived({
+		executorId: form.executorId,
 		agentId: form.agentId,
 		model: form.modelValue,
 		...(form.modelSelectionTarget ?? {}),
 	});
-	const recentSelectorOptions = $derived.by(() =>
-		buildModelSelectorRecents(modelCatalog, remoteSettings.snapshot?.recentAgentSettings ?? []),
-	);
-	const preferRecentsOnOpen = $derived(recentSelectorOptions.length > 1);
+	function getRecents(executorId: string) {
+		return buildModelSelectorRecents(
+			rootModelCatalog.forExecutor(executorId),
+			remoteSettings.snapshot?.recentAgentSettings ?? [],
+		);
+	}
 	const displayedFormError = $derived(form.modelSelectionError ?? form.error);
 	const sendButtonClass =
 		'bg-primary text-primary-foreground border-primary/30 hover:bg-primary/90 disabled:bg-muted disabled:text-muted-foreground disabled:border-border disabled:cursor-not-allowed';
 
 	function handleModelSelectorChange(next: ModelSelectorChange): void {
+		if (!localSettings.allowDirectChats && nonDirectAgentIds([next.agentId]).length === 0) return;
+		if (next.executorId !== form.executorId) return;
 		if (!newChatAgentIds.includes(next.agentId)) return;
 		form.selectAgent(next.agentId);
 		form.selectModel(next.modelValue, next);
@@ -561,120 +602,98 @@
 >
 	<div class="relative">
 		<div
-			class="space-y-6"
-			class:invisible={!form.settingsLoaded}
-			class:pointer-events-none={!form.settingsLoaded}
-			aria-hidden={!form.settingsLoaded}
+			data-slot="new-chat-form-content"
+			class:invisible={!initialContentReady}
+			class:pointer-events-none={!initialContentReady}
+			inert={!initialContentReady}
+			aria-hidden={!initialContentReady}
 		>
 			<div class="space-y-2">
-				<div class="relative">
-					<div class="flex gap-2">
-						<div class="relative min-w-0 flex-1">
-							<input
-								id="project-path-input"
-								type="text"
-								aria-label={m.chat_new_chat_project_path()}
-								bind:value={form.projectPath}
-								readonly={form.isUpdatingPinnedPath}
-								onfocus={(e: FocusEvent & { currentTarget: HTMLInputElement }) => {
-									if (isMobile) {
-										e.currentTarget.blur();
-									}
-									if (form.isUpdatingPinnedPath) return;
-									form.handlePathFocus();
-								}}
-								oninput={() => {
-									form.clearError();
-									form.resetTabCompletions();
-								}}
-								onkeydown={(e: KeyboardEvent) => {
-									if (e.key === 'Tab') {
-										e.preventDefault();
-										if (form.isUpdatingPinnedPath) return;
-										form.handleTabCompletion();
-									}
-									if (e.key === 'Enter') {
-										e.preventDefault();
-										form.showBrowser = false;
-										textareaRef?.focus();
-									}
-								}}
-								placeholder={form.projectBasePath}
-								class="w-full pl-3 pr-8 py-2 text-base sm:text-sm bg-background border border-border rounded-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:border-ring placeholder-muted-foreground/60 text-foreground"
-							/>
-							<div class="absolute right-2 top-1/2 -translate-y-1/2">
-								{#if !form.trimmedPath}
-									<!-- no indicator -->
-								{:else if form.validationStatus === 'checking'}
-									<Loader2
-										class="w-4 h-4 animate-spin text-muted-foreground transition-opacity duration-200"
-									/>
-								{:else if form.validationStatus === 'valid'}
-									<Check class="w-4 h-4 text-primary transition-opacity duration-200" />
-								{:else if form.validationStatus === 'invalid'}
-									<span title={form.validationError || m.chat_new_chat_errors_invalid_directory()}>
-										<X class="w-4 h-4 text-destructive transition-opacity duration-200" />
-									</span>
-								{/if}
-							</div>
-						</div>
-						<ProjectPinnedPathToggleButton
-							isPinned={form.isPinnedPath}
-							disabled={!form.trimmedPath || form.isUpdatingPinnedPath}
-							loading={form.isUpdatingPinnedPath}
-							class="px-3 py-2 text-sm border border-border rounded-lg hover:bg-muted/50 disabled:opacity-40 transition-colors"
-							onToggle={() => form.togglePinnedPath()}
+				<ProjectPathField
+					id="project-path-input"
+					aria-label={m.chat_new_chat_project_path()}
+					bind:value={form.projectPath}
+					readonly={form.isUpdatingPinnedPath}
+					placeholder={form.projectBasePath}
+					class="h-[42px] sm:pointer-fine:h-[38px]"
+					validationStatus={form.validationStatus}
+					validationError={form.validationError}
+					onfocus={(event) => {
+						if (isMobile && form.filesAvailable) event.currentTarget.blur();
+						if (form.isUpdatingPinnedPath) return;
+						form.handlePathFocus();
+					}}
+					oninput={() => {
+						form.clearError();
+						form.resetTabCompletions();
+					}}
+					onkeydown={(event) => {
+						if (event.key === 'Tab' && form.filesAvailable) {
+							event.preventDefault();
+							if (form.isUpdatingPinnedPath) return;
+							void form.handleTabCompletion();
+						}
+						if (event.key === 'Enter') {
+							event.preventDefault();
+							form.showBrowser = false;
+							textareaRef?.focus();
+						}
+					}}
+					pin={{
+						isPinned: form.isPinnedPath,
+						disabled: !form.trimmedPath || form.isUpdatingPinnedPath,
+						loading: form.isUpdatingPinnedPath,
+						onToggle: () => form.togglePinnedPath(),
+					}}
+					browser={{
+						open: form.filesAvailable && form.showBrowser && !form.isUpdatingPinnedPath,
+						executorId: form.executorId,
+						executorContextKey: form.pathContextKey,
+						currentPath: form.trimmedPath || form.browseStartPath || form.projectBasePath,
+						basePath: form.projectBasePath,
+						isMobile,
+						onSelect: (path) => {
+							if (form.isUpdatingPinnedPath) return;
+							form.projectPath = path;
+							form.clearError();
+						},
+						onClose: () => (form.showBrowser = false),
+					}}
+					feedback={{
+						class: '-mt-1',
+						error: form.validationStatus === 'invalid' ? form.validationError : null,
+						worktree:
+							form.gitAvailable && form.gitRepoStatus === 'git'
+								? { disabled: form.isUpdatingPinnedPath, onOpen: () => form.openWorktreeModal() }
+								: undefined,
+					}}
+				>
+					{#snippet leading()}
+						<ExecutorSelector
+							{executors}
+							executorId={form.executorId}
+							service="agents"
+							presentation="field"
+							class="h-[42px] w-full sm:pointer-fine:h-[38px] @min-[32rem]/project-target:w-auto @min-[32rem]/project-target:max-w-44"
+							onSelect={(executorId) => form.selectExecutor(executorId)}
 						/>
-						<ChatTagToggleButton
-							active={form.chatTags.length > 0}
-							onToggle={() => form.toggleTagInput()}
-						/>
-						{#if onCancel}
-							<button
-								type="button"
-								onclick={cancelForm}
-								class="px-3 py-2 text-sm border border-border rounded-lg hover:bg-muted/50 transition-colors"
-								title={m.editor_actions_close()}
-								aria-label={m.editor_actions_close()}
-							>
-								<X class="w-4 h-4 text-muted-foreground" aria-hidden="true" />
-							</button>
-						{/if}
-					</div>
-
-					{#if form.showBrowser && !form.isUpdatingPinnedPath}
-						<DirectoryBrowser
-							currentPath={form.trimmedPath || form.browseStartPath || form.projectBasePath}
-							basePath={form.projectBasePath}
-							onSelect={(selPath) => {
-								if (form.isUpdatingPinnedPath) return;
-								form.projectPath = selPath;
-								form.clearError();
-							}}
-							onClose={() => (form.showBrowser = false)}
-							{isMobile}
-						/>
-					{/if}
-				</div>
-
-				<div class="-mt-1 min-h-[1.25rem]">
-					{#if form.validationStatus === 'invalid' && form.validationError}
-						<p class="text-xs text-destructive transition-colors">
-							{form.validationError}
-						</p>
-					{:else if form.gitRepoStatus === 'git'}
+					{/snippet}
+					<ChatTagToggleButton
+						active={form.chatTags.length > 0}
+						onToggle={() => form.toggleTagInput()}
+					/>
+					{#if onCancel}
 						<button
 							type="button"
-							disabled={form.isUpdatingPinnedPath}
-							onclick={() => form.openWorktreeModal()}
-							class="flex items-center gap-1.5 text-xs text-interactive-accent transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:no-underline"
+							onclick={cancelForm}
+							class="px-3 py-2 text-sm border border-border rounded-lg hover:bg-muted/50 transition-colors"
+							title={m.editor_actions_close()}
+							aria-label={m.editor_actions_close()}
 						>
-							{m.chat_new_chat_select_different_worktree()}
+							<X class="w-4 h-4 text-muted-foreground" aria-hidden="true" />
 						</button>
-					{:else}
-						<div aria-hidden="true"></div>
 					{/if}
-				</div>
+				</ProjectPathField>
 
 				<ProjectPinnedPathList
 					pinnedProjectPaths={form.pinnedProjectPaths}
@@ -696,13 +715,32 @@
 					onClose={() => (form.showTagInput = false)}
 				/>
 
+				<NewChatPreambleControls
+					selection={form.preambles}
+					trimmedPath={form.trimmedPath}
+					validationStatus={form.validationStatus}
+					onClear={() => form.preambles.setExplicit([])}
+				/>
+
 				{#if displayedFormError}
-					<p class="text-sm text-destructive">{displayedFormError}</p>
+					<div role="status" class="flex items-center gap-2 text-sm text-destructive">
+						<span>{displayedFormError}</span>
+						{#if form.executorReady && modelCatalog.error}
+							<button
+								type="button"
+								class="text-foreground underline focus-visible:ring-2 focus-visible:ring-ring"
+								onclick={() => void modelCatalog.forceRefresh()}>{m.common_retry()}</button
+							>
+						{/if}
+					</div>
+				{:else if form.modelSelectionPending}
+					<p role="status" class="text-sm text-muted-foreground">Loading models...</p>
 				{/if}
 			</div>
 
 			<div
-				class="relative min-h-[120px] border border-border rounded-lg"
+				data-slot="new-chat-composer"
+				class="relative mt-3 min-h-[120px] border border-border rounded-lg"
 				aria-busy={promptTransformPending}
 			>
 				<input
@@ -764,9 +802,9 @@
 							value={modelSelectorValue}
 							mode={modelSelectorMode}
 							onChange={handleModelSelectorChange}
-							recents={recentSelectorOptions}
-							{preferRecentsOnOpen}
-							selectableAgentIds={newChatAgentIds}
+							{getRecents}
+							preferRecentsOnOpen
+							getSelectableAgentIds={selectableAgentsForExecutor}
 							align="end"
 							side="bottom"
 						/>
@@ -786,7 +824,11 @@
 						const trigger = snippetPalette.trigger;
 						const result = await insertSnippet(snippet, argumentsText, trigger);
 						if (result === 'inserted') snippetPalette.complete();
-						else if (result !== 'failed' || !snippetTemplateUsesArguments(snippet.template)) {
+						else if (
+							result !== 'failed' ||
+							snippet.source !== 'snippet' ||
+							!snippetTemplateUsesArguments(snippet.body)
+						) {
 							snippetPalette.dismiss();
 						}
 						return result;
@@ -805,7 +847,7 @@
 			</div>
 
 			{#if form.attachedImages.length > 0}
-				<div class="p-2 bg-muted/40 rounded-lg">
+				<div data-slot="new-chat-attachments" class="mt-6 p-2 bg-muted/40 rounded-lg">
 					<div class="flex flex-wrap gap-2">
 						{#each form.attachedImages as file, idx (file.name + idx)}
 							<div class="relative group">
@@ -850,7 +892,7 @@
 			{/if}
 		</div>
 
-		{#if !form.settingsLoaded}
+		{#if !initialContentReady}
 			<div class="absolute inset-0 flex items-center justify-center">
 				<div
 					role="status"

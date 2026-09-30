@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { AGENT_START_PROGRESS_CONTENT, AGENT_START_PROGRESS_PHASES } from '../agent-start-progress.ts';
 import {
   CliRowMessage,
   ErrorMessage,
@@ -10,12 +11,87 @@ import {
   isHandoffSummaryNoticeDetail,
   isInterAgentMessageOutcomeNoticeDetail,
   isInterAgentMessageReceivedNoticeDetail,
+  isPreambleSelectionChangedNoticeDetail,
   parseTranscriptNoticeDetail,
 } from '../transcript-notice-details.ts';
 
 const AT = '2026-08-16T00:00:00.000Z';
 
+describe('agent startup progress notice contracts', () => {
+  it.each(AGENT_START_PROGRESS_PHASES)('round-trips the %s milestone', (phase) => {
+    const detail = { type: 'agent-start-progress', phase };
+    const message = new TranscriptNoticeMessage(AT, AGENT_START_PROGRESS_CONTENT[phase], detail);
+    expect(parseTranscriptNoticeDetail(detail)).toEqual(detail);
+    expect(parseChatMessage(JSON.parse(JSON.stringify(message)))).toEqual(message);
+  });
+
+  it('rejects unknown phases and private execution data', () => {
+    expect(parseTranscriptNoticeDetail({ type: 'agent-start-progress', phase: 'unknown' })).toBeNull();
+    expect(parseTranscriptNoticeDetail({ type: 'agent-start-progress', phase: 'started', runId: 'private' })).toBeNull();
+  });
+});
+
+describe('preamble selection-changed notice contracts', () => {
+  it('[PREAMBLE-SELECTION.01-CONTRACT-01] round-trips the update notice and permits zero entries', () => {
+    const empty = { type: 'preamble-selection-changed', preambles: [] };
+    const populated = {
+      type: 'preamble-selection-changed',
+      preambles: [{ id: '3502b645-222b-49d2-ac39-1c91f9fb1174', title: 'Repository conventions' }],
+    };
+    expect(parseTranscriptNoticeDetail(empty)).toEqual(empty);
+    expect(parseTranscriptNoticeDetail(populated)).toEqual(populated);
+    expect(isPreambleSelectionChangedNoticeDetail(empty)).toBe(true);
+    expect(isPreambleSelectionChangedNoticeDetail(populated)).toBe(true);
+    // Zero entries remain invalid for the application notice.
+    expect(isPreambleSelectionChangedNoticeDetail({
+      type: 'preamble-application',
+      preambles: [],
+    })).toBe(false);
+    expect(parseTranscriptNoticeDetail({
+      type: 'preamble-selection-changed',
+      preambles: [{ id: 'a', title: '' }],
+    })).toBeNull();
+  });
+
+  it('[PREAMBLE-SELECTION.01-CONTRACT-02] round-trips through a notice message', () => {
+    const detail = {
+      type: 'preamble-selection-changed',
+      preambles: [
+        { id: '3502b645-222b-49d2-ac39-1c91f9fb1174', title: 'Repository conventions' },
+      ],
+    };
+    const message = new TranscriptNoticeMessage(AT, 'Preambles updated', detail);
+    expect(parseChatMessage(JSON.parse(JSON.stringify(message)))).toEqual(message);
+  });
+});
+
 describe('transcript notice contracts', () => {
+  it('[TLV5-PREAMBLE.01-CONTRACT-01] round-trips immutable preamble title snapshots without accepting private fields', () => {
+    const detail = {
+      type: 'preamble-application',
+      preambles: [
+        { id: '3502b645-222b-49d2-ac39-1c91f9fb1174', title: 'Repository conventions' },
+        { id: '80becfa6-c9c7-4b31-9190-fd23c0bedf9c', title: 'Security constraints' },
+      ],
+    };
+    const message = new TranscriptNoticeMessage(AT, 'Preambles applied', detail);
+
+    expect(parseChatMessage(JSON.parse(JSON.stringify(message)))).toEqual(message);
+    expect(parseTranscriptNoticeDetail(detail)).toEqual(detail);
+    expect(parseTranscriptNoticeDetail({
+      ...detail,
+      preambles: [{ ...detail.preambles[0], content: 'private body' }],
+    })).toBeNull();
+    expect(parseTranscriptNoticeDetail({
+      ...detail,
+      content: 'private body',
+    })).toBeNull();
+    expect(parseTranscriptNoticeDetail({
+      ...detail,
+      preambles: [detail.preambles[0], detail.preambles[0]],
+    })).toBeNull();
+  });
+
   it('[TLV5-ADOPT.04-CONTRACT-01] round-trips the typed carryover quarantine detail exactly', () => {
     const message = {
       type: 'transcript-notice',

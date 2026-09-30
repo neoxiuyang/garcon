@@ -227,7 +227,7 @@ describe('Lightpanda standalone Git views', () => {
         '[aria-hidden="false"]';
 
       const app = new SpaDriver(fixture.page, fixture.integration);
-      await app.setViewport(1_440, 900);
+      await app.setViewport(1_600, 900);
       await app.open();
       await fixture.waitForSpaWebSocket();
       await app.startOpenAiDirectChat('git-pinned-file-header-seed');
@@ -369,7 +369,7 @@ describe('Lightpanda standalone Git views', () => {
       await createHistoryFixture(project);
 
       const app = new SpaDriver(fixture.page, fixture.integration);
-      await app.setViewport(1_440, 900);
+      await app.setViewport(1_760, 900);
       await app.open();
       await fixture.waitForSpaWebSocket();
       await app.startOpenAiDirectChat('git-view-desktop-seed');
@@ -828,8 +828,7 @@ describe('Lightpanda standalone Git views', () => {
         () => !document.querySelector('[data-workspace-surface-id="singleton:git-compare"]'),
         { timeout: 20_000 },
       );
-      await app.openWorkspaceWindowAddMenu(chatWindowId);
-      await app.waitForMenuItemEnabled('Open Git Compare');
+      await app.waitForWorkspaceWindowAddActionEnabled('Open Git Compare', chatWindowId);
       fixture.assertNoBrowserErrors();
     });
   });

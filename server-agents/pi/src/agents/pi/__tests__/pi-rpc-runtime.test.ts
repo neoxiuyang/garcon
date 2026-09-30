@@ -556,6 +556,54 @@ describe('PiRpcRuntime', () => {
     await runtime.shutdown();
   });
 
+  it.each(['idle', 'active'])('releases an %s session without retiring a sibling or replacement', async (phase) => {
+    const runtime = createRuntime();
+    await fs.writeFile(baseResumeRequest().nativePath, 'native history');
+    const turn = runtime.runTurn(baseResumeRequest());
+    await waitForActive(runtime);
+    if (phase === 'idle') {
+      fakes[0].pushEvent({ type: 'agent_settled' });
+      await turn;
+    }
+    spawnOptions.push({ sessionId: 'pi-sibling' });
+    await runtime.startSession(baseStartRequest({ chatId: 'sibling-chat' }));
+    await waitForActive(runtime, 'pi-sibling');
+
+    try {
+      await runtime.releaseSession('different-chat', 'pi-session-1');
+      await runtime.releaseSession('chat-2', null);
+      expect(fakes[0].proc.killed).toBe(false);
+      await runtime.releaseSession('chat-2', 'pi-session-1');
+      await turn;
+      expect(fakes[0].signals).toEqual(['SIGTERM']);
+      expect(fakes[1].proc.killed).toBe(false);
+      expect(runtime.isRunning('pi-sibling')).toBe(true);
+      expect(await fs.readFile(baseResumeRequest().nativePath, 'utf8')).toBe('native history');
+
+      spawnOptions.push({ sessionId: 'pi-replacement' });
+      await runtime.startSession(baseStartRequest({ chatId: 'chat-2' }));
+      await waitForActive(runtime, 'pi-replacement');
+      await runtime.releaseSession('chat-2', 'pi-session-1');
+      expect(fakes[2].proc.killed).toBe(false);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('awaits a session retirement already requested by Stop', async () => {
+    const runtime = createRuntime();
+    spawnOptions.push({ killDelayMs: 30 });
+    await runtime.startSession(baseStartRequest());
+    await waitForActive(runtime);
+    expect(runtime.abort('pi-session-1')).toBe(true);
+    let exited = false;
+    void fakes[0].proc.exited.then(() => { exited = true; });
+    await runtime.releaseSession('chat-1', 'pi-session-1');
+    expect(exited).toBe(true);
+    expect(fakes[0].signals).toEqual(['SIGTERM']);
+    await runtime.shutdown();
+  });
+
   it('keeps active sessions through purge ticks and awaits an idle-purge tombstone', async () => {
     await fs.writeFile(baseResumeRequest().nativePath, '');
     spawnOptions.push({ killDelayMs: 30 });
@@ -746,8 +794,117 @@ describe('PiRpcRuntime', () => {
       type: 'run-ended',
       runId: 'run-turn',
       outcome: 'finished',
+      finalResponse: { type: 'text', text: 'done' },
     }]);
     expect(published.events.flatMap((event) => event.type === 'rows' ? event.rows : []))
+      .toHaveLength(3);
+    await runtime.shutdown();
+  });
+
+  it.each(['stop', 'toolUse', 'error', 'aborted'])('captures multipart finals only from a successful last assistant: %s', async (stopReason) => {
+    await fs.writeFile(baseResumeRequest().nativePath, '');
+    const runtime = createRuntime();
+    const published = collectOperation('run-final');
+    try {
+      const turn = runtime.runTurn(baseResumeRequest({ operation: published.operation }));
+      await waitForActive(runtime);
+      const fake = fakes[0]!;
+      fake.pushEvent({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop',
+        content: [{ type: 'text', text: 'Earlier progress.' }] } });
+      fake.pushEvent({ type: 'message_end', message: { role: 'assistant', stopReason,
+        content: [{ type: 'text', text: 'Final A.' }, { type: 'thinking', thinking: 'Private reasoning.' },
+          { type: 'text', text: 'Final B.\r' }] } });
+      fake.pushEvent({ type: 'agent_settled' });
+      await turn;
+      const terminal = published.events.at(-1)!;
+      expect(terminal).toMatchObject({ type: 'run-ended', outcome: stopReason === 'error' || stopReason === 'aborted' ? 'failed' : 'finished' });
+      expect('finalResponse' in terminal ? terminal.finalResponse : undefined).toEqual(stopReason === 'stop'
+        ? { type: 'text', text: 'Final A.\n\nFinal B.\r' } : undefined);
+    } finally { await runtime.shutdown(); }
+  });
+
+  it('publishes successful live compactions through the active turn', async () => {
+    await fs.writeFile(baseResumeRequest().nativePath, '');
+    const runtime = createRuntime();
+    const published = collectOperation('run-compaction');
+    const turn = runtime.runTurn(baseResumeRequest({ operation: published.operation }));
+    await waitForActive(runtime);
+    const fake = fakes[0];
+
+    fake.pushEvent({
+      type: 'compaction_end',
+      reason: 'threshold',
+      aborted: false,
+      result: {
+        summary: 'Threshold summary',
+        tokensBefore: 96_000,
+        estimatedTokensAfter: 18_000,
+      },
+    });
+    fake.pushEvent({
+      type: 'compaction_end',
+      reason: 'overflow',
+      aborted: false,
+      result: { summary: 'Overflow summary', tokensBefore: 101_000 },
+    });
+    fake.pushEvent({
+      type: 'compaction_end',
+      reason: 'manual',
+      aborted: false,
+      result: { summary: 'Manual summary', tokensBefore: 42_000 },
+    });
+    fake.pushEvent({
+      type: 'compaction_end',
+      reason: 'threshold',
+      aborted: true,
+      result: { summary: 'Aborted', tokensBefore: 50_000 },
+    });
+    fake.pushEvent({
+      type: 'compaction_end',
+      reason: 'overflow',
+      aborted: false,
+    });
+    fake.pushEvent({
+      type: 'compaction_end',
+      reason: 'threshold',
+      aborted: false,
+      result: { summary: 'Malformed', tokensBefore: 'many' },
+    });
+    await settleIo();
+
+    const compactions = published.events
+      .flatMap((event) => event.type === 'rows' ? event.rows.map((row) => row.message) : [])
+      .filter((message) => message.type === 'compaction');
+    expect(compactions).toEqual([
+      expect.objectContaining({
+        trigger: 'auto',
+        summary: 'Threshold summary',
+        preTokens: 96_000,
+        postTokens: 18_000,
+      }),
+      expect.objectContaining({
+        trigger: 'auto',
+        summary: 'Overflow summary',
+        preTokens: 101_000,
+      }),
+      expect.objectContaining({
+        trigger: 'manual',
+        summary: 'Manual summary',
+        preTokens: 42_000,
+      }),
+    ]);
+
+    fake.pushEvent({ type: 'agent_settled' });
+    await turn;
+    fake.pushEvent({
+      type: 'compaction_end',
+      reason: 'threshold',
+      aborted: false,
+      result: { summary: 'Unowned', tokensBefore: 60_000 },
+    });
+    await settleIo();
+    expect(published.events
+      .flatMap((event) => event.type === 'rows' ? event.rows : []))
       .toHaveLength(3);
     await runtime.shutdown();
   });

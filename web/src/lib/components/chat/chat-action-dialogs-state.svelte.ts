@@ -14,6 +14,9 @@ export interface ChatRenameConfirmation {
 }
 
 export interface ChatProjectPathDialog {
+	executorId?: string | null;
+	agentOwnershipEpoch: string | null;
+	status: ChatSessionRecord['status'];
 	chatId: string;
 	chatTitle: string;
 	currentProjectPath: string;
@@ -33,12 +36,19 @@ export interface ChatDetailsDialog {
 	error: string | null;
 }
 
+export interface ChatTagDialogState {
+	readonly chatId: string;
+	readonly chatTitle: string;
+	readonly baseTags: readonly string[];
+	readonly editingTags: readonly string[];
+}
+
 export class ChatActionDialogsState {
 	chatDeleteConfirmation = $state<ChatDeleteConfirmation | null>(null);
 	chatRenameConfirmation = $state<ChatRenameConfirmation | null>(null);
 	chatProjectPathDialog = $state<ChatProjectPathDialog | null>(null);
 	chatDetailsDialog = $state<ChatDetailsDialog | null>(null);
-	tagDialog = $state<{ chatId: string; chatTitle: string; tags: string[] } | null>(null);
+	tagDialog = $state<ChatTagDialogState | null>(null);
 	shareChatDialog = $state<{ chatId: string; chatTitle: string } | null>(null);
 
 	requestDelete(chat: ChatSessionRecord, fallbackTitle: string): void {
@@ -66,6 +76,9 @@ export class ChatActionDialogsState {
 
 	requestProjectPath(chat: ChatSessionRecord, fallbackTitle: string): void {
 		this.chatProjectPathDialog = {
+			executorId: chat.executorId,
+			agentOwnershipEpoch: chat.agentOwnershipEpoch,
+			status: chat.status,
 			chatId: chat.id,
 			chatTitle: chat.title || fallbackTitle,
 			currentProjectPath: chat.projectPath,
@@ -126,10 +139,12 @@ export class ChatActionDialogsState {
 	}
 
 	requestTags(chat: ChatSessionRecord, fallbackTitle: string): void {
+		const baseTags = [...chat.tags];
 		this.tagDialog = {
 			chatId: chat.id,
 			chatTitle: chat.title || fallbackTitle,
-			tags: chat.tags,
+			baseTags,
+			editingTags: [...baseTags],
 		};
 	}
 

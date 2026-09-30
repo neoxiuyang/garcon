@@ -8,6 +8,7 @@ import {
 } from '$lib/workspace/workspace-layout.svelte.js';
 import { WorkspaceWindowDndController } from '$lib/workspace/window-dnd.svelte.js';
 import { SurfaceFrameRegistry } from '$lib/workspace/surface-frame-registry.svelte.js';
+import { ProjectResolutionStore } from '$lib/workspace/project-resolution-store.svelte.js';
 import {
 	chatViewSurfaceId,
 	portableSingletonDescriptor,
@@ -27,16 +28,29 @@ import type {
 	ConversationPanelRegistry,
 } from '$lib/chat/conversation/conversation-panel-registry.svelte.js';
 import type { ChatMessagesRequest } from '$lib/api/chats.js';
+import type { ProjectTarget } from '$shared/project-resolution';
 import * as m from '$lib/paraglide/messages.js';
+import { resolveUnmeasuredWorkspaceSplit } from '$lib/workspace/__tests__/workspace-geometry-test-fixtures.js';
+import { findWorkspaceChatPlacement } from '$lib/workspace/workspace-chat-placement.js';
+import { terminalDisplayName } from '$lib/terminal/sessions/terminal-display-name.js';
+import { ExecutorsStore } from '$lib/executors/executors-store.svelte.js';
+import type { GhCapabilityStore } from '$lib/git/pull-requests/gh-capability.svelte.js';
+import type { WorkspaceContextStore } from '$lib/workspace/workspace-context.svelte.js';
 
 const testContext = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 const chatApiMocks = vi.hoisted(() => ({ getChatMessages: vi.fn() }));
 
 vi.mock('$lib/context', () => ({
+	getAuth: () => ({ token: null }),
+	getSidebarSearch: () => ({ discardStaleTranscriptResult: vi.fn() }),
+	setTicketSourceNavigation: () => {},
 	getAppShell: () => testContext.current?.appShell,
 	getChatSessions: () => testContext.current?.sessions,
 	getFileSessions: () => testContext.current?.fileSessions,
 	getGhCapability: () => testContext.current?.ghCapability,
+	getExecutors: () => testContext.current?.executors,
+	getWorkspaceContext: () =>
+		({ currentTarget: null }) satisfies Pick<WorkspaceContextStore, 'currentTarget'>,
 	getGitBranchActions: () => testContext.current?.gitBranchActions,
 	getLocalSettings: () => testContext.current?.localSettings,
 	getGitQuickSummary: () => testContext.current?.gitQuickSummary,
@@ -44,9 +58,11 @@ vi.mock('$lib/context', () => ({
 	getConversationPanels: () => testContext.current?.conversationPanels,
 	getModelCatalog: () => testContext.current?.modelCatalog,
 	getNotifications: () => testContext.current?.notifications,
+	getProjectResolution: () => testContext.current?.projectResolution,
 	getSurfaceFrames: () => testContext.current?.surfaceFrames,
 	getTerminalRegistry: () => testContext.current?.terminals,
 	getWorkspaceCoordinator: () => testContext.current?.workspace,
+	getWorkspaceHostGeometry: () => testContext.current?.hostGeometry,
 	getWorkspaceWindowDnd: () => testContext.current?.windowDnd,
 	getOptionalTransientLayers: () => null,
 	setConversationUi: (value: unknown) => {
@@ -88,8 +104,6 @@ function chat(
 		id,
 		parentChat: null,
 		projectPath: '/workspace/project',
-		effectiveProjectKey: '/workspace/project',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title,
 		agentId: 'codex',
@@ -129,7 +143,7 @@ function emptyChatHistory(request: ChatMessagesRequest) {
 	};
 }
 
-function installContext() {
+function installContext({ showQuickCommitTray = false }: { showQuickCommitTray?: boolean } = {}) {
 	const initial = reduceWorkspaceLayout(canonicalWorkspaceSnapshot(), [
 		{ type: 'set-window-chat', windowId: 'window-main', chatId: 'chat-a' },
 	]);
@@ -138,10 +152,12 @@ function installContext() {
 		currentWindowId: WorkspaceWindowId;
 		focusOwner: FocusOwner;
 		composerAnchorSurfaceId: ReturnType<typeof chatViewSurfaceId> | null;
+		partitionRatioBounds: { min: number; max: number; adjustable: boolean };
 	} = {
 		currentWindowId: 'window-main' as WorkspaceWindowId,
 		focusOwner: { kind: 'surface' as const, surfaceId: chatViewSurfaceId('window-main') },
 		composerAnchorSurfaceId: chatViewSurfaceId('window-main'),
+		partitionRatioBounds: { min: 0.15, max: 0.85, adjustable: true },
 	};
 	const commit = (mutations: readonly WorkspaceLayoutMutation[]): void => {
 		const next = reduceWorkspaceLayout(layout.snapshot, mutations);
@@ -170,20 +186,6 @@ function installContext() {
 		commit([{ type: 'activate-window-tab', windowId, surfaceId }]);
 	});
 	let chatSurfaceTransferPort: ChatSurfaceTransferPort | null = null;
-	const activateWindow = vi.fn((windowId: WorkspaceWindowId) => {
-		const workspaceWindow = collectWindowNodes(layout.snapshot.desktopRoot).find(
-			(item) => item.id === windowId,
-		);
-		if (!workspaceWindow) return;
-		runtime.currentWindowId = windowId;
-		commit([
-			{
-				type: 'activate-window-tab',
-				windowId,
-				surfaceId: workspaceWindow.tabs.activeId,
-			},
-		]);
-	});
 	const workspace = {
 		layout,
 		attachmentErrors: {} as Record<string, string>,
@@ -229,7 +231,7 @@ function installContext() {
 		noteWindowChromeFocus: vi.fn((windowId: WorkspaceWindowId) => {
 			runtime.currentWindowId = windowId;
 		}),
-		activateWindow,
+		activateWindow: vi.fn(),
 		beginWindowPointerInteraction: vi.fn((windowId: WorkspaceWindowId) => {
 			const activeId = collectWindowNodes(layout.snapshot.desktopRoot).find(
 				(item) => item.id === windowId,
@@ -252,6 +254,8 @@ function installContext() {
 		releaseWindowPointerInteraction: vi.fn(),
 		cancelWindowPointerInteraction: vi.fn(),
 		focusSurface,
+		isOtherWindowsCloseBlocked: () => true,
+		closeOtherWindows: vi.fn(async () => false),
 		isWindowCloseBlocked: (windowId: WorkspaceWindowId) =>
 			collectWindowNodes(layout.snapshot.desktopRoot).length === 1 ||
 			!collectWindowNodes(layout.snapshot.desktopRoot).some((item) => item.id === windowId),
@@ -274,6 +278,17 @@ function installContext() {
 			commit([{ type: 'set-fullscreen-window', windowId: null }]);
 		}),
 		setPartitionRatio: vi.fn(async () => undefined),
+		resolvePartitionRatioBounds: () => runtime.partitionRatioBounds,
+		resolveSplitAdmission: (
+			targetWindowId: WorkspaceWindowId,
+			edge: WorkspaceWindowEdge,
+			movingSurfaceId?: string,
+		) =>
+			resolveUnmeasuredWorkspaceSplit(layout.snapshot, {
+				targetWindowId,
+				edge,
+				movingSurfaceId,
+			}),
 		moveTabToWindow: vi.fn(
 			async (surfaceId: string, destinationWindowId: WorkspaceWindowId, index?: number) => {
 				const surface = layout.snapshot.surfaces[surfaceId];
@@ -324,12 +339,24 @@ function installContext() {
 			},
 		),
 		showChatInWindow: vi.fn(async (chatId: string, windowId: WorkspaceWindowId) => {
-			commit([{ type: 'set-window-chat', windowId, chatId }]);
-			runtime.currentWindowId = windowId;
-			return chatViewSurfaceId(windowId);
+			const existing = findWorkspaceChatPlacement(layout.snapshot, chatId);
+			const destinationWindowId = existing?.windowId ?? windowId;
+			const surfaceId = existing?.surfaceId ?? chatViewSurfaceId(windowId);
+			commit(
+				existing
+					? [{ type: 'activate-window-tab', windowId: destinationWindowId, surfaceId }]
+					: [{ type: 'set-window-chat', windowId, chatId }],
+			);
+			runtime.currentWindowId = destinationWindowId;
+			return surfaceId;
 		}),
 		openChatInNewWindow: vi.fn(
 			async (chatId: string, targetWindowId: WorkspaceWindowId, edge: WorkspaceWindowEdge) => {
+				const existing = findWorkspaceChatPlacement(layout.snapshot, chatId);
+				if (existing) {
+					await focusSurface(existing.surfaceId);
+					return existing.windowId;
+				}
 				commit([
 					{
 						type: 'open-chat-in-new-window',
@@ -353,6 +380,7 @@ function installContext() {
 			);
 		}),
 		createTerminal: vi.fn(async () => 'terminal-created'),
+		terminalCreationExecutorIdFor: () => 'local',
 		terminateTerminalSession: vi.fn(async () => true),
 		openTerminalSession: vi.fn(async () => undefined),
 		retryPresentation: vi.fn(async () => undefined),
@@ -360,10 +388,17 @@ function installContext() {
 		focusChat: vi.fn(async () => undefined),
 	};
 	const terminals = {
+		hasRemoteHosts: false,
+		hosts: [{ id: 'local', label: 'Local', available: true, full: false }],
+		canCreate: (executorId: string) => executorId === 'local',
+		executorIdFor: () => 'local',
+		executorLabel: () => 'Local',
+		displayName: (metadata: { title: string | null; displaySequence: number }) =>
+			terminalDisplayName(metadata, 'Local'),
 		orderedSessions: [] as TerminalClientSession[],
 		sessions: {} as Record<string, TerminalClientSession>,
 		listStatus: 'ready' as const,
-		ensureRuntime: vi.fn(() => ({
+		ensureRuntime: vi.fn(async () => ({
 			clipboardMessage: '',
 			pasteFromClipboard: vi.fn(async () => true),
 		})),
@@ -372,15 +407,32 @@ function installContext() {
 	};
 	const localSettings = {
 		terminalFontSize: '13',
+		workspaceWindowTitlebarHeightDeltaPx: 0,
+		showQuickCommitTray,
 		set: vi.fn(),
 	};
-	const windowDnd = new WorkspaceWindowDndController(layout);
+	const fetchProjectResolution = vi.fn(async (target: ProjectTarget) => ({
+		target,
+		resolution: { kind: 'available' as const, effectiveProjectKey: target.projectPath },
+	}));
+	const projectResolution = new ProjectResolutionStore(fetchProjectResolution);
+	const hostGeometry = {
+		size: null,
+		attach: () => undefined,
+	};
+	const windowDnd = new WorkspaceWindowDndController(layout, resolveUnmeasuredWorkspaceSplit);
 	testContext.current = {
+		hostGeometry,
 		appShell: { isMobile: false, openNewChatDialog: vi.fn() },
 		workspace,
 		windowDnd,
 		surfaceFrames: new SurfaceFrameRegistry(),
-		fileSessions: { get: () => null },
+		fileSessions: {
+			get: () => null,
+			get guardRequest() { return null; },
+			get overwriteRequest() { return null; },
+			get thresholdRequest() { return null; },
+		},
 		terminals,
 		localSettings,
 		sessions: {
@@ -393,6 +445,7 @@ function installContext() {
 		},
 		processingReconciler: { addPresentation: () => () => {} },
 		modelCatalog: {
+			forExecutor() { return this; },
 			supportsFork: () => false,
 			supportsForkWhileRunning: () => false,
 			supportsUpdateProjectPath: () => false,
@@ -403,10 +456,28 @@ function installContext() {
 			setVisibleProjects: vi.fn(),
 			reconcilePolling: vi.fn(),
 		},
-		ghCapability: { hasChecked: true, available: true },
+		executors: new ExecutorsStore(),
+		ghCapability: {
+			forExecutor: (_executorId: string) =>
+				({ hasChecked: true, available: true }) satisfies Pick<
+					ReturnType<GhCapabilityStore['forExecutor']>,
+					'hasChecked' | 'available'
+				>,
+		},
 		notifications: { error: vi.fn() },
+		projectResolution,
 	};
-	return { layout, runtime, workspace, windowDnd, terminals, localSettings };
+	return {
+		layout,
+		runtime,
+		workspace,
+		windowDnd,
+		terminals,
+		localSettings,
+		hostGeometry,
+		projectResolution,
+		fetchProjectResolution,
+	};
 }
 
 const chatActions = {
@@ -415,6 +486,7 @@ const chatActions = {
 	requestDetails: vi.fn(),
 	requestShare: vi.fn(),
 	requestProjectPath: vi.fn(),
+	configurePreambles: vi.fn(),
 	fork: vi.fn(),
 	reload: vi.fn(),
 };
@@ -456,6 +528,7 @@ describe('WorkspaceRoot', () => {
 
 	afterEach(() => {
 		cleanup();
+		(testContext.current?.projectResolution as ProjectResolutionStore | undefined)?.destroy();
 		testContext.current = null;
 		vi.unstubAllGlobals();
 	});
@@ -477,7 +550,7 @@ describe('WorkspaceRoot', () => {
 		expect(container.querySelector('[data-workspace-window-focus-ring]')).toBeNull();
 	});
 
-	it('reserves content gutters only beside vertical separators', () => {
+	it('keeps fine-pointer content flush while reserving coarse-pointer separator gutters', () => {
 		const { layout } = installContext();
 		layout.publish(
 			layout.revision,
@@ -503,14 +576,20 @@ describe('WorkspaceRoot', () => {
 		const edgeContent = contentFor('window-edge');
 		const composerBody = container.querySelector<HTMLElement>('[data-workspace-live-chat-body]')!;
 
-		expect(chatContent.classList.contains('ml-3')).toBe(false);
-		expect(chatContent.classList.contains('mr-3')).toBe(true);
-		expect(composerBody.classList.contains('ml-3')).toBe(false);
-		expect(composerBody.classList.contains('mr-3')).toBe(true);
-		expect(filesContent.classList.contains('ml-3')).toBe(true);
-		expect(filesContent.classList.contains('mr-3')).toBe(true);
-		expect(edgeContent.classList.contains('ml-3')).toBe(true);
-		expect(edgeContent.classList.contains('mr-3')).toBe(false);
+		function expectGutters(
+			element: HTMLElement,
+			expected: { left: boolean; right: boolean },
+		): void {
+			expect(element.classList.contains('ml-3')).toBe(false);
+			expect(element.classList.contains('mr-3')).toBe(false);
+			expect(element.classList.contains('any-pointer-coarse:ml-3')).toBe(expected.left);
+			expect(element.classList.contains('any-pointer-coarse:mr-3')).toBe(expected.right);
+		}
+
+		expectGutters(chatContent, { left: false, right: true });
+		expectGutters(composerBody, { left: false, right: true });
+		expectGutters(filesContent, { left: true, right: true });
+		expectGutters(edgeContent, { left: true, right: false });
 	});
 
 	it('renders a draft conversation panel without requesting a server transcript', async () => {
@@ -522,8 +601,6 @@ describe('WorkspaceRoot', () => {
 		const draft = chat('chat-a', 'Chat A', {
 			status: 'draft',
 			orderGroup: null,
-			effectiveProjectKey: null,
-			projectIdentityState: 'pending',
 		});
 		sessions.selectedChat = draft;
 		sessions.byId['chat-a'] = draft;
@@ -534,6 +611,27 @@ describe('WorkspaceRoot', () => {
 
 		expect(screen.getByTestId('conversation-panel').dataset.chatId).toBe('chat-a');
 		expect(chatApiMocks.getChatMessages).not.toHaveBeenCalled();
+	});
+
+	it('keeps visible project resolution stable across chat record updates', async () => {
+		const { layout, fetchProjectResolution } = installContext({ showQuickCommitTray: true });
+		renderRoot();
+		await waitFor(() => expect(fetchProjectResolution).toHaveBeenCalledOnce());
+		const sessions = testContext.current?.sessions as {
+			byId: Record<string, ChatSessionRecord>;
+		};
+
+		for (const patch of [
+			{ lastActivityAt: '2026-09-06T00:00:01.000Z' },
+			{ lastMessage: 'Updated preview' },
+			{ isProcessing: true, processingPhase: 'running' as const },
+		]) {
+			sessions.byId['chat-a'] = { ...sessions.byId['chat-a'], ...patch };
+			layout.publish(layout.revision, { ...layout.snapshot });
+			await tick();
+		}
+
+		expect(fetchProjectResolution).toHaveBeenCalledOnce();
 	});
 
 	it('adds Chat actions to the tab context menu', async () => {
@@ -549,6 +647,40 @@ describe('WorkspaceRoot', () => {
 			screen.getByRole('menuitem', { name: m.sidebar_tooltips_edit_chat_name() }),
 		).toBeTruthy();
 		expect(screen.getByRole('menuitem', { name: m.sidebar_tooltips_delete_chat() })).toBeTruthy();
+	});
+
+	it('configures the exact chat and transcript view from a nonselected window menu', async () => {
+		const { layout } = installContext();
+		layout.publish(
+			layout.revision,
+			reduceWorkspaceLayout(layout.snapshot, [
+				{
+					type: 'open-chat-in-new-window',
+					chatId: 'chat-b',
+					targetWindowId: 'window-main',
+					edge: 'right',
+					newWindowId: 'window-2',
+					partitionId: 'partition-1',
+				},
+			]),
+		);
+		renderRoot();
+		await waitFor(() => {
+			const panel = screen
+				.getAllByTestId('conversation-panel')
+				.find((entry) => entry.dataset.chatId === 'chat-b');
+			expect(panel?.dataset.transcriptViewId).toBe('view-chat-b');
+		});
+
+		await fireEvent.contextMenu(screen.getByRole('tab', { name: 'Chat B' }));
+		await fireEvent.click(
+			await screen.findByRole('menuitem', { name: m.sidebar_chats_configure_preambles() }),
+		);
+
+		expect(chatActions.configurePreambles).toHaveBeenCalledWith(
+			expect.objectContaining({ id: 'chat-b' }),
+			'view-chat-b',
+		);
 	});
 
 	it('adds terminal actions to both tab menus', async () => {
@@ -568,6 +700,9 @@ describe('WorkspaceRoot', () => {
 				latestOutputSequence: 0,
 			},
 			attachmentState: 'attached',
+			runtimeState: 'ready',
+			runtimeError: null,
+			runtimeErrorRequiresPageReload: false,
 			lastReceivedSequence: 0,
 			replayTruncatedAt: null,
 		};
@@ -614,6 +749,7 @@ describe('WorkspaceRoot', () => {
 			'context-menu-sub-trigger',
 		);
 		await fireEvent.click(rename);
+		await waitFor(() => expect(rename.isConnected).toBe(false));
 		const renameInput = await screen.findByRole('textbox', { name: m.terminal_name() });
 		expect((renameInput as HTMLInputElement).value).toBe('Dev server');
 		await fireEvent.input(renameInput, { target: { value: 'Build logs' } });
@@ -690,7 +826,7 @@ describe('WorkspaceRoot', () => {
 		expect(collectWindowNodes(layout.snapshot.desktopRoot)).toHaveLength(2);
 	});
 
-	it('replaces a sidebar Chat in the exact occupied center destination', async () => {
+	it('shows an existing sidebar Chat instead of replacing an occupied destination', async () => {
 		const { layout, windowDnd, workspace } = installContext();
 		layout.publish(
 			layout.revision,
@@ -716,13 +852,17 @@ describe('WorkspaceRoot', () => {
 		await fireEvent(destination, positionedDragEvent('dragover', 50, 50));
 		expect(
 			destination.querySelector('[data-workspace-window-drop-result]')?.textContent?.trim(),
-		).toBe(m.workspace_drop_zone_replace_chat());
+		).toBe(m.workspace_show_existing_chat());
 		await fireEvent(destination, positionedDragEvent('drop', 50, 50));
 
 		await waitFor(() =>
 			expect(workspace.showChatInWindow).toHaveBeenCalledWith('chat-a', 'window-2'),
 		);
-		expect(layout.surface(chatViewSurfaceId('window-2'))).toMatchObject({ chatId: 'chat-a' });
+		expect(layout.surface(chatViewSurfaceId('window-main'))).toMatchObject({ chatId: 'chat-a' });
+		expect(layout.surface(chatViewSurfaceId('window-2'))).toMatchObject({ chatId: 'chat-b' });
+		expect(windowIdOfSurface(layout.snapshot.desktopRoot, chatViewSurfaceId('window-main'))).toBe(
+			'window-main',
+		);
 		expect(collectWindowNodes(layout.snapshot.desktopRoot)).toHaveLength(3);
 	});
 
@@ -768,7 +908,7 @@ describe('WorkspaceRoot', () => {
 		expect(composerLayer.hasAttribute('inert')).toBe(false);
 	});
 
-	it('keeps one runtime while both windows render the same conversation panel', async () => {
+	it('keeps one runtime while both windows render conversation panels', async () => {
 		const { layout, workspace } = installContext();
 		layout.publish(
 			layout.revision,
@@ -785,7 +925,7 @@ describe('WorkspaceRoot', () => {
 		);
 		const { container } = renderRoot();
 		const liveChat = screen.getByTestId('chat-surface-stub');
-		const liveChatBody = container.querySelector('[data-workspace-live-chat-body]')!;
+		const liveChatBody = container.querySelector<HTMLElement>('[data-workspace-live-chat-body]')!;
 		const panelA = screen
 			.getAllByTestId('conversation-panel')
 			.find((panel) => panel.dataset.chatId === 'chat-a')!;
@@ -796,7 +936,8 @@ describe('WorkspaceRoot', () => {
 		expect(panelA.dataset.ownsComposer).toBe('true');
 		expect(panelB.dataset.commandOwner).toBe('false');
 		expect(panelB.dataset.ownsComposer).toBe('false');
-		expect(liveChatBody.classList.contains('top-10')).toBe(true);
+		expect(liveChatBody.style.top).toBe('40px');
+		expect(liveChatBody.dataset.workspaceLiveChatBodyTopPx).toBe('40');
 		expect(liveChatBody.classList.contains('inset-0')).toBe(false);
 		expect(container.querySelector('[data-workspace-window-focus-ring]')).toBeNull();
 
@@ -811,9 +952,56 @@ describe('WorkspaceRoot', () => {
 		expect(panelA.dataset.ownsComposer).toBe('false');
 		expect(panelB.dataset.commandOwner).toBe('true');
 		expect(panelB.dataset.ownsComposer).toBe('true');
-		expect(liveChatBody.classList.contains('top-10')).toBe(true);
+		expect(liveChatBody.style.top).toBe('40px');
 		expect(container.querySelectorAll('[data-workspace-window-titlebar]')).toHaveLength(3);
 	});
+
+	it.each([
+		['-2 px', -2, 38, 26, 11],
+		['+6 px', 6, 46, 34, 14],
+	] as const)(
+		'keeps desktop chrome aligned at a %s adjustment',
+		async (_label, delta, height, controlSize, fontSize) => {
+			const { localSettings, layout, windowDnd } = installContext();
+			localSettings.workspaceWindowTitlebarHeightDeltaPx = delta;
+			layout.publish(
+				layout.revision,
+				reduceWorkspaceLayout(layout.snapshot, [
+					{
+						type: 'open-chat-in-new-window',
+						chatId: 'chat-b',
+						targetWindowId: 'window-main',
+						edge: 'right',
+						newWindowId: 'window-2',
+						partitionId: 'partition-1',
+					},
+				]),
+			);
+			const { container } = renderRoot();
+			expect(
+				container.querySelector<HTMLElement>('[data-workspace-window-titlebar]')?.style.height,
+			).toBe(`${height}px`);
+			const tab = container.querySelector<HTMLElement>('[role="tab"]');
+			expect(tab?.style.height).toBe(`${controlSize}px`);
+			expect(tab?.style.fontSize).toBe(`${fontSize}px`);
+			expect(
+				container.querySelector<HTMLElement>('[data-workspace-window-resize-hit-area]')?.style.top,
+			).toBe(`${height}px`);
+			expect(
+				container.querySelector<HTMLElement>('[data-workspace-live-chat-body]')?.style.top,
+			).toBe(`${height}px`);
+			windowDnd.beginSurfaceTabDrag(
+				chatViewSurfaceId('window-main'),
+				'window-main',
+				0,
+				positionedDragEvent('dragstart', 0, 0),
+			);
+			await tick();
+			expect(
+				container.querySelector<HTMLElement>('[data-workspace-window-drop-layer]')?.style.top,
+			).toBe(`${height}px`);
+		},
+	);
 
 	it('restores a rekeyed Chat panel at its transferred row target', async () => {
 		const { layout, workspace } = installContext();
@@ -1033,6 +1221,36 @@ describe('WorkspaceRoot', () => {
 		expect(screen.getByTestId('chat-surface-stub').dataset.visible).toBe('true');
 	});
 
+	it('keeps empty mobile chat chrome interactive without binding the composer', async () => {
+		const { layout } = installContext();
+		layout.publish(
+			layout.revision,
+			reduceWorkspaceLayout(layout.snapshot, [
+				{ type: 'set-window-chat', windowId: 'window-main', chatId: null },
+			]),
+		);
+		const { container } = renderRoot(true);
+		const chatSurface = screen.getByTestId('chat-surface-stub');
+		const layer = container.querySelector('[data-workspace-live-chat-body]')?.parentElement;
+		expect(chatSurface.dataset.visible).toBe('false');
+		expect(chatSurface.dataset.interactive).toBe('true');
+		expect(layer?.getAttribute('aria-hidden')).toBe('false');
+		expect(layer?.hasAttribute('inert')).toBe(false);
+
+		const map = portableSingletonDescriptor('chat-map');
+		layout.publish(
+			layout.revision,
+			reduceWorkspaceLayout(layout.snapshot, [
+				{ type: 'register-surface', surface: map },
+				{ type: 'set-mobile-presentation', activeId: map.id, returnStack: [] },
+			]),
+		);
+		await tick();
+		expect(screen.getByTestId('chat-surface-stub')).toBe(chatSurface);
+		expect(chatSurface.dataset.interactive).toBe('false');
+		expect(layer?.hasAttribute('inert')).toBe(true);
+	});
+
 	it('replaces the active mobile Chat panel with a transient singleton', async () => {
 		const { layout } = installContext();
 		const { container } = renderRoot(true);
@@ -1058,6 +1276,51 @@ describe('WorkspaceRoot', () => {
 			),
 		).not.toBeNull();
 	});
+
+	it.each(['chat-board', 'chat-map', 'chat-canvas', 'pull-requests'] as const)(
+		'gives mobile %s explicit Back and Close controls',
+		async (kind) => {
+			const { layout, workspace } = installContext();
+			const surface = portableSingletonDescriptor(kind);
+			layout.publish(
+				layout.revision,
+				reduceWorkspaceLayout(layout.snapshot, [
+					{ type: 'register-surface', surface },
+					{ type: 'set-mobile-presentation', activeId: surface.id, returnStack: [] },
+				]),
+			);
+			renderRoot(true);
+
+			await fireEvent.click(screen.getByRole('button', { name: m.workspace_back() }));
+			expect(workspace.mobileBack).toHaveBeenCalledOnce();
+
+			await fireEvent.click(screen.getByRole('button', { name: m.workspace_close_view() }));
+			expect(workspace.closeSurface).toHaveBeenCalledWith(surface.id);
+		},
+	);
+
+	it.each(['chat-map', 'chat-canvas', 'pull-requests'] as const)(
+		'disables mobile %s Close while destruction is blocked',
+		async (kind) => {
+			const { layout, workspace } = installContext();
+			const surface = portableSingletonDescriptor(kind);
+			workspace.isSurfaceCloseBlocked = () => true;
+			layout.publish(
+				layout.revision,
+				reduceWorkspaceLayout(layout.snapshot, [
+					{ type: 'register-surface', surface },
+					{ type: 'set-mobile-presentation', activeId: surface.id, returnStack: [] },
+				]),
+			);
+			renderRoot(true);
+			const close = screen.getByRole<HTMLButtonElement>('button', {
+				name: m.workspace_close_view(),
+			});
+			expect(close.disabled).toBe(true);
+			await fireEvent.click(close);
+			expect(workspace.closeSurface).not.toHaveBeenCalled();
+		},
+	);
 
 	it('fullscreen hides other windows and restores their exact keyed layout on exit', async () => {
 		const { layout } = installContext();
@@ -1119,6 +1382,44 @@ describe('WorkspaceRoot', () => {
 		expect(gitWindow.getAttribute('style')).not.toContain('width: 100%');
 	});
 
+	it('passes committed dynamic bounds to partition resizers', async () => {
+		const { layout, runtime } = installContext();
+		layout.publish(
+			layout.revision,
+			reduceWorkspaceLayout(layout.snapshot, [
+				{
+					type: 'register-surface-in-new-window',
+					surface: portableSingletonDescriptor('git'),
+					targetWindowId: 'window-main',
+					edge: 'right',
+					newWindowId: 'window-2',
+					partitionId: 'partition-1',
+				},
+			]),
+		);
+		runtime.partitionRatioBounds = { min: 0.3, max: 0.7, adjustable: true };
+		renderRoot();
+		const separator = screen
+			.getAllByRole('separator', { name: m.layout_resize_windows() })
+			.find((candidate) => candidate.getAttribute('aria-valuenow') === '50');
+		if (!separator) throw new Error('Expected nested partition separator');
+
+		expect(separator.getAttribute('aria-valuemin')).toBe('30');
+		expect(separator.getAttribute('aria-valuemax')).toBe('70');
+		expect(separator.getAttribute('aria-disabled')).toBe('false');
+
+		runtime.partitionRatioBounds = { min: 0.5, max: 0.5, adjustable: false };
+		layout.publish(
+			layout.revision,
+			reduceWorkspaceLayout(layout.snapshot, [
+				{ type: 'set-partition-ratio', partitionId: 'partition-1', ratio: 0.51 },
+			]),
+		);
+		await tick();
+		expect(separator.getAttribute('aria-disabled')).toBe('true');
+		expect(separator.getAttribute('tabindex')).toBe('-1');
+	});
+
 	it('keeps surviving keyed window identity when another window closes', async () => {
 		const { layout } = installContext();
 		layout.publish(
@@ -1178,5 +1479,33 @@ describe('WorkspaceRoot', () => {
 		await waitFor(() =>
 			expect(workspace.openChatInNewWindow).toHaveBeenCalledWith('chat-b', 'window-main', 'right'),
 		);
+	});
+
+	it('previews window drops outside a registered canvas while leaving canvas drops unobstructed', async () => {
+		const { windowDnd, workspace } = installContext();
+		const { container } = renderRoot();
+		const target = container.querySelector<HTMLElement>(
+			'[data-workspace-window-id="window-main"]',
+		)!;
+		vi.spyOn(target, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 100, 100));
+		const canvasElement = document.createElement('div');
+		canvasElement.getBoundingClientRect = () => new DOMRect(20, 20, 60, 60);
+		target.append(canvasElement);
+		const drop = vi.fn();
+		const release = windowDnd.registerChatDropTarget('window-main', canvasElement, drop);
+		windowDnd.beginChatDrag('chat-b');
+		await fireEvent(target, positionedDragEvent('dragover', 50, 50));
+		expect(target.querySelector('[data-workspace-window-drop-layer]')).toBeNull();
+		await fireEvent(target, positionedDragEvent('dragover', 95, 50));
+		expect(target.querySelector('[data-workspace-window-drop-result]')).not.toBeNull();
+		await fireEvent(target, positionedDragEvent('dragover', 50, 50));
+		expect(target.querySelector('[data-workspace-window-drop-layer]')).toBeNull();
+		await fireEvent(target, positionedDragEvent('dragover', 95, 50));
+		await fireEvent(target, positionedDragEvent('drop', 95, 50));
+		expect(drop).not.toHaveBeenCalled();
+		await waitFor(() =>
+			expect(workspace.openChatInNewWindow).toHaveBeenCalledWith('chat-b', 'window-main', 'right'),
+		);
+		release();
 	});
 });

@@ -6,8 +6,13 @@ import {
 	buildSidebarRowModel as buildSidebarRowModelBase,
 	sidebarActivitySection,
 	sidebarProjectKey,
+	sidebarStatusSection,
 } from '../sidebar-row-model';
 import { SIDEBAR_INACTIVITY_DURATION_MS } from '../chat-inactivity';
+import {
+	SIDEBAR_SECTION_COLLAPSE_KEYS,
+	sidebarSectionProjectKey,
+} from '../sidebar-virtual-chat-list';
 import type { SidebarInactivityDuration } from '$lib/stores/local-settings.svelte';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
 
@@ -28,15 +33,17 @@ function buildSidebarRowModel(
 function buildSidebarDisplayChatIds(
 	input: Omit<
 		Parameters<typeof buildSidebarDisplayChatIdsBase>[0],
-		'inactivityDuration' | 'sortMode'
+		'inactivityDuration' | 'sortMode' | 'pinnedInsertPosition'
 	> & {
 		inactivityDuration?: SidebarInactivityDuration;
 		sortMode?: 'manual' | 'recent';
+		pinnedInsertPosition?: 'top' | 'bottom';
 	},
 ) {
 	return buildSidebarDisplayChatIdsBase({
 		inactivityDuration: TEST_INACTIVITY_DURATION,
 		sortMode: 'manual',
+		pinnedInsertPosition: 'top',
 		...input,
 	});
 }
@@ -49,8 +56,6 @@ function chat(
 	return {
 		id,
 		projectPath,
-		effectiveProjectKey: projectPath,
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: id,
 		agentId: 'claude',
@@ -86,6 +91,19 @@ function rowLabels(model: ReturnType<typeof buildSidebarRowModel>): string[] {
 }
 
 describe('sidebar row model', () => {
+	it.each([false, true])('keeps same-path projects on different executors separate with nested grouping=%s', (groupNestedProjectPaths) => {
+		const executorId = '22222222-2222-4222-8222-222222222222';
+		const chats = [chat('local', '/repo'), chat('remote', '/repo', { executorId })];
+		const model = buildSidebarRowModel({
+			displayedChats: chats, orders: buildSidebarChatOrderMap(chats), grouping: 'project',
+			currentTime: TEST_NOW, groupNestedProjectPaths,
+		});
+		expect(model.projectKeys).toEqual([sidebarProjectKey('/repo'), sidebarProjectKey('/repo', executorId)]);
+		expect(model.rows.filter((row) => row.type === 'project-header').map((row) => row.executorId)).toEqual(['local', executorId]);
+		expect(model.reorderScopesByChatId.get('local')).toEqual(['local']);
+		expect(model.reorderScopesByChatId.get('remote')).toEqual(['remote']);
+	});
+
 	it('keeps ungrouped rows in pinned, normal, archived order', () => {
 		const chats = [
 			chat('normal-a', '/p1'),
@@ -364,6 +382,55 @@ describe('sidebar row model', () => {
 		).toEqual(['normal-p2-a']);
 	});
 
+	it('keeps optimistic archive order in recent-sorted display ids', () => {
+		const optimistic = chat('optimistic', '/workspace/p1', {
+			isArchived: true,
+			orderGroup: 'archived',
+			lastActivityAt: '2025-01-01T00:00:00.000Z',
+		});
+		const archived = chat('archived', '/workspace/p1', {
+			isArchived: true,
+			orderGroup: 'archived',
+			lastActivityAt: '2025-02-01T00:00:00.000Z',
+		});
+
+		expect(
+			buildSidebarDisplayChatIds({
+				displayedChats: [optimistic, archived],
+				optimisticArchiveOrder: [optimistic, archived],
+				isChatOptimisticallyArchived: (chatId) => chatId === optimistic.id,
+				grouping: 'none',
+				currentTime: TEST_NOW,
+				sortMode: 'recent',
+			}),
+		).toEqual(['optimistic', 'archived']);
+	});
+
+	it('is unchanged when rebuilt from its visible orders', () => {
+		const chats = [
+			chat('pinned', '/workspace/repo', { orderGroup: 'pinned', isPinned: true }),
+			chat('outer-active', '/workspace/repo', {
+				lastActivityAt: '2025-06-01T11:00:00.000Z',
+			}),
+			chat('nested-inactive', '/workspace/repo/packages/app'),
+			chat('other-archived', '/workspace/other', {
+				orderGroup: 'archived',
+				isArchived: true,
+			}),
+		];
+		const input = {
+			displayedChats: chats,
+			orders: buildSidebarChatOrderMap(chats),
+			grouping: 'project-and-activity' as const,
+			currentTime: TEST_NOW,
+			groupNestedProjectPaths: true,
+			collapsedProjectKeys: new Set([sidebarProjectKey('/workspace/repo')]),
+		};
+		const base = buildSidebarRowModel(input);
+
+		expect(buildSidebarRowModel({ ...input, orders: base.visibleOrders })).toEqual(base);
+	});
+
 	it('builds display chat ids with collapsed nested groups', () => {
 		const chats = [
 			chat('outer', '/workspace/repo'),
@@ -413,7 +480,7 @@ describe('sidebar row model with project activity grouping', () => {
 		];
 	}
 
-	it('moves inactive and archived chats into cross-project sections', () => {
+	it('groups inactive chats by project inside the inactive section', () => {
 		const chats = timeGroupedChats();
 		const model = buildSidebarRowModel({
 			displayedChats: chats,
@@ -429,7 +496,9 @@ describe('sidebar row model with project activity grouping', () => {
 			'header:/p2',
 			'active-p2',
 			'section:inactive',
+			'header:/p1',
 			'inactive-p1',
+			'header:/p2',
 			'inactive-p2',
 			'section:archived',
 			'archived-recent-p1',
@@ -455,8 +524,8 @@ describe('sidebar row model with project activity grouping', () => {
 			model.rows.find((row) => row.type === 'chat' && row.chat.id === 'inactive-p2'),
 		).toMatchObject({
 			list: 'normal',
-			reorderScopeKey: 'normal:section:inactive',
-			showProjectPathInGroup: true,
+			reorderScopeKey: 'normal:section:inactive:project:path:/p2',
+			showProjectPathInGroup: false,
 		});
 		expect(
 			model.rows.find((row) => row.type === 'chat' && row.chat.id === 'archived-old-p2'),
@@ -465,7 +534,8 @@ describe('sidebar row model with project activity grouping', () => {
 			reorderScopeKey: 'archived:section:archived',
 			showProjectPathInGroup: true,
 		});
-		expect(model.reorderScopesByChatId.get('inactive-p1')).toEqual(['inactive-p1', 'inactive-p2']);
+		expect(model.reorderScopesByChatId.get('inactive-p1')).toEqual(['inactive-p1']);
+		expect(model.reorderScopesByChatId.get('inactive-p2')).toEqual(['inactive-p2']);
 		expect(model.reorderScopesByChatId.get('archived-recent-p1')).toEqual([
 			'archived-recent-p1',
 			'archived-old-p2',
@@ -475,7 +545,103 @@ describe('sidebar row model with project activity grouping', () => {
 			normal: ['active-p1', 'active-p2', 'inactive-p1', 'inactive-p2'],
 			archived: ['archived-recent-p1', 'archived-old-p2'],
 		});
+	});
+
+	it('collapses inactive project groups independently from active project groups', () => {
+		const chats = [
+			chat('active-p1', '/p1', { status: 'running', lastActivityAt: activeActivity }),
+			chat('inactive-p1', '/p1', { status: 'running', lastActivityAt: inactiveActivity }),
+			chat('inactive-p2', '/p2', { status: 'running', lastActivityAt: inactiveActivity }),
+		];
+		const inactiveProjectKey = sidebarSectionProjectKey('inactive', sidebarProjectKey('/p1'));
+		const model = buildSidebarRowModel({
+			displayedChats: chats,
+			orders: buildSidebarChatOrderMap(chats),
+			grouping: 'project-and-activity',
+			currentTime: TEST_NOW,
+			collapsedProjectKeys: new Set([inactiveProjectKey]),
 		});
+
+		expect(rowLabels(model)).toEqual([
+			'header:/p1',
+			'active-p1',
+			'section:inactive',
+			'header:/p1',
+			'header:/p2',
+			'inactive-p2',
+		]);
+		expect(model.visibleChatIds).toEqual(['active-p1', 'inactive-p2']);
+		expect(
+			model.rows.find(
+				(row) => row.type === 'project-header' && row.projectKey === sidebarProjectKey('/p1'),
+			),
+		).toMatchObject({
+			collapseKey: sidebarProjectKey('/p1'),
+			isCollapsed: false,
+		});
+		expect(
+			model.rows.find(
+				(row) => row.type === 'project-header' && row.collapseKey === inactiveProjectKey,
+			),
+		).toMatchObject({
+			projectKey: sidebarProjectKey('/p1'),
+			collapseKey: inactiveProjectKey,
+			isCollapsed: true,
+		});
+	});
+
+	it('keeps nested inactive folders in their shared project group', () => {
+		const chats = [
+			chat('active-root', '/workspace/repo', {
+				status: 'running',
+				lastActivityAt: activeActivity,
+			}),
+			chat('inactive-app', '/workspace/repo/packages/app', {
+				status: 'running',
+				lastActivityAt: inactiveActivity,
+			}),
+			chat('inactive-cli', '/workspace/repo/packages/cli', {
+				status: 'running',
+				lastActivityAt: inactiveActivity,
+			}),
+			chat('inactive-other', '/workspace/other', {
+				status: 'running',
+				lastActivityAt: inactiveActivity,
+			}),
+		];
+		const model = buildSidebarRowModel({
+			displayedChats: chats,
+			orders: buildSidebarChatOrderMap(chats),
+			grouping: 'project-and-activity',
+			currentTime: TEST_NOW,
+			groupNestedProjectPaths: true,
+		});
+
+		expect(rowLabels(model)).toEqual([
+			'header:/workspace/repo',
+			'active-root',
+			'section:inactive',
+			'header:/workspace/other',
+			'inactive-other',
+			'header:/workspace/repo',
+			'inactive-app',
+			'inactive-cli',
+		]);
+		expect(
+			model.rows.find((row) => row.type === 'chat' && row.chat.id === 'inactive-app'),
+		).toMatchObject({
+			groupProjectPath: '/workspace/repo',
+			showProjectPathInGroup: true,
+			reorderScopeIds: ['inactive-app', 'inactive-cli'],
+		});
+		expect(
+			model.rows.find((row) => row.type === 'chat' && row.chat.id === 'inactive-cli'),
+		).toMatchObject({
+			groupProjectPath: '/workspace/repo',
+			showProjectPathInGroup: true,
+			reorderScopeIds: ['inactive-app', 'inactive-cli'],
+		});
+	});
 
 	it('groups all chats by activity while preserving persisted order boundaries', () => {
 		const chats = timeGroupedChats();
@@ -708,6 +874,7 @@ describe('sidebar row model with project activity grouping', () => {
 			'header:/p1',
 			'active-p1',
 			'section:inactive',
+			'header:/p2',
 			'inactive-p2',
 		]);
 		expect(model.projectKeys).toEqual([sidebarProjectKey('/p1')]);
@@ -737,12 +904,99 @@ describe('sidebar row model with project activity grouping', () => {
 				currentTime: TEST_NOW,
 				collapsedProjectKeys: new Set(['section:archived']),
 			}),
-		).toEqual([
-			'pinned-old-p1',
-			'active-p1',
-			'active-p2',
-			'inactive-p1',
-			'inactive-p2',
+		).toEqual(['pinned-old-p1', 'active-p1', 'active-p2', 'inactive-p1', 'inactive-p2']);
+	});
+});
+
+describe('sidebar row model with status grouping', () => {
+	it('classifies processing before unread and otherwise reports caught up', () => {
+		expect(sidebarStatusSection({ isProcessing: true, isUnread: true })).toBe('in-progress');
+		expect(sidebarStatusSection({ isProcessing: true, isUnread: false })).toBe('in-progress');
+		expect(sidebarStatusSection({ isProcessing: false, isUnread: true })).toBe('ready-for-review');
+		expect(sidebarStatusSection({ isProcessing: false, isUnread: false })).toBe('caught-up');
+	});
+
+	it('partitions pinned, normal, and archived chats into status sections', () => {
+		const chats = [
+			chat('processing-unread', '/normal', { isProcessing: true, isUnread: true }),
+			chat('processing-pinned', '/pinned', { isPinned: true, isProcessing: true }),
+			chat('ready-normal', '/normal', { isUnread: true }),
+			chat('ready-archived', '/archived', { isArchived: true, isUnread: true }),
+			chat('caught-normal', '/normal'),
+			chat('caught-pinned', '/pinned', { isPinned: true }),
+		];
+		const model = buildSidebarRowModel({
+			displayedChats: chats,
+			orders: buildSidebarChatOrderMap(chats),
+			grouping: 'status',
+			currentTime: TEST_NOW,
+		});
+
+		expect(rowLabels(model)).toEqual([
+			'section:in-progress',
+			'processing-pinned',
+			'processing-unread',
+			'section:ready-for-review',
+			'ready-normal',
+			'ready-archived',
+			'section:caught-up',
+			'caught-pinned',
+			'caught-normal',
 		]);
+		expect(model.projectKeys).toEqual([]);
+		expect(model.visibleChatIds).toEqual([
+			'processing-pinned',
+			'processing-unread',
+			'ready-normal',
+			'ready-archived',
+			'caught-pinned',
+			'caught-normal',
+		]);
+		expect(model.visibleOrders).toEqual({
+			pinned: ['processing-pinned', 'caught-pinned'],
+			normal: ['processing-unread', 'ready-normal', 'caught-normal'],
+			archived: ['ready-archived'],
+		});
+		expect(
+			model.rows.find((row) => row.type === 'chat' && row.chat.id === 'ready-archived'),
+		).toMatchObject({
+			list: 'archived',
+			reorderScopeKey: 'archived:section:ready-for-review',
+			reorderScopeIds: ['ready-archived'],
+			showProjectPathInGroup: true,
+		});
+		expect(model.rows[0]).toMatchObject({
+			type: 'section-header',
+			section: 'in-progress',
+			count: 2,
+			chatIds: ['processing-pinned', 'processing-unread'],
+		});
+	});
+
+	it('omits empty sections and retains collapsed status section keys', () => {
+		const chats = [chat('ready', '/p1', { isUnread: true }), chat('caught', '/p2')];
+		const model = buildSidebarRowModel({
+			displayedChats: chats,
+			orders: buildSidebarChatOrderMap(chats),
+			grouping: 'status',
+			currentTime: TEST_NOW,
+			collapsedProjectKeys: new Set(['section:ready-for-review']),
+		});
+
+		expect(rowLabels(model)).toEqual(['section:ready-for-review', 'section:caught-up', 'caught']);
+		expect(model.visibleChatIds).toEqual(['caught']);
+		expect(model.rows[0]).toMatchObject({
+			type: 'section-header',
+			section: 'ready-for-review',
+			chatIds: ['ready'],
+			isCollapsed: true,
+		});
+		expect(SIDEBAR_SECTION_COLLAPSE_KEYS).toEqual(
+			expect.arrayContaining([
+				'section:in-progress',
+				'section:ready-for-review',
+				'section:caught-up',
+			]),
+		);
 	});
 });

@@ -5,16 +5,12 @@ import { resolveAdjacentChatId, shouldSynchronizeFocusedChat } from '../app-shel
 
 function chat(
 	id: string,
-	options: Partial<
-		Pick<ChatSessionRecord, 'isPinned' | 'isArchived' | 'lastActivityAt'>
-	> = {},
+	options: Partial<Pick<ChatSessionRecord, 'isPinned' | 'isArchived' | 'lastActivityAt'>> = {},
 ): ChatSessionRecord {
 	return {
 		id,
 		parentChat: null,
 		projectPath: '/repo',
-		effectiveProjectKey: '/repo',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: id,
 		agentId: 'claude',
@@ -46,6 +42,7 @@ describe('resolveAdjacentChatId', () => {
 			currentTime: new Date('2025-06-01T12:00:00.000Z'),
 			inactivityDuration: '3-days',
 			sortMode: 'manual',
+			pinnedInsertPosition: 'top',
 		});
 
 		expect(displayedChatIds).toEqual(['pinned-c', 'normal-a', 'normal-b']);
@@ -71,11 +68,15 @@ describe('resolveAdjacentChatId', () => {
 			grouping: 'activity',
 			currentTime: new Date('2025-06-01T12:00:00.000Z'),
 			sortMode: 'manual',
+			pinnedInsertPosition: 'top',
 		} as const;
 
-		expect(
-			buildSidebarDisplayChatIds({ ...input, inactivityDuration: '2-weeks' }),
-		).toEqual(['pinned-c', 'active-b', 'inactive-a', 'archived-d']);
+		expect(buildSidebarDisplayChatIds({ ...input, inactivityDuration: '2-weeks' })).toEqual([
+			'pinned-c',
+			'active-b',
+			'inactive-a',
+			'archived-d',
+		]);
 		expect(buildSidebarDisplayChatIds({ ...input, inactivityDuration: '5-days' })).toEqual([
 			'pinned-c',
 			'inactive-a',
@@ -94,6 +95,7 @@ describe('resolveAdjacentChatId', () => {
 			currentTime: new Date('2025-06-01T12:00:00.000Z'),
 			inactivityDuration: '3-days',
 			sortMode: 'recent',
+			pinnedInsertPosition: 'top',
 		});
 
 		expect(displayedChatIds).toEqual(['newer', 'older']);
@@ -105,6 +107,43 @@ describe('resolveAdjacentChatId', () => {
 				offset: 1,
 			}),
 		).toBe('older');
+	});
+
+	it('follows oldest-first pinned activity when pins are added at the bottom', () => {
+		const displayedChatIds = buildSidebarDisplayChatIds({
+			displayedChats: [
+				chat('pinned-newer', {
+					isPinned: true,
+					lastActivityAt: '2025-05-31T12:00:00.000Z',
+				}),
+				chat('normal-newer', { lastActivityAt: '2025-05-31T12:00:00.000Z' }),
+				chat('pinned-older', {
+					isPinned: true,
+					lastActivityAt: '2025-05-30T12:00:00.000Z',
+				}),
+				chat('normal-older', { lastActivityAt: '2025-05-30T12:00:00.000Z' }),
+			],
+			grouping: 'none',
+			currentTime: new Date('2025-06-01T12:00:00.000Z'),
+			inactivityDuration: '3-days',
+			sortMode: 'recent',
+			pinnedInsertPosition: 'bottom',
+		});
+
+		expect(displayedChatIds).toEqual([
+			'pinned-older',
+			'pinned-newer',
+			'normal-newer',
+			'normal-older',
+		]);
+		expect(
+			resolveAdjacentChatId({
+				selectedChatId: 'pinned-older',
+				displayedChatIds,
+				fallbackOrder: [],
+				offset: 1,
+			}),
+		).toBe('pinned-newer');
 	});
 
 	it('falls back to raw session order when the sidebar is unmounted', () => {
@@ -155,6 +194,19 @@ describe('shouldSynchronizeFocusedChat', () => {
 				pendingWindowId: 'window-main',
 			}),
 		).toBe(true);
+	});
+
+	it('keeps navigation pending when its Chat is reused in another window', () => {
+		expect(
+			shouldSynchronizeFocusedChat({
+				focusedWindowId: 'window-existing',
+				focusedChatId: 'chat-route',
+				focusedChatExists: true,
+				selectedChatId: 'chat-selected',
+				pendingChatTarget: 'chat-route',
+				pendingWindowId: 'window-main',
+			}),
+		).toBe(false);
 	});
 
 	it('synchronizes a changed focused Chat after explicit navigation settles', () => {

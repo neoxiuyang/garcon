@@ -1,4 +1,5 @@
 import { getTree } from '$lib/api/files.js';
+import { effectiveExecutorId } from '$shared/executors';
 import { ApiError } from '$lib/api/client.js';
 import { buildVisibleFileRows, filterFileRows } from './file-tree-rows.js';
 import { FILE_TREE_PARENT_ROW_KEY } from './file-tree-render-rows.js';
@@ -57,7 +58,14 @@ export interface FileTreeNavigationError {
 }
 
 export type FileTreeDirectoryTargetReason =
-	'initial' | 'directory-row' | 'parent-row' | 'breadcrumb' | 'home' | 'chat-project';
+	| 'initial'
+	| 'executor-switch'
+	| 'directory-row'
+	| 'parent-row'
+	| 'breadcrumb'
+	| 'home'
+	| 'chat-project'
+	| 'reveal-file';
 
 export interface FileTreeDirectoryTarget {
 	path: string;
@@ -182,6 +190,10 @@ export function resizeVisibleFileTreeColumnBoundary(
 }
 
 export class FileTreeStore {
+	#executorId = $state('local');
+	get executorId(): string {
+		return this.#executorId;
+	}
 	navigation = $state.raw<FileTreeNavigationState>({ kind: 'idle' });
 	isRefreshing = $state(false);
 	refreshError = $state.raw<FileTreeNavigationError | null>(null);
@@ -213,6 +225,7 @@ export class FileTreeStore {
 	#chatProjectBreadcrumbs = $state.raw<FileTreeBreadcrumb[]>([]);
 	#effectiveProjectKey = $state('');
 	#active = false;
+	#projectRequestsAllowed = false;
 	#navigationController: AbortController | null = null;
 	#refreshController: AbortController | null = null;
 	#navigationToken = 0;
@@ -321,9 +334,94 @@ export class FileTreeStore {
 		return this.#filteredRows;
 	}
 
+	get knownFiles(): readonly FileTreeEntry[] {
+		return this.#materializedRows.flatMap((row) => (row.entry.type === 'file' ? [row.entry] : []));
+	}
+
+	browseExecutor(executorId: string): void {
+		const directoryPath = this.retainedResponse?.directory.path ?? this.#projectPath ?? '';
+		this.#resetBrowsingState();
+		this.#executorId = executorId;
+		this.#projectPath = null;
+		this.#canonicalChatProjectPath = null;
+		this.#chatProjectBreadcrumbs = [];
+		this.#effectiveProjectKey = `executor:${executorId}`;
+		this.#projectRequestsAllowed = true;
+		void this.navigateTo({
+			path: directoryPath,
+			label: directoryPath,
+			breadcrumbs: [],
+			reason: 'executor-switch',
+		});
+	}
+
+	setExecutorAvailable(available: boolean): void {
+		if (available === this.#projectRequestsAllowed) return;
+		this.#projectRequestsAllowed = available;
+		if (!available) {
+			this.#abortRequests();
+			return;
+		}
+		const response = this.readyResponse;
+		if (response) {
+			void this.navigateTo({
+				path: response.directory.path,
+				label: this.currentDirectoryLabel,
+				breadcrumbs: response.directory.breadcrumbs,
+				reason: 'initial',
+			});
+		} else if (this.navigation.kind === 'error') {
+			void this.retryNavigation();
+		} else {
+			this.#resumePendingWork();
+		}
+	}
+
+	invalidateExecutorPaths(): void {
+		const response = this.retainedResponse;
+		let target: FileTreeDirectoryTarget;
+		if (this.navigation.kind === 'loading' || this.navigation.kind === 'error') {
+			target = this.navigation.target;
+		} else if (response) {
+			target = {
+				path: response.directory.path,
+				label: response.directory.path,
+				breadcrumbs: [],
+				reason: 'initial',
+			};
+		} else {
+			target = this.#initialTarget();
+		}
+		const captureAsChatProject =
+			target.captureAsChatProject || target.path === this.#canonicalChatProjectPath;
+		this.#abortRequests();
+		this.#clearDirectoryCaches();
+		this.#canonicalChatProjectPath = null;
+		this.#chatProjectBreadcrumbs = [];
+		this.refreshError = null;
+		this.navigation = {
+			kind: 'loading',
+			target: { ...target, captureAsChatProject, breadcrumbs: [] },
+			previous: null,
+		};
+		this.#resumePendingWork();
+	}
+
 	setProjectState(projectState: WorkspaceProjectState): void {
-		if (projectState.kind === 'resolving') return;
+		const target =
+			projectState.kind === 'available'
+				? projectState.project
+				: projectState.kind === 'absent'
+					? null
+					: projectState.context;
+		const executorId = effectiveExecutorId(target?.executorId);
+		if (this.#executorId !== executorId) {
+			this.#resetBrowsingState();
+			this.#effectiveProjectKey = '';
+			this.#executorId = executorId;
+		}
 		if (projectState.kind === 'absent') {
+			this.#projectRequestsAllowed = false;
 			this.#projectPath = null;
 			this.#effectiveProjectKey = '';
 			this.#canonicalChatProjectPath = null;
@@ -331,8 +429,14 @@ export class FileTreeStore {
 			this.#resetBrowsingState();
 			return;
 		}
+		if (projectState.kind !== 'available') {
+			this.#projectRequestsAllowed = false;
+			this.#abortRequests();
+			return;
+		}
 
 		const { project } = projectState;
+		this.#projectRequestsAllowed = true;
 		const projectPathChanged = project.projectPath !== this.#projectPath;
 		this.#projectPath = project.projectPath;
 		if (!projectPathChanged && project.effectiveProjectKey === this.#effectiveProjectKey) {
@@ -361,6 +465,7 @@ export class FileTreeStore {
 
 	reset(): void {
 		this.#active = false;
+		this.#projectRequestsAllowed = false;
 		this.#projectPath = null;
 		this.#effectiveProjectKey = '';
 		this.#canonicalChatProjectPath = null;
@@ -373,7 +478,7 @@ export class FileTreeStore {
 		this.#clearFilter();
 		this.#clearDirectoryCaches();
 		this.navigation = { kind: 'loading', target, previous };
-		if (!this.#active) return;
+		if (!this.#active || !this.#projectRequestsAllowed) return;
 		await this.#performNavigation(target, previous);
 	}
 
@@ -444,11 +549,32 @@ export class FileTreeStore {
 		});
 	}
 
+	async revealFile(relativePath: string): Promise<boolean> {
+		const fileRootPath = this.fileRootPath;
+		if (!fileRootPath) return false;
+		const segments = relativePath.split('/').filter(Boolean);
+		const fileName = segments.pop();
+		if (!fileName) return false;
+		const directoryPath = segments.length
+			? `${fileRootPath.replace(/\/$/, '')}/${segments.join('/')}`
+			: fileRootPath;
+		await this.navigateTo({
+			path: directoryPath,
+			label: segments.at(-1) ?? this.currentDirectoryLabel,
+			breadcrumbs: [],
+			reason: 'reveal-file',
+			focusPathOnSuccess: `${directoryPath.replace(/\/$/, '')}/${fileName}`,
+		});
+		return (
+			this.readyResponse?.entries.some((entry) => entry.relativePath === relativePath) ?? false
+		);
+	}
+
 	async retryNavigation(): Promise<void> {
 		if (this.navigation.kind !== 'error') return;
 		const { target, previous } = this.navigation;
 		this.navigation = { kind: 'loading', target, previous };
-		if (!this.#active) return;
+		if (!this.#active || !this.#projectRequestsAllowed) return;
 		await this.#performNavigation(target, previous);
 	}
 
@@ -462,7 +588,7 @@ export class FileTreeStore {
 
 	async refresh(): Promise<void> {
 		const response = this.readyResponse;
-		if (!response || this.isRefreshing || !this.#active) return;
+		if (!response || this.isRefreshing || !this.#active || !this.#projectRequestsAllowed) return;
 		this.#refreshController?.abort();
 		const controller = new AbortController();
 		const token = ++this.#refreshToken;
@@ -471,7 +597,10 @@ export class FileTreeStore {
 		this.isRefreshing = true;
 		this.refreshError = null;
 		try {
-			const refreshed = await getTree({ directoryPath }, { signal: controller.signal });
+			const refreshed = await getTree(
+				{ executorId: this.executorId, directoryPath },
+				{ signal: controller.signal },
+			);
 			if (
 				controller.signal.aborted ||
 				token !== this.#refreshToken ||
@@ -513,7 +642,12 @@ export class FileTreeStore {
 	}
 
 	async fetchChildren(path: string): Promise<void> {
-		if (!this.#active || this.childrenCache.has(path) || this.loadingDirs.has(path)) {
+		if (
+			!this.#active ||
+			!this.#projectRequestsAllowed ||
+			this.childrenCache.has(path) ||
+			this.loadingDirs.has(path)
+		) {
 			return;
 		}
 		const controller = new AbortController();
@@ -524,7 +658,10 @@ export class FileTreeStore {
 		errors.delete(path);
 		this.childErrors = errors;
 		try {
-			const response = await getTree({ directoryPath: path }, { signal: controller.signal });
+			const response = await getTree(
+				{ executorId: this.executorId, directoryPath: path },
+				{ signal: controller.signal },
+			);
 			if (controller.signal.aborted || this.#childControllers.get(path) !== controller) return;
 			const cache = new Map(this.childrenCache);
 			cache.set(path, response.entries);
@@ -669,12 +806,12 @@ export class FileTreeStore {
 			label: path,
 			breadcrumbs: [],
 			reason: 'initial',
-			captureAsChatProject: true,
+			captureAsChatProject: this.#projectPath !== null,
 		};
 	}
 
 	#resumePendingWork(): void {
-		if (!this.#active || !this.#effectiveProjectKey || !this.#projectPath) return;
+		if (!this.#active || !this.#projectRequestsAllowed || !this.#effectiveProjectKey) return;
 		if (this.navigation.kind === 'idle') {
 			void this.navigateTo(this.#initialTarget());
 			return;
@@ -696,6 +833,7 @@ export class FileTreeStore {
 		target: FileTreeDirectoryTarget,
 		previous: FileTreeResponse | null,
 	): Promise<void> {
+		if (!this.#active || !this.#projectRequestsAllowed) return;
 		this.#navigationController?.abort();
 		this.#abortRefresh();
 		this.#abortChildren();
@@ -704,7 +842,10 @@ export class FileTreeStore {
 		this.#navigationController = controller;
 		this.navigation = { kind: 'loading', target, previous };
 		try {
-			const response = await getTree({ directoryPath: target.path }, { signal: controller.signal });
+			const response = await getTree(
+				{ executorId: this.executorId, directoryPath: target.path },
+				{ signal: controller.signal },
+			);
 			if (controller.signal.aborted || token !== this.#navigationToken) return;
 			this.navigation = { kind: 'ready', response };
 			this.refreshError = null;
@@ -715,6 +856,19 @@ export class FileTreeStore {
 			}
 		} catch (error) {
 			if (isAbortError(error) || token !== this.#navigationToken) return;
+			if (
+				target.reason === 'executor-switch' &&
+				target.path &&
+				error instanceof ApiError &&
+				[
+					'FILE_TREE_DIRECTORY_NOT_FOUND',
+					'FILE_TREE_DIRECTORY_REQUIRED',
+					'outside_project_base',
+				].includes(error.errorCode ?? '')
+			) {
+				await this.navigateTo(this.#initialTarget());
+				return;
+			}
 			this.navigation = {
 				kind: 'error',
 				target,

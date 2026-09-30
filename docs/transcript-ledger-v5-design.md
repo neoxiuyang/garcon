@@ -1,10 +1,197 @@
 # Garcon Transcript Ledger V5: Core-Owned Append-Only Authority
 
-Status: revision 29 integrated design. Supersedes
+Status: revision 41 integrated design. Supersedes
 `AGENT_OWNED_TRANSCRIPT_PROJECTION_DESIGN.md`
 (V4, SHA-256 `12e6efbcbd30419c0b4580d8159f60e2b1948d8dd790857a070dee5b3f6873cf`),
 which remains untouched as the historical record of the reconciliation-based
 architecture and its implementation through commit `f029424c`.
+
+Revision 41 lets remote producer bindings survive an executor disconnect
+and bounds whole-history work. The worker's process-level producer relay
+numbers each binding's events, retains them until the controller acknowledges
+receiving them, and replays the unacknowledged suffix when a replacement
+session resumes the binding within a three-hour reconnect grace, matching VS
+Code Remote. A controller resumes every binding it still holds while
+installing a session, so bindings a newer session has not resumed expire
+within five minutes of its start, as VS Code shortens its grace once another
+client connects. The relay offers events to the session only as fast as its
+bounded queue drains, so a replay of any size, or output behind a slow link,
+streams through one session. Its 32 MiB per-executor retention budget drops
+the oldest row batches first and never session, permission, or run facts; the
+controller detects the skipped numbers and records one notice on the active
+run. During the grace the executor is
+`reconnecting`: runs stay active in that processing phase, pending permissions
+remain answerable once the executor is ready again, and Stop is delivered after
+resume. A start, resume, or compaction whose reply is lost with its session
+leaves its run active; the resumed binding reports whether the worker is
+executing it, so Stop can reach it, or never received it, so it is sent again
+once. A turn still in setup when the link drops holds for the replacement
+session instead of failing.
+After the grace, after a worker restart, or for a binding the worker no
+longer holds, the revision 40 loss path below applies unchanged. Staging,
+seeding, copying, and deleting whole views now run in bounded transactions
+separated by event-loop turns; a view becomes current only in one promoting
+transaction, so readers still observe atomic replacement. Manual Reload
+reports its phase and row count while it runs and can be cancelled while it
+reads native history.
+
+Revision 40 makes the complete provider integration an executor boundary.
+Core retains synchronous ledger acceptance and durable-before-visible ordering.
+Provider emission captures an instance-scoped producer binding, not a callback
+to a remote ledger. Core installs that binding's route to the exact producer
+lease before registering it with the integration; no event resolves the current
+sink by chat ID. Closing the original lease rejects late/replayed events even
+before worker cleanup. Run completion does not close its binding.
+Closing a binding cancels admission and best-effort aborts its active native
+operation, including a session established after closure. A pending start
+rejects with `STALE_RESOURCE`; completed operations are never aborted.
+
+Local dispatch may reach the sink synchronously. Remote emission snapshots and
+hands normalized events to bounded, ordered socket delivery; its return does
+not promise ledger acceptance. Connection loss terminates the session without
+replay or automatic mutation retry. A surviving worker keeps its integrations
+and native turns alive, detaches old producer bindings, drops their later output,
+and denies their pending permissions. New work for the same chat on that
+integration is rejected until the detached turn ends. Either side may establish
+a fresh session without a coordinated restart. A surviving controller reports
+lost worker execution with a manual Reload warning and releases the
+affected ownership; controller startup still synthesizes no run endings and
+starts execution state empty. Residual native work and missing final rows are
+accepted losses. The existing transcript-may-have-changed warning remains
+advisory, and native-history Reload remains exclusively manual. Neither a
+disconnect nor restart initiates native import or transcript replacement.
+Earlier statements about
+unbuffered synchronous publication and object-only capabilities describe the
+controller ledger boundary, not cross-machine delivery.
+
+Permission occurrences carry scoped response references. Native closures stay
+on the executor and each response is single-flight. Confirmed success
+permits a resolved row; definite non-dispatch may release a claim; uncertainty
+or an expired resource retires actionability without recording success. Targets
+are captured asynchronously against an expected Garcon run. Controller ownership
+is rechecked before delivery; worker native-target checks remain immediately
+before native writes. Authorization already sent cannot be synchronously revoked.
+Goal behavior is removed from the product, including goal commands, automatic
+continuation, and goal-run handoff. Execution handles remain scoped to one
+operation. Ordinary steering, interruption, compaction, cross-provider handoff,
+and existing transcript rows are unchanged.
+Project-path preparations are compensation, not distributed transactions:
+expiry never rolls back potentially authoritative artifacts after a lost reply.
+
+Revision 39 keeps a bounded in-memory transcript window for recently inactive
+chat surfaces when combined tool use is enabled. A warm return restores the
+loaded interval and reading target without fetching that history again. At
+most four inactive windows share limits of 8,000 messages and 24 MiB of
+estimated payload; an oversized or evicted window falls back to the existing
+bounded recent cache. Parked windows receive committed background and replay
+updates, while view replacement, stale continuity, deletion, and browser
+reload invalidate them. Cold combined feeds may request larger logical pages
+only while measured content remains underfilled; non-combined paging and
+switch-time restoration keep their previous behavior. Tool grouping remains
+a client-only projection: each member keeps its ledger address and order.
+
+Revision 38 treats catalog `enabled` as an automatic new-chat default flag,
+not a per-chat eligibility gate. An explicitly selected, in-scope preamble
+applies even when automatic inclusion is off. Missing and out-of-scope IDs
+remain selected but are skipped.
+
+Revision 37 reconciles Direct history with the implementation shipped in
+[PR #549, commit `61ebb144a`](https://github.com/cfal/garcon/commit/61ebb144a68a64e5a446fea14b61e2aae2caf962).
+All three Direct integrations persist provider-owned native JSONL sessions,
+resume from that history, and expose native-session access and manual Reload.
+Their legacy-import, native-fork, and native-activity facets are null. Core
+still owns the sole serving ledger and supplies ledger-derived carried context
+when starting a new session, not prior context on every resumed turn. Direct
+Responses sessions also persist upstream response checkpoints. This revision
+corrects documentation only; it introduces no runtime or storage migration.
+
+Revision 36 adds ordered per-chat preamble selection while retaining the
+workspace catalog as the body, enablement, and project-scope authority. Every
+chat stores an explicit revisioned ID list in `chats.json`; missing, disabled,
+and out-of-scope IDs stay selected but are skipped. New independent chats use
+server-resolved defaults when the creation request omits the list, while an
+explicit empty list means none. Forks and continuations copy the source's
+current list at revision zero, and in-place agent switches preserve the list
+and revision. Application order is the chat's saved order.
+
+Catalog IDs are server-generated canonical lowercase UUID v4 values.
+`preambles.json` version 2 permanently records deleted IDs in a bounded
+tombstone set, so an unavailable saved reference can never resolve to a new
+definition. Active and retired IDs are disjoint, never reused, and protected by
+phase-aware atomic persistence: a renamed catalog candidate remains installed
+and later mutations fence when directory-sync durability is unknown.
+
+An existing-chat selection Save is intentionally lean and registry-first. It
+persists selection plus a revision-qualified `selection-change` boundary,
+then appends an idempotent title-only `Preambles updated` notice. Save never
+starts, steers, interrupts, or changes admitted provider work; the next
+ordinary direct or queued input applies the then-current eligible selection.
+Save and admission share a narrow per-chat lock. A process failure between the
+registry decision and notice commit may permanently omit that update notice;
+the authoritative selection and the later atomic `Preambles applied`/input
+pair remain correct. Typed REST, WebSocket, and browser contracts expose only
+IDs, titles, revisions, and eligibility reasons, never bodies or scopes.
+
+Revision 35 makes automatic compaction boundaries visible as best-effort live
+provider rows. Claude and Codex retain their existing conversion. OpenCode
+publishes from the successfully completed summary assistant already correlated
+to the owning operation; Pi publishes from a successful structured
+`compaction_end`. These informational rows add no session-latest routing,
+durable provider correlation, or native-history reconstruction. They survive
+ordinary restart once committed to the ledger, while explicit native Reload
+may omit them or lose trigger provenance. The bounded scope and provider
+evidence are recorded in `docs/provider-compaction-rows-design.md`.
+
+Revision 34 prevents native-history persistence lag from deleting the only
+receipt evidence for a completed preamble turn. A provider-origin `run-ended`
+after the application input and before the next ordinary non-steer input makes
+one native occurrence of that receipt signature mandatory; intervening steers
+remain part of the same turn. If the normalized native history has fewer
+matching occurrences than completed applications, Reload fails retryably with
+`HISTORY_LOAD_FAILED` before cutover and native-fidelity target creation
+aborts. Evidence without provider-completion proof remains valid for the
+commit-before-dispatch crash window. Identical prefixes remain intentionally
+indistinguishable and are counted by receipt signature.
+
+Revision 33 defines preamble receipt SHA-256 over the exact JavaScript UTF-16
+code units of the complete prefix, serialized as unsigned 16-bit little-endian
+values. Receipt creation and native sanitation use one shared helper. This
+prevents UTF-8 encoding from replacing lone surrogates with U+FFFD and making
+distinct same-length prefixes share a receipt; the frame and receipt shape
+remain version one.
+
+Revision 32 adds target-chat substitution to preamble bodies. At boundary
+composition, core expands the shared `{{chat_id}}` token to the target chat's
+16-digit ID, turns `\{{chat_id}}` into the literal token, and leaves unsupported
+variables unchanged. Catalog validation renders every candidate with a fixed
+16-digit sample before enforcing the combined limit. The catalog retains the
+authored template, the receipt covers the exact expanded prefix, and neither
+form enters the ledger. The preamble editor documents the supported token in
+an accessible legend below its text composer.
+
+Revision 31 removes the per-application identifier from the version-one
+preamble frame and its private receipt. Exact `codeUnitLength` and SHA-256
+remain sufficient proof of the complete prefix. Native sanitation matches
+each framed message to the sole matching receipt signature and then the
+earliest unused exact receipt in ledger order;
+identical prefixes are intentionally indistinguishable and consume identical
+evidence in that order. At that revision, missing native occurrences remained
+valid crash-window evidence, while a malformed frame, an unmatched exact
+prefix, more native
+occurrences than matching receipts, or more than one distinct matching
+receipt signature fails closed.
+
+Revision 30 adds provider-neutral preamble applications. A durable pending
+boundary on a new chat, fork, continuation, or in-place agent switch is
+consumed by the first ordinary input. When enabled catalog entries match,
+core commits one typed title-only application notice immediately before the
+visible user input in the same SQLite transaction, keeps the rendered body
+only in the transient provider prompt, and stores a private exact prefix
+receipt on the input. Reload and native-fidelity fork sanitize the normalized
+native history by that authoritative receipt and reconstruct the notice;
+unknown or changed recognizable frames fail closed. Provider integrations
+still receive one opaque prompt and require no preamble-specific contract or
+implementation.
 
 Revision 29 removes completed-attempt deduplication by emitting run from
 chat-ID discovery. A later request becomes eligible after the prior delivery
@@ -42,7 +229,7 @@ hidden new-turn fallback. Core still strips the exact assistant marker before
 storage, but stores no request notice. Delivery first targets the active turn;
 definitive steering state changes fall back to a direct turn carrying only the
 disclosure envelope, using the same three-attempt run/steer alternation as
-`garcon-cli send-async --allow-steer`. Server control accepts a deliberately
+`garcon-cli resume-async --allow-steer`. Server control accepts a deliberately
 wider set of definitive non-delivery outcomes because it has no committed user
 row to reuse. A definitive steer rejection waits for
 that captured execution attempt to settle before selecting the next route.
@@ -175,9 +362,11 @@ Pre-V5 history migration is now a distinct nullable
 `legacyHistoryImport` capability, explicitly declared by every integration
 and consumed only by genesis adoption. It never falls back to or grants
 `nativeHistoryImport`, which remains the native-session import capability for
-explicit Reload and a successfully materialized native-fidelity fork. Direct
-uses the former to read released Garcon JSONL once and keeps the latter null;
-ordinary Direct turns reconstruct provider requests from the ledger. Adoption
+explicit Reload and a successfully materialized native-fidelity fork. At
+revision 18, Direct used the former to read released Garcon JSONL once, kept
+the latter null, and reconstructed provider requests from the ledger. PR #549
+superseded that Direct-specific model; revision 37 records the current native
+session behavior in section 13. Adoption
 commits no current view unless every required source was either read
 successfully or positively determined absent. An already-recorded carryover
 migration quarantine is known prior loss rather than an unknown read failure:
@@ -188,8 +377,9 @@ HTTP history reads perform one bounded raw-row scan and return an ordinal
 continuation even when that scan renders no messages; the client requests
 further ranges. This preserves the existing `(transcriptViewId, ordinal)`
 addressing and adds no opaque cursor. Expanded browser history is never
-trimmed under a reader, is discarded on chat switch, and restores from the
-bounded cache; the three-minute live-edge prune timer is deleted. Pinned
+trimmed under a reader; revision 39 supersedes the original switch-time
+discard policy with bounded inactive windows for combined tool use. The
+three-minute live-edge prune timer is deleted. Pinned
 OpenCode V1 automatic compaction is disabled because its continuation has no
 immutable operation carrier; session-latest routing is deleted, context
 exhaustion fails visibly, and V2/improved compaction support is deferred.
@@ -344,8 +534,8 @@ The decisions:
    automatic, exists only for chats whose current binding has a native
    source and a non-null `nativeHistoryImport`, preserves the frozen
    prefix before the current binding while importing exactly that one
-   source through its tail, and atomically deletes the replaced view in
-   the cutover transaction.
+   source through its tail, and atomically retires the replaced view in
+   the cutover transaction before deleting its rows in bounded steps.
 8. **Runs are ephemeral correlation.** Active execution holds an
    in-memory `runId`. `runId` is mandatory on `run-ended`, permission
    lifecycle, and producer notice events — the events that touch run or
@@ -385,12 +575,13 @@ The decisions:
 ## 2. Invariants
 
 - **L1 Single serving authority.** One core-owned ledger per chat defines
-  rendered history. Paging, reconnect, search, preview, model context,
+  rendered history. Paging, reconnect, search, preview, context seeding,
   carryover, export, fork lookup, and command attribution consume its
   stored envelopes through the specified read folds (section 9); shares
   copy their content at publish time and never read the ledger again. No
-  read surface touches provider-native storage or any
-  integration-private storage.
+  ordinary core transcript read surface touches provider-native storage or any
+  integration-private storage. Integrations own their native execution history
+  and may read it to resume provider work; that is not transcript serving.
 - **L2 Append-only view.** Within a transcript view, stored rows are
   never modified, removed, reordered, or re-addressed. The view-wide
   ordinal is dense and never reused. Equal-content rows are distinct by
@@ -406,7 +597,13 @@ The decisions:
   process crash; durability across OS or power failure follows the
   configured `synchronous` level and the accepted-loss posture (4.3).
   Everything tentative, including the future-turn queue and resend
-  opt-out state, is process-ephemeral overlay and dies on restart.
+  opt-out state, is process-ephemeral overlay and dies on restart. A matched
+  preamble application is one core-originated row group: its typed notice and
+  boundary input commit atomically at adjacent ordinals and broadcast as one
+  ordered batch. A preamble selection Save is a separate cross-store operation:
+  `chats.json` commits first and its update notice follows. The documented
+  crash window may lose only that presentation notice, never the registry
+  decision or a later application row group.
 - **L4 Durable before dispatch, idempotent by message identity.** An
   immediate input is appended and committed before provider dispatch; a
   steer before delivery is attempted; a dequeued queued entry before its
@@ -419,6 +616,15 @@ The decisions:
   rejected, never deduplicated into the replacement. A presentation-only chat
   row uses the same view-local identity and conflict boundary over its type,
   title, and content, but never dispatches agent work.
+  A pending preamble boundary is consumed only by the committed input's
+  private boundary proof. Lifecycle proofs retain `{kind, ownershipEpoch}`;
+  repeatable `selection-change` proofs additionally include the selection
+  revision, and proof lookup and compare-and-clear use the complete identity.
+  A matching application's body-free prefix receipt
+  covers the exact target-chat-expanded prefix, is server-derived, and is
+  excluded from the submission fingerprint, so an
+  identical retry returns the original input without another notice, prefix,
+  or dispatch.
 - **L5 At-most-once, observed order.** Every accepted event is committed
   at acceptance or the chat fences; there is no retry protocol and no
   producer event identity. Late provider content and session facts —
@@ -461,10 +667,12 @@ The decisions:
   admission and producer publication; transcript, search, and other read
   surfaces remain available throughout. The browser never trims either edge
   of the active interval while a user reads or a page/scroll mutation is in
-  flight. Expanded state belongs only to the selected chat: chat switch or
-  reload discards it, and returning restores the bounded recent cache. No
-  live-edge timer participates in correctness, and memory eviction never
-  truncates the ledger.
+  flight. With combined tool use enabled, a bounded inactive window may keep
+  the loaded interval and reading target across chat switches. A browser
+  reload, an evicted window, or a non-combined switch uses the bounded recent
+  cache instead; a replaced transcript view requires its new snapshot.
+  Section 4.4 defines that lifecycle. No live-edge timer participates in
+  correctness, and memory eviction never truncates the ledger.
 - **L8 View stability.** `transcriptViewId` changes only through manual
   full reload. Every page, event, search result, and cursor is qualified
   by it; requests qualified by a replaced view receive a typed
@@ -482,14 +690,15 @@ The decisions:
   ownership. A strictly newer tail may send a transient operational warning.
   The check appends no ledger row, stores no warning state, and never blocks
   the chat, gates resume, requires acknowledgement, or disables submission.
-- **L10 Explicit history imports.** Complete integration-owned history reads
-  occur only at genesis adoption through `legacyHistoryImport`, explicit
+- **L10 Explicit history imports.** Core imports integration-owned history
+  only at genesis adoption through `legacyHistoryImport`, explicit
   manual Reload through `nativeHistoryImport`, and native-fidelity target
   seeding through that same native-session facet after the integration has
   materialized a fork. The two nullable facets are declared independently and
   core never substitutes one for the other. Reload imports exactly one native
   source — the current binding through its tail — while preserving the frozen
-  prefix before it. The replaced view is deleted in the cutover transaction. A
+  prefix before it. The cutover transaction retires the replaced view, and its
+  rows are deleted in bounded transactions afterwards. A
   chat whose current binding has no native source or whose integration has a
   null `nativeHistoryImport` has no Reload action. Genesis adoption is invoked
   only by first-open activation or paced search maintenance; a search request
@@ -499,7 +708,17 @@ The decisions:
   sole exception:
   the failed conversion and preserved artifact are already known, so adoption
   proceeds with an empty frozen prefix and a durable warning instead of
-  permanently fencing the chat.
+  permanently fencing the chat. Before Reload or native-fidelity fork turns
+  normalized native history into rows, core strips only exact leading
+  preamble prefixes proven by receipts collected from the selected ledger
+  binding. A recognizable malformed, unmatched, or multi-signature prefix, or
+  an excess native occurrence without matching evidence, fails before cutover or target
+  publication. Receipt evidence absent from native history is allowed only
+  without provider-completion proof. A provider-origin `run-ended` after the
+  application input and before the next ordinary non-steer input requires one
+  native occurrence of that receipt signature; a missing required occurrence
+  fails retryably with `HISTORY_LOAD_FAILED` before Reload cutover or
+  native-fidelity target publication.
 - **L11 Fail closed, per chat.** A commit failure or unknown commit
   outcome fences the chat's ledger for writes; `SQLITE_CORRUPT` or any
   other ledger failure on open or query fences that chat with a typed
@@ -512,7 +731,11 @@ The decisions:
   owning integration. Translation, native parsing, probes, and fork
   mechanics stay behind `@garcon/server-agent-interface` under
   `server-agents/<id>/`. Capabilities are nullable facets, never
-  optional methods or boolean flags.
+  optional methods or boolean flags. Preamble selection, target-chat template
+  expansion, ordered per-chat resolution, framing, prompt concatenation,
+  receipt validation, and normalized-history sanitation remain in
+  provider-neutral core. Integrations receive the existing single opaque
+  prompt and expose the existing normalized import stream unchanged.
 
 ## 3. Data Model
 
@@ -545,7 +768,10 @@ the synchronous append call, with ordinals assigned by core. One
 provider occurrence that expands into several rendered rows (an item
 with tool call and result subrows, a message with several parts) is one
 batch: it commits atomically or not at all. Batches carry no identity;
-there is nothing to retry (L5).
+there is nothing to retry (L5). A matched preamble boundary is one
+core-originated batch containing exactly the `preamble-application` notice and
+its user input at adjacent ordinals. A zero-match boundary stores only the
+input with its private boundary proof.
 
 ### 3.3 Rows and writers
 
@@ -587,8 +813,16 @@ by reload, continuation/fork seeding, and adoption.
 Kind semantics:
 
 - `user-input`: appended when the input becomes outbound (7.1). `detail`
-  records the `clientMessageId`, the attachment manifest, and whether
-  the input was a steer (display styling).
+  records the `clientMessageId`, the attachment manifest, whether the input
+  was a steer (display styling), and two server-private nullable preamble
+  fields. `preambleBoundary` is `{kind, ownershipEpoch}` and proves that this
+  input consumed the binding's pending boundary, including when zero entries
+  matched. `preamblePrefixReceipt` is
+  `{format: 'preamble-v1', codeUnitLength, sha256}` and proves
+  the exact leading prefix for native sanitation without storing its authored
+  body template or target-chat-expanded body. The digest covers the prefix's
+  exact JavaScript UTF-16 code units serialized as unsigned 16-bit
+  little-endian values, so lone surrogates remain distinct from U+FFFD.
 - `notice`: durable advisory. An accepted active-run producer advisory is an
   ordinary notice; its optional title is presentation metadata, and its
   `runId` is never stored. Native drift is not represented by this row; its
@@ -610,6 +844,16 @@ Kind semantics:
   `TranscriptNoticeMessage` and `ErrorMessage` instances own
   their optional top-level `title`; a rendered CLI row's detail is only the
   `{type: 'cli-row'}` provenance marker.
+  A preamble application uses the fixed message `Preambles applied` and exact
+  public detail `{type: 'preamble-application', preambles: [{id, title}, ...]}`.
+  The ID/title pairs are immutable snapshots; no body, scope, path, catalog
+  revision, or receipt is present. A configuration change uses the distinct
+  fixed message `Preambles updated`. Its private ledger detail is
+  `{type: 'preamble-selection-change', clientMessageId, requestFingerprint,
+  selectionRevision, preambles}` for view-local idempotency; presentation
+  exposes only `{type: 'preamble-selection-changed', preambles}`. The list may
+  be empty and renders as `None applicable`. It never participates in application
+  evidence or native prefix sanitation.
 - `agent-switch`: the durable ownership boundary written at in-place
   handoff, carrying `{fromAgentId, toAgentId, fromModel, toModel}` and
   rendered as the shared `AgentSwitchMessage`. V4 synthesized this
@@ -709,6 +953,34 @@ native session, and prior refs stay recorded for any future product
 flow. Reusing an old session never inserts rows before
 `content_start_ordinal`.
 
+### 3.5 Per-chat preamble selection authority
+
+`chats.json` owns each chat's fixed-size configuration:
+
+```ts
+interface ChatPreambleSelection {
+  readonly revision: number;
+  readonly orderedPreambleIds: readonly string[];
+}
+```
+
+The list contains at most 100 unique canonical UUID-v4 IDs and is cloned on
+every registry ingress and egress. Missing persisted selection means revision
+zero and an empty list; a present malformed selection fails registry loading.
+Selection bodies, titles, scopes, paths, and catalog snapshots never enter the
+registry. A `selection-change` pending boundary stores the current ownership
+epoch and selection revision; every registry mutation verifies that binding.
+
+The workspace catalog remains authoritative for definitions and project scope;
+`enabled` controls only automatic new-chat defaults.
+Its version-2 file stores active ordered definitions plus permanent retired-ID
+tombstones. Resolution iterates the chat list, looks up each active catalog
+record, and classifies it as eligible, missing, or out of scope. An explicitly
+selected in-scope record is eligible regardless of its `enabled` value.
+Unavailable IDs remain in the list and contribute no prefix, application
+notice, or slash-command block. Filtering the catalog through a selection set
+is forbidden because it would restore catalog order instead of chat order.
+
 ## 4. Storage: One SQLite Database Per Chat
 
 ### 4.1 Authority and physical scope
@@ -716,7 +988,8 @@ flow. Reusing an old session never inserts rows before
 SQLite via `bun:sqlite` is the authoritative transcript ledger — the
 repository already depends on Bun, so this adds no dependency. One
 database per chat contains that chat's current view and, transiently,
-a staging view during reload:
+`staging` views: a view being built by reload or large seeding, and a
+replaced view whose rows are still being deleted after reload cutover:
 
 ```
 <ledger-root>/<chatId>/
@@ -771,16 +1044,33 @@ CREATE TABLE transcript_rows (
 CREATE UNIQUE INDEX transcript_submission
   ON transcript_rows(view_id, client_message_id)
   WHERE client_message_id IS NOT NULL;
+
+CREATE INDEX transcript_session_rows
+  ON transcript_rows(view_id, ordinal)
+  WHERE kind = 'session';
 ```
 
 - `transcript_views` is the sole current-view authority: the partial
   unique index permits at most one `current` view. An established
   database has exactly one; a brand-new empty database is the sole
   zero-current case. There is no `meta` or pointer table, no pointer
-  file, and no `retained` status — the reload cutover deletes the
-  replaced view (section 11).
+  file, and no `retained` status — the reload cutover demotes the
+  replaced view to `staging`, and its rows are then deleted in bounded
+  transactions (section 11).
+- Work proportional to a whole view never runs as one synchronous pass.
+  Staging and seeding insert at most 500 rows or 2 MiB per transaction,
+  whole-view reads page by at most 1,000 rows or 4 MiB, and deletion
+  removes at most 2,000 rows per transaction, with an event-loop turn
+  between steps. Only a view's promotion to `current` is the atomic
+  step readers observe. A generation counter fences each multi-step
+  operation, so one abandoned by chat close or deletion cannot recreate
+  the chat directory or promote its view.
 - `PRAGMA user_version` is set at creation and validated at every open;
   schema migrations run lazily and transactionally at open.
+- The current-session lookup behind every transcript read names
+  `transcript_session_rows` with `INDEXED BY`. A view's session row
+  usually sits near its start, and without statistics the planner
+  prefers the primary key and scans the whole view newest-first.
 - The canonical durable row address is `(transcriptViewId, ordinal)`;
   there is no `rowUuid` and no imported-row origin provenance. If future
   diagnostics ever need origin provenance, its only valid
@@ -870,19 +1160,41 @@ CREATE UNIQUE INDEX transcript_submission
   `ledger.sqlite` while the WAL may contain commits is not a valid
   backup.
 - The durable ledger is paged from disk. The selected chat may hold an
-  expanded active interval without mutation-time trimming; switching chats
-  discards that interval and a later return restores only the bounded recent
-  cache. The cache persists the raw earlier-page continuation independently of
-  its oldest visible ordinal, so an all-hidden page remains resumable after a
-  switch or browser-cache hydration. Evicting memory never truncates the
-  ledger — scrolling reloads older pages.
+  expanded active interval without mutation-time trimming. With combined tool
+  use enabled, the browser parks the transcript data and semantic reading
+  target for a recently inactive `(surfaceId, chatId)` window, not its panel,
+  DOM, or virtual measurements. Up to four parked windows share limits of
+  8,000 messages and 24 MiB of estimated payload. Whole-window eviction does
+  not trim a retained interval down to a misleading tool-only tail. Collapsing
+  a tool run changes only presentation; each member retains its distinct
+  view-qualified ordinal address and returns as an individual row on expansion.
+  Parked windows receive background commits and ordered reconnect replay.
+  Activation validates the chat, view, and cached frontier before restoring
+  the loaded interval. Disabling combination, view replacement, stale
+  continuity, chat deletion, permanent surface removal, and root teardown
+  discard parked state.
+  A manual transcript Reload has no old parked state to restore. With
+  combination disabled, or after a cache miss, switch-time restoration still
+  uses the bounded recent cache.
+  That cache persists the raw earlier-page continuation independently of its
+  oldest visible ordinal, so an all-hidden page remains resumable. Evicting
+  memory never truncates the ledger: older rows remain pageable.
+- An initially underfilled feed with collapsed tool groups starts measured
+  refill after its activation snapshot settles. Each compressed logical page
+  demands at most 200 presented messages, with at most ten automatic demands
+  per panel controller and chat/view; a logical demand may require multiple
+  bounded raw HTTP reads.
+  Cached-row reveals do not consume that allowance. The loop stops when
+  measured content fills the viewport, history ends, ownership changes, or the
+  allowance is exhausted. Manual paging remains available. Non-combined
+  initial restoration and its page size are unchanged.
 
 ## 5. Producer Boundary
 
 ### 5.1 The sink
 
-Core issues each active integration one producer sink per chat — a
-capability object bound internally to the chat and its current view:
+Core owns one producer sink per active chat, bound to its current view.
+An integration captures an instance-scoped binding routed to this exact object:
 
 ```ts
 interface AgentProducerSink {
@@ -895,7 +1207,8 @@ interface AgentProducerSink {
 }
 ```
 
-Possession of the open sink is the fence; there is no token. Core
+The open sink is the controller fence. The transport binding is an ephemeral
+capability scoped to executor, runtime and integration, not another ledger identity. Core
 closes the sink at in-place handoff, manual reload, chat deletion, and
 shutdown; a closed sink rejects synchronously, and core may additionally
 verify object identity against the chat's single active sink. Old-owner
@@ -904,10 +1217,9 @@ restart. `runId` is ephemeral correlation metadata on `run-ended`, permission,
 and producer notice events only — never ledger identity and never present on
 stored content, notice, or session rows.
 
-A runtime never looks a sink up. Core hands it a publisher closing over
-one binding, and that closure is the only route the runtime has to a
-transcript. Events therefore carry no chat id: routing is not data a
-provider can get wrong, because it is not data at all. An operation that
+A runtime never looks a sink up. Its integration hands it a publisher closing
+over one registered binding. Transport notifications carry that binding, not
+a chat ID used to discover the latest sink. An operation that
 outlives the transcript it was started against keeps publishing at its
 own closed sink and has no mechanism to discover the replacement, which
 is what makes possession the fence rather than a claim about it.
@@ -972,7 +1284,7 @@ interface AgentIntegrationV5 {
   nativeSessions: codec;          // encode/decode session refs
   nativeActivity: AgentNativeActivityProbe | null;  // drift check (10.2)
   forking: AgentNativeForkV5 | null;  // native-fidelity fork (12.3)
-  steering; goals;                // unchanged nullable facets
+  steering;                      // unchanged nullable facet
 }
 
 interface AgentPermissionResponseCapability {
@@ -1033,8 +1345,8 @@ occurrence.
 
 ### 5.2 Acceptance semantics
 
-`publish()` is the event's acceptance point, and acceptance is
-durability:
+Controller sink `publish()` is the event's acceptance point, and acceptance
+is durability. Worker emission is only transport handoff:
 
 - Validation is synchronous: closure state and event shape. An event
   offered to a closed sink rejects synchronously, and so does an event
@@ -1056,8 +1368,16 @@ durability:
   order and the established chat-messages-before-terminal-derived-state
   contract. A crash before broadcast is harmless; reconnect reads the
   committed rows.
-- Nothing buffers, so there is no flush concept, no accepted-but-
-  unpersisted state, and no publish/close race protocol. The loss window
+- The controller ledger does not buffer. A remote worker's producer relay
+  retains the events it emitted until the controller acknowledges
+  receiving them, and replays the unacknowledged suffix, paced by the
+  session queue, to a replacement session that resumes the binding within
+  the reconnect grace; the
+  controller deduplicates replays by per-binding sequence number. Retained
+  events are not ledger-accepted. Under the relay's retention budget the
+  oldest row batches are dropped and reported as one gap notice (section
+  16), and events still retained when the grace ends are discarded. There
+  is no ledger flush or distributed publish/close protocol. The loss window
   is events the provider emitted that core had not yet handled at crash,
   plus the NORMAL power-loss window (4.3); a later active history load may
   surface newer native evidence where the provider persisted it, and manual
@@ -1147,7 +1467,7 @@ flush, and broadcasts `ChatSessionCreatedMessage`. Opening a chat
 repairs the registry cache from the authoritative row, closing the
 commit-versus-flush crash window. There is no second value to validate
 for agreement; the V4 session-metadata registry write from `RuntimeRouter`'s
-start return path (`server/agents/runtime-router.ts`) is removed. Startup fences
+start return path (`server/controller/agents/runtime-router.ts`) is removed. Startup fences
 orphan provider processes (unchanged policy).
 
 ## 7. Inputs and Resend
@@ -1158,7 +1478,16 @@ The guarantee is durable before provider dispatch, not durable at send:
 
 - An **immediate input** (starting a turn now) is validated under the
   ownership and pending-ownership fences, appended, and committed before
-  provider dispatch.
+  provider dispatch. If its binding has a pending preamble boundary, core
+  resolves the chat's saved selection against one current catalog snapshot and
+  the canonical project path, preserving selected-ID order and skipping
+  unavailable references. It validates the exact selected composition,
+  including target-chat expansion, size, and reserved-separator safety. A
+  nonempty eligible set plus an otherwise-unhandled slash-leading input is rejected
+  before admission and leaves the boundary armed; otherwise the input commits
+  the boundary proof and consumes it exactly once. Each matched body expands
+  the shared `{{chat_id}}` token to this target chat ID before prefix framing;
+  `\{{chat_id}}` becomes literal and unsupported variables remain unchanged.
 - A **steer** is appended and committed before delivery to the running
   provider is attempted. A steer initially sends only its own content;
   it is an ordinary prior `user-input` if a later turn performs the
@@ -1199,6 +1528,14 @@ The guarantee is durable before provider dispatch, not durable at send:
   intentionally loses queued entries and does not reconstruct them or
   mark them.
 
+Direct admission and queued dequeue share the selection/admission lock with
+selection Save. A direct input observes either the old selection before Save or
+the new selection after the update-notice attempt. Queue draining takes the
+same lock around dequeue plus synchronous admission, so a queued entry waits
+rather than disappearing or being permanently paused. A slash-blocked or
+composition-invalid queued entry is consumed with its typed actionable turn
+failure, leaves the boundary armed, and allows later entries to drain.
+
 Submission is idempotent by `(chatId, transcriptViewId,
 clientMessageId)`. The client generates `clientMessageId` once per
 logical message and reuses it on retry. While the message is queued, the
@@ -1226,7 +1563,14 @@ marked in flight rather than claiming an outcome nobody observed.
 An immediate or dequeued dispatch is composed by one synchronous method
 that commits the input row and computes the backward scan before
 returning; no provider callback can interleave between insert and scan,
-and dispatch consumes the returned immutable composition.
+and dispatch consumes the returned immutable composition. For a matched
+preamble boundary, that immutable composition also carries the rendered
+private prefix. Core expands chat-ID tokens in matched catalog bodies, then
+frames and receipts the exact result. Core resolves file mentions in visible authored input first,
+then prepends the receipt-covered prefix once to the complete turn prompt.
+The provider integration still receives one ordinary opaque prompt string;
+the body never enters the ledger or any ledger-derived context fold. The
+provider may retain that opaque prompt in its native execution history.
 
 V4's prepare/commit/promotion admission transaction, active-lifetime
 entries, and `input-not-sent` reset are deleted.
@@ -1276,16 +1620,19 @@ so the boundary is the request itself, not its lifecycle state), or a run that
 ended without interruption — a visible finish or failure is the user's cue to
 decide for themselves. Collected inputs and their
 attachments are combined into one prompt; the integration receives one
-prompt. Rows composed into the current outgoing prompt are excluded from
-the context fold supplied for that same request, so they appear exactly
-once (section 9).
+prompt. When starting a new native session, rows composed into the outgoing
+prompt are excluded from the ledger-derived carried context supplied with it,
+so they appear exactly once across that seed and prompt (section 9). A resumed
+session instead uses provider-owned history; resend can duplicate content
+already present there, as accepted in section 16.
 
 Opting out is ephemeral: the composer shows the to-be-resent rows as
 removable chips; removing a chip excludes that row from this composition
 only. Restart resets chips and the scan re-collects the row —
 duplication over omission, the chosen bias. An input the user declines
-to resend remains conversation history and still reaches stateless
-providers as prior context (section 9); history cannot be un-said.
+to resend remains ledger history and eligible for future context seeding
+(section 9). Opt-out also does not remove an input the provider already stored
+in native history; it is not a history edit.
 
 No interruption row is inferred or appended after a restart. Explicit
 user interruptions remain durable because they were appended when
@@ -1307,6 +1654,40 @@ V4's pending-input settlement machinery (`settledInputRequests`,
 `nativelyBoundInputRequests`, delivery-status tracking, stop-cohort
 native-binding proof) is deleted. What survives under that last name is
 only the client's in-flight marker from 7.1, which crosses no boundary.
+
+### 7.4 Preamble selection configuration
+
+Existing-chat configuration uses `GET /api/v1/chats/preambles?chatId=...`
+and `PUT /api/v1/chats/preambles`. The GET adopts and returns one coherent
+current target containing chat/view identity, the normalized selection,
+canonical chat project path, catalog revision, eligible `{id,title}` snapshots,
+and unavailable `{id,reason}` references. The PUT is view-qualified,
+revision-checked, limited to 32 KiB before JSON decoding, and idempotent by its
+client message identity. A completed duplicate is checked before the expected
+selection revision; changed identity reuse conflicts. An unchanged list
+returns without composition validation, persistence, notice, invalidation, or
+reapplication.
+
+A changed Save holds the chat mutation lock followed by the selection/admission
+lock, captures one catalog snapshot, validates the eligible selected-order
+composition, and writes selection plus pending boundary to `chats.json`. It
+then appends the idempotent update notice and schedules the body-free
+`chat-preambles-invalidated {chatId, revision}` event behind committed-row
+fanout on the per-chat server-event queue. A pre-rename registry failure leaves
+the old selection. A post-rename durability ambiguity retains the candidate,
+fences another Save until explicit reconciliation, and reports commit state as
+unknown. A later notice failure reports that the selection committed and never
+compensates it.
+
+Pre-creation projection uses side-effect-free
+`POST /api/v1/preambles/selection-preview`. Omitted IDs request current
+server defaults for the canonical project path; present IDs project the exact
+draft, including explicit empty and missing references. Actual creation repeats
+omitted-default resolution. Browser state keeps defaults distinct from an
+explicit draft, captures `{chatId, transcriptViewId}` before opening an
+existing-chat editor, preserves dirty drafts across catalog management and
+invalidation, refreshes loaded selection on reconnect, and uses one gated
+click/Enter/shortcut submission path.
 
 ## 8. Permission History
 
@@ -1366,10 +1747,11 @@ type PermissionLifecycle =
   `serverInstanceId`, current run correlation, and unresolved lifecycle
   state. Those checks reject stale or historical controls; they are not a
   second source of authority. Core invokes only the claimed occurrence's
-  capability, abandons the claim if provider response fails, and appends
-  `permission-resolved` only after response succeeds.
+  capability, releases the claim only after definite non-dispatch while still
+  valid, and appends `permission-resolved` only after response succeeds.
+  Ambiguous delivery retires actionability without a resolved row or retry.
 - Ledger schema version 1 intentionally keeps the stored lifecycle JSON key
-  `incarnation`. `server/ledger/codec.ts` encodes
+  `incarnation`. `server/controller/ledger/codec.ts` encodes
   `permissionOccurrenceId` as `incarnation` and decodes stored `incarnation`
   as `permissionOccurrenceId`; an old extra `requestId` is ignored. No other
   layer knows the durable spelling, no dual public field exists, and no
@@ -1379,18 +1761,20 @@ type PermissionLifecycle =
 
 ## 9. Read Folds
 
-Every read surface consumes the ledger through one explicit row-kind
-matrix. "Conversational rows" below means `user-input` rows plus non-error
+Every core transcript read surface consumes the ledger through one explicit
+row-kind matrix. "Conversational rows" below means `user-input` rows plus non-error
 `provider-row` rows, in ordinal order. A provider `ErrorMessage` remains an
 integration-owned `provider-row` for provenance and native activity but is
 presentation-only in every consumer fold.
 
-| Kind | Rendering | Search | Preview | Model context / carryover | Share snapshot | Export |
+| Kind | Rendering | Search | Preview | Context seeding / carryover | Share snapshot | Export |
 | --- | --- | --- | --- | --- | --- | --- |
 | `user-input` | yes | yes | candidate | yes, excluding current-prompt rows | yes | yes |
 | conversational `provider-row` | yes | yes | candidate | yes | yes | yes |
 | error `provider-row` | yes | no | no | no | yes | yes |
 | ledger-private `chat-id-request` notice | no | no | no | no | no | no |
+| typed `preamble-application` notice | yes | no | no | no | yes | yes |
+| typed `preamble-selection-changed` notice | yes | no | no | no | yes | yes |
 | every other `notice` | yes | no | no | no | yes | yes |
 | `agent-switch` | yes | no | no | no | yes | yes |
 | permission rows | specialized | no | no | no | specialized | yes |
@@ -1430,16 +1814,28 @@ model context, carryover, or export.
   unbounded complete match set.
 - **Preview** selects the latest conversational row; notices, provider errors,
   and lifecycle state are separate UI signals, never preview text.
-- **Model context and carryover** are the conversational fold, minus the
-  rows composed into the current outgoing prompt (which appear exactly
-  once, in the prompt). Conversational history is never excluded otherwise: a
-  message the user declined to resend remains history and reaches stateless
-  providers as context. The frozen projection has one display-only exception
-  to the matrix: it preserves a carryover-quarantine notice so permanent prior
-  loss remains visible, but that notice never enters model context.
+  Cold list-cache repair is best effort: after readiness it samples bounded head
+  and tail ordinal ranges rather than scanning the full ledger. Oversized tail
+  payloads are skipped; an omitted head candidate defers repair unless a readable
+  first user input precedes it. Missing candidates also leave cached metadata unchanged;
+  live commits continue updating previews normally. Startup loads only persisted
+  list metadata.
+- **Context seeding and carryover** use the conversational fold. A new-session
+  seed excludes rows composed into the outgoing prompt so they appear exactly
+  once across that seed and prompt. A message the user declined to resend
+  remains eligible for this fold. Core does not supply this fold as prior
+  context on every resumed turn: integrations reconstruct execution context
+  from their own native state, including Direct's persisted history (section
+  13). The frozen projection has one display-only exception
+  to the conversational matrix: it preserves carryover-quarantine and typed
+  preamble-application notices. The former keeps permanent prior loss visible;
+  the latter preserves immutable title snapshots next to copied boundary
+  inputs. Selection-change notices are ordinary presentation notices and are
+  dropped by frozen projection and manual native Reload. None of these notices
+  enters model context.
 - **Shares are snapshot artifacts**: publishing a share copies its
   rendering fold into the share store (the existing product behavior —
-  `server/routes/shares.ts`, `server/chats/share-store.ts`,
+  `server/controller/routes/shares.ts`, `server/controller/chats/share-store.ts`,
   `common/share-types.ts`); the share never reads the ledger again and
   is unaffected by reload or deletion of views. Share revocation policy
   is unchanged.
@@ -1475,9 +1871,9 @@ model context, carryover, or export.
   Share stays a self-contained public snapshot copied at publish and never
   enters this export path.
 
-Because future queued inputs are not transcript rows, the ordinary
-conversational fold is already correct for direct-provider context; no
-turn-aware filtering exists.
+Because future queued inputs are not transcript rows, they cannot enter
+ledger-derived context seeding or carryover. Resumed provider context is not a
+second core read fold.
 
 ## 10. Native Sessions and the Native Drift Check
 
@@ -1485,9 +1881,12 @@ turn-aware filtering exists.
 
 Native history is provider execution state plus the source for explicit Reload
 and a materialized native-fidelity target. Garcon binds it via the `session`
-row, imports one concrete native session through `nativeHistoryImport` only for
-those two flows, and otherwise never reads it beyond the drift check's bounded
-tail. Pre-V5 history is a separate migration input behind
+row. Core imports one concrete native session through `nativeHistoryImport`
+only for those two flows; ordinary core transcript reads never use it. Native
+access also supports session resolution, source description, release, and the
+drift check's bounded tail. Integrations may read and write native history for
+their own execution lifecycle, including Direct resume. Pre-V5 history is a
+separate migration input behind
 `legacyHistoryImport`; it may be Garcon-owned legacy storage rather than
 provider-native state and is unreachable after genesis adoption.
 Ownership is concurrent-exclusive: while Garcon is actively executing or
@@ -1628,18 +2027,19 @@ or provider-storage branch. The facet is removed only after eager migration
 covers every registered pre-V5 chat or support for all pre-V5 workspaces is
 deliberately dropped.
 
-The facet split preserves every migration source supported before revision 18;
-it changes which core flow may invoke an importer, not whether released chats
-remain discoverable. Claude, Codex, Pi, Amp, Factory, and Cursor reuse their
-existing provider-owned import source and translation implementation behind
+The revision 18 facet split preserved the then-supported migration sources;
+subsequent capability changes must be explicit. Claude, Codex, Pi, Amp,
+Factory, and Cursor reuse their existing provider-owned import source and
+translation implementation behind
 both history facets, with thin occasion-specific wrappers where absence
 semantics differ. OpenCode does the same only for its supported
-directory-scoped source. The three Direct integrations expose their
-released-JSONL reader only as `legacyHistoryImport` and keep
-`nativeHistoryImport` null. A null legacy facet is valid only when the
-integration had no supported pre-V5 source; it cannot silently retire an
-existing migration path. Conformance asserts each facet's behavior, never
-object reference equality.
+directory-scoped source. PR #549 removed the old Direct legacy reader and
+relocation paths. All three Direct integrations now declare
+`legacyHistoryImport: null` and expose their current provider-owned JSONL
+through `nativeHistoryImport` (section 13). Core must neither substitute that
+native importer during genesis adoption nor restore the removed legacy path
+implicitly. Conformance asserts each facet's behavior, never object reference
+equality.
 
 ### 11.2 Manual full reload
 
@@ -1649,7 +2049,8 @@ session outside Garcon (or lost lines to a crash) and chooses to replace
 Garcon's displayed transcript with the complete history. It exists only
 for chats whose current binding has a native source and whose
 integration provides a non-null `nativeHistoryImport`; a chat with no
-native source (direct providers, no session yet) has no Reload action.
+native source, such as a chat with no session yet, has no Reload action.
+Direct chats with an established native session do support Reload.
 It is never automatic and is the sole full-transcript replacement path:
 
 1. Core acquires the per-chat execution reservation, requires no active
@@ -1657,41 +2058,53 @@ It is never automatic and is the sole full-transcript replacement path:
    queue. The confirmation surfaces the rows the next scan would resend
    (7.2), since they will not exist in the replacement, and states that
    the current displayed history will be replaced.
-2. Core closes the current view-bound sink (5.3).
-3. Core creates a `staging` view row and inserts its rows
-   transactionally from two sources: the frozen prefix — every row
+2. Core collects preamble application evidence from the current binding's
+   notice/input pairs. If the registry still carries a pending boundary that
+   the ledger already proves consumed, core clears it only for the matching
+   ownership epoch. Core then flushes the complete current in-memory registry
+   state before any view replacement, even when no pending boundary remains in
+   memory. This flush is required because cutover can delete the only
+   zero-match boundary proof; a stale debounced `chats.json` write must never
+   re-arm that boundary after restart.
+3. Core closes the current view-bound sink (5.3).
+4. Core creates a `staging` view row and inserts its rows in bounded
+   transactions (4.2) from two sources: the frozen prefix — every row
    before the current binding's `content_start_ordinal`, carried through
    the frozen projection — and the single native import: the current
    binding, read by its owning integration's `nativeHistoryImport`
    through its current tail, excluding the binding's native
    seed/carryover context by seed receipt so the inherited prefix is not
    duplicated.
-4. The frozen projection preserves conversational rows (`user-input` and
+5. The frozen projection preserves conversational rows (`user-input` and
    non-error `provider-row`) with retained `clientMessageId`
    (covered by the staging view's submission unique index) and every
    `agent-switch` boundary, so the record of which agent produced which
    stretch of the conversation survives reload rather than being lost
    with the owner that wrote it. It also preserves the durable carryover
-   quarantine notice, when present, because Reload cannot repair that prior
-   loss. The current-session `session` row (3.4) is placed at the staging
-   view's `content_start_ordinal`, so the reloaded view still knows its bound
-   native session. All other sessions, `run-ended` rows, notices, and
-   permission rows are not carried.
+   quarantine and typed preamble-application notices, when present, because
+   Reload cannot repair prior loss or discard immutable application title
+   snapshots from earlier bindings. The current-session `session` row (3.4)
+   is placed at the staging view's `content_start_ordinal`, so the reloaded
+   view still knows its bound native session. All other sessions, `run-ended`
+   rows, notices, and permission rows are not carried.
    Staged rows receive fresh dense ordinals; uniqueness and structure
    are enforced by the schema; no cross-view identity is promised.
-5. Atomic cutover is one transaction in the same database: delete the
-   old `current` view row — the foreign-key cascade removes its rows —
-   then promote `staging` to `current`. The order satisfies the
-   immediate one-current constraint, and a crash exposes a valid old or
-   a valid new current view, never zero or two. A fresh database file
+6. Atomic cutover is one transaction in the same database: demote the
+   old `current` view to `staging`, then promote the new `staging` view
+   to `current`. The order satisfies the immediate one-current
+   constraint, and a crash exposes a valid old or a valid new current
+   view, never zero or two. The demoted view's rows are then deleted in
+   bounded transactions; until they are gone they are as inert as any
+   stale staging view, and a crash leaves them for lazy deletion on the
+   next open. A fresh database file
    per reload is deliberately not used: it would resurrect the
    pointer-file and directory-swap ceremony SQLite eliminated. Freed
    pages are reused by future appends; an optional best-effort `VACUUM`
    after cutover is housekeeping, not protocol.
-6. Core issues a sink bound to the new view; the typed full-transcript
+7. Core issues a sink bound to the new view; the typed full-transcript
    replacement event is a core-to-client broadcast, not a sink
    publication.
-7. Search deletes the replaced view's entries and indexes the new view,
+8. Search deletes the replaced view's entries and indexes the new view,
    in the same per-chat order as commits; query admission is
    current-view-qualified throughout, and a not-yet-indexed replacement
    returns absent results, never stale ones.
@@ -1699,23 +2112,57 @@ It is never automatic and is the sole full-transcript replacement path:
 If staging fails before the cutover, core issues a fresh sink bound to
 the unchanged current view before releasing the reservation; the chat
 continues unmodified. Stale `staging` views from a crash are inert and
-deleted lazily on open. Requests qualified by the replaced view receive
+deleted lazily on open, except views that an operation still in progress
+in the same process owns. Requests qualified by the replaced view receive
 the typed stale-view error (L8) — identical behavior whether or not the
 rows still exist. Concurrent external mutation of native history during
 the operation is unsupported by the product precondition; there are no
 provider snapshot leases, mutation gates, or generalized reset
 machinery.
 
+The requesting browser receives the reload's phase — preparing, reading
+native history, or saving — and row count as soon as the request is
+accepted, on each phase change, and at least once a second, so a long
+reload stays distinguishable from a lost one without a fixed deadline.
+Cancelling before saving begins preserves the current view; a reload that
+has begun saving completes. Another client learns of the replacement
+through the ordinary view-replacement broadcast even if the requester's
+socket closed meanwhile.
+
 Lossiness is per source. The native import is the provider's record: it
-lacks every Garcon-only row — notices, permission history, and inputs
-the provider never received — and inputs that were composed into one
-outgoing prompt reappear merged as one user message, because that is
-what the provider received. The frozen prefix preserves the prior
-conversational rows, agent-switch boundaries, and a carryover-quarantine
-notice, while dropping other lifecycle rows. The replaced view is deleted,
-and there is no undo. That lossiness is expected and is part of why reload is
-manual and confirmed; shares published earlier are unaffected because they
-are self-contained snapshots.
+lacks Garcon-only rows other than receipt-backed preamble applications —
+ordinary notices, permission history, and inputs the provider never received
+remain absent — and inputs that were composed into one outgoing prompt
+reappear merged as one user message, because that is what the provider
+received. Before staging, core sanitizes the normalized native stream in two
+ordered passes: exact carried-context removal, then exact preamble-prefix
+removal. Preamble evidence comes only from an adjacent typed application
+notice and receipt-bearing boundary input in the selected current binding.
+The sanitizer hashes exactly each receipt's `codeUnitLength` using the shared
+UTF-16LE code-unit helper, requires one
+distinct matching length/hash signature, selects its earliest unused receipt
+in ledger order, restores that private receipt
+and boundary proof on the imported input, and reconstructs the immutable
+title-only notice immediately before it. Identical prefixes consume identical
+evidence in ledger order because the removed application identifier served
+only as sanitation correlation and is no longer required. Core marks an
+application as requiring a native occurrence when a provider-origin
+`run-ended` follows it before the next ordinary non-steer input; intervening
+steers remain part of that application turn. After sanitation, observed and
+required counts are compared by receipt signature because identical prefixes
+are intentionally indistinguishable. A missing required occurrence fails
+retryably with `HISTORY_LOAD_FAILED`, preserving the current view on Reload and
+aborting native-fidelity target creation. Evidence without provider-completion
+proof may remain absent for the commit-before-dispatch crash window. A
+malformed, unmatched, or multi-signature leading Garcon preamble frame, or an
+excess native occurrence without matching evidence, fails with
+`PREAMBLE_ENVELOPE_MISMATCH` before
+cutover; raw injected text is never presented. The frozen prefix preserves the
+prior conversational rows, agent-switch boundaries, carryover-quarantine
+notices, and preamble-application notices while dropping other lifecycle rows.
+The replaced view is deleted, and there is no undo. That lossiness is expected
+and is part of why reload is manual and confirmed; shares published earlier
+are unaffected because they are self-contained snapshots.
 
 Native import treats an exact synthetic chat-ID disclosure input as server
 control rather than user conversation and reconstructs a typed disclosure
@@ -1738,14 +2185,23 @@ before handing off.
 Continuation, fork, and genesis adoption reuse the frozen projection defined
 above: a continuation/fork target's ledger begins with the frozen
 projection of the source's conversational fold, agent-switch boundaries, and
-carryover-quarantine notice at or below the captured watermark — copied
-transactionally into the target chat's database — followed by a fresh binding.
+carryover-quarantine notice at or below the captured watermark — copied into
+the target chat's database in bounded transactions under a staging view that
+one transaction promotes (4.2) — followed by a fresh binding.
 Target-chat creation builds the target ledger completely first and registers
 the chat last; startup removes unregistered target directories after the
 registry loads. A native-fidelity fork that
 crashes before registration may orphan a provider artifact; existing
 best-effort rollback applies and the residue is a named accepted loss —
 no new journal is invented for it.
+
+Fork and continuation configuration is independent of transcript seeding. Each
+target clones the source chat's current ordered preamble IDs at preparation and
+starts at selection revision zero, including a historical-point fork. An
+in-place agent switch preserves the current selection and revision while its
+new lifecycle boundary supersedes an older selection-change boundary. A
+delegated independent chat and a scheduled new chat use ordinary creation
+defaults unless an explicit list is present.
 
 ## 12. Handoff, Continuation, and Fork
 
@@ -1792,6 +2248,39 @@ product flow reuses it is outside this design. `transcriptViewId` does
 not change; cursors remain valid; reads stay available throughout
 (12.4).
 
+Execution ownership also includes the controller-owned `executorId`; absent/null
+means Local. An in-place cross-executor handoff follows 12.1 even when the agent
+ID is unchanged. The destination project is inspected on its executor before the
+decision. The decision records source/destination executor, destination path and
+execution settings; registry roll-forward installs them together, clears native
+references, and rotates the ownership epoch. Optional `fromExecutorId`/`toExecutorId`
+detail on the `agent-switch` row preserves that boundary through projections
+and Reload. Existing rows imply Local; no transcript rewrite is required.
+
+The controller ledger supplies carryover to a fresh destination native session.
+Native references, running tools, and project files never move between executors.
+A committed decision rolls forward without either executor being reachable;
+execution remains unavailable until the destination is ready and an explicit
+new dispatch is admitted. Source unavailability does not prevent a ledger-based
+handoff. Prepared carryover reuse is fenced by destination executor and ownership
+epoch as well as the existing request and view identities.
+
+Composer executor and agent selections commit through the promptless
+`POST /api/v1/chats/agent-handoff` command, under a transcript-snapshot
+reservation. Confirmation completes the ownership change without admitting a
+turn or consuming the editable composer draft. Files, Git, and project controls
+follow the committed chat projection immediately. A same-executor agent switch
+carries a destination folder when the chat's current folder is known to be
+unavailable; that folder is inspected before the decision and installed with
+the target, as for a cross-executor handoff. Selection-only changes do not
+plan carryover or invoke compaction; the next explicit dispatch plans against its
+actual input and final target. Switching selections, including switching back,
+must not issue a compaction query. Compaction configuration or generation failures
+are reported on dispatch without reverting the committed target. Model-only changes
+retain the existing owner and use the model PATCH command. An uncertain handoff
+response refreshes the authoritative chat projection; it never automatically
+retries the handoff or rolls back ownership.
+
 ### 12.2 Continuation to a new chat (`/handoff`)
 
 Creates a new target chat from a source chat. The handoff record names
@@ -1832,7 +2321,11 @@ native fork only, and propagates the refusal instead of substituting
 something else. The client turns that refusal into a question rather than
 an error: it asks whether to continue with a handoff fork, and repeats the
 request with consent if the user agrees. The refusal is a probe, not a
-failure.
+failure. A fork request carrying a client request ID is idempotent:
+repeating it returns the fork it completed, and consent is not part of its
+identity, so the consenting repeat keeps the same ID. A failed fork left no
+chat to return and runs again. Reusing the ID for a different source,
+target, or fork point is a conflict.
 
 Falling back silently is the specific outcome this rule prevents. A
 handoff fork is a good result when the user chooses it and a poor one when
@@ -1857,6 +2350,13 @@ native history rather than from the source's rows. The forked session is
 the target's execution state, and for a native fork the provider, not
 core, decided what it contains; copying the source's rows across would
 start the chat already disagreeing with the session it resumes from.
+Core collects preamble evidence only from adjacent application/input pairs in
+the source's selected current binding through the fork watermark. The target
+seed runs the same carried-context-then-preamble sanitation as Reload,
+reconstructing exact applications and refusing malformed, unmatched, or
+multi-signature framed prefixes and excess native occurrences before the target is registered.
+Receipt evidence that has no native occurrence remains valid evidence of a commit whose
+dispatch or provider persistence never happened.
 Handoff forks keep the frozen projection, because there is no native
 session to read. The import is the one manual reload performs, with the
 same lossiness: provider-native rendering, no Garcon-only rows, and
@@ -1920,41 +2420,98 @@ Carried forward from V4, with the 12.1 ordering and a narrowed fence:
   records, closing the ledger connection before removing the chat
   directory. Deletion's read-blocking is its own tombstone mechanism,
   not the pending fence.
+  Permanently removing an executor configuration may abandon that executor's
+  native cleanup references after registry removal; it never substitutes Local
+  cleanup or skips controller ledger removal. Offline or disabled configured
+  executors retain their cleanup records. Executor removal itself preserves existing
+  chats and ledgers as readable, unavailable targets; pending handoff decisions
+  and prepared registry deletions remain temporary executor-removal blockers.
 - Restart: reopen ledgers (SQLite WAL recovery is normal startup
   behavior); drop all overlay state; fence orphan provider processes; no
   epoch rotation, no replay; ordinals and the view continue.
 
 ## 13. Direct Providers
 
-Direct providers obey the same producer contract as every other
-integration. Because they are stateless at the upstream API boundary,
-each execution request needs prior conversation context:
+All three Direct integrations obey the same producer contract as other
+integrations while owning a separate durable native session. The V5 ledger
+remains the sole authority for served history; the native session supplies
+execution context and explicit Reload, not ordinary history, search, preview,
+or export.
 
-- Core derives the canonical provider-neutral context from the
-  conversational fold (section 9). Future queued inputs are not
-  transcript rows, so the ordinary fold is already correct.
-- Rows composed into the current outgoing prompt are excluded from that
-  context, so resent inputs and the newly submitted prompt appear
-  exactly once, never both in prior history and again as the prompt.
-- The direct integration translates the context into the
-  provider-specific request format on every turn: Chat Completions
-  `messages`, Responses `input` with `store: false`, or Anthropic
-  `messages`. Lifecycle and output return through the same sink.
-- `nativeHistoryImport` is null and there is no native source, so direct
-  chats have no Reload action (L10); their permission and lifecycle
-  history is never discarded by a pointless view rotation.
-- `legacyHistoryImport` is non-null while released pre-V5 Direct workspaces
-  remain supported. Each Direct package privately discovers, relocates when
-  required, and reads its released Garcon JSONL into the normalized import
-  stream exactly once during genesis adoption. The importer is not reachable
-  from ordinary serving or Reload.
+### 13.1 Native storage and execution context
 
-New V5 turns never write or read a parallel Direct JSONL.
-`DirectSessionStore` has no serving or writing role; only the narrowly scoped
-legacy reader survives until pre-V5 support is retired. Core never imports a
-Direct parser, names a Direct agent ID, or branches for Direct adoption.
-`direct-anthropic-compatible` participates in every shared suite alongside the
-other two Direct integrations.
+`DirectSessionStore` in `server-agents/common/src/direct/session-store.ts`
+stores one `<sessionId>.jsonl` in the owning integration's
+`direct-sessions-v1` storage namespace. The version-one header binds provider
+owner and session ID. User records retain the actual dispatched prompt and
+attachments; assistant records retain completed output and an optional
+Responses checkpoint. Native records carry provider-private `runId` values
+for sequence validation, not core ledger row identity or execution recovery.
+
+- Creation writes and syncs the mode-0600 file and containing directory before
+  publishing the session fact. Each turn's user record is persisted before the
+  upstream request. Completed assistant output and its checkpoint are appended
+  together and synced before the assistant row and terminal are published to
+  the core sink. Native persistence and ledger acceptance are separate writes;
+  there is no cross-store transaction or automatic reconciliation.
+- Core supplies ledger-derived `carriedContext` only when starting a new
+  session. It excludes current-prompt rows from that seed. Direct prepends the
+  seed to the first native user prompt and publishes its seed receipt through
+  the ordinary session fact. Resumed requests carry the exact native reference
+  and new prompt, not a universal ledger `priorContext` field.
+- Resume restores native history after restart or runtime-cache eviction and
+  appends the new prompt. Request projection preserves the first user record
+  and the bounded recent suffix; the default limit is 200 messages. That
+  in-memory/request bound does not truncate the durable native file.
+- Missing, corrupt, mismatched, symlinked, or non-regular selected native
+  storage fails closed with `TRANSCRIPT_UNAVAILABLE`; it is never regenerated
+  silently from V5 rows. Ordinary ledger reads remain independent of that
+  native failure. A valid unterminated final record is retained; an invalid
+  incomplete tail is ignored on load and truncated and synced before the next
+  append. Malformed complete records fail without repair.
+
+### 13.2 Import, lifecycle, and capabilities
+
+Each Direct integration declares `legacyHistoryImport: null`, a non-null
+`nativeHistoryImport`, and non-null `nativeSessions` providing exact-session
+resolution, source description, and release. The old legacy JSONL discovery
+and relocation modules were removed by PR #549; native import is not a fallback
+for them. `nativeActivity` and `forking` are null: Direct has no automatic drift
+probe and no native-fidelity fork, but does support manual Reload for an
+established session and ordinary ledger-seeded handoff forks.
+
+The native importer emits normalized user/assistant rows with native timestamps
+and attachments. Core applies its ordinary carried-context and preamble receipt
+sanitation before Reload cutover. Missing or corrupt native evidence preserves
+the current view. Handoff retains the outgoing native file; deleting the chat
+releases its current native file, not historical outgoing sessions.
+
+### 13.3 Responses checkpoints
+
+Interactive Direct Responses requests use `store: true`. A completed response
+ID is persisted in the same native assistant record as its text, together with
+the endpoint ID, endpoint fingerprint, and model. A compatible checkpoint on
+the immediately preceding assistant record sends only the current input plus
+`previous_response_id`; an absent or incompatible checkpoint sends the bounded
+native-history projection instead. An unresolved checkpoint before output
+permits one fallback request using that local projection without the previous
+ID. Unrelated failures, failures after output, or a failed fallback do not
+retry. One-shot `singleQuery` remains separate and uses `store: false`.
+
+Implementation and regression references:
+
+- `server-agents/common/src/direct/{session-store,direct-chat-runtime-base,execution,native-session,openai-compatible-responses-runtime}.ts`
+- `server-agents/{direct-openai-compatible,direct-openai-responses-compatible,direct-anthropic-compatible}/src/index.ts`
+- `server-agents/common/src/direct/__tests__/{session-store.test.ts,native-session.test.ts,execution.test.ts,openai-compatible-responses-runtime.test.js}`
+- `server/controller/agents/__tests__/architecture-boundaries.test.js` and
+  `server/controller/ledger/__tests__/adoption-architecture.test.js`
+- `integration-tests/tests/server/direct-native-history.test.ts` and
+  `integration-tests/tests/sacs/legacy-history-adoption.test.ts`
+
+Core never imports a Direct parser, branches on a Direct provider ID, or reads
+the native store to serve a transcript. `direct-anthropic-compatible`
+participates in the shared Direct conformance cases alongside the other two
+integrations.
 
 ## 14. Per-Provider Notes
 
@@ -1979,6 +2536,12 @@ relevant-entry definition under the 10.2 obligation.
   conversation-relevant rollout entry, excluding turn markers. Note the
   stateful Responses API can itself desync from the rollout across a
   crash — the same accepted risk class this design carries.
+  Garcon starts app-server with `features.goals=false` before loading threads,
+  preventing persisted goals from launching native turns outside Garcon's run
+  ownership. Existing goal records are not cleared or migrated; standalone native
+  use may still activate them. The pinned upstream
+  [resume and idle gates](https://github.com/openai/codex/blob/fe74a774532af67b5a4a3dec03ce9469e17f89af/codex-rs/ext/goal/src/runtime.rs#L401-L440)
+  honor this feature flag before restoring or continuing a goal.
 - **OpenCode**: part-id dedup at translation; provider errors emit as normal
   `provider-row`s; real-binary scripted tier retained. A typed
   `session.status` retry arm is attached only to the session's active turn and
@@ -1998,9 +2561,10 @@ relevant-entry definition under the 10.2 obligation.
   Normal execution, previews, and Reload remain directory-scoped. Pinned V1
   automatic compaction runs with marker-part routing (#529): OpenCode marks
   its compaction control and continuation parts, the runtime adopts them into
-  the owning turn's route, and a successful overflow summary continues the
-  turn with only user-facing output. Session-latest routing remains forbidden
-  and deleted. The integration has no manual compaction facet. Native-fidelity
+  the owning turn's route, and a successful summary adds one informational
+  compaction row before the turn continues with user-facing output.
+  Session-latest routing remains forbidden and deleted. The integration has no
+  manual compaction facet. Native-fidelity
   fork uses the provider's server-side session fork at an exclusive
   message boundary resolved from the anchor row's `providerMeta`; the boundary
   is message-granular, an unpersisted anchor refuses as not settled, and
@@ -2019,10 +2583,12 @@ relevant-entry definition under the 10.2 obligation.
   provide a reliable bounded native slice for its current binding may
   keep a private append-only import ledger; core never reads it.
 - **Direct (openai-compatible, openai-responses-compatible,
-  anthropic-compatible)**: context-fed producers per section 13;
-  integration-owned legacy JSONL import for genesis adoption;
-  `nativeHistoryImport` null; probe `unavailable`; drift check inert; no
-  Reload action and no post-adoption JSONL serving.
+  anthropic-compatible)**: provider-owned durable JSONL sessions and native
+  resume per section 13; assistant output persists before publication;
+  `nativeHistoryImport` and `nativeSessions` are non-null; `legacyHistoryImport`,
+  `nativeActivity`, and `forking` are null. Manual Reload is available, automatic
+  drift probing is absent, and ordinary serving remains ledger-only. Responses
+  checkpoints are private native execution state, not ledger delivery evidence.
 
 ## 15. Failure Semantics
 
@@ -2030,6 +2596,24 @@ relevant-entry definition under the 10.2 obligation.
 | --- | --- |
 | Crash before an input's acceptance commit | Input never existed; the client retries with the same `clientMessageId` and it appends once. |
 | Crash after an input's commit, before dispatch | Accepted loss: a retry returns the existing row and never re-dispatches; the row shows the will-send-with-next-message affordance and the next fresh input's scan is the recovery path. |
+| Pending preamble boundary with enabled matches receives an otherwise-unhandled slash command | Typed `PREAMBLE_SLASH_COMMAND_BLOCKED`; no input, notice, prefix, or dispatch; the prepared target and boundary remain available for a later ordinary input. An identical command retry returns the same typed rejection. |
+| Candidate preamble catalog exceeds the combined budget after `{{chat_id}}` expansion | Mutation fails before persistence; every valid chat ID is 16 digits, so the fixed validation sample exactly bounds runtime output. |
+| Catalog deletion commits | The active UUID moves to the permanent tombstone set in the same revisioned write; saved chat references remain `missing` and can never resolve to another record. |
+| Catalog rename completes but directory sync is unknown | The candidate and tombstones remain installed, catalog mutation fences, and clients receive the typed unknown outcome; no later mutation can resurrect an ID. |
+| Existing-chat selection Save fails before registry rename | The old selection remains authoritative and no update notice is appended. |
+| Process fails after selection registry commit and before update-notice commit | The new selection and boundary remain authoritative; that one `Preambles updated` row may be absent permanently and is never synthesized. |
+| Update-notice append fails after registry commit | Typed partial failure reports `selectionCommitted: true`; core does not restore the old selection or fabricate a row. |
+| Selection registry rename completes but durability is unknown | The candidate remains installed, another Save fences until reconciliation, and the client must refresh before editing. |
+| Selected ID is missing or out of scope | The ID stays saved with its reason and is skipped without failing admission. |
+| Selected ID has `enabled: false` and is in scope | The ID remains eligible when explicitly selected; `enabled` only affects automatic new-chat defaults. |
+| Selected-order composition is unsafe at Save or explicit creation | Typed `PREAMBLE_SELECTION_COMPOSITION_INVALID`; no selection or target is persisted. |
+| Catalog/path changes make a saved order unsafe at admission | Direct input stores nothing; a prepared target remains available; a queued entry receives the recoverable failure and later entries continue; the boundary stays armed. |
+| Crash after a preamble boundary input commits but before the registry clear is durable | The input's private boundary proof suppresses reapplication and repairs the stale pending boundary only for the matching ownership epoch. |
+| Reload cannot durably flush the current registry before view replacement | Reload aborts before cutover; it cannot delete the only zero-match proof while disk still records the boundary as armed. |
+| Native import contains an exact receipt-matched preamble prefix | Core strips the receipt-covered prefix, reconstructs its title-only notice, and restores the private receipt and boundary proof on the imported input. |
+| Native import contains a malformed, unmatched, or multi-signature leading preamble frame, or more framed occurrences than matching receipts | Typed `PREAMBLE_ENVELOPE_MISMATCH`; Reload preserves the current view and native-fidelity target creation aborts. Raw framed content is never presented. |
+| Ledger preamble evidence has no native occurrence and no later provider-origin terminal before the next ordinary input | Allowed as the commit-before-dispatch crash window; unrelated native messages import normally. |
+| A completed preamble turn has fewer native occurrences than its required receipt-signature count | Retryable `HISTORY_LOAD_FAILED`; Reload preserves the current view and native-fidelity target creation aborts until native persistence catches up. |
 | Crash with entries in the future-turn queue | Queue lost by design; no rows; resubmission is the user's explicit choice, idempotent by `clientMessageId`. |
 | Commit failure during dequeue | The entry stays queued while the chat fences; dequeue is one synchronous block, so a retry observes exactly one identity. |
 | Duplicate submission retry, same `clientMessageId`, identical content | Existing queue disposition or ledger row returned via the submission unique index; no second row; no re-dispatch. |
@@ -2043,7 +2627,16 @@ relevant-entry definition under the 10.2 obligation.
 | Search query names an unadopted chat while maintenance is incomplete | No ledger access or adoption occurs on the request path. The chat contributes to `unindexedChatCount`, returns no result, and remains visible as incomplete coverage. |
 | Durable carryover migration quarantine | Positively known prior loss: adoption creates a usable first view with no quarantined prefix rows, one durable warning carrying the artifact reference and error code, the current session fact when present, and any successfully imported current-binding rows. The notice survives frozen-projection flows; the quarantine artifact remains available for support. |
 | Dispatch failure (start or steer rejected/thrown) | Best-effort kill; core appends `run-ended: failed` with optional sanitized error detail for a turn-starting failure; preceding inputs remain eligible for the next scan only if no conversational provider output or non-interrupted `run-ended` intervenes. |
+| Direct resume cannot load or validate its selected native history | The turn fails with `TRANSCRIPT_UNAVAILABLE` without an upstream request or ledger-to-native reconstruction; ordinary V5 history remains readable. |
+| Direct assistant/checkpoint is persisted but its ledger publication is lost | Native resume retains that execution history; the served view does not change automatically. Manual Reload can import it while the session is current; Direct has no drift probe. |
+| Direct Responses checkpoint is unresolved before output | One fallback request uses the bounded native-history projection without `previous_response_id`; unrelated errors, post-output errors, and fallback failure do not retry. |
 | User interrupt | Run marked stopped in memory; `run-ended: interrupted` appended immediately; provider abort best-effort; the interruption row is transparent to the resend scan. |
+| Remote executor link lost; a replacement session resumes within the grace | Runs stay active in the `reconnecting` processing phase. The worker replays events after the controller's last received sequence number, and duplicates are ignored, so each event reaches the sink once. A permission answer during the gap waits for the replacement session, at most 20 seconds, and stays actionable if it could not be sent; Stop is delivered after resume. A turn admitted before the loss continues its setup on the replacement session. |
+| A remote start, resume, or compaction reply is lost with its session | The run stays active and the turn is not reported failed. After resume the worker reports the binding's latest launch and the launches it received, or publishes the outcome of one that settles later. A run it is executing keeps a reachable handle and a Stop pressed during the gap aborts it; a Stop for a launch still in native admission cancels that admission through the worker's relay. A launch it never received is sent again once with the same run ID. A launch it received that left no record, or a relaunch that is lost as well, appends `run-ended: failed` (`origin: 'core'`) with "The executor connection was lost before this turn started. Send it again."; a launch that fails for another reason after the loss reports its own failure. A turn started on the new session settles through its own reply. |
+| A remote launch reply cannot be delivered on a live session | The worker substitutes an unknown outcome and publishes the launch's outcome on its binding, so the run stays active with a reachable handle, or fails with the launch's own failure. |
+| A remote producer event or resume report cannot be read, or a controller consumer throws on an event | The session stays up. An undecodable row batch is logged and recorded as undelivered output; consecutive ones record one notice on the active run, as for dropped rows. Any other unreadable event, such as a permission request or a launch outcome, and an unreadable resume report fail the run with `OUTCOME_UNKNOWN`, and closing the binding stops the native turn. A consumer's exception is logged, and the other consumers still receive the event. |
+| Remote output retained during the gap, or backed up behind a slow link, exceeds the relay budget | The oldest row batches are dropped and one notice on the active run reports undelivered output; manual Reload after the turn recovers it. Session, permission, and run facts are never dropped. |
+| Reconnect grace expires, the worker restarted, or the worker no longer holds the binding | The run fails with `OUTCOME_UNKNOWN` and the manual Reload warning; a run still in setup, whose launch was not yet requested, fails with the before-start dispatch failure instead. After its own grace the worker detaches the binding, drops later output, and denies pending permissions. |
 | Interrupt when the run already ended | Idle no-op; nothing appended. |
 | Duplicate or stale `run-ended` (stopped or unknown `runId`) | Ignored; never becomes a row; cannot stop the current run. |
 | Late provider content or session fact from an ended run | Commits normally in observed order while the sink is open; may interleave with a later run's output; cannot change processing state or actionability. A late session fact preserves the native ref resume and reload depend on. |
@@ -2105,8 +2698,8 @@ Every deliberate gap, in one place, so it is not "fixed" later:
    rows and no markers.
 7. Resend opt-out is ephemeral: restart resets composer chips and the
    scan re-collects trailing inputs — duplication over silent omission.
-   A declined input remains history and still reaches stateless
-   providers as prior context; history cannot be un-said.
+   A declined input remains ledger history eligible for future context seeding;
+   opt-out also does not remove any copy already in provider-native history.
 8. The resend scan can deliver the same input to a provider more than
    once across failures and restarts; same bias.
 9. A steer followed by already-in-flight output is not collected by a
@@ -2124,9 +2717,10 @@ Every deliberate gap, in one place, so it is not "fixed" later:
 13. External or crash-missed native activity is adoptable only while its
     session is the current binding; handoff freezes the displayed prefix
     permanently.
-14. Manual reload deletes the replaced view in the cutover transaction;
-    there is no undo and no retained copy. Shares survive as
-    self-contained snapshots; the confirmation dialog is the safeguard.
+14. Manual reload retires the replaced view in the cutover transaction
+    and deletes its rows in bounded steps afterwards; there is no undo
+    and no retained copy. Shares survive as self-contained snapshots;
+    the confirmation dialog is the safeguard.
 15. A native-fidelity fork that crashes before target registration may
     orphan a provider artifact; best-effort rollback only.
 16. Pinned OpenCode V1 automatic compaction is adopted through marker-part
@@ -2168,6 +2762,18 @@ Every deliberate gap, in one place, so it is not "fixed" later:
     compactions, so run identity cannot bound discovery requests. A looping
     provider can therefore request repeated disclosures within one run; each
     iteration requires another provider emission and control delivery.
+23. A process crash after an existing-chat preamble selection commits to
+    `chats.json` but before its presentation notice commits may permanently
+    omit that one `Preambles updated` row. The selection and next-input
+    application boundary remain authoritative; no recovery journal or notice
+    backfill exists.
+24. Remote output that exceeds the producer relay's 32 MiB retention budget
+    during an executor disconnect, or behind a link slower than the agent's
+    output, loses its oldest row batches. The chat
+    records one notice and manual Reload after the turn recovers the rows;
+    the relay does not persist output or page it to disk. Output still
+    retained when the reconnect grace ends is lost as in the revision 40
+    loss path.
 
 ## 17. Testing Strategy
 
@@ -2202,11 +2808,14 @@ The catalog cites this revision, but its inventory is not repeated here.
   staging view); raw keyset paging (newest page and older pages by
   `(view_id, ordinal)`, one bounded query per request, ordinal density,
   raw-cursor stability through hidden rows); the
-  one-current partial unique constraint with delete-then-promote cutover
+  one-current partial unique constraint with demote-then-promote cutover
   fault injection (kill between staging and cutover, and mid-cutover: a
   valid old or new current view, never zero or two; stale staging views
   deleted lazily on open); replaced-view deletion with stale-view errors
-  unchanged; `user_version` validation and lazy transactional migration;
+  unchanged; bounded staging, seeding, paging, and deletion, including an
+  operation abandoned by chat close or deletion that neither recreates the
+  chat directory nor promotes its view; `user_version` validation and lazy
+  transactional migration;
   the verified checkpoint (busy-frame handling) before the handoff
   decision; commit-failure fencing through an injected database port
   (deterministic, no chmod); per-chat corruption isolation (an injected
@@ -2276,8 +2885,8 @@ The catalog cites this revision, but its inventory is not repeated here.
   entries run the scan; the insert-plus-scan method admits no
   interleaving; chip removal excludes for one composition only; restart
   recomputes the identical set; current-prompt rows excluded from
-  context exactly once; imported histories ending in unanswered user
-  rows are collected as intended.
+  new-session carried context exactly once; imported histories ending in
+  unanswered user rows are collected as intended.
 - **Permissions**: every owning integration generates one UUID-v4
   `permissionOccurrenceId` per concrete native occurrence and requested plus
   terminal events reuse it exactly; two simultaneous occurrences with the
@@ -2306,9 +2915,10 @@ The catalog cites this revision, but its inventory is not repeated here.
   current-view query admission;
   preview selection; share snapshots copied at publish and unaffected by
   reload and view deletion; ordinary export stripping `providerMeta` and
-  session native refs with the raw support export separate; direct
-  providers receive resent inputs exactly once; late conversational content
-  participates normally in every fold while late errors remain display-only.
+  session native refs with the raw support export separate; new-session seeds
+  exclude current-prompt rows without imposing ledger-fed resume; late
+  conversational content participates normally in every fold while late errors
+  remain display-only.
   Search fixtures include a clause with 10,001 matching rows and assert the
   10,000-row ceiling, successor-derived `resultsTruncated`, newest-row
   selection, multi-clause intersection within the sample, and a later exact
@@ -2336,27 +2946,28 @@ The catalog cites this revision, but its inventory is not repeated here.
   frozen prefix, optional quarantine notice, current session fact at
   `content_start_ordinal`, and legacy rows. A pre-recorded carryover quarantine
   instead proves prior loss: adoption remains usable, preserves the warning
-  through frozen-projection flows, and retains the support artifact. Released
-  Direct JSONL is imported once by each Direct package and remains unreachable
-  from ordinary serving and Reload. Claude, Codex, Pi, Amp, Factory, and
-  Cursor reuse their existing provider-owned import implementation behind both
-  occasion-specific facets; OpenCode does the same for its directory-scoped
+  through frozen-projection flows, and retains the support artifact. Direct
+  declares no legacy importer; its current native JSONL supports execution and
+  Reload but remains unreachable from ordinary core serving. Claude, Codex, Pi,
+  Amp, Factory, and Cursor reuse their existing provider-owned import
+  implementation behind both occasion-specific facets; OpenCode does the same for its directory-scoped
   source. Tests assert capability and behavior rather than reference equality.
-  The seven scripted SACS drivers each prove supported-source absence and an
-  injected read failure that creates no view and retries from the beginning;
-  Amp, Factory, and unit-only Cursor prove the equivalent provider boundary at
+  The legacy-capable scripted SACS drivers each prove supported-source absence
+  and an injected read failure that creates no view and retries from the
+  beginning; Amp, Factory, and unit-only Cursor prove the equivalent provider boundary at
   their strongest deterministic tier. OpenCode adoption remains
   directory-scoped; directoryless discovery is a documented follow-up, not a
   runtime fallback. Static architecture tests allow Direct package imports
-  only in `server/agents/default-agent-integrations.ts` for registration and
+  only in `server/runtime/agents/default-agent-integrations.ts` for registration and
   reject Direct IDs, Direct leaf-package or
   `@garcon/server-agent-common/direct/*` imports, `DirectSessionStore` serving
   paths, or Direct-specific adoption branches throughout core. The scan still
   inspects `default-agent-integrations.ts`; only its package-root Direct import
   declarations are excepted, and it may contain no Direct parser, store,
-  common/direct import, ID branch, or adoption logic. Provider-side tests also
-  lock that the restored legacy Direct module has no session-content JSONL
-  write/append surface; its separate versioned relocation hook remains allowed.
+  common/direct import, ID branch, or adoption logic. Provider-side tests lock
+  the absence of the old Direct legacy reader and relocation modules and the
+  presence of native session/import facets. The universal execution contract
+  has no ledger `priorContext`; core derives carried context only for start.
   The architecture tests assert the two facets are referenced only by their
   owning flows. Search-specific coverage creates a large synthetic registry
   with only a subset adopted, proves that resync and query requests create no
@@ -2369,19 +2980,63 @@ The catalog cites this revision, but its inventory is not repeated here.
   traced from `Request.signal` to the controller; a deterministic reader test
   abandons one synchronous query, proves only its Worker retires and restarts,
   and serves an immediate query through the peer.
+- **Preambles**: `TLV5-PREAMBLE.01-CONTRACT-01` locks the exact public
+  title-only notice and rejects private fields;
+  `TLV5-PREAMBLE.02-STORE-UNIT-01` proves the adjacent atomic row group,
+  boundary proof, receipt, transient prefix, and stored-body exclusion;
+  `TLV5-PREAMBLE.03-SERVER-01` exercises ordered enabled matching and
+  exactly-once application across new chat, fork, continuation, and in-place
+  agent-switch boundaries through the server boundary;
+  `TLV5-PREAMBLE.04-NATIVE-UNIT-01` proves exact receipt sanitation, including
+  exact UTF-16 code-unit hashing without lone-surrogate replacement,
+  completed-turn persistence-lag refusal, signature-counted identical
+  receipts, and reconstructed immutable evidence;
+  `TLV5-PREAMBLE.05-READ-FOLDS-CORE-UNIT-01` proves presentation/export
+  inclusion and exclusion from every conversational fold; and
+  `TLV5-PREAMBLE.06-LIGHTPANDA-01` exercises catalog management, enabled
+  state, scoped rules, the accessible chat-ID legend, and application-row
+  rendering through the SPA. Shared/store and scripted-provider cases prove
+  active `{{chat_id}}` expansion, escaped literal handling, target-chat
+  selection across boundary kinds, and expanded combined-budget enforcement.
+  Supporting focused cases cover zero-match proof durability, blocked slash
+  retention and typed replay, registry flush before Reload cutover, absent
+  native evidence, fail-closed mismatches, duplicate admission, reserved
+  separator boundaries, share/export privacy, and provider-neutral scripted
+  prompt delivery. Per-chat selection cases additionally cover UUID-v4
+  generation and permanent retirement, missing-reference retention, ordered
+  resolution, omitted versus explicit creation, fork/continuation inheritance,
+  revision-qualified repeat application, registry-first partial outcomes,
+  direct/queued serialization, REST/WS parsing, reconnect refresh, and shared
+  New Chat/existing-chat picker behavior. `server-agents/**` contains no
+  preamble-specific code.
+- **Direct native execution**: all three integrations persist and resume from
+  their provider-owned sessions. Store units cover mode-0600 creation,
+  fsynced appends, assistant/checkpoint atomicity, exact native references,
+  malformed complete records, incomplete-tail recovery, and idempotent release.
+  Runtime tests cover hydration, bounded request projection retaining the seed,
+  and publication only after native persistence. Responses tests cover durable
+  checkpoint reuse across restart, endpoint/fingerprint/model mismatch, one
+  unresolved-checkpoint fallback, and no retry after output or unrelated errors.
+  `integration-tests/tests/server/direct-native-history.test.ts` proves restart
+  context, missing/corrupt resume without an upstream request, running deletion,
+  outgoing-file retention, and carried-seed sanitation on Reload. Shared SACS
+  cases exercise exact Reload plus missing/corrupt preservation for every
+  Direct integration.
 - **Reload**: gated on a native-bound binding with a non-null
-  `nativeHistoryImport` (direct chats expose no Reload); staged build
+  `nativeHistoryImport` (including established Direct sessions); staged build
   under a `staging` view with schema-enforced uniqueness; the frozen
   projection (retained `clientMessageId`; carryover-quarantine notice and the
   one current-session row preserved; other lifecycle rows dropped; no origin
   provenance); the
   single native import with seed-receipt exclusion; the
-  delete-then-promote cutover with the replaced view gone and stale-view
-  errors intact; search deletion-then-index ordering; queued entries
-  blocking the flow; continuation/fork copying the projection
-  into the target chat database transactionally, building fully before
-  registration, with unregistered-directory startup cleanup and later
-  source appends excluded. Missing, NotFound, unreadable, malformed, or
+  demote-then-promote cutover with the replaced view unreachable, its rows
+  deleted afterwards, and stale-view errors intact; progress per phase and
+  cancellation before saving; search deletion-then-index ordering; queued
+  entries blocking the flow; continuation/fork copying the projection
+  into the target chat database under a promoted staging view, building
+  fully before registration, with unregistered-directory startup cleanup
+  and later source appends excluded.
+  Missing, NotFound, unreadable, malformed, or
   incomplete evidence for the selected concrete native session fails before
   cutover and preserves the current view; the corresponding target-seed
   failure remains fatal to a native-fidelity fork. A successfully opened,
@@ -2398,8 +3053,10 @@ The catalog cites this revision, but its inventory is not repeated here.
   independently of visible rows; a hidden-only page remains resumable after
   switch-away/back and storage hydration. Active append, prepend, append-page,
   and programmatic scroll mutations never trim either edge under a reader.
-  Switching chats discards the expanded interval; returning restores at most
-  the bounded recent cache in exact order and can page earlier rows again. A
+  Combined-tool chat switching preserves an eligible bounded inactive window
+  and its reading target without fetching already-loaded history. An evicted,
+  invalidated, reloaded, or non-combined chat restores the bounded recent cache
+  in exact order and can page earlier rows again. A
   fake-time case retains a bottom-pinned expanded transcript beyond the old
   180-second interval, and a static assertion proves the timer,
   `history-pruned`, and immediate-compaction machinery are absent. Compact and
@@ -2407,10 +3064,10 @@ The catalog cites this revision, but its inventory is not repeated here.
 - **OpenCode V1 compaction**: the owned process does not force autocompaction
   off and preserves operator overrides; the session-latest continuation map
   and plugin remain absent. Scripted fixtures prove threshold and first-turn
-  overflow compaction continue with only user-facing output through the
-  owning turn's route, overflow replay inherits operation metadata without
-  duplicating the user row, and interruption during summary and continuation
-  leaves the next turn clean.
+  overflow compaction add one informational boundary through the owning
+  turn's route before continuing with user-facing output, overflow replay
+  inherits operation metadata without duplicating the user row, and
+  interruption during summary and continuation leaves the next turn clean.
 - **Handoff**: the 12.1 ordering (reservation, empty queue, close,
   verified checkpoint, then decision) with fault injection at an
   injected sync/rename seam; crash before the decision restores the
@@ -2428,6 +3085,37 @@ The catalog cites this revision, but its inventory is not repeated here.
   cases prove prefix seeding with independent resume plus the
   not-settled refusal that becomes a sessionless handoff fork only with
   consent.
+- **Remote producer resumption**: relay numbering, acknowledgement, paced
+  delivery in publication order, retention drop order and the replay end it
+  keeps, grace expiry, and the shorter grace once a newer session starts as
+  unit rules; resume with exactly-once delivery, a backlog far beyond the
+  session queue through one session, the gap notice, a binding the worker
+  released, an expired controller grace, a restarted worker, and a restarted
+  controller's unresumed binding over real links; lost launch replies, whether
+  the request never arrived and was sent again, the launch was still running,
+  only the reply was lost, or the worker's session could not take the reply,
+  settled in both dial directions and through the runtime router, including a
+  Stop during the gap and a turn started while the replay still drains; turns
+  held through a reconnect, a lost binding, Stop, and grace expiry; journaled
+  replies and requests reconciled across a lost session over real links and
+  through a file save; output replayed while a session installs reaching the
+  ledger once; consecutive undecodable row batches recorded as one notice
+  while the session stays up, and through the runtime router during a
+  reconnect; an unreadable publication failure, permission request, launch
+  outcome, or resume report failing only its binding, with the permission
+  request and launch outcome failing the turn and stopping it through the
+  runtime router; a binding closed, failed or by its owner, through a
+  replacement session that is still installing; a consumer that throws,
+  including while a replacement session installs; a pending permission that
+  survives a blip, and an answer held through one, through the runtime router
+  and through the pinned Claude CLI; and the browser's reconnecting indicator.
+- **Responsiveness**: a 30,000-row Direct chat reloads, forks, and renders a
+  handoff artifact in every execution lane while WebSocket pings stay under
+  200 ms, which leaves room for shared CI runners. The Claude, Codex, Pi, Amp,
+  OpenCode, Factory, Cursor, and Direct long-history loads, Codex's paginated
+  history, the Claude session fork, and the shared draft conversion each keep
+  their longest event-loop gap under a limit that a single synchronous pass
+  over the same history exceeds.
 - **Scripted tiers**: the existing real-binary scripted suites (Claude,
   Codex, OpenCode, Pi) are retained and re-anchored on end-state ledger
   assertions through direct V5 assertions. Live credential suites
@@ -2463,7 +3151,8 @@ The catalog cites this revision, but its inventory is not repeated here.
   pending-input settlement readers and delivery-status tracking,
   transient-only permission control plumbing (replaced by durable typed
   permission history plus ephemeral overlay), and `DirectSessionStore`'s
-  serving role.
+  core transcript-serving role. Direct native execution storage remains
+  provider-owned as specified in section 13.
 - Tests asserting deleted semantics — anything framed in terms of
   answered state, delivery evidence, durable run or attempt attribution,
   send-time durability of queued inputs, resend markers or retraction
@@ -2482,6 +3171,9 @@ precede this revision. Released pre-V5 chats still require a one-time migration
 path, but revision 18 separates that occasion from Reload and closes the final
 stabilization defects. The current case inventory and gate status live in
 `docs/transcript-ledger-v5-cts.md`; this section fixes the architectural order.
+Revision 37 documents the already-shipped Direct correction from PR #549;
+section 13 and its regression references supersede the earlier ledger-fed
+Direct plan without requiring another implementation or migration.
 
 1. **Lock regressions before each production boundary moves.** Register the
    CTS and SACS cases for one permission UUID, codec compatibility, migration
@@ -2499,7 +3191,7 @@ stabilization defects. The current case inventory and gate status live in
    the exact response capability, and keeps native request IDs private. Remove
    the composite public fields and nested maps across interface, core, API,
    WebSocket, presentation, and browser. Keep schema-v1 payload JSON stable by
-   translating only in `server/ledger/codec.ts`; add an old-payload reopen
+   translating only in `server/controller/ledger/codec.ts`; add an old-payload reopen
    fixture before changing production readers.
 4. **Separate legacy migration from Reload.** Add required nullable
    `legacyHistoryImport` beside `nativeHistoryImport` on every integration.
@@ -2508,10 +3200,9 @@ stabilization defects. The current case inventory and gate status live in
    creates a usable view with its persistent warning. Native providers reuse
    their supported provider-owned source and translation implementation behind
    both occasion-specific facets where appropriate. The Direct integrations
-   share provider-side helpers for
-   released-JSONL discovery, relocation, parsing, and streaming only through
-   their legacy facets while leaving Reload null. OpenCode reuses only its
-   directory-scoped source; unscoped directoryless recovery is deferred.
+   instead retain the PR #549 native-session store and Reload importer, with
+   null legacy facets and no old discovery/relocation path. OpenCode reuses only
+   its directory-scoped source; unscoped directoryless recovery is deferred.
    Land provider-neutral static guards with this boundary.
 5. **Bound HTTP presentation work and finish browser retention.** Replace the
    server's presentation-sized scan loop with one raw keyset page and expose
@@ -2519,8 +3210,9 @@ stabilization defects. The current case inventory and gate status live in
    relational validation, make the client continue across empty rendered
    pages, and persist the raw earlier cursor through bounded cache restoration.
    Remove the three-minute prune timer and timer-only cases; preserve
-   non-destructive active mutations, then discard expanded state on chat switch
-   and prove bounded-cache restoration.
+   non-destructive active mutations and prove bounded-cache restoration for a
+   cold return. Revision 39 adds bounded inactive combined-tool windows without
+   changing that cache fallback.
 6. **Route OpenCode V1 automatic compaction through the owning turn.** Keep
    the session-latest compaction plugin/map deleted, adopt OpenCode's marked
    compaction control and continuation parts into the active turn's route
@@ -2618,10 +3310,10 @@ stabilization defects. The current case inventory and gate status live in
     read aborts without a view, remains visibly unindexed or failed in search,
     and is retryable. An already-durable carryover quarantine is positively known
     prior loss: adoption creates a usable view with an empty history prefix and
-    persistent warning while retaining the artifact. Direct owns its released
-    JSONL reader behind the legacy facet, writes no V5 JSONL, and keeps Reload
-    null. OpenCode remains directory-scoped; released directoryless recovery
-    is deferred.
+    persistent warning while retaining the artifact. Direct declares a null
+    legacy facet and owns durable native JSONL, native resume, and Reload behind
+    the provider boundary (section 13). OpenCode remains directory-scoped;
+    released directoryless recovery is deferred.
 12. A successful active newest-history load returns before scheduling the
     native drift check for the current binding. No other read or execution
     path schedules it. Equal pending eligibility coalesces, changed exact
@@ -2718,18 +3410,50 @@ stabilization defects. The current case inventory and gate status live in
     null. No opaque cursor, presentation-sized server scan, second existence
     query, or third transcript identity exists.
 23. The selected browser transcript never trims either edge during active
-    append, paging, or scroll mutations. Expanded state is selected-chat-only
-    and is discarded on chat switch or reload; returning restores the bounded
-    recent cache, including its raw earlier-page continuation, and pages older
-    rows from the ledger. The three-minute live-edge prune timer and its state
-    machine are deleted.
+    append, paging, or scroll mutations. Combined-tool mode may park bounded
+    inactive transcript windows and their reading targets for warm chat
+    returns. Browser reload, an ineligible or invalidated window, and
+    non-combined mode restore the bounded recent cache, including its raw
+    earlier-page continuation, and page older rows from the ledger. The
+    three-minute live-edge prune timer and its state machine are deleted.
 24. Pinned OpenCode V1 automatic compaction is marker-routed: OpenCode marks
     its compaction control and continuation parts, the runtime adopts them
-    into the owning turn's route, and a successful overflow summary continues
-    the turn with only user-facing output, while an unmarked or failed
-    compaction surfaces as that operation's visible failure. Session-latest
-    continuation routing stays deleted. Directoryless legacy import remains
-    an explicit follow-up.
+    into the owning turn's route, and a successful summary publishes one
+    informational compaction boundary before the turn continues with
+    user-facing output. An unmarked or failed compaction surfaces as that
+    operation's visible failure. Session-latest continuation routing stays
+    deleted. Native Reload reconstruction and directoryless legacy import
+    remain explicit follow-ups.
+25. Preambles are provider-neutral core composition. The current catalog
+    and the chat's explicit ordered selection resolve once at the first
+    ordinary input after a lifecycle or selection-change boundary. New
+    independent chats use server defaults when selection is omitted; explicit
+    empty means none; forks and continuations clone source-current IDs at
+    revision zero; agent switches preserve selection. `enabled` filters only
+    automatic defaults; selected in-scope entries apply even when it is false.
+    Missing and out-of-scope IDs remain selected but are skipped. Each active `{{chat_id}}`
+    in an eligible body expands to that target chat's 16-digit ID, escaped tokens
+    become literal, and unsupported variables remain unchanged; catalog
+    validation applies the same fixed-length rendering before persistence. A nonempty slash-leading provider
+    command is rejected before admission and leaves the boundary armed; core
+    does not change native slash-command parsing. A matched application is one
+    adjacent atomic notice/input group with a transient receipt-covered prefix
+    whose digest hashes exact UTF-16 code units in little-endian order;
+    a zero match still stores the boundary proof. Reload and native-fidelity
+    fork use exact ledger evidence to strip and reconstruct the application,
+    fail closed on an unprovable leading Garcon frame, and tolerate evidence
+    absent from native history after commit-before-dispatch failure. Core
+    flushes current registry state before Reload can delete the only zero-match
+    proof. Provider integrations retain their existing opaque-prompt and
+    normalized-history contracts; `server-agents/**` gains no preamble logic.
+26. Preamble catalog identity is canonical server-generated UUID v4 with
+    permanent version-2 tombstones. Existing-chat Save is registry-first and
+    provider-independent: it never changes current work, arms the next ordinary
+    input, and appends a distinct idempotent title-only update notice. Save and
+    direct/queued admission serialize through one internal lock. The accepted
+    registry-commit/notice-crash gap loses only configuration presentation;
+    application remains an adjacent atomic notice/input group with exact native
+    sanitation evidence.
 
 Also resolved across revisions: store-what-you-showed with one core ledger and
 view-wide ordinals; pre-V5 adoption reconstructing the served composite from

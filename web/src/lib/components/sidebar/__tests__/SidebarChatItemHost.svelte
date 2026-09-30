@@ -1,4 +1,7 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
+	import { setExecutorsTestContext } from '$lib/executors/__tests__/executors-test-context';
+	setExecutorsTestContext();
 	import SidebarChatItem from '../SidebarChatItem.svelte';
 	import { setAppShell, setModelCatalog } from '$lib/context';
 	import { setWorkspaceWindowDndTestContext } from './workspace-window-dnd-test-context.js';
@@ -8,6 +11,8 @@
 	} from '../sidebar-display-options';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
 	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy.js';
+	import { workspaceSplitAdmissions } from '$lib/workspace/__tests__/workspace-geometry-test-fixtures.js';
 	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 
 	interface SidebarChatItemHostProps {
@@ -16,6 +21,7 @@
 		currentTime?: Date;
 		isPinned?: boolean;
 		isArchived?: boolean;
+		isArchiveMutationPending?: boolean;
 		isMobile?: boolean;
 		isMultiSelectMode?: boolean;
 		isMultiSelected?: boolean;
@@ -29,8 +35,11 @@
 		onMoveToBottom?: () => void;
 		onSortChatOrder?: (sortKey: ChatOrderSortKey) => void;
 		onForkChat?: (sourceChatId: string) => void;
+		onTogglePinned?: (chatId: string) => void;
+		onToggleArchive?: (chatId: string) => void;
 		onOpenInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
-		newWindowBlocked?: boolean;
+		newWindowEdges?: WorkspaceSplitAdmissions;
+		hasChatPlacement?: boolean;
 		supportsFork?: boolean;
 		supportsForkWhileRunning?: boolean;
 	}
@@ -41,6 +50,7 @@
 		currentTime = new Date('2025-01-01T03:00:00.000Z'),
 		isPinned = false,
 		isArchived = false,
+		isArchiveMutationPending = false,
 		isMobile = false,
 		isMultiSelectMode = false,
 		isMultiSelected = false,
@@ -54,8 +64,11 @@
 		onMoveToBottom,
 		onSortChatOrder,
 		onForkChat = () => {},
+		onTogglePinned = () => {},
+		onToggleArchive = () => {},
 		onOpenInNewWindow,
-		newWindowBlocked = false,
+		newWindowEdges = workspaceSplitAdmissions(),
+		hasChatPlacement = false,
 		supportsFork = true,
 		supportsForkWhileRunning = false,
 	}: SidebarChatItemHostProps = $props();
@@ -73,6 +86,7 @@
 	} as never);
 
 	setModelCatalog({
+		forExecutor() { return this; },
 		supportsFork() {
 			return supportsFork;
 		},
@@ -84,7 +98,7 @@
 		},
 	} as never);
 
-	setWorkspaceWindowDndTestContext();
+	untrack(() => setWorkspaceWindowDndTestContext(hasChatPlacement ? session.id : undefined));
 </script>
 
 <SidebarChatItem
@@ -93,6 +107,7 @@
 	{currentTime}
 	{isPinned}
 	{isArchived}
+	{isArchiveMutationPending}
 	{isMobile}
 	{isMultiSelectMode}
 	{isMultiSelected}
@@ -101,8 +116,8 @@
 	onChatSelect={() => {}}
 	onDeleteChat={() => {}}
 	onStartRenameChat={() => {}}
-	onTogglePinned={() => {}}
-	onToggleArchive={() => {}}
+	{onTogglePinned}
+	{onToggleArchive}
 	onShowDetails={() => {}}
 	{onForkChat}
 	onShareChat={() => {}}
@@ -114,5 +129,5 @@
 	{onMoveToBottom}
 	{onSortChatOrder}
 	{onOpenInNewWindow}
-	{newWindowBlocked}
+	{newWindowEdges}
 />

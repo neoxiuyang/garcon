@@ -1,7 +1,11 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAppShellStore } from '$lib/stores/app-shell.svelte';
 import { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
+import { localExecutor, remoteExecutor } from '$lib/executors/__tests__/fixtures';
+import { ExecutorsStore } from '$lib/executors/executors-store.svelte';
+import { makeTestGhCapability } from './gh-capability-test-context';
+import { makeRemoteSettingsSnapshot } from '$lib/stores/__tests__/remote-settings-snapshot-fixture';
 
 vi.mock('$lib/api/settings.js', () => ({
 	beginTelegramRecipientLink: vi.fn(),
@@ -10,6 +14,7 @@ vi.mock('$lib/api/settings.js', () => ({
 	getRemoteSettings: vi.fn(),
 	resolveTelegramRecipientLink: vi.fn(),
 	saveTelegramBotToken: vi.fn(),
+	testGenerationModel: vi.fn(),
 	updateRemoteSettings: vi.fn(),
 	sendTelegramTest: vi.fn(),
 	testTelegramBotToken: vi.fn(),
@@ -19,6 +24,8 @@ vi.mock('$lib/api/agents.js', () => ({
 	getAgentAuthStatus: vi.fn(),
 	getAgentReadiness: vi.fn(),
 	launchAgentAuthLogin: vi.fn(),
+	getAgentAuthLoginStatus: vi.fn(),
+	completeAgentAuthLogin: vi.fn(),
 }));
 
 vi.mock('$lib/notifications/completion-sound.js', () => ({
@@ -36,6 +43,33 @@ const completionSound = await import('$lib/notifications/completion-sound.js');
 const SettingsTestHost = (await import('./SettingsTestHost.svelte')).default;
 
 describe('Settings', () => {
+	it('reports recovery cleanup failures and allows retry without concurrent cleanup', async () => {
+		const appShell = createAppShellStore();
+		appShell.openSettings('interface');
+		const pending = Promise.withResolvers<boolean>();
+		const onClearRecovery = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(true);
+		const report = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+		const rendered = render(SettingsTestHost, {
+			appShell,
+			remoteSettings: new RemoteSettingsStore(),
+			onClearRecovery,
+		});
+		try {
+			const button = await screen.findByRole('button', { name: 'Clear recovery data' });
+			await fireEvent.click(button);
+			expect(button.hasAttribute('disabled')).toBe(true);
+			pending.reject(new Error('storage unavailable'));
+			await screen.findByText('Could not clear file recovery data. Try again.');
+			expect(button.hasAttribute('disabled')).toBe(false);
+			await fireEvent.click(button);
+			await screen.findByText('Stored file drafts cleared.');
+			expect(onClearRecovery).toHaveBeenCalledTimes(2);
+		} finally {
+			rendered.unmount();
+			report.mockRestore();
+		}
+	});
+
 	beforeEach(() => {
 		vi.clearAllMocks();
 		vi.mocked(settingsApi.getRemoteSettings).mockReturnValue(new Promise(() => {}));
@@ -45,12 +79,13 @@ describe('Settings', () => {
 			label: '',
 		});
 		vi.mocked(providersApi.getAgentReadiness).mockResolvedValue({});
+		vi.mocked(providersApi.getAgentAuthLoginStatus).mockResolvedValue({ state: 'idle', running: false });
 	});
 
-	it('renders a tabbed layout with providers, agents, local, and remote settings', async () => {
+	it('combines app and server settings while preserving their controls', async () => {
 		vi.useFakeTimers({ shouldAdvanceTime: true });
 		const appShell = createAppShellStore();
-		appShell.openSettings('remote');
+		appShell.openSettings('general');
 		const remoteSettings = new RemoteSettingsStore();
 		const refreshSpy = vi.spyOn(remoteSettings, 'refreshInBackground').mockResolvedValue();
 		const onLocalSet = vi.fn();
@@ -67,29 +102,41 @@ describe('Settings', () => {
 			await waitFor(() => {
 				expect(refreshSpy).toHaveBeenCalled();
 			});
-			expect(screen.getByRole('tablist')).toBeTruthy();
+			expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy();
+			expect(screen.getByRole('tablist').getAttribute('aria-orientation')).toBe('vertical');
+			expect(screen.getAllByRole('tab').map((tab) => tab.getAttribute('aria-label'))).toEqual([
+				'Interface',
+				'Shortcuts',
+				'Providers',
+				'Other Agents',
+				'General',
+				'Automation',
+				'Notifications',
+				'GitHub',
+				'Executors',
+			]);
 			expect(screen.getByRole('tab', { name: 'Providers' })).toBeTruthy();
 			expect(screen.getByRole('tab', { name: 'Other Agents' })).toBeTruthy();
-			const remoteTab = screen.getByRole('tab', { name: 'Remote Settings' });
-			const localTab = screen.getByRole('tab', { name: 'Local Settings' });
-			expect(
-				remoteTab.compareDocumentPosition(localTab) & Node.DOCUMENT_POSITION_FOLLOWING,
-			).toBeTruthy();
-			expect(screen.getByRole('tab', { name: 'Shortcuts' })).toBeTruthy();
-			expect(screen.queryByRole('heading', { name: 'Remote Settings' })).toBeNull();
-			expect(
-				screen.getByText(
-					'These settings are stored on the garcon server, except where a card notes browser-local storage.',
-				),
-			).toBeTruthy();
-			expect(appShell.settingsTab).toBe('remote');
+			expect(screen.queryByText('GitHub CLI')).toBeNull();
+			expect(appShell.settingsTab).toBe('general');
+
+			await fireEvent.click(screen.getByRole('tab', { name: 'Executors' }));
+			expect(screen.getByRole('button', { name: 'Add Executor' })).toBeTruthy();
+			expect(screen.getAllByRole('dialog')).toHaveLength(1);
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Executor' }));
+			await fireEvent.input(screen.getByLabelText('Label'), { target: { value: 'Unsaved executor' } });
+			await fireEvent.click(screen.getByRole('tab', { name: 'General' }));
+			await fireEvent.click(screen.getByRole('tab', { name: 'Executors' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Executor' }));
+			expect((screen.getByLabelText('Label') as HTMLInputElement).value).toBe('');
 
 			await fireEvent.click(screen.getByRole('tab', { name: 'Providers' }));
 			expect(appShell.settingsTab).toBe('providers');
 			expect(screen.queryByRole('heading', { name: 'Providers' })).toBeNull();
-			expect(
-				screen.getByText('Provider configuration for Claude Code, Codex, and Direct Chat.'),
-			).toBeTruthy();
+			expect(screen.getByRole('heading', { name: 'Native Providers' })).toBeTruthy();
+			expect(screen.getByRole('heading', { name: 'Custom Providers' })).toBeTruthy();
+			expect(screen.queryByRole('heading', { name: 'Local' })).toBeNull();
+			expect(screen.queryByRole('combobox', { name: 'Executor' })).toBeNull();
 			expect(screen.queryByRole('heading', { name: 'Agents' })).toBeNull();
 			expect(screen.queryByRole('heading', { name: 'API Providers' })).toBeNull();
 			const openAiHeading = screen.getByRole('heading', { name: 'OpenAI Providers' });
@@ -112,7 +159,7 @@ describe('Settings', () => {
 
 			await fireEvent.click(screen.getByRole('tab', { name: 'Other Agents' }));
 			expect(appShell.settingsTab).toBe('other-agents');
-			expect(screen.queryByRole('heading', { name: 'Other Agents' })).toBeNull();
+			expect(screen.getByRole('heading', { name: 'Other Agents' })).toBeTruthy();
 			expect(
 				screen.getByText('These agents manage provider and authentication workflows internally.'),
 			).toBeTruthy();
@@ -138,8 +185,19 @@ describe('Settings', () => {
 			expect(screen.getByText('Pi')).toBeTruthy();
 			expect(screen.getByText('pi')).toBeTruthy();
 
-			await fireEvent.click(screen.getByRole('tab', { name: 'Local Settings' }));
-			expect(appShell.settingsTab).toBe('local');
+			await fireEvent.click(screen.getByRole('tab', { name: 'GitHub' }));
+			expect(screen.getByText('Connected as octocat@github.com')).toBeTruthy();
+			expect(screen.queryByRole('heading', { name: 'Local' })).toBeNull();
+			expect(screen.queryByRole('combobox')).toBeNull();
+
+			await fireEvent.click(screen.getByRole('tab', { name: 'Interface' }));
+			const titlebarSize = await screen.findByRole('slider', { name: 'Titlebar size adjustment' });
+			expect(appShell.settingsTab).toBe('interface');
+			expect(screen.getByText('These settings are stored in your browser.')).toBeTruthy();
+			expect((titlebarSize as HTMLInputElement).value).toBe('0');
+			await fireEvent.input(titlebarSize, { target: { value: '6' } });
+			expect(onLocalSet).toHaveBeenCalledWith('workspaceWindowTitlebarHeightDeltaPx', 6);
+			expect(screen.getByText('+6 px').getAttribute('for')).toBe('local-workspace-titlebar-size');
 			expect(screen.queryByRole('heading', { name: 'Local Settings' })).toBeNull();
 			expect(screen.queryByRole('combobox', { name: 'Chat list position' })).toBeNull();
 			expect(screen.getByText('Max chat width')).toBeTruthy();
@@ -172,6 +230,11 @@ describe('Settings', () => {
 			).toBeTruthy();
 			await fireEvent.click(alwaysExpandCliMessages);
 			expect(onLocalToggle).toHaveBeenCalledWith('alwaysExpandCliMessages');
+			const combineToolUses = screen.getByRole('switch', { name: 'Combine tool use messages' });
+			expect(combineToolUses.getAttribute('aria-checked')).toBe('true');
+			await fireEvent.click(combineToolUses);
+			expect(combineToolUses.getAttribute('aria-checked')).toBe('false');
+			expect(onLocalToggle).toHaveBeenCalledWith('combineToolUseMessages');
 			const allowDirectChats = screen.getByRole('switch', { name: 'Allow direct chats' });
 			expect(allowDirectChats.getAttribute('aria-checked')).toBe('false');
 			expect(
@@ -242,20 +305,14 @@ describe('Settings', () => {
 					'Places chats from nested project folders under the outer project group. Useful for worktrees and monorepos.',
 				),
 			).toBeNull();
-			expect(screen.queryByText('Compact chat items')).toBeNull();
+			expect(screen.queryByText('Compact')).toBeNull();
 			expect(screen.queryByText('Direct (Anthropic)')).toBeNull();
 			expect(screen.queryByText('Direct (Chat Completions)')).toBeNull();
 			expect(screen.queryByText('Direct (Responses)')).toBeNull();
-			expect(screen.getByText('These settings are stored in your browser.')).toBeTruthy();
 			expect(screen.queryByRole('switch', { name: 'Send by Shift+Enter' })).toBeNull();
 
 			await fireEvent.click(screen.getByRole('tab', { name: 'Shortcuts' }));
 			expect(appShell.settingsTab).toBe('shortcuts');
-			expect(
-				screen.getByText(
-					'View and customize keyboard shortcuts, or reference composer and slash commands.',
-				),
-			).toBeTruthy();
 			expect(screen.getByText('New chat')).toBeTruthy();
 			expect(screen.getByText('Delete selected chat')).toBeTruthy();
 			expect(screen.getByText('Scroll up half a page')).toBeTruthy();
@@ -280,9 +337,101 @@ describe('Settings', () => {
 		}
 	});
 
-	it('opens the onboarding wizard from Local Settings', async () => {
+	it('refreshes server data once, only after a server tab opens', async () => {
 		const appShell = createAppShellStore();
-		appShell.openSettings('local');
+		appShell.openSettings('interface');
+		const remoteSettings = new RemoteSettingsStore();
+		const refreshSpy = vi.spyOn(remoteSettings, 'refreshInBackground').mockResolvedValue();
+		const executorStore = new ExecutorsStore(async () => []);
+		const executorRefreshSpy = vi.spyOn(executorStore, 'refresh').mockResolvedValue();
+		const rendered = render(SettingsTestHost, { appShell, remoteSettings, executorStore });
+
+		try {
+			await screen.findByRole('slider', { name: 'Titlebar size adjustment' });
+			await fireEvent.click(screen.getByRole('tab', { name: 'Shortcuts' }));
+			expect(refreshSpy).not.toHaveBeenCalled();
+			expect(executorRefreshSpy).not.toHaveBeenCalled();
+
+			await fireEvent.click(screen.getByRole('tab', { name: 'Providers' }));
+			await fireEvent.click(screen.getByRole('tab', { name: 'General' }));
+			await fireEvent.click(screen.getByRole('tab', { name: 'Interface' }));
+			await fireEvent.click(screen.getByRole('tab', { name: 'Automation' }));
+			expect(refreshSpy).toHaveBeenCalledOnce();
+			expect(executorRefreshSpy).toHaveBeenCalledOnce();
+		} finally {
+			appShell.closeSettings();
+			rendered.unmount();
+		}
+	});
+
+	it('describes each tab with its App or Server group', () => {
+		const appShell = createAppShellStore();
+		appShell.openSettings('interface');
+		const rendered = render(SettingsTestHost, {
+			appShell,
+			remoteSettings: new RemoteSettingsStore(),
+		});
+
+		try {
+			for (const name of ['Interface', 'Shortcuts']) {
+				expect(screen.getByRole('tab', { name, description: 'App' })).toBeTruthy();
+			}
+			for (const name of [
+				'Providers',
+				'Other Agents',
+				'General',
+				'Automation',
+				'Notifications',
+				'GitHub',
+				'Executors',
+			]) {
+				expect(screen.getByRole('tab', { name, description: 'Server' })).toBeTruthy();
+			}
+		} finally {
+			appShell.closeSettings();
+			rendered.unmount();
+		}
+	});
+
+	it('places remote controls in General, Automation, and Notifications tabs', async () => {
+		const appShell = createAppShellStore();
+		appShell.openSettings('general');
+		const remoteSettings = new RemoteSettingsStore();
+		remoteSettings.applySnapshot(makeRemoteSettingsSnapshot());
+		const rendered = render(SettingsTestHost, { appShell, remoteSettings });
+
+		try {
+			expect(screen.getByRole('heading', { name: 'General' })).toBeTruthy();
+			expect(screen.getByText('Pinned chats are added to')).toBeTruthy();
+			expect(screen.getByText('Use custom app title')).toBeTruthy();
+			expect(screen.queryByText('Automatically generate chat titles')).toBeNull();
+			expect(screen.queryByText('Telegram notifications')).toBeNull();
+
+			await fireEvent.click(screen.getByRole('tab', { name: 'Automation' }));
+			expect(appShell.settingsTab).toBe('automation');
+			expect(screen.getByRole('heading', { name: 'Automation' })).toBeTruthy();
+			expect(screen.getByText('Automatically generate chat titles')).toBeTruthy();
+			expect(screen.getByText('Enable agent switch compaction')).toBeTruthy();
+			expect(screen.getByText('Commit message model')).toBeTruthy();
+			expect(screen.getByText('Prompt refinement model')).toBeTruthy();
+			expect(screen.queryByText('Pinned chats are added to')).toBeNull();
+			expect(screen.queryByText('Telegram notifications')).toBeNull();
+
+			await fireEvent.click(screen.getByRole('tab', { name: 'Notifications' }));
+			expect(appShell.settingsTab).toBe('notifications');
+			expect(screen.getByRole('heading', { name: 'Notifications' })).toBeTruthy();
+			expect(screen.getByText('Telegram notifications')).toBeTruthy();
+			expect(screen.queryByText('Automatically generate chat titles')).toBeNull();
+			expect(screen.queryByText('Use custom app title')).toBeNull();
+		} finally {
+			appShell.closeSettings();
+			rendered.unmount();
+		}
+	});
+
+	it('opens the onboarding wizard from the Interface tab', async () => {
+		const appShell = createAppShellStore();
+		appShell.openSettings('interface');
 		const rendered = render(SettingsTestHost, {
 			appShell,
 			remoteSettings: new RemoteSettingsStore(),
@@ -297,5 +446,105 @@ describe('Settings', () => {
 			appShell.closeOnboardingWizard();
 			rendered.unmount();
 		}
+	});
+
+	it('shows native authentication for every ready executor without querying offline executors', async () => {
+		const offline = { ...remoteExecutor, id: '33333333-3333-4333-8333-333333333333', label: 'Offline worker', availability: 'offline' as const };
+		const appShell = createAppShellStore();
+		appShell.openSettings('providers');
+		const rendered = render(SettingsTestHost, {
+			appShell, remoteSettings: new RemoteSettingsStore(),
+			executors: [localExecutor, remoteExecutor, offline],
+		});
+		try {
+			for (const executor of [localExecutor, remoteExecutor]) {
+				const section = screen.getByRole('region', { name: executor.label });
+				expect(within(section).getByRole('heading', { name: executor.label })).toBeTruthy();
+				await waitFor(() => expect(providersApi.getAgentAuthStatus).toHaveBeenCalledWith('claude', executor.id));
+				expect(providersApi.getAgentAuthStatus).toHaveBeenCalledWith('codex', executor.id);
+				expect(within(section).getAllByRole('button', { name: 'Sign in' })).toHaveLength(2);
+			}
+			expect(screen.getByText('Offline worker is unavailable.')).toBeTruthy();
+			expect(providersApi.getAgentReadiness).not.toHaveBeenCalledWith(offline.id);
+			expect(screen.queryByRole('combobox')).toBeNull();
+			vi.mocked(providersApi.launchAgentAuthLogin).mockRejectedValueOnce(new Error('Synthetic login error'));
+			await fireEvent.click(within(screen.getByRole('region', { name: 'Worker' })).getAllByRole('button', { name: 'Sign in' })[0]);
+			await waitFor(() => expect(providersApi.launchAgentAuthLogin).toHaveBeenCalledWith('claude', remoteExecutor.id));
+		} finally { rendered.unmount(); }
+	});
+
+	it('rechecks native authentication when a ready executor snapshot replaces its runtime', async () => {
+		const executors = [localExecutor, remoteExecutor];
+		const executorStore = new ExecutorsStore(async () => executors);
+		executorStore.applySnapshot(executors);
+		const appShell = createAppShellStore();
+		appShell.openSettings('providers');
+		const auth = { authenticated: true, canReauth: true, label: 'Initial account' };
+		vi.mocked(providersApi.getAgentAuthStatus).mockResolvedValue(auth);
+		const rendered = render(SettingsTestHost, {
+			appShell, remoteSettings: new RemoteSettingsStore(), executorStore,
+		});
+		try {
+			const worker = within(screen.getByRole('region', { name: remoteExecutor.label }));
+			await worker.findAllByText('Initial account');
+			vi.mocked(providersApi.getAgentAuthStatus).mockResolvedValue({ ...auth, label: 'Replacement account' });
+			executorStore.applySnapshot([localExecutor, { ...remoteExecutor, instanceId: 'replacement-runtime' }]);
+			await worker.findAllByText('Replacement account');
+			expect(worker.queryByText('Initial account')).toBeNull();
+		} finally { rendered.unmount(); }
+	});
+
+	it('preserves an entered OAuth code when another executor changes availability', async () => {
+		const executors = [localExecutor, remoteExecutor];
+		const executorStore = new ExecutorsStore(async () => executors);
+		executorStore.applySnapshot(executors);
+		const appShell = createAppShellStore();
+		appShell.openSettings('providers');
+		const deviceAuth = { url: 'https://example.test/authorize', needsCode: true };
+		vi.mocked(providersApi.launchAgentAuthLogin).mockResolvedValue({
+			launched: true, alreadyRunning: false, sessionId: 'synthetic-login', deviceAuth,
+		});
+		const rendered = render(SettingsTestHost, {
+			appShell, remoteSettings: new RemoteSettingsStore(), executorStore,
+		});
+		try {
+			const local = within(screen.getByRole('region', { name: 'Local' }));
+			const signIn = await local.findAllByRole('button', { name: 'Sign in' });
+			await fireEvent.click(signIn[0]);
+			const input = await local.findByRole('textbox');
+			await fireEvent.input(input, { target: { value: 'synthetic-oauth-code' } });
+			vi.mocked(providersApi.getAgentAuthLoginStatus).mockImplementation(async (agentId, _sessionId, executorId) => {
+				if (agentId === 'claude' && executorId === 'local') {
+					return { state: 'running', running: true, sessionId: 'synthetic-login', deviceAuth };
+				}
+				return { state: 'idle', running: false };
+			});
+			vi.mocked(providersApi.getAgentAuthStatus).mockClear();
+			executorStore.applySnapshot([{ ...localExecutor }, { ...remoteExecutor, availability: 'offline' }]);
+			await screen.findByText('Worker is unavailable.');
+			expect((local.getByRole('textbox') as HTMLInputElement).value).toBe('synthetic-oauth-code');
+			expect(providersApi.getAgentAuthStatus).not.toHaveBeenCalledWith('claude', 'local');
+			expect(providersApi.getAgentAuthStatus).not.toHaveBeenCalledWith('codex', 'local');
+		} finally { rendered.unmount(); }
+	});
+
+	it('shows and refreshes GitHub status per executor independently of server settings loading', async () => {
+		const remote = { ...remoteExecutor, machineServices: { ...remoteExecutor.machineServices, git: true, gh: true } };
+		const localStatus = makeTestGhCapability();
+		const remoteStatus = makeTestGhCapability({ available: false, authenticated: false, reason: 'unauthenticated', login: null, host: null, refresh: vi.fn(async () => {}) });
+		const appShell = createAppShellStore();
+		appShell.openSettings('github');
+		const rendered = render(SettingsTestHost, {
+			appShell, remoteSettings: new RemoteSettingsStore(), executors: [localExecutor, remote],
+			ghCapability: { forExecutor: (id) => id === 'local' ? localStatus : remoteStatus },
+		});
+		try {
+			expect(within(screen.getByRole('region', { name: 'Local' })).getByText('Connected as octocat@github.com')).toBeTruthy();
+			const worker = within(screen.getByRole('region', { name: 'Worker' }));
+			expect(worker.getByText('gh auth login')).toBeTruthy();
+			await fireEvent.click(worker.getByRole('button', { name: 'Refresh GitHub CLI status' }));
+			expect(remoteStatus.refresh).toHaveBeenCalledOnce();
+			expect(screen.queryByRole('combobox')).toBeNull();
+		} finally { rendered.unmount(); }
 	});
 });

@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SEARCH_QUERY_MATCH_ROW_LIMIT, searchTranscriptIndexV1 } from '../query.js';
+import { isReaderEvent } from '../worker-protocol.js';
 import {
   SEARCH_INGEST_ROW_MAX_BYTES,
   SEARCH_INGEST_TXN_MAX_ROWS,
@@ -333,6 +334,104 @@ describe('schema v9', () => {
     db.close();
   });
 
+  test('returns deterministic bounded failure details for the requested allowlist', async () => {
+    const db = await openFresh();
+    const allowedChats = Array.from({ length: 25 }, (_, index) => ({
+      chatId: String(1_785_337_200_000_000 + index),
+      transcriptViewId: `view-${String(index).padStart(2, '0')}`,
+      throughOrdinal: 0,
+    }));
+    for (const chat of allowedChats) {
+      markChatFailed(db, {
+        chatId: chat.chatId,
+        transcriptViewId: chat.transcriptViewId,
+        errorCode: 'TRANSCRIPT_UNAVAILABLE',
+      });
+    }
+
+    const result = searchTranscriptIndexV1(db, {
+      query: { version: 1, clauses: [] },
+      allowedChats,
+    });
+
+    expect(result.index.failedChatCount).toBe(25);
+    expect(result.index.failedChats).toHaveLength(20);
+    expect(result.index.failedChatsOmittedCount).toBe(5);
+    expect(result.index.failedChats[0]).toEqual({
+      chatId: allowedChats[0]!.chatId,
+      transcriptViewId: allowedChats[0]!.transcriptViewId,
+      stage: 'indexing',
+      errorCode: 'TRANSCRIPT_UNAVAILABLE',
+      indexedThroughOrdinal: 0,
+      targetThroughOrdinal: 0,
+      recovery: 'source-required',
+    });
+    expect(result.index.failedChats.at(-1)?.chatId).toBe(allowedChats[19]!.chatId);
+    db.close();
+  });
+
+  test('reads failure counts and details from one database snapshot', async () => {
+    const writer = await openFresh();
+    const reader = openSearchReadDatabase(dbPath);
+    const chatId = '1785337200123456';
+    let injected = false;
+    const interleavedReader = new Proxy(reader, {
+      get(target, property) {
+        if (property !== 'query') {
+          const member = Reflect.get(target, property);
+          return typeof member === 'function' ? member.bind(target) : member;
+        }
+        return (sql: string) => {
+          const statement = target.query(sql);
+          if (!sql.includes('AS indexed')) return statement;
+          return new Proxy(statement, {
+            get(targetStatement, method) {
+              if (method !== 'get') {
+                const member = Reflect.get(targetStatement, method);
+                return typeof member === 'function' ? member.bind(targetStatement) : member;
+              }
+              return (...args: unknown[]) => {
+                const counts = Reflect.apply(targetStatement.get, targetStatement, args);
+                markChatFailed(writer, {
+                  chatId,
+                  transcriptViewId: 'view-1',
+                  errorCode: 'SEARCH_ROW_INVALID',
+                });
+                injected = true;
+                return counts;
+              };
+            },
+          });
+        };
+      },
+    });
+
+    const result = searchTranscriptIndexV1(interleavedReader, {
+      query: { version: 1, clauses: [] },
+      allowedChats: [{ chatId, transcriptViewId: 'view-1', throughOrdinal: 0 }],
+    });
+
+    expect(injected).toBe(true);
+    expect(result.index).toMatchObject({
+      failedChatCount: 0,
+      failedChats: [],
+      failedChatsOmittedCount: 0,
+      pendingChatCount: 1,
+    });
+    expect(isReaderEvent({
+      type: 'search-result',
+      requestId: 1,
+      lifecycleEpoch: 'epoch-1',
+      ...result,
+    })).toBe(true);
+    expect(searchTranscriptIndexV1(reader, {
+      query: { version: 1, clauses: [] },
+      allowedChats: [{ chatId, transcriptViewId: 'view-1', throughOrdinal: 0 }],
+    }).index).toMatchObject({ failedChatCount: 1, failedChats: [{ chatId }] });
+    reader.close();
+    writer.close();
+  });
+
   test('[TLV5-SEARCH.09-SCHEMA-01] queries expose only the committed searchable prefix', async () => {
     const db = await openFresh();
     const marker = 'prefixmarker';
@@ -493,6 +592,129 @@ describe('schema v9', () => {
         snippets: [expect.objectContaining({ ordinal: 1 })],
       }),
     ]);
+    db.close();
+  });
+
+  test('pages 500 distinct chats and honors ordered allowlist priority', async () => {
+    const db = await openFresh();
+    const marker = 'paginationmarker';
+    const allowedChats = Array.from({ length: 525 }, (_, index) => {
+      const suffix = String(index).padStart(4, '0');
+      const chatId = `chat-page-${suffix}`;
+      const transcriptViewId = `view-page-${suffix}`;
+      buildChat(db, chatId, transcriptViewId, 1, marker);
+      return { chatId, transcriptViewId, throughOrdinal: 1 };
+    });
+    const query = {
+      version: 1 as const,
+      clauses: [{
+        kind: 'all-words' as const,
+        tokens: [{ text: marker, normalized: marker, match: 'exact' as const }],
+      }],
+    };
+    const pages = Array.from({ length: 10 }, (_, index) => searchTranscriptIndexV1(db, {
+      query,
+      allowedChats,
+      order: 'relevance',
+      offset: index * 50,
+      limit: 50,
+    }));
+    const resultIds = pages.flatMap((page) => page.results.map((result) => result.chatId));
+    expect(resultIds).toHaveLength(500);
+    expect(new Set(resultIds).size).toBe(500);
+    expect(pages[0]!.page).toEqual({
+      offset: 0, limit: 50, total: 525, hasMore: true, nextOffset: 50,
+    });
+    expect(pages[0]).toMatchObject({ mode: 'page', snippetLimit: 3 });
+    expect(pages[9]!.page).toEqual({
+      offset: 450, limit: 50, total: 525, hasMore: true, nextOffset: 500,
+    });
+    expect(pages[9]!.results[0]).toMatchObject({
+      matchedMessageCount: 1,
+      snippets: [expect.objectContaining({ ordinal: 1 })],
+    });
+
+    const reversed = [...allowedChats].reverse();
+    const allowlistPage = searchTranscriptIndexV1(db, {
+      query,
+      allowedChats: reversed,
+      order: 'allowlist',
+      offset: 50,
+      limit: 50,
+    });
+    expect(allowlistPage.results.map((result) => result.chatId))
+      .toEqual(reversed.slice(50, 100).map((entry) => entry.chatId));
+    const compactPrefix = searchTranscriptIndexV1(db, {
+      query,
+      allowedChats,
+      order: 'relevance',
+      mode: 'prefix',
+      offset: 0,
+      limit: 500,
+      snippetLimit: 1,
+    });
+    expect(compactPrefix).toMatchObject({
+      mode: 'prefix',
+      snippetLimit: 1,
+      page: {
+        offset: 0,
+        limit: 500,
+        total: 525,
+        hasMore: true,
+        nextOffset: 500,
+      },
+    });
+    expect(compactPrefix.results.map((result) => result.chatId)).toEqual(resultIds);
+    expect(compactPrefix.results).toHaveLength(500);
+    expect(compactPrefix.results.every((result) => result.snippets.length === 1)).toBe(true);
+    expect(compactPrefix.results[0]).toMatchObject({
+      score: pages[0]!.results[0]!.score,
+      matchedMessageCount: 1,
+      snippets: [pages[0]!.results[0]!.snippets[0]],
+    });
+    const finalPage = searchTranscriptIndexV1(db, {
+      query, allowedChats, order: 'relevance', offset: 500, limit: 50,
+    });
+    expect(finalPage.results).toHaveLength(25);
+    expect(finalPage.page).toEqual({
+      offset: 500, limit: 50, total: 525, hasMore: false, nextOffset: null,
+    });
+    const beyond = searchTranscriptIndexV1(db, {
+      query, allowedChats, order: 'relevance', offset: 600, limit: 50,
+    });
+    expect(beyond.results).toEqual([]);
+    expect(beyond.page).toEqual({
+      offset: 600, limit: 50, total: 525, hasMore: false, nextOffset: null,
+    });
+    db.close();
+  });
+
+  test('returns normalized terminal pages for empty searches', async () => {
+    const db = await openFresh();
+    const emptyAllowlist = searchTranscriptIndexV1(db, {
+      query: {
+        version: 1,
+        clauses: [{
+          kind: 'all-words',
+          tokens: [{ text: 'empty', normalized: 'empty', match: 'exact' }],
+        }],
+      },
+      allowedChats: [],
+      offset: 25,
+      limit: 500,
+    });
+    expect(emptyAllowlist.page).toEqual({
+      offset: 25, limit: 100, total: 0, hasMore: false, nextOffset: null,
+    });
+    const emptyTerms = searchTranscriptIndexV1(db, {
+      query: { version: 1, clauses: [] },
+      allowedChats: [],
+      offset: 12,
+      limit: 25,
+    });
+    expect(emptyTerms.page).toEqual({
+      offset: 12, limit: 25, total: 0, hasMore: false, nextOffset: null,
+    });
     db.close();
   });
 

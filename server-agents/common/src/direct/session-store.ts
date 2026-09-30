@@ -9,6 +9,7 @@ import type {
 } from '@garcon/server-agent-interface';
 import { hasNodeErrorCode } from '../lib/errors.js';
 import { syncDirectory } from '../lib/json-file-store.js';
+import { EventLoopSteps } from '../shared/event-loop.js';
 
 const DIRECT_SESSION_NAMESPACE = 'direct-sessions-v1';
 const DIRECT_SESSION_SCHEMA_VERSION = 1;
@@ -64,7 +65,14 @@ export interface DirectSessionStoreOptions {
   readonly syncDirectory?: (directory: string) => Promise<void>;
 }
 
-interface ParsedSessionFile {
+// The runs a session's records have started and answered, which the next
+// record must extend.
+interface DirectSessionRuns {
+  readonly userRunIds: Set<string>;
+  readonly assistantRunIds: Set<string>;
+}
+
+interface ParsedSessionFile extends DirectSessionRuns {
   readonly header: DirectSessionHeaderV1;
   readonly records: readonly DirectSessionRecordV1[];
   readonly appendOffset: number;
@@ -80,13 +88,11 @@ interface DirectSessionFileIdentity {
   readonly size: bigint;
 }
 
-interface DirectSessionAppendState {
+interface DirectSessionAppendState extends DirectSessionRuns {
   readonly appendOffset: number;
-  readonly assistantRunIds: Set<string>;
   readonly identity: DirectSessionFileIdentity;
   readonly ignoredTail: boolean;
   readonly separator: '' | '\n';
-  readonly userRunIds: Set<string>;
 }
 
 export class DirectSessionStore {
@@ -193,7 +199,8 @@ export class DirectSessionStore {
         appendStateFor({
           appendOffset: payload.byteLength,
           identity,
-          records: [user],
+          userRunIds: new Set([user.runId]),
+          assistantRunIds: new Set(),
         }),
       );
       return { header, records: [user], path: filePath };
@@ -206,7 +213,7 @@ export class DirectSessionStore {
       const filePath = await this.#sessionFilePath(validatedSessionId);
       const file = await openRegularFile(filePath, constants.O_RDONLY);
       try {
-        const parsed = parseSessionFile(
+        const parsed = await parseSessionFile(
           await this.#readFile(file),
           this.#host.agentId,
           validatedSessionId,
@@ -296,7 +303,7 @@ export class DirectSessionStore {
         const observedIdentity = fileIdentity(await file.stat({ bigint: true }));
         let appendState = this.#appendStates.get(validatedSessionId);
         if (!appendState || !sameFileIdentity(appendState.identity, observedIdentity)) {
-          const parsed = parseSessionFile(
+          const parsed = await parseSessionFile(
             await this.#readFile(file),
             this.#host.agentId,
             validatedSessionId,
@@ -395,37 +402,48 @@ async function writeAll(
   }
 }
 
-function parseSessionFile(
+// Every resumed turn and every Reload reads the whole session, so each line is
+// decoded and parsed on its own in time-bounded steps rather than as one string.
+async function parseSessionFile(
   raw: Buffer,
   expectedOwnerId: string,
   expectedSessionId: string,
-): ParsedSessionFile {
+): Promise<ParsedSessionFile> {
   const endsWithNewline = raw.at(-1) === 0x0a;
   const lastNewline = raw.lastIndexOf(0x0a);
   const completeLength = endsWithNewline ? raw.length : lastNewline + 1;
-  const completeLines = decodeUtf8(raw.subarray(0, completeLength))
-    .split('\n')
-    .slice(0, -1);
-  const values = completeLines.map((line, index) => parseJsonLine(line, index + 1));
   let ignoredTail = false;
   let separator: '' | '\n' = '';
   let appendOffset = raw.length;
 
-  if (values.length < 1) throw new TypeError('Direct session is missing its header');
-  const header = parseHeader(values[0]);
+  if (completeLength < 1) throw new TypeError('Direct session is missing its header');
+  const headerEnd = raw.indexOf(0x0a);
+  const header = parseHeader(parseJsonLine(decodeUtf8(raw.subarray(0, headerEnd)), 1));
   if (header.ownerId !== expectedOwnerId || header.sessionId !== expectedSessionId) {
     throw new TypeError('Direct session header does not match the selected session');
   }
-  let records = values.slice(1).map(parseSessionRecord);
-  validateSequence(records);
+  // Each record is validated against the runs before it as it is parsed, so no
+  // pass over the whole session follows the stepped read.
+  const records: DirectSessionRecordV1[] = [];
+  const runs: DirectSessionRuns = { userRunIds: new Set(), assistantRunIds: new Set() };
+  let lineNumber = 1;
+  const steps = new EventLoopSteps('direct-session-parse');
+  for (let start = headerEnd + 1; start < completeLength; lineNumber += 1) {
+    const end = raw.indexOf(0x0a, start);
+    const record = parseSessionRecord(parseJsonLine(decodeUtf8(raw.subarray(start, end)), lineNumber + 1));
+    acceptNextRecord(runs, record);
+    records.push(record);
+    start = end + 1;
+    await steps.next();
+  }
   if (!endsWithNewline && completeLength < raw.length) {
     try {
       const tail = parseSessionRecord(parseJsonLine(
         decodeUtf8(raw.subarray(completeLength)),
-        completeLines.length + 1,
+        lineNumber + 1,
       ));
-      validateSequence([...records, tail]);
-      records = [...records, tail];
+      acceptNextRecord(runs, tail);
+      records.push(tail);
       separator = '\n';
     } catch {
       ignoredTail = true;
@@ -435,7 +453,7 @@ function parseSessionFile(
   if (records.length < 1 || records[0]?.type !== 'user') {
     throw new TypeError('Direct session is missing its first user record');
   }
-  return { header, records, appendOffset, separator, ignoredTail };
+  return { header, records, appendOffset, separator, ignoredTail, ...runs };
 }
 
 function parseJsonLine(line: string, lineNumber: number): unknown {
@@ -555,65 +573,44 @@ function parseAttachments(value: unknown): readonly AgentAttachment[] {
   });
 }
 
-function validateSequence(records: readonly DirectSessionRecordV1[]): void {
-  const users = new Set<string>();
-  const assistants = new Set<string>();
-  for (const record of records) {
-    if (record.type === 'user') {
-      if (users.has(record.runId)) throw new TypeError('Direct session contains a duplicate user run');
-      users.add(record.runId);
-      continue;
-    }
-    if (!users.has(record.runId)) {
-      throw new TypeError('Direct assistant record has no preceding user record');
-    }
-    if (assistants.has(record.runId)) {
-      throw new TypeError('Direct session contains a duplicate assistant run');
-    }
-    assistants.add(record.runId);
-  }
-}
-
-function appendStateFor(input: {
+function appendStateFor(input: DirectSessionRuns & {
   readonly appendOffset: number;
   readonly identity: DirectSessionFileIdentity;
-  readonly records: readonly DirectSessionRecordV1[];
   readonly ignoredTail?: boolean;
   readonly separator?: '' | '\n';
 }): DirectSessionAppendState {
-  validateSequence(input.records);
-  const userRunIds = new Set<string>();
-  const assistantRunIds = new Set<string>();
-  for (const record of input.records) {
-    if (record.type === 'user') userRunIds.add(record.runId);
-    else assistantRunIds.add(record.runId);
-  }
   return {
     appendOffset: input.appendOffset,
-    assistantRunIds,
+    assistantRunIds: input.assistantRunIds,
     identity: input.identity,
     ignoredTail: input.ignoredTail ?? false,
     separator: input.separator ?? '',
-    userRunIds,
+    userRunIds: input.userRunIds,
   };
 }
 
 function validateNextRecord(
-  appendState: DirectSessionAppendState,
+  runs: DirectSessionRuns,
   record: DirectSessionRecordV1,
 ): void {
   if (record.type === 'user') {
-    if (appendState.userRunIds.has(record.runId)) {
+    if (runs.userRunIds.has(record.runId)) {
       throw new TypeError('Direct session contains a duplicate user run');
     }
     return;
   }
-  if (!appendState.userRunIds.has(record.runId)) {
+  if (!runs.userRunIds.has(record.runId)) {
     throw new TypeError('Direct assistant record has no preceding user record');
   }
-  if (appendState.assistantRunIds.has(record.runId)) {
+  if (runs.assistantRunIds.has(record.runId)) {
     throw new TypeError('Direct session contains a duplicate assistant run');
   }
+}
+
+function acceptNextRecord(runs: DirectSessionRuns, record: DirectSessionRecordV1): void {
+  validateNextRecord(runs, record);
+  if (record.type === 'user') runs.userRunIds.add(record.runId);
+  else runs.assistantRunIds.add(record.runId);
 }
 
 function fileIdentity(stats: BigIntStats): DirectSessionFileIdentity {

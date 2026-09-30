@@ -32,7 +32,7 @@ import {
 	setPendingChatId,
 } from '$lib/chat/conversation/pending-chat-handoff.js';
 import type { ConversationUiPort } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
-import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions.svelte.js';
+import type { ChatSessionsPort } from '$lib/chat/sessions/chat-sessions-contract.js';
 import { applyChatMessageBatchActivity } from '$lib/chat/sessions/chat-message-batch-activity.js';
 import { getChatSnapshot } from '$lib/api/chats.js';
 
@@ -47,6 +47,7 @@ import {
 	type PermissionLifecycleContext,
 } from './handlers/permissions';
 import { handleExecutionControlUpdated, type QueueContext } from './handlers/queue';
+import { operationalNoticeContent } from './handlers/operational-notice';
 import {
 	handleChatCreated,
 	handleChatAborted,
@@ -128,7 +129,6 @@ export interface EventRouterLifecycleStore {
 
 export interface EventRouterStartupStore {
 	startupCoordinator: StartupCoordinator;
-	onExternalChatCreated: (chatId: string) => void;
 }
 
 export interface EventRouterReadStateStore {
@@ -257,7 +257,7 @@ function buildDispatch(
 		appendLocalNotice: stores.chatState.appendLocalNotice,
 		conversationUi: stores.conversationUi,
 		startupCoordinator: stores.startup.startupCoordinator,
-		onExternalChatCreated: stores.startup.onExternalChatCreated,
+		refreshChats: () => { void stores.sessions.quietRefreshChats(); },
 		getPendingChatId,
 		setPendingChatId,
 		clearPendingChatId,
@@ -384,7 +384,11 @@ function buildDispatch(
 		},
 		'chat-operational-notice': (msg) => {
 			if (!(msg instanceof ChatOperationalNoticeMessage)) return;
-			stores.chatState.appendServerNotice(msg.chatId, msg.noticeType, msg.content);
+			stores.chatState.appendServerNotice(
+				msg.chatId,
+				msg.noticeType,
+				operationalNoticeContent(msg),
+			);
 		},
 		'ws-fault': (msg) => {
 			if (msg instanceof WsFaultMessage) {

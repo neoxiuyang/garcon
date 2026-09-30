@@ -26,6 +26,7 @@
 			id: chatId,
 			projectPath: config.projectPath,
 			startup: {
+				executorId: config.executorId,
 				agentId: config.agentId,
 				model: config.model,
 				apiProviderId: config.apiProviderId ?? null,
@@ -37,6 +38,7 @@
 				firstMessage: config.firstMessage,
 				initialImages: config.initialImages,
 				tags: config.tags,
+				orderedPreambleIds: config.orderedPreambleIds,
 			},
 		});
 

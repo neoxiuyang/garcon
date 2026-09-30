@@ -14,23 +14,38 @@
 	import PortableSurfaceFrame from './PortableSurfaceFrame.svelte';
 	import WorkspaceWindow from './WorkspaceWindow.svelte';
 	import WorkspaceWindowResizer from './WorkspaceWindowResizer.svelte';
+	import { workspaceWindowTitlebarMetrics } from './workspace-window-chrome.js';
 	import { WorkspaceRootState } from './workspace-root-state.svelte.js';
 	import {
 		getChatSessions,
+		getAuth,
+		getNotifications,
+		getSidebarSearch,
+		setTicketSourceNavigation,
 		getFileSessions,
 		getGitBranchActions,
 		getGitQuickSummary,
+		getExecutors,
 		getChatProcessingReconciler,
 		getModelCatalog,
+		getLocalSettings,
+		getProjectResolution,
 		getSurfaceFrames,
 		getTerminalRegistry,
 		getWorkspaceCoordinator,
+		getWorkspaceHostGeometry,
 		setConversationUi,
 		setConversationLifecycles,
 		setConversationPanels,
 		type WorkspaceChatActions,
 	} from '$lib/context';
 	import { canUseForkAction } from '$lib/chat/actions/fork-at-message-action.js';
+	import { TicketSourceNavigationController } from '$lib/tickets/navigation/ticket-source-navigation-controller.js';
+	import { TranscriptNavigationController } from '$lib/chat/actions/transcript-navigation-controller.js';
+	import {
+		SearchResultNavigationController,
+		type SearchResultNavigationPort,
+	} from '$lib/sidebar/search/search-result-navigation-controller.js';
 	import type {
 		UserMessageNavigatorCommand,
 		UserMessageNavigatorRegistration,
@@ -63,6 +78,7 @@
 		ChatDraftAppend,
 		ChatDraftAppendResult,
 	} from '$lib/chat/composer/chat-draft-append.js';
+	import FileDialogHost from '$lib/components/files/FileDialogHost.svelte';
 	import { surfaceFrame } from '$lib/workspace/surface-frame-action.js';
 	import {
 		renderedPortablePresentations,
@@ -70,25 +86,31 @@
 		visiblePortablePresentations,
 	} from '$lib/workspace/visible-presentations.js';
 	import { cn } from '$lib/utils/cn';
-	import { terminalDisplayName } from '$lib/terminal/sessions/terminal-display-name.js';
 	import * as m from '$lib/paraglide/messages.js';
+	import { projectTargetKey, type ProjectTarget } from '$shared/project-resolution';
 
 	let {
 		isMobile,
 		onRegisterReload,
+		onRegisterSearchNavigation,
 		chatActions,
 	}: {
 		isMobile: boolean;
 		onRegisterReload?: (fn: (chatId: string) => Promise<void>) => void;
+		onRegisterSearchNavigation?: (port: SearchResultNavigationPort) => () => void;
 		chatActions: WorkspaceChatActions;
 	} = $props();
 
 	const workspace = getWorkspaceCoordinator();
+	const hostGeometry = getWorkspaceHostGeometry();
 	const terminals = getTerminalRegistry();
 	const sessions = getChatSessions();
 	const modelCatalog = getModelCatalog();
+	const localSettings = getLocalSettings();
+	const projectResolution = getProjectResolution();
 	const gitBranchActions = getGitBranchActions();
 	const gitQuickSummary = getGitQuickSummary();
+	const executors = getExecutors();
 	const fileSessions = getFileSessions();
 	const surfaceFrames = getSurfaceFrames();
 	const processingReconciler = getChatProcessingReconciler();
@@ -109,8 +131,40 @@
 		overlays: conversationTranscriptOverlays,
 		getComposerAnchorSurfaceId: () => workspace.composerAnchorSurfaceId,
 		getSelectedChatId: () => sessions.selectedChatId,
+		retainInactiveWindows: () => localSettings.combineToolUseMessages,
 	});
 	setConversationPanels(conversationPanels);
+	const auth = getAuth();
+	const transcriptNavigation = new TranscriptNavigationController({
+		workspace,
+		panels: conversationPanels,
+		hasChat: (chatId) => !!sessions.byId[chatId],
+		authority: () => auth.token,
+	});
+	const ticketSourceNavigation = new TicketSourceNavigationController({
+		navigation: transcriptNavigation,
+		notifications: getNotifications(),
+	});
+	setTicketSourceNavigation(ticketSourceNavigation);
+	const sidebarSearch = getSidebarSearch();
+	const searchNavigation = new SearchResultNavigationController({
+		navigation: transcriptNavigation,
+		notifications: getNotifications(),
+		discardStaleResult: (target) => sidebarSearch.discardStaleTranscriptResult(target),
+	});
+	$effect(() =>
+		onRegisterSearchNavigation?.({
+			open: (selection) =>
+				searchNavigation.open(selection, isMobile ? 'mobile' : workspace.currentWindowId),
+			cancel: () => transcriptNavigation.invalidate(),
+		}),
+	);
+	$effect(() => {
+		void auth.token;
+		void workspace.focusOwnerRevision;
+		void sessions.byId;
+		untrack(() => transcriptNavigation.reconcile());
+	});
 	const unregisterChatSurfaceTransfers =
 		workspace.registerChatSurfaceTransferPort(conversationPanels);
 	conversationUi.mountExecutionControlPruning({
@@ -122,25 +176,28 @@
 	let renamingTerminalId = $state<string | null>(null);
 	let conversationPanelActions = $state<ConversationPanelActions | null>(null);
 	let composerInsetPx = $state(0);
+	let composerNoticeShown = $state(false);
 	const PORTABLE_SURFACE_STYLE = 'inset: 0;';
 
 	const snapshot = $derived(workspace.layout.snapshot);
+	const fullscreenWindowId = $derived(snapshot.fullscreenWindowId);
+	const currentWindowId = $derived(workspace.currentWindowId);
+	const projectedWindowId = $derived(fullscreenWindowId);
+	const presentedCurrentWindowId = $derived(projectedWindowId ?? currentWindowId);
 	const portablePresentations = $derived(visiblePortablePresentations(snapshot, isMobile));
 	const chatPresentations = $derived.by<ConversationPanelDescriptor[]>(() =>
-		visibleChatPresentations(snapshot, isMobile ? 'mobile' : 'desktop').flatMap(
-			(presentation) => {
-				const chat = sessions.byId[presentation.chatId] ?? null;
-				if (resolveChatSurfacePresentation(chat, sessions.isLoadingChats) !== 'conversation') {
-					return [];
-				}
-				return [
-					{
-						...presentation,
-						snapshotAdmission: chat?.status === 'draft' ? 'deferred' : 'admitted',
-					},
-				];
-			},
-		),
+		visibleChatPresentations(snapshot, isMobile ? 'mobile' : 'desktop').flatMap((presentation) => {
+			const chat = sessions.byId[presentation.chatId] ?? null;
+			if (resolveChatSurfacePresentation(chat, sessions.isLoadingChats) !== 'conversation') {
+				return [];
+			}
+			return [
+				{
+					...presentation,
+					snapshotAdmission: chat?.status === 'draft' ? 'deferred' : 'admitted',
+				},
+			];
+		}),
 	);
 	const existingChatSurfaceIds = $derived.by(
 		() =>
@@ -150,14 +207,85 @@
 				),
 			),
 	);
-	const visibleGitProjects = $derived.by<GitQuickProjectLease[]>(() =>
-		chatPresentations.flatMap(({ chatId }) => {
+	const visibleGitProjects = $derived.by<GitQuickProjectLease[]>(() => {
+		if (!localSettings.showQuickCommitTray) return [];
+		return chatPresentations.flatMap(({ chatId }) => {
 			const chat = sessions.byId[chatId];
-			return chat?.projectPath
-				? [{ projectPath: chat.projectPath, isProcessing: chat.isProcessing }]
+			if (!chat?.projectPath || !executors.gitAvailable(chat.executorId)) return [];
+			const target = targetForChat(chat);
+			const resolution = projectResolution.snapshotFor(target);
+			return resolution.kind === 'available'
+				? [
+						{
+							executorId: chat.executorId ?? 'local',
+							executorContextKey: executors.gitContextKey(chat.executorId),
+							projectPath: chat.projectPath,
+							isProcessing: chat.isProcessing,
+						},
+					]
 				: [];
-		}),
+		});
+	});
+	const visibleProjectTargetsKey = $derived.by(() =>
+		visibleProjectTargets()
+			.map((target) => projectResolution.lifecycleKey(target))
+			.sort()
+			.join('\u0000'),
 	);
+
+	$effect(() => {
+		if (!visibleProjectTargetsKey) return;
+		const targets = untrack(visibleProjectTargets);
+		const leases = untrack(() => targets.map((target) => projectResolution.retain(target)));
+		return () => {
+			for (const lease of leases) lease.release();
+		};
+	});
+
+	$effect(() => {
+		const quickCommitVisible = localSettings.showQuickCommitTray;
+		if (!quickCommitVisible || !visibleProjectTargetsKey) return;
+		const targets = untrack(visibleProjectTargets);
+		const leases = untrack(() =>
+			targets.map((target) => {
+				const lease = projectResolution.retain(target);
+				void lease.resolve();
+				return lease;
+			}),
+		);
+		return () => {
+			for (const lease of leases) lease.release();
+		};
+	});
+
+	function visibleProjectTargets(): ProjectTarget[] {
+		return [
+			...new Map(
+				chatPresentations.flatMap(({ chatId }) => {
+					const chat = sessions.byId[chatId];
+					if (!chat?.projectPath) return [];
+					const target = targetForChat(chat);
+					return [[projectTargetKey(target), target] as const];
+				}),
+			).values(),
+		];
+	}
+
+	function targetForChat(chat: {
+		id: string;
+		executorId?: string | null;
+		status: string;
+		projectPath: string;
+	}): ProjectTarget {
+		return chat.status === 'draft'
+			? { kind: 'path', executorId: chat.executorId ?? 'local', projectPath: chat.projectPath }
+			: {
+					kind: 'chat',
+					executorId: chat.executorId ?? 'local',
+					chatId: chat.id,
+					projectPath: chat.projectPath,
+				};
+	}
 	const rootState = new WorkspaceRootState({
 		get snapshot() {
 			return snapshot;
@@ -185,9 +313,9 @@
 			rootState.partitionRatio(partitionId, ratio),
 		),
 	);
-	const fullscreenWindowId = $derived(snapshot.fullscreenWindowId);
-	const currentWindowId = $derived(workspace.currentWindowId);
-	const presentedCurrentWindowId = $derived(fullscreenWindowId ?? currentWindowId);
+	const titlebarMetrics = $derived(
+		workspaceWindowTitlebarMetrics(localSettings.workspaceWindowTitlebarHeightDeltaPx),
+	);
 	const WINDOW_EDGE_EPSILON = 1e-6;
 
 	function hasLeftSeparator(rect: WorkspaceWindowRect): boolean {
@@ -214,7 +342,7 @@
 					: null;
 			}
 			const windowId = workspace.windowOf(anchorSurfaceId);
-			if (!windowId || (fullscreenWindowId && fullscreenWindowId !== windowId)) return null;
+			if (!windowId || (projectedWindowId && projectedWindowId !== windowId)) return null;
 			const workspaceWindow = windowNodeById(snapshot.desktopRoot, windowId);
 			if (!workspaceWindow || workspaceWindow.tabs.activeId !== anchorSurfaceId) return null;
 			const rect = geometry.windows.find(
@@ -264,6 +392,9 @@
 	const mobileChatPresentation = $derived(
 		resolveChatSurfacePresentation(mobileChat, sessions.isLoadingChats),
 	);
+	const liveChatLayerVisible = $derived(
+		composerBound || Boolean(mobileChatSurface && mobileChatPresentation === 'empty'),
+	);
 	const mobileChatIsComposerAnchor = $derived(
 		Boolean(
 			mobileChatSurface?.chatId &&
@@ -294,6 +425,7 @@
 	$effect(() => {
 		const visible = chatPresentations;
 		const existingSurfaceIds = existingChatSurfaceIds;
+		void localSettings.combineToolUseMessages;
 		untrack(() => {
 			conversationPanels.reconcile(visible);
 			conversationPanels.pruneRemovedSurfaces(existingSurfaceIds);
@@ -310,6 +442,7 @@
 	});
 
 	onDestroy(() => {
+		transcriptNavigation.invalidate();
 		gitQuickSummary.setVisibleProjects([]);
 		gitQuickSummary.reconcilePolling();
 		unregisterChatSurfaceTransfers();
@@ -328,7 +461,7 @@
 		}
 		if (surface.type === 'terminal') {
 			const metadata = terminals.sessions[surface.terminalId]?.metadata;
-			return metadata ? terminalDisplayName(metadata) : m.workspace_surface_terminal();
+			return metadata ? terminals.displayName(metadata) : m.workspace_surface_terminal();
 		}
 		if (surface.type === 'file') {
 			const session = fileSessions.get(surface.fileSessionId);
@@ -345,6 +478,9 @@
 			files: m.workspace_surface_files(),
 			commit: m.workspace_surface_commit(),
 			'chat-map': m.workspace_surface_chat_map(),
+			'chat-canvas': m.workspace_surface_chat_canvas(),
+			'chat-board': m.workspace_surface_chat_board(),
+			tickets: m.tickets_title(),
 		};
 		return labels[surface.kind];
 	}
@@ -357,7 +493,7 @@
 		windowId: WorkspaceWindowId,
 		rect: WorkspaceWindowRect,
 	): WorkspaceWindowRect {
-		return fullscreenWindowId === windowId ? { left: 0, top: 0, width: 1, height: 1 } : rect;
+		return projectedWindowId === windowId ? { left: 0, top: 0, width: 1, height: 1 } : rect;
 	}
 
 	function resizerStyle(partition: WorkspacePartitionNode, bounds: WorkspaceWindowRect): string {
@@ -382,17 +518,20 @@
 {#snippet surfaceMenuItems(surfaceId: string, menu: MenuPrimitives)}
 	{@const surface = snapshot.surfaces[surfaceId]}
 	{@const chat = surface?.type === 'chat' && surface.chatId ? sessions.byId[surface.chatId] : null}
+	{@const panel = surface?.type === 'chat' ? conversationPanels.panel(surface.id) : null}
 	{#if chat}
-		{@const supportsFork = modelCatalog.supportsFork(chat.agentId)}
+		{@const chatCatalog = modelCatalog.forExecutor(chat.executorId)}
+		{@const supportsFork = chatCatalog.supportsFork(chat.agentId)}
 		<CurrentChatMenuItems
 			{menu}
 			selectedChat={chat}
 			canReload={chat.canReloadFromNativeHistory ?? false}
-			canUpdateProjectPath={modelCatalog.supportsUpdateProjectPath?.(chat.agentId) ?? false}
+			canUpdateProjectPath={executors.isReady(chat.executorId) &&
+				chatCatalog.supportsUpdateProjectPath(chat.agentId)}
 			canFork={supportsFork}
 			canForkNow={canUseForkAction({
 				supportsFork,
-				supportsForkWhileRunning: modelCatalog.supportsForkWhileRunning(chat.agentId),
+				supportsForkWhileRunning: chatCatalog.supportsForkWhileRunning(chat.agentId),
 				isProcessing: chat.isProcessing,
 			})}
 			onOpenUserMessageNavigator={sessions.selectedChatId === chat.id
@@ -402,6 +541,9 @@
 			onDetails={() => chatActions.requestDetails(chat)}
 			onReload={() => chatActions.reload(chat)}
 			onShare={() => chatActions.requestShare(chat)}
+			onConfigurePreambles={panel?.transcript.transcriptViewId
+				? () => chatActions.configurePreambles(chat, panel.transcript.transcriptViewId)
+				: undefined}
 			onProjectPath={() => chatActions.requestProjectPath(chat)}
 			onFork={() => chatActions.fork(chat)}
 			onDelete={() => chatActions.requestDelete(chat)}
@@ -430,6 +572,11 @@
 				style={PORTABLE_SURFACE_STYLE}
 				onSendToChat={sendToChat}
 				onAppendToChatDraft={appendToChatDraft}
+				onChooseProjectFolder={modelCatalog
+					.forExecutor(sessions.selectedChat?.executorId)
+					.supportsUpdateProjectPath(sessions.selectedChat?.agentId ?? '') && sessions.selectedChat
+					? () => chatActions.requestProjectPath(sessions.selectedChat!)
+					: undefined}
 				frameBridge={rootState.frameBridge(surface.id)}
 			/>
 		{/key}
@@ -441,6 +588,7 @@
 	role="region"
 	aria-label={m.workspace_workspace_region()}
 	tabindex="-1"
+	{@attach hostGeometry.attach}
 >
 	<div
 		class="relative min-h-0 min-w-0 flex-1"
@@ -453,7 +601,7 @@
 			<WorkspaceWindow
 				{workspaceWindow}
 				isCurrent={presentedCurrentWindowId === workspaceWindow.id}
-				isVisible={!isMobile && (!fullscreenWindowId || fullscreenWindowId === workspaceWindow.id)}
+				isVisible={!isMobile && (!projectedWindowId || projectedWindowId === workspaceWindow.id)}
 				hasLeftSeparator={hasLeftSeparator(renderedRect)}
 				hasRightSeparator={hasRightSeparator(renderedRect)}
 				presentations={renderedPresentations}
@@ -461,7 +609,9 @@
 				labelFor={label}
 				panelActions={conversationPanelActions}
 				{composerInsetPx}
+				composerNoticeShown={composerBound && composerNoticeShown}
 				{subagentToolbar}
+				{titlebarMetrics}
 				{surfaceMenuItems}
 				frameBridge={(surfaceId) => rootState.frameBridge(surfaceId)}
 				surfaceStyle={PORTABLE_SURFACE_STYLE}
@@ -469,16 +619,24 @@
 				onAppendToChatDraft={appendToChatDraft}
 			/>
 		{/each}
-		{#if !fullscreenWindowId}
+		{#if !projectedWindowId}
 			{#each geometry.partitions as { partition, bounds } (partition.id)}
+				{@const ratioBounds = workspace.resolvePartitionRatioBounds(partition.id) ?? {
+					min: partition.ratio,
+					max: partition.ratio,
+					adjustable: false,
+				}}
 				<WorkspaceWindowResizer
 					direction={partition.direction}
 					ratio={rootState.partitionRatio(partition.id, partition.ratio)}
 					style={resizerStyle(partition, bounds)}
 					boundsFraction={partition.direction === 'horizontal' ? bounds.width : bounds.height}
+					minRatio={ratioBounds.min}
+					maxRatio={ratioBounds.max}
+					titlebarHeightPx={titlebarMetrics.heightPx}
+					disabled={!ratioBounds.adjustable}
 					onPreview={(next) => rootState.setPartitionRatioPreview(partition.id, next)}
 					onCommit={(next) => void workspace.setPartitionRatio(partition.id, next)}
-					onReset={() => void workspace.setPartitionRatio(partition.id, 0.5)}
 				/>
 			{/each}
 		{/if}
@@ -501,6 +659,7 @@
 						isVisible={true}
 						actions={conversationPanelActions}
 						composerInsetPx={composerBound ? composerInsetPx : 0}
+						composerNoticeShown={composerBound && composerNoticeShown}
 						reserveMobileToolbar={true}
 					/>
 				{/key}
@@ -514,19 +673,23 @@
 
 	<div
 		class="pointer-events-none absolute z-30 overflow-hidden"
-		class:invisible={!composerBound}
+		class:invisible={!liveChatLayerVisible}
 		style={liveLayerRectStyle}
-		aria-hidden={!composerBound}
-		inert={!composerBound}
+		aria-hidden={!liveChatLayerVisible}
+		inert={!liveChatLayerVisible}
 	>
 		<div
 			class={cn(
 				'pointer-events-none absolute overflow-visible',
-				composerPlacement && !isMobile ? 'inset-x-0 bottom-0 top-10' : 'inset-0',
-				composerHasLeftSeparator && 'ml-3',
-				composerHasRightSeparator && 'mr-3',
+				composerPlacement && !isMobile ? 'inset-x-0 bottom-0' : 'inset-0',
+				composerHasLeftSeparator && 'any-pointer-coarse:ml-3',
+				composerHasRightSeparator && 'any-pointer-coarse:mr-3',
 			)}
+			style:top={composerPlacement && !isMobile ? `${titlebarMetrics.heightPx}px` : undefined}
 			data-workspace-live-chat-body
+			data-workspace-live-chat-body-top-px={composerPlacement && !isMobile
+				? titlebarMetrics.heightPx
+				: undefined}
 			data-workspace-surface-id={composerPlacement?.surface.id}
 			onpointerdowncapture={() => {
 				if (composerPlacement) workspace.noteSurfaceFocus(composerPlacement.surface.id);
@@ -544,7 +707,7 @@
 			<ChatSurface
 				{isMobile}
 				isVisible={composerBound}
-				isInteractive={composerBound && workspace.isChatInteractive}
+				isInteractive={liveChatLayerVisible && workspace.isChatInteractive}
 				{onRegisterReload}
 				onRegisterSubmit={(submit) => (chatSubmit = submit)}
 				onRegisterUserMessageNavigator={(command: UserMessageNavigatorRegistration) =>
@@ -552,6 +715,7 @@
 				onRegisterAppendToDraft={(append) => (chatDraftAppend = append)}
 				onRegisterPanelActions={(actions) => (conversationPanelActions = actions)}
 				onComposerHeightChange={(height) => (composerInsetPx = height)}
+				onComposerNoticeChange={(shown) => (composerNoticeShown = shown)}
 				{subagentToolbar}
 				{chatActions}
 				transcriptCache={chatTranscriptCache}
@@ -565,6 +729,8 @@
 		{/each}
 	{/if}
 </div>
+
+<FileDialogHost onAppendToChatDraft={appendToChatDraft} />
 
 {#if gitBranchActions.showNewBranchModal}
 	<NewBranchModal
@@ -584,6 +750,9 @@
 
 <TerminalRenameDialog
 	terminal={terminalToRename}
+	hostLabel={terminalToRename
+		? terminals.executorLabel(terminals.executorIdFor(terminalToRename.terminalId))
+		: 'Local'}
 	onClose={() => (renamingTerminalId = null)}
 	onRename={(terminalId, title) => terminals.rename(terminalId, title)}
 />

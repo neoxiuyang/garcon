@@ -22,7 +22,7 @@ import {
   type AcpStartRequest,
 } from './runtime-types.js';
 import type { PermissionMode } from '@garcon/common/chat-modes';
-import type { AgentLogger } from '@garcon/server-agent-interface';
+import { AgentIntegrationError, type AgentLogger } from '@garcon/server-agent-interface';
 import { AcpCapabilityCache } from '../../acp/capability-cache.js';
 import { AcpClient } from '../../acp/client.js';
 import { isRecoverableLoadFailure } from '../../acp/errors.js';
@@ -257,16 +257,22 @@ export class AcpAgentRuntime {
     const session = this.#sessions.get(agentSessionId);
     if (!session) return;
     if (session.chatId !== request.chatId) {
-      throw new Error('Chat ID mismatch');
+      throw new AgentIntegrationError('SESSION_BUSY', 'Chat ID mismatch', false);
     }
     if (session.activeTurn?.running) {
-      throw new Error(`Session ${agentSessionId} is already running`);
+      throw new AgentIntegrationError('SESSION_BUSY', `Session ${agentSessionId} is already running`, false);
     }
     if ((session.sourceTurn?.pendingPermissions.size ?? 0) > 0) {
-      throw new Error(`Session ${agentSessionId} is waiting for permission`);
+      throw new AgentIntegrationError('SESSION_BUSY', `Session ${agentSessionId} is waiting for permission`, false);
     }
 
     this.#retireSession(session, 'session-complete');
+  }
+
+  releaseSession(chatId: string, agentSessionId: string | null): void {
+    if (!agentSessionId) return;
+    const session = this.#sessions.get(agentSessionId);
+    if (session?.chatId === chatId) this.#retireSession(session, 'cancelled');
   }
 
   abort(agentSessionId: string): boolean {
@@ -312,7 +318,7 @@ export class AcpAgentRuntime {
     }
     pending.session.client.respond(
       pending.requestId,
-      decision.response ?? pending.responseForDecision(decision),
+      pending.responseForDecision(decision),
     );
     this.#pendingPermissions.delete(pending);
     pending.turn.pendingPermissions.delete(pending);
@@ -354,12 +360,18 @@ export class AcpAgentRuntime {
       },
       authenticateMethodId: this.#policy.authenticateMethodId,
     });
-    await client.connect({
-      command,
-      args: this.#policy.args ?? ['acp'],
-      cwd: request.projectPath,
-      env: this.#buildEnv(request),
-    });
+    try {
+      await client.connect({
+        command,
+        args: this.#policy.args ?? ['acp'],
+        cwd: request.projectPath,
+        env: this.#buildEnv(request),
+      });
+      assertAcpExecutionOpen(request);
+    } catch (error) {
+      client.close();
+      throw error;
+    }
     this.#capabilityCache.set({
       command,
       binaryVersion: this.#policy.binaryVersion ?? 'unknown',
@@ -496,9 +508,8 @@ export class AcpAgentRuntime {
         failureMessage = humanizeError(error);
       }
     } finally {
-      if (executionStarted) {
-        this.#emitFlushedMessages(turn);
-      }
+      const finalMessages = executionStarted ? this.#emitFlushedMessages(turn)
+        .filter((message) => message.type === 'assistant-message') : [];
       if (turn.aborted) {
         session.state = 'aborted';
       } else if (admissionClosed) {
@@ -514,6 +525,8 @@ export class AcpAgentRuntime {
           type: 'run-ended',
           runId: turn.operation.runId,
           outcome: 'finished',
+          ...(finalMessages.length > 0 ? { finalResponse: { type: 'text' as const,
+            text: finalMessages.map((message) => message.content).join('\n\n') } } : {}),
         });
       } else if (!turn.aborted && !admissionClosed && failureMessage && !turn.sourceRetired) {
         this.#publishMessages(turn, [
@@ -805,12 +818,13 @@ export class AcpAgentRuntime {
     if (session.activeTurn === turn) session.activeTurn = null;
   }
 
-  #emitFlushedMessages(turn: AcpTurnContext): void {
+  #emitFlushedMessages(turn: AcpTurnContext): ChatMessage[] {
     const messages = this.#converter.endTurn?.(
       turn.session.id,
       this.#sessionUpdateContext(turn),
     ) ?? [];
     this.#publishMessages(turn, messages);
+    return messages;
   }
 
   #publishMessages(

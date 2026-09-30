@@ -4,17 +4,16 @@ import {
 	type WorkspaceWindowDropZone,
 } from './window-drop-geometry.js';
 import {
-	MAX_WORKSPACE_WINDOWS,
 	type WorkspaceLayoutSnapshot,
 	type WorkspaceLayoutReader,
 	type WorkspaceWindowId,
 } from './surface-types.js';
-import {
-	collectWindowNodes,
-	projectedWindowCountAfterTabMove,
-	windowIdOfSurface,
-	windowNodeById,
-} from './window-tree.js';
+import { windowIdOfSurface, windowNodeById } from './window-tree.js';
+import { findWorkspaceChatPlacement } from './workspace-chat-placement.js';
+import type {
+	WorkspaceSplitAdmissionResolver,
+	WorkspaceSplitBlockReason,
+} from './window-geometry-policy.js';
 
 export const WORKSPACE_DRAG_MIME = 'application/x-garcon-workspace-drag';
 
@@ -32,7 +31,7 @@ export type WorkspaceWindowDropTarget =
 			kind: 'window';
 			windowId: WorkspaceWindowId;
 			zone: WorkspaceWindowDropZone;
-			blockedReason?: 'max-windows' | 'same-window';
+			blockedReason?: WorkspaceSplitBlockReason | 'same-window';
 	  }
 	| {
 			kind: 'tab';
@@ -71,11 +70,55 @@ export function resolveWorkspaceWindowCenterDropResult(
 export class WorkspaceWindowDndController {
 	payload = $state<WorkspaceDragPayload | null>(null);
 	activeTarget = $state<WorkspaceWindowDropTarget | null>(null);
+	#chatDropTargets = $state.raw<
+		ReadonlyMap<
+			string,
+			{ element: HTMLElement; drop: (chatId: string, point: { x: number; y: number }) => void }
+		>
+	>(new Map());
 
-	constructor(private readonly layout: WorkspaceLayoutReader) {}
+	constructor(
+		private readonly layout: WorkspaceLayoutReader,
+		private readonly resolveSplitAdmission: WorkspaceSplitAdmissionResolver,
+	) {}
 
 	get isDragging(): boolean {
 		return this.payload !== null;
+	}
+
+	hasChatPlacement(chatId: string): boolean {
+		return findWorkspaceChatPlacement(this.layout.snapshot, chatId) !== null;
+	}
+
+	registerChatDropTarget(
+		windowId: string,
+		element: HTMLElement,
+		drop: (chatId: string, point: { x: number; y: number }) => void,
+	): () => void {
+		const target = { element, drop };
+		this.#chatDropTargets = new Map(this.#chatDropTargets).set(windowId, target);
+		return () => {
+			if (this.#chatDropTargets.get(windowId) !== target) return;
+			const next = new Map(this.#chatDropTargets);
+			next.delete(windowId);
+			this.#chatDropTargets = next;
+		};
+	}
+
+	hasChatDropTarget(windowId: string): boolean {
+		return this.payload?.kind === 'chat' && this.#chatDropTargets.has(windowId);
+	}
+
+	#contentTarget(windowId: string, event: DragEvent) {
+		const target = this.payload?.kind === 'chat' ? this.#chatDropTargets.get(windowId) : null;
+		if (!target) return null;
+		const rect = target.element.getBoundingClientRect();
+		return event.clientX >= rect.left &&
+			event.clientX <= rect.right &&
+			event.clientY >= rect.top &&
+			event.clientY <= rect.bottom
+			? target
+			: null;
 	}
 
 	beginSurfaceTabDrag(
@@ -103,6 +146,13 @@ export class WorkspaceWindowDndController {
 
 	handleWindowDragOver(windowId: WorkspaceWindowId, event: DragEvent): void {
 		if (!this.payload) return;
+		if (this.#contentTarget(windowId, event)) {
+			event.preventDefault();
+			event.stopPropagation();
+			this.activeTarget = null;
+			if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+			return;
+		}
 		const element = (event.currentTarget as HTMLElement).closest<HTMLElement>(
 			'[data-workspace-window-id]',
 		);
@@ -112,7 +162,9 @@ export class WorkspaceWindowDndController {
 		const target = this.#windowTarget(windowId, zone);
 		event.preventDefault();
 		event.stopPropagation();
-		if (event.dataTransfer) event.dataTransfer.dropEffect = target.blockedReason ? 'none' : 'move';
+		if (event.dataTransfer) {
+			event.dataTransfer.dropEffect = target && !target.blockedReason ? 'move' : 'none';
+		}
 		this.activeTarget = target;
 	}
 
@@ -128,6 +180,12 @@ export class WorkspaceWindowDndController {
 		if (!payload) return null;
 		event.preventDefault();
 		event.stopPropagation();
+		const contentTarget = this.#contentTarget(windowId, event);
+		if (contentTarget && payload.kind === 'chat') {
+			this.endDrag();
+			contentTarget.drop(payload.chatId, { x: event.clientX, y: event.clientY });
+			return null;
+		}
 		const element = (event.currentTarget as HTMLElement).closest<HTMLElement>(
 			'[data-workspace-window-id]',
 		);
@@ -135,22 +193,23 @@ export class WorkspaceWindowDndController {
 		const fallbackZone = rect
 			? resolveWorkspaceWindowDropZone(rect, event.clientX, event.clientY)
 			: null;
-		const target =
-			this.activeTarget?.kind === 'window' && this.activeTarget.windowId === windowId
-				? this.activeTarget
-				: fallbackZone
-					? this.#windowTarget(windowId, fallbackZone)
-					: null;
+		let target: Extract<WorkspaceWindowDropTarget, { kind: 'window' }> | null = null;
+		if (this.activeTarget?.kind === 'window' && this.activeTarget.windowId === windowId) {
+			target = this.activeTarget;
+		} else if (fallbackZone) {
+			target = this.#windowTarget(windowId, fallbackZone);
+		}
+		const currentTarget = target ? this.#windowTarget(windowId, target.zone) : null;
 		this.endDrag();
-		if (!target || target.blockedReason) return null;
+		if (!currentTarget || currentTarget.blockedReason) return null;
 		if (
 			payload.kind === 'surface-tab' &&
-			target.zone === 'center' &&
+			currentTarget.zone === 'center' &&
 			payload.sourceWindowId === windowId
 		) {
 			return null;
 		}
-		return { payload, target };
+		return { payload, target: currentTarget };
 	}
 
 	handleTabDragOver(
@@ -186,12 +245,14 @@ export class WorkspaceWindowDndController {
 		if (payload?.kind !== 'surface-tab') return null;
 		event.preventDefault();
 		event.stopPropagation();
-		const target =
-			this.activeTarget?.kind === 'tab' && this.activeTarget.windowId === windowId
-				? this.activeTarget
-				: referenceSurfaceId
-					? this.#tabTarget(windowId, referenceSurfaceId, event)
-					: this.#tabListEndTarget(windowId);
+		let target: Extract<WorkspaceWindowDropTarget, { kind: 'tab' }> | null;
+		if (this.activeTarget?.kind === 'tab' && this.activeTarget.windowId === windowId) {
+			target = this.activeTarget;
+		} else if (referenceSurfaceId) {
+			target = this.#tabTarget(windowId, referenceSurfaceId, event);
+		} else {
+			target = this.#tabListEndTarget(windowId);
+		}
 		this.endDrag();
 		if (!target || this.#isTabDropNoOp(payload.surfaceId, target)) return null;
 		return { payload, target };
@@ -200,37 +261,33 @@ export class WorkspaceWindowDndController {
 	#windowTarget(
 		windowId: WorkspaceWindowId,
 		zone: WorkspaceWindowDropZone,
-	): Extract<WorkspaceWindowDropTarget, { kind: 'window' }> {
-		return { kind: 'window', windowId, zone, blockedReason: this.#blockedReason(windowId, zone) };
+	): Extract<WorkspaceWindowDropTarget, { kind: 'window' }> | null {
+		const blockedReason = this.#blockedReason(windowId, zone);
+		if (blockedReason === null) return null;
+		return { kind: 'window', windowId, zone, blockedReason };
 	}
 
 	#blockedReason(
 		windowId: WorkspaceWindowId,
 		zone: WorkspaceWindowDropZone,
-	): 'max-windows' | 'same-window' | undefined {
+	): WorkspaceSplitBlockReason | 'same-window' | null | undefined {
 		const payload = this.payload;
 		if (!payload) return undefined;
-		if (payload.kind === 'chat') {
-			if (zone === 'center') return undefined;
-			return collectWindowNodes(this.layout.snapshot.desktopRoot).length >= MAX_WORKSPACE_WINDOWS
-				? 'max-windows'
-				: undefined;
-		}
+		if (payload.kind === 'chat' && this.hasChatPlacement(payload.chatId)) return undefined;
 		if (zone === 'center') return undefined;
-		const sourceWindow = windowNodeById(this.layout.snapshot.desktopRoot, payload.sourceWindowId);
-		if (payload.sourceWindowId === windowId && sourceWindow?.tabs.order.length === 1) {
-			return 'same-window';
+		if (payload.kind === 'surface-tab') {
+			const sourceWindow = windowNodeById(this.layout.snapshot.desktopRoot, payload.sourceWindowId);
+			if (payload.sourceWindowId === windowId && sourceWindow?.tabs.order.length === 1) {
+				return 'same-window';
+			}
 		}
-		if (
-			projectedWindowCountAfterTabMove(
-				this.layout.snapshot.desktopRoot,
-				payload.sourceWindowId,
-				windowId,
-			) > MAX_WORKSPACE_WINDOWS
-		) {
-			return 'max-windows';
-		}
-		return undefined;
+		const admission = this.resolveSplitAdmission(this.layout.snapshot, {
+			targetWindowId: windowId,
+			edge: zone,
+			movingSurfaceId: payload.kind === 'surface-tab' ? payload.surfaceId : undefined,
+		});
+		if (!admission) return null;
+		return admission.allowed ? undefined : admission.reason;
 	}
 
 	#tabTarget(

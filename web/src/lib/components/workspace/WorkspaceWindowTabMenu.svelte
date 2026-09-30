@@ -1,14 +1,19 @@
 <script lang="ts">
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import ArrowRight from '@lucide/svelte/icons/arrow-right';
-	import Maximize2 from '@lucide/svelte/icons/maximize-2';
 	import PanelRight from '@lucide/svelte/icons/panel-right';
 	import PanelTop from '@lucide/svelte/icons/panel-top';
 	import X from '@lucide/svelte/icons/x';
 	import { DropdownMenuContent } from '$lib/components/ui/dropdown-menu';
 	import { ContextMenuContent } from '$lib/components/ui/context-menu';
 	import type { MenuPrimitives } from '$lib/components/ui/menu-primitives.js';
-	import { getChatSessions, getNotifications, getWorkspaceCoordinator } from '$lib/context';
+	import {
+		getChatSessions,
+		getFileSessions,
+		getNotifications,
+		getWorkspaceCoordinator,
+	} from '$lib/context';
+	import { formatCompactProjectPath } from '$lib/chat/project-paths/compact-project-path';
 	import type {
 		ActiveSurfaceKind,
 		WorkspaceWindowEdge,
@@ -19,8 +24,10 @@
 		moveWorkspaceTabToNewWindow,
 		resolveWorkspaceWindowTabActions,
 	} from '$lib/workspace/workspace-window-tab-actions.js';
+	import { workspaceSplitBlockMessage } from '$lib/workspace/workspace-split-blocked-error.js';
 	import WorkspaceSurfaceIcon from './WorkspaceSurfaceIcon.svelte';
 	import WorkspaceWindowChatMetadata from './WorkspaceWindowChatMetadata.svelte';
+	import WorkspaceWindowCopyItem from './WorkspaceWindowCopyItem.svelte';
 	import type { WorkspaceWindowSurfaceMenuItems } from './workspace-window-menu-contract.js';
 	import * as m from '$lib/paraglide/messages.js';
 
@@ -33,6 +40,9 @@
 		labelFor,
 		onSelect,
 		surfaceMenuItems,
+		onContextMenuCloseAutoFocus,
+		onContextMenuInteractOutside,
+		onContextMenuKeydownCapture,
 	}: {
 		menu: MenuPrimitives;
 		windowId: WorkspaceWindowId;
@@ -42,13 +52,23 @@
 		labelFor: (surfaceId: string) => string;
 		onSelect: (surfaceId: string) => void;
 		surfaceMenuItems?: WorkspaceWindowSurfaceMenuItems;
+		onContextMenuCloseAutoFocus?: (event: Event) => void;
+		onContextMenuInteractOutside?: (event: PointerEvent) => void;
+		onContextMenuKeydownCapture?: (event: KeyboardEvent) => void;
 	} = $props();
 
 	const workspace = getWorkspaceCoordinator();
 	const sessions = getChatSessions();
+	const files = getFileSessions();
 	const notifications = getNotifications();
 	const tabActions = $derived(
-		resolveWorkspaceWindowTabActions(workspace.layout.snapshot, windowId, tabs, surfaceId),
+		resolveWorkspaceWindowTabActions(
+			workspace.layout.snapshot,
+			windowId,
+			tabs,
+			surfaceId,
+			(edge, movingSurfaceId) => workspace.resolveSplitAdmission(windowId, edge, movingSurfaceId),
+		),
 	);
 	const surface = $derived(tabActions.surface);
 	const chatMetadata = $derived.by(() => {
@@ -56,7 +76,12 @@
 		const chat = sessions.byId[surface.chatId];
 		return chat ? { chatId: surface.chatId, projectPath: chat.projectPath } : null;
 	});
-	const contentClass = $derived(chatMetadata ? 'w-80 max-w-[calc(100vw-1rem)]' : 'w-64');
+	const filePath = $derived(
+		surface?.type === 'file' ? files.get(surface.fileSessionId)?.fullPath : null,
+	);
+	const contentClass = $derived(
+		chatMetadata || filePath ? 'w-80 max-w-[calc(100vw-1rem)]' : 'w-64',
+	);
 
 	function surfaceKind(targetSurfaceId: string): ActiveSurfaceKind {
 		const targetSurface = workspace.layout.surface(targetSurfaceId);
@@ -92,8 +117,19 @@
 		void moveWorkspaceTabToNewWindow(workspace, surfaceId, windowId, edge).catch(notifyFailure);
 	}
 
+	function newWindowTitle(edge: WorkspaceWindowEdge): string | undefined {
+		const admission = tabActions.newWindowEdges[edge];
+		return admission && !admission.allowed
+			? workspaceSplitBlockMessage(admission.reason)
+			: undefined;
+	}
+
 	function closeTab(): void {
 		void workspace.closeSurface(surfaceId).catch(notifyFailure);
+	}
+
+	function closeOtherWindows(): void {
+		void workspace.closeOtherWindows(windowId).catch(notifyFailure);
 	}
 </script>
 
@@ -134,7 +170,8 @@
 	{/if}
 	<menu.Item
 		data-workspace-window-tab-action="move-new-left"
-		disabled={!tabActions.canMoveToNewWindow}
+		disabled={tabActions.newWindowEdges.left?.allowed !== true}
+		title={newWindowTitle('left')}
 		onSelect={() => moveToNewWindow('left')}
 	>
 		<PanelRight class="rotate-180" />
@@ -142,7 +179,8 @@
 	</menu.Item>
 	<menu.Item
 		data-workspace-window-tab-action="move-new-right"
-		disabled={!tabActions.canMoveToNewWindow}
+		disabled={tabActions.newWindowEdges.right?.allowed !== true}
+		title={newWindowTitle('right')}
 		onSelect={() => moveToNewWindow('right')}
 	>
 		<PanelRight />
@@ -150,7 +188,8 @@
 	</menu.Item>
 	<menu.Item
 		data-workspace-window-tab-action="move-new-top"
-		disabled={!tabActions.canMoveToNewWindow}
+		disabled={tabActions.newWindowEdges.top?.allowed !== true}
+		title={newWindowTitle('top')}
 		onSelect={() => moveToNewWindow('top')}
 	>
 		<PanelTop />
@@ -158,11 +197,20 @@
 	</menu.Item>
 	<menu.Item
 		data-workspace-window-tab-action="move-new-bottom"
-		disabled={!tabActions.canMoveToNewWindow}
+		disabled={tabActions.newWindowEdges.bottom?.allowed !== true}
+		title={newWindowTitle('bottom')}
 		onSelect={() => moveToNewWindow('bottom')}
 	>
 		<PanelTop class="rotate-180" />
 		{m.workspace_move_tab_to_new_window_below()}
+	</menu.Item>
+	<menu.Item
+		data-workspace-window-tab-action="close-other-windows"
+		disabled={workspace.isOtherWindowsCloseBlocked(windowId)}
+		onSelect={closeOtherWindows}
+	>
+		<X />
+		{m.workspace_close_other_windows()}
 	</menu.Item>
 	{#if surface}
 		<menu.Item
@@ -183,6 +231,15 @@
 		/>
 		<menu.Separator data-workspace-chat-metadata-separator />
 	{/if}
+	{#if filePath}
+		<WorkspaceWindowCopyItem
+			{menu}
+			label={m.file_path_copy()}
+			value={filePath}
+			displayValue={formatCompactProjectPath(filePath)}
+		/>
+		<menu.Separator />
+	{/if}
 	{#if hiddenSurfaceIds.length > 0}
 		<menu.Label>{m.workspace_open_tabs()}</menu.Label>
 		{#each hiddenSurfaceIds as hiddenSurfaceId (hiddenSurfaceId)}
@@ -197,12 +254,6 @@
 		<menu.Separator />
 	{/if}
 	{@render surfaceMenuItems?.(surfaceId, menu)}
-	{#if surface?.type === 'file'}
-		<menu.Item onSelect={() => void workspace.popOutFile(surface.id)}>
-			<Maximize2 />
-			{m.workspace_pop_out()}
-		</menu.Item>
-	{/if}
 {/snippet}
 
 {#if menu.kind === 'dropdown'}
@@ -219,6 +270,9 @@
 		class={contentClass}
 		data-workspace-window-tab-context-menu={surfaceId}
 		data-workspace-window-tab-menu="context"
+		onCloseAutoFocus={onContextMenuCloseAutoFocus}
+		onInteractOutside={onContextMenuInteractOutside}
+		onkeydowncapture={onContextMenuKeydownCapture}
 	>
 		{@render menuItems()}
 	</ContextMenuContent>

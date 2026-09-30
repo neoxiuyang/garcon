@@ -3,27 +3,49 @@
 import { untrack } from 'svelte';
 import { createActionSignal } from '$lib/utils/action-signal';
 
-export type SettingsTab = 'providers' | 'other-agents' | 'local' | 'remote' | 'shortcuts';
+// App tabs are stored in this browser; every other tab is server-owned.
+const APP_SETTINGS_TABS = ['interface', 'shortcuts'] as const;
+
+export const SETTINGS_TABS = [
+	...APP_SETTINGS_TABS,
+	'providers',
+	'other-agents',
+	'general',
+	'automation',
+	'notifications',
+	'github',
+	'executors',
+] as const;
+export type SettingsTab = (typeof SETTINGS_TABS)[number];
+
+export function isServerSettingsTab(tab: SettingsTab): boolean {
+	return !(APP_SETTINGS_TABS as readonly string[]).includes(tab);
+}
 
 function normalizeSettingsTab(value: string): SettingsTab {
-	if (value === 'providers') return 'providers';
-	if (value === 'other-agents') return 'other-agents';
-	if (value === 'local') return 'local';
-	if (value === 'remote') return 'remote';
-	if (value === 'shortcuts') return 'shortcuts';
-	return 'providers';
+	return (SETTINGS_TABS as readonly string[]).includes(value)
+		? (value as SettingsTab)
+		: 'interface';
 }
 
 export interface NewChatDialogSeed {
 	prefill?: string;
 }
 
+/** Captured target for the per-chat preamble selection editor. */
+export interface ChatPreambleSelectionTarget {
+	readonly chatId: string;
+	readonly transcriptViewId: string;
+}
+
 export class AppShellStore {
 	showSettings = $state(false);
 	showScheduledPrompts = $state(false);
+	showPreambles = $state(false);
 	showSnippets = $state(false);
 	showOnboardingWizard = $state(false);
-	settingsTab = $state<SettingsTab>('providers');
+	chatPreambleSelectionTarget = $state<ChatPreambleSelectionTarget | null>(null);
+	settingsTab = $state<SettingsTab>('interface');
 	sidebarOpen = $state(false);
 	isMobile = $state(false);
 	composerFocusRequestId = $state(0);
@@ -44,11 +66,13 @@ export class AppShellStore {
 	#newChatDialogSeed = createActionSignal();
 	#sidebarSearch = createActionSignal();
 	#snippetsReturnFocus: (() => void) | null = null;
+	#preamblesReturnFocus: (() => void) | null = null;
 
-	openSettings(section: string = 'providers'): void {
+	openSettings(section: string = 'interface'): void {
 		this.dismissSnippets();
 		this.showScheduledPrompts = false;
 		this.showOnboardingWizard = false;
+		this.dismissPreambles();
 		this.showSettings = true;
 		this.settingsTab = normalizeSettingsTab(section);
 	}
@@ -61,6 +85,7 @@ export class AppShellStore {
 		this.dismissSnippets();
 		this.showSettings = false;
 		this.showScheduledPrompts = false;
+		this.dismissPreambles();
 		this.showOnboardingWizard = true;
 	}
 
@@ -72,6 +97,7 @@ export class AppShellStore {
 		this.dismissSnippets();
 		this.showSettings = false;
 		this.showOnboardingWizard = false;
+		this.dismissPreambles();
 		this.showScheduledPrompts = true;
 	}
 
@@ -79,10 +105,48 @@ export class AppShellStore {
 		this.showScheduledPrompts = false;
 	}
 
+	openPreambles(returnFocus?: () => void): void {
+		this.dismissSnippets();
+		this.showSettings = false;
+		this.showScheduledPrompts = false;
+		this.showOnboardingWizard = false;
+		this.#preamblesReturnFocus = returnFocus ?? null;
+		this.showPreambles = true;
+	}
+
+	openPreamblesOverScheduledPrompts(returnFocus?: () => void): void {
+		this.dismissSnippets();
+		this.showSettings = false;
+		this.showOnboardingWizard = false;
+		this.#preamblesReturnFocus = returnFocus ?? null;
+		this.showPreambles = true;
+	}
+
+	closePreambles(): void {
+		this.showPreambles = false;
+		const returnFocus = this.#preamblesReturnFocus;
+		this.#preamblesReturnFocus = null;
+		if (returnFocus) queueMicrotask(returnFocus);
+	}
+
+	dismissPreambles(): void {
+		this.showPreambles = false;
+		this.#preamblesReturnFocus = null;
+	}
+
+	openChatPreambleSelection(chatId: string, transcriptViewId: string): void {
+		this.chatPreambleSelectionTarget = { chatId, transcriptViewId };
+	}
+
+	closeChatPreambleSelection(): void {
+		this.chatPreambleSelectionTarget = null;
+	}
+
 	openSnippets(returnFocus?: () => void): void {
 		this.showSettings = false;
 		this.showScheduledPrompts = false;
 		this.showOnboardingWizard = false;
+		this.dismissPreambles();
 		this.#snippetsReturnFocus = returnFocus ?? null;
 		this.showSnippets = true;
 	}

@@ -1,22 +1,35 @@
 import type { Database } from 'bun:sqlite';
 import type {
   ChatSearchIndexStatus,
+  ChatSearchFailedChat,
+  ChatSearchPage,
   ChatSearchClauseV1,
   ChatSearchQueryV1,
   ChatSearchResult,
+  ChatSearchResultMode,
   ChatSearchSnippetRole,
   ChatSearchTokenV1,
   TranscriptSearchAllowedChat,
 } from '@garcon/common/chat-search';
 import {
+  classifyChatSearchFailureRecovery,
+  CHAT_SEARCH_DEFAULT_PAGE_SIZE,
+  CHAT_SEARCH_MAX_OFFSET,
+  CHAT_SEARCH_MAX_FAILED_CHAT_DETAILS,
+  CHAT_SEARCH_MAX_PAGE_SIZE,
+  CHAT_SEARCH_MAX_PREFIX_SIZE,
+  CHAT_SEARCH_MAX_SNIPPET_CODE_POINTS,
+  CHAT_SEARCH_MAX_SNIPPETS_PER_CHAT,
   CHAT_SEARCH_MAX_TERMS,
   CHAT_SEARCH_MAX_WORDS,
 } from '@garcon/common/chat-search';
+import type { TranscriptSearchOrder } from './worker-protocol.js';
 
-const DEFAULT_RESULT_LIMIT = 20;
-const MAX_RESULT_LIMIT = 100;
-const SNIPPETS_PER_CHAT = 3;
-const MAX_SNIPPET_CHARS = 512;
+const SNIPPET_PREFIX = '... ';
+const SNIPPET_SUFFIX = ' ...';
+const MAX_SNIPPET_CHARS = CHAT_SEARCH_MAX_SNIPPET_CODE_POINTS
+  - [...SNIPPET_PREFIX].length
+  - [...SNIPPET_SUFFIX].length;
 export const SEARCH_QUERY_MATCH_ROW_LIMIT = 10_000;
 
 const SEARCHABLE_STATE_JOIN = `
@@ -148,7 +161,7 @@ function snippetWindow(body: string, tokens: SnippetToken[], firstTokenIndex: nu
   const characters = [...normalized];
   const text = characters.slice(0, MAX_SNIPPET_CHARS).join('');
   const hasSuffix = endToken < tokens.length || characters.length > MAX_SNIPPET_CHARS;
-  return `${startToken > 0 ? '... ' : ''}${text}${hasSuffix ? ' ...' : ''}`;
+  return `${startToken > 0 ? SNIPPET_PREFIX : ''}${text}${hasSuffix ? SNIPPET_SUFFIX : ''}`;
 }
 
 function compileStructuredTerms(query: ChatSearchQueryV1): CompiledTerm[] {
@@ -193,9 +206,20 @@ function compileStructuredTerms(query: ChatSearchQueryV1): CompiledTerm[] {
   });
 }
 
-function clampLimit(limit: number | undefined): number {
-  if (!Number.isInteger(limit)) return DEFAULT_RESULT_LIMIT;
-  return Math.min(MAX_RESULT_LIMIT, Math.max(1, Number(limit)));
+function clampLimit(limit: number | undefined, mode: ChatSearchResultMode): number {
+  if (!Number.isInteger(limit)) return CHAT_SEARCH_DEFAULT_PAGE_SIZE;
+  const maximum = mode === 'prefix' ? CHAT_SEARCH_MAX_PREFIX_SIZE : CHAT_SEARCH_MAX_PAGE_SIZE;
+  return Math.min(maximum, Math.max(1, Number(limit)));
+}
+
+function clampOffset(offset: number | undefined): number {
+  if (!Number.isSafeInteger(offset)) return 0;
+  return Math.min(CHAT_SEARCH_MAX_OFFSET, Math.max(0, Number(offset)));
+}
+
+function clampSnippetLimit(snippetLimit: number | undefined): number {
+  if (!Number.isInteger(snippetLimit)) return CHAT_SEARCH_MAX_SNIPPETS_PER_CHAT;
+  return Math.min(CHAT_SEARCH_MAX_SNIPPETS_PER_CHAT, Math.max(1, Number(snippetLimit)));
 }
 
 function prepareAllowed(allowedChats: readonly TranscriptSearchAllowedChat[]): TranscriptSearchAllowedChat[] {
@@ -239,12 +263,16 @@ function stageAllowedChats(
   `).run(JSON.stringify(allowed));
 }
 
-function retainSnippetCandidate(match: SnippetMatch, row: FtsSnippetMatchRow): void {
+function retainSnippetCandidate(
+  match: SnippetMatch,
+  row: FtsSnippetMatchRow,
+  snippetLimit: number,
+): void {
   match.matchedMessageCount += 1;
   match.ranked.push(row);
   match.ranked.sort((left, right) =>
     left.rank - right.rank || left.ordinal - right.ordinal);
-  if (match.ranked.length > SNIPPETS_PER_CHAT) match.ranked.pop();
+  if (match.ranked.length > snippetLimit) match.ranked.pop();
 }
 
 function hydrateSnippets(
@@ -291,33 +319,70 @@ function searchIndexStatusForPreparedAllowed(
       unindexedChatCount: 0,
       unsupportedChatCount: 0,
       resultsTruncated: false,
+      failedChats: [],
+      failedChatsOmittedCount: 0,
     };
   }
-  const counts = db.query<{
-    indexed: number;
-    failed: number;
-  }, []>(`
-    SELECT
-      COALESCE(SUM(CASE WHEN state.status = 'indexed'
-        AND state.indexed_through >= allowed.through_ordinal THEN 1 ELSE 0 END), 0) AS indexed,
-      COALESCE(SUM(CASE WHEN state.status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
-    FROM temp.search_allowed_chats allowed
-    LEFT JOIN search_chat_state state ON state.chat_id = allowed.chat_id
-      AND state.transcript_view_id = allowed.transcript_view_id
-  `).get() ?? { indexed: 0, failed: 0 };
-  const indexedChatCount = Number(counts.indexed);
-  const failedChatCount = Number(counts.failed);
-  return {
-    indexedChatCount,
-    failedChatCount,
-    unindexedChatCount: 0,
-    unsupportedChatCount: 0,
-    resultsTruncated: false,
-    pendingChatCount: Math.max(
-      0,
-      allowed.length - indexedChatCount - failedChatCount,
-    ),
-  };
+  return db.transaction((): ChatSearchIndexStatus => {
+    const counts = db.query<{
+      indexed: number;
+      failed: number;
+    }, []>(`
+      SELECT
+        COALESCE(SUM(CASE WHEN state.status = 'indexed'
+          AND state.indexed_through >= allowed.through_ordinal THEN 1 ELSE 0 END), 0) AS indexed,
+        COALESCE(SUM(CASE WHEN state.status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+      FROM temp.search_allowed_chats allowed
+      LEFT JOIN search_chat_state state ON state.chat_id = allowed.chat_id
+        AND state.transcript_view_id = allowed.transcript_view_id
+    `).get() ?? { indexed: 0, failed: 0 };
+    const indexedChatCount = Number(counts.indexed);
+    const failedChatCount = Number(counts.failed);
+    const failedChats = db.query<{
+      chatId: string;
+      transcriptViewId: string;
+      indexedThroughOrdinal: number;
+      targetThroughOrdinal: number;
+      errorCode: string | null;
+    }, [number]>(`
+      SELECT
+        state.chat_id AS chatId,
+        state.transcript_view_id AS transcriptViewId,
+        state.indexed_through AS indexedThroughOrdinal,
+        state.target_through AS targetThroughOrdinal,
+        state.last_error_code AS errorCode
+      FROM temp.search_allowed_chats allowed
+      JOIN search_chat_state state ON state.chat_id = allowed.chat_id
+        AND state.transcript_view_id = allowed.transcript_view_id
+      WHERE state.status = 'failed'
+      ORDER BY state.chat_id ASC
+      LIMIT ?
+    `).all(CHAT_SEARCH_MAX_FAILED_CHAT_DETAILS).map((failure): ChatSearchFailedChat => ({
+      chatId: failure.chatId,
+      transcriptViewId: failure.transcriptViewId,
+      stage: 'indexing',
+      errorCode: failure.errorCode ?? 'SEARCH_INDEX_FAILED',
+      indexedThroughOrdinal: Number(failure.indexedThroughOrdinal),
+      targetThroughOrdinal: Number(failure.targetThroughOrdinal),
+      recovery: classifyChatSearchFailureRecovery(
+        'indexing',
+        failure.errorCode ?? 'SEARCH_INDEX_FAILED',
+      ),
+    }));
+    return {
+      indexedChatCount,
+      failedChatCount,
+      unindexedChatCount: 0,
+      unsupportedChatCount: 0,
+      resultsTruncated: false,
+      failedChats,
+      failedChatsOmittedCount: Math.max(0, failedChatCount - failedChats.length),
+      pendingChatCount: Math.max(
+        0,
+        allowed.length - indexedChatCount - failedChatCount,
+      ),
+    };
+  })();
 }
 
 interface TermMatch extends ResultRow {
@@ -365,31 +430,59 @@ function collectBoundedTermMatches(
   return { matches, truncated };
 }
 
+function compareResultRows(
+  left: ResultRow,
+  right: ResultRow,
+  order: TranscriptSearchOrder,
+  priorityByChatId: ReadonlyMap<string, number> | null,
+): number {
+  if (order === 'allowlist') {
+    const priority = (priorityByChatId?.get(left.chatId) ?? Number.MAX_SAFE_INTEGER)
+      - (priorityByChatId?.get(right.chatId) ?? Number.MAX_SAFE_INTEGER);
+    if (priority !== 0) return priority;
+  } else {
+    const rank = left.rank - right.rank;
+    if (rank !== 0) return rank;
+  }
+  return left.chatId.localeCompare(right.chatId)
+    || left.transcriptViewId.localeCompare(right.transcriptViewId);
+}
+
 function collectBoundedSearch(
   db: Database,
   terms: CompiledTerm[],
-  limit: number,
+  allowed: readonly TranscriptSearchAllowedChat[],
+  options: {
+    readonly order: TranscriptSearchOrder;
+    readonly offset: number;
+    readonly limit: number;
+    readonly snippetLimit: number;
+  },
 ): {
   resultRows: ResultRow[];
   snippetByChat: Map<string, {
     matchedMessageCount: number;
     snippets: ChatSearchResult['snippets'];
   }>;
+  page: ChatSearchPage;
   truncated: boolean;
 } {
   const termMatches = terms.map((term) => collectBoundedTermMatches(db, term));
   const first = termMatches[0]?.matches ?? new Map<string, TermMatch>();
-  const resultRows = [...first.entries()]
+  const priorityByChatId = options.order === 'allowlist'
+    ? new Map(allowed.map((entry, index) => [entry.chatId, index]))
+    : null;
+  const orderedRows = [...first.entries()]
     .filter(([key]) => termMatches.every((term) => term.matches.has(key)))
     .map(([key, match]) => ({
       chatId: match.chatId,
       transcriptViewId: match.transcriptViewId,
       rank: termMatches.reduce((sum, term) => sum + term.matches.get(key)!.rank, 0),
     }))
-    .sort((left, right) => left.rank - right.rank
-      || left.chatId.localeCompare(right.chatId)
-      || left.transcriptViewId.localeCompare(right.transcriptViewId))
-    .slice(0, limit);
+    .sort((left, right) => compareResultRows(left, right, options.order, priorityByChatId));
+  const resultRows = orderedRows.slice(options.offset, options.offset + options.limit);
+  const nextOffset = options.offset + resultRows.length;
+  const hasMore = nextOffset < orderedRows.length;
   const snippets = new Map<string, SnippetMatch>();
   for (const result of resultRows) {
     const key = resultKey(result.chatId, result.transcriptViewId);
@@ -398,12 +491,19 @@ function collectBoundedSearch(
       for (const row of term.matches.get(key)?.rows ?? []) rows.set(row.rowId, row);
     }
     const match: SnippetMatch = { matchedMessageCount: 0, ranked: [] };
-    for (const row of rows.values()) retainSnippetCandidate(match, row);
+    for (const row of rows.values()) retainSnippetCandidate(match, row, options.snippetLimit);
     snippets.set(key, match);
   }
   return {
     resultRows,
     snippetByChat: hydrateSnippets(db, resultRows, terms, snippets),
+    page: {
+      offset: options.offset,
+      limit: options.limit,
+      total: orderedRows.length,
+      hasMore,
+      nextOffset: hasMore ? nextOffset : null,
+    },
     truncated: termMatches.some((term) => term.truncated),
   };
 }
@@ -413,17 +513,52 @@ export function searchTranscriptIndexV1(
   options: {
     query: ChatSearchQueryV1;
     allowedChats: readonly TranscriptSearchAllowedChat[];
+    order?: TranscriptSearchOrder;
+    mode?: ChatSearchResultMode;
+    offset?: number;
     limit?: number;
+    snippetLimit?: number;
   },
-): { results: ChatSearchResult[]; index: ChatSearchIndexStatus } {
+): {
+  mode: ChatSearchResultMode;
+  snippetLimit: number;
+  results: ChatSearchResult[];
+  page: ChatSearchPage;
+  index: ChatSearchIndexStatus;
+} {
+  const mode = options.mode ?? 'page';
+  const snippetLimit = clampSnippetLimit(options.snippetLimit);
+  if (mode === 'prefix' && (options.offset ?? 0) !== 0) {
+    throw new RangeError('Transcript search prefix offset must be zero');
+  }
+  if (mode === 'prefix' && snippetLimit !== 1) {
+    throw new RangeError('Transcript search prefix requires one snippet');
+  }
   const allowed = prepareAllowed(options.allowedChats);
   stageAllowedChats(db, allowed);
   const index = searchIndexStatusForPreparedAllowed(db, allowed);
   const terms = compileStructuredTerms(options.query);
-  if (allowed.length === 0 || terms.length === 0) return { results: [], index };
-  const limit = clampLimit(options.limit);
-  const { resultRows, snippetByChat, truncated } = collectBoundedSearch(db, terms, limit);
+  const limit = clampLimit(options.limit, mode);
+  const offset = clampOffset(options.offset);
+  const emptyPage: ChatSearchPage = {
+    offset,
+    limit,
+    total: 0,
+    hasMore: false,
+    nextOffset: null,
+  };
+  if (allowed.length === 0 || terms.length === 0) {
+    return { mode, snippetLimit, results: [], page: emptyPage, index };
+  }
+  const { resultRows, snippetByChat, page, truncated } = collectBoundedSearch(
+    db,
+    terms,
+    allowed,
+    { order: options.order ?? 'relevance', offset, limit, snippetLimit },
+  );
   return {
+    mode,
+    snippetLimit,
     results: resultRows.map((row) => {
       const snippets = snippetByChat.get(resultKey(row.chatId, row.transcriptViewId))
         ?? { matchedMessageCount: 0, snippets: [] };
@@ -435,6 +570,7 @@ export function searchTranscriptIndexV1(
         snippets: snippets.snippets,
       };
     }),
+    page,
     index: { ...index, resultsTruncated: truncated },
   };
 }

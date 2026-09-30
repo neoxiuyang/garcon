@@ -25,13 +25,22 @@
 	const chatMapRenderer = lazyRenderer(
 		() => import('$lib/components/chat-map/ChatMapPanel.svelte'),
 	);
+	const chatCanvasRenderer = lazyRenderer(
+		() => import('$lib/components/chat-canvas/ChatCanvasSurface.svelte'),
+	);
+	const chatBoardRenderer = lazyRenderer(
+		() => import('$lib/components/chat-board/ChatBoardPanel.svelte'),
+	);
+	const ticketsRenderer = lazyRenderer(() => import('$lib/components/tickets/TicketsPanel.svelte'));
 </script>
 
 <script lang="ts">
 	import {
 		getChatSessions,
+		getTicketSourceNavigation,
+		getAuth,
+		getRemoteSettings,
 		getFileSessions,
-		getGhCapability,
 		getSingletonSurfaces,
 		getWorkspaceContext,
 		getWorkspaceCoordinator,
@@ -53,6 +62,7 @@
 		visible,
 		onSendToChat,
 		onAppendToChatDraft,
+		onChooseProjectFolder,
 		frameBridge,
 	}: {
 		surface: SurfaceDescriptor;
@@ -60,16 +70,19 @@
 		visible: boolean;
 		onSendToChat: (message: string) => Promise<boolean>;
 		onAppendToChatDraft: ChatDraftAppend;
+		onChooseProjectFolder?: () => void;
 		frameBridge: SurfaceFrameBridge;
 	} = $props();
 	setSurfaceFrameBridge(() => frameBridge);
 	const workspace = getWorkspaceCoordinator();
 	const workspaceContext = getWorkspaceContext();
-	const ghCapability = getGhCapability();
 	const singletonSurfaces = getSingletonSurfaces();
 	const files = getFileSessions();
 	const sessions = getChatSessions();
-	const projectState = $derived(workspaceContext.projectState);
+	const auth = getAuth();
+	const remoteSettings = getRemoteSettings();
+	const ticketSourceNavigation = getTicketSourceNavigation();
+	const filesProjectState = $derived(workspaceContext.filesProjectState);
 </script>
 
 <svelte:boundary>
@@ -94,6 +107,7 @@
 				<FileSurface
 					{session}
 					{presentation}
+					{onAppendToChatDraft}
 					onClose={() => void workspace.closeSurface(surface.id)}
 					closeDisabled={workspace.isSurfaceCloseBlocked(surface.id)}
 				/>
@@ -114,77 +128,58 @@
 			</div>
 		{/if}
 	{:else if surface.type === 'singleton' && surface.kind === 'files'}
-		{@const controller = singletonSurfaces.files()}
-		<ProjectSurfaceGate
-			{projectState}
-			retainedProjectPath={controller.tree.projectPath}
-			retainedEffectiveProjectKey={controller.tree.effectiveProjectKey}
-		>
-			{#await filesRenderer() then FilesPanel}
-				<FilesPanel {presentation} />
-			{/await}
-		</ProjectSurfaceGate>
+		{#await filesRenderer()}
+			{@const controller = singletonSurfaces.files()}
+			<ProjectSurfaceGate
+				projectState={filesProjectState}
+				target={workspaceContext.currentTarget}
+				retainedProjectPath={controller.tree.projectPath}
+				retainedEffectiveProjectKey={controller.tree.effectiveProjectKey}
+				serviceNotice={controller.serviceNotice}
+				onChooseFolder={onChooseProjectFolder}
+			>
+				<div class="grid h-full place-items-center text-sm text-muted-foreground" role="status">
+					{m.filetree_loading()}
+				</div>
+			</ProjectSurfaceGate>
+		{:then FilesPanel}
+			<FilesPanel
+				{presentation}
+				projectState={filesProjectState}
+				target={workspaceContext.currentTarget}
+				{onChooseProjectFolder}
+			/>
+		{/await}
 	{:else if surface.type === 'singleton' && surface.kind === 'git'}
 		{@const controller = singletonSurfaces.gitWorkbench()}
-		<ProjectSurfaceGate
-			{projectState}
-			retainedProjectPath={controller.target.baseProjectPath}
-			retainedEffectiveProjectKey={controller.target.effectiveProjectKey}
-		>
-			{#await gitWorkbenchRenderer() then GitWorkbenchPanel}
-				<GitWorkbenchPanel {controller} {presentation} {visible} {onAppendToChatDraft} />
-			{/await}
-		</ProjectSurfaceGate>
+		{#await gitWorkbenchRenderer() then GitWorkbenchPanel}
+			<GitWorkbenchPanel {controller} {presentation} {visible} {onAppendToChatDraft} />
+		{/await}
 	{:else if surface.type === 'singleton' && surface.kind === 'git-history'}
 		{@const controller = singletonSurfaces.gitHistory()}
-		<ProjectSurfaceGate
-			{projectState}
-			retainedProjectPath={controller.target.baseProjectPath}
-			retainedEffectiveProjectKey={controller.target.effectiveProjectKey}
-		>
-			{#await gitHistoryRenderer() then GitHistoryPanel}
-				<GitHistoryPanel {controller} {presentation} {visible} {onAppendToChatDraft} />
-			{/await}
-		</ProjectSurfaceGate>
+		{#await gitHistoryRenderer() then GitHistoryPanel}
+			<GitHistoryPanel {controller} {presentation} {visible} {onAppendToChatDraft} />
+		{/await}
 	{:else if surface.type === 'singleton' && surface.kind === 'git-compare'}
 		{@const controller = singletonSurfaces.gitCompare()}
-		<ProjectSurfaceGate
-			{projectState}
-			retainedProjectPath={controller.target.baseProjectPath}
-			retainedEffectiveProjectKey={controller.target.effectiveProjectKey}
-		>
-			{#await gitCompareRenderer() then GitComparePanel}
-				<GitComparePanel {controller} {presentation} {visible} {onAppendToChatDraft} />
-			{/await}
-		</ProjectSurfaceGate>
+		{#await gitCompareRenderer() then GitComparePanel}
+			<GitComparePanel {controller} {presentation} {visible} {onAppendToChatDraft} />
+		{/await}
 	{:else if surface.type === 'singleton' && surface.kind === 'pull-requests'}
 		{@const controller = singletonSurfaces.pullRequests()}
-		<ProjectSurfaceGate
-			{projectState}
-			retainedProjectPath={controller.projectPath}
-			retainedEffectiveProjectKey={controller.effectiveProjectKey}
-		>
-			{#await pullRequestsRenderer() then PullRequestsPanel}
-				<PullRequestsPanel
-					{controller}
-					isMobile={presentation === 'mobile'}
-					{onSendToChat}
-					onNavigateToChat={() => void workspace.focusChat()}
-					onRetryCapability={() => void ghCapability.refresh()}
-				/>
-			{/await}
-		</ProjectSurfaceGate>
+		{#await pullRequestsRenderer() then PullRequestsPanel}
+			<PullRequestsPanel
+				{controller}
+				isMobile={presentation === 'mobile'}
+				{onSendToChat}
+				onNavigateToChat={() => void workspace.focusChat()}
+			/>
+		{/await}
 	{:else if surface.type === 'singleton' && surface.kind === 'commit'}
 		{@const controller = singletonSurfaces.commit()}
-		<ProjectSurfaceGate
-			{projectState}
-			retainedProjectPath={controller.target.baseProjectPath}
-			retainedEffectiveProjectKey={controller.target.effectiveProjectKey}
-		>
-			{#await commitRenderer() then CommitSurface}
-				<CommitSurface {controller} {presentation} />
-			{/await}
-		</ProjectSurfaceGate>
+		{#await commitRenderer() then CommitSurface}
+			<CommitSurface {controller} {presentation} />
+		{/await}
 	{:else if surface.type === 'singleton' && surface.kind === 'chat-map'}
 		{@const controller = singletonSurfaces.chatMap()}
 		{#await chatMapRenderer() then ChatMapPanel}
@@ -194,6 +189,47 @@
 				selectedChatId={sessions.selectedChatId}
 				{visible}
 				{presentation}
+			/>
+		{/await}
+	{:else if surface.type === 'singleton' && surface.kind === 'chat-canvas'}
+		{@const controller = singletonSurfaces.chatCanvas()}
+		{#await chatCanvasRenderer() then ChatCanvasSurface}
+			<ChatCanvasSurface {controller} chats={sessions.orderedChats} {visible} {presentation} />
+		{/await}
+	{:else if surface.type === 'singleton' && surface.kind === 'tickets'}
+		{@const controller = singletonSurfaces.tickets()}
+		{#await ticketsRenderer() then TicketsPanel}
+			<TicketsPanel
+				{controller}
+				{visible}
+				onClose={presentation === 'mobile'
+					? () => void workspace.closeSurface(surface.id)
+					: undefined}
+				closeDisabled={workspace.isSurfaceCloseBlocked(surface.id)}
+				chats={sessions.orderedChats}
+				onOpenSource={(source) =>
+					void ticketSourceNavigation.open(source, presentation, () => controller.bootstrap)}
+				username={auth.user?.username ?? 'local'}
+				pinnedProjectPaths={remoteSettings.snapshot?.paths.pinnedProjectPaths ?? []}
+				directory={workspaceContext.current?.projectPath ?? null}
+				executorId={workspaceContext.current?.executorId}
+				onOpenChat={(chatId) => {
+					if (presentation === 'mobile') void workspace.showChatInCurrentWindow(chatId);
+					else void workspace.showChatInWindow(chatId, presentation);
+				}}
+			/>
+		{/await}
+	{:else if surface.type === 'singleton' && surface.kind === 'chat-board'}
+		{@const controller = singletonSurfaces.chatBoard()}
+		{#await chatBoardRenderer() then ChatBoardPanel}
+			<ChatBoardPanel
+				{controller}
+				{sessions}
+				{presentation}
+				onOpenChat={(chatId) => {
+					if (presentation === 'mobile') void workspace.showChatInCurrentWindow(chatId);
+					else void workspace.showChatInWindow(chatId, presentation);
+				}}
 			/>
 		{/await}
 	{/if}

@@ -46,8 +46,6 @@ function chatRecord(overrides: Partial<ChatSessionRecord> = {}): ChatSessionReco
 		id: 'chat-a',
 		parentChat: null,
 		projectPath: '/repo',
-		effectiveProjectKey: '/repo',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: 'Chat A',
 		agentId: 'claude',
@@ -176,7 +174,6 @@ function createStores(overrides: Partial<EventRouterStores> = {}): EventRouterSt
 		},
 		startup: {
 			startupCoordinator: new StartupCoordinator(),
-			onExternalChatCreated: vi.fn(),
 		},
 		readState: {
 			enqueueReadReceipt: vi.fn(),
@@ -212,14 +209,25 @@ describe('event router integration', () => {
 		vi.mocked(getChatSnapshot).mockReset();
 	});
 
-	it('routes a global event from raw payload through normalize + filter + handler', () => {
+	it.each(['archive-toggled', 'execution-settings-updated'])(
+		'routes %s globally through normalize + filter + handler', (reason) => {
 		const stores = createStores();
 		renderRouterWithRawMessages(
-			[{ type: 'chat-list-refresh-requested', reason: 'archive-toggled', chatId: 'chat-b' }],
+			[{ type: 'chat-list-refresh-requested', reason, chatId: 'chat-b' }],
 			stores,
 		);
 
 		expect(stores.sessions.quietRefreshChats).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['local', 'external'])('refreshes known chat capabilities after a %s native session is created', (source) => {
+		const stores = createStores();
+		const chatId = source === 'local' ? 'chat-a' : 'chat-b';
+		if (source === 'local') stores.startup.startupCoordinator.beginLocalStartup(chatId);
+		renderRouterWithRawMessages([{ type: 'chat-session-created', chatId }], stores);
+
+		expect(stores.sessions.quietRefreshChats).toHaveBeenCalledTimes(1);
+		expect(stores.startup.startupCoordinator.currentPending).toBeNull();
 	});
 
 	it('clears workspace Chat presentations when a chat is deleted remotely', () => {
@@ -263,8 +271,29 @@ describe('event router integration', () => {
 					type: 'chat-operational-notice',
 					chatId: 'chat-background',
 					noticeType: 'warning',
-					content: 'background warning',
+					content: 'server fallback',
 					timestamp: TS,
+					detail: { type: 'carryover-compaction-started' },
+				},
+				{
+					type: 'chat-operational-notice',
+					chatId: 'chat-native-drift',
+					noticeType: 'warning',
+					content: 'server fallback',
+					timestamp: TS,
+					detail: { type: 'native-transcript-drift' },
+				},
+				{
+					type: 'chat-operational-notice',
+					chatId: 'chat-missing-project',
+					noticeType: 'warning',
+					content: 'server fallback',
+					timestamp: TS,
+					detail: {
+						type: 'project-unavailable',
+						projectPath: '/workspace/missing',
+						reason: 'not-found',
+					},
 				},
 			],
 			stores,
@@ -280,7 +309,19 @@ describe('event router integration', () => {
 			2,
 			'chat-background',
 			'warning',
-			'background warning',
+			'Compacting earlier chat history. This could take a while depending on the agent and model.',
+		);
+		expect(stores.chatState.appendServerNotice).toHaveBeenNthCalledWith(
+			3,
+			'chat-native-drift',
+			'warning',
+			'The transcript may have changed outside Garcon. Consider reloading from native history.',
+		);
+		expect(stores.chatState.appendServerNotice).toHaveBeenNthCalledWith(
+			4,
+			'chat-missing-project',
+			'warning',
+			'Project folder not found: /workspace/missing',
 		);
 		expect(stores.chatState.appendLocalNotice).not.toHaveBeenCalled();
 	});
@@ -295,7 +336,6 @@ describe('event router integration', () => {
 					projectPath: '/workspace/worktree',
 					effectiveProjectKey: '/workspace/worktree',
 					previousProjectPath: '/workspace/repo',
-					previousEffectiveProjectKey: '/workspace/repo',
 				},
 			],
 			stores,
@@ -303,7 +343,6 @@ describe('event router integration', () => {
 
 		expect(stores.sessions.patchChat).toHaveBeenCalledWith('chat-b', {
 			projectPath: '/workspace/worktree',
-			effectiveProjectKey: '/workspace/worktree',
 		});
 	});
 

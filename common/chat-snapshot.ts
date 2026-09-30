@@ -10,7 +10,7 @@ import {
   type PermissionMode,
   type ThinkingMode,
 } from './chat-modes.js';
-import type { ChatProcessingPhase } from './chat-types.js';
+import { CHAT_PROCESSING_PHASES, type ChatProcessingPhase } from './chat-types.js';
 import {
   isRelationallyValidBoundedTranscriptPage,
   isRelationallyValidNewestTranscriptPage,
@@ -22,12 +22,14 @@ import {
   type ChatTransientFeedSnapshot,
 } from './chat-transient-feed.js';
 import { normalizeTags } from './tags.js';
+import { isExecutorId } from './executors.js';
 
 export const CHAT_SNAPSHOT_DEFAULT_MESSAGE_LIMIT = 10;
 export const CHAT_SNAPSHOT_MAX_MESSAGE_LIMIT = 200;
 
 export interface ChatSnapshotChat {
   id: string;
+  executorId?: string | null;
   title: string;
   agentId: string;
   agentOwnershipEpoch: string;
@@ -101,9 +103,7 @@ export function parseChatSnapshotResponse(value: unknown): ChatSnapshotResponse 
   const chat = parseChat(raw.chat);
   const processingPhase = raw.processingPhase === null
     ? null
-    : raw.processingPhase === 'running' || raw.processingPhase === 'stopping'
-      ? raw.processingPhase
-      : fail('processingPhase is invalid');
+    : CHAT_PROCESSING_PHASES.find((phase) => phase === raw.processingPhase) ?? fail('processingPhase is invalid');
   const control = parseChatExecutionControlState(raw.control);
   if (!control) fail('control is invalid');
   const transientFeed = parseChatTransientFeedSnapshot(raw.transientFeed);
@@ -149,8 +149,11 @@ function parseChat(value: unknown): ChatSnapshotChat {
   }
 
   const activity = record(raw.activity, 'chat.activity');
+  const executorId = raw.executorId;
+  if (executorId != null && !isExecutorId(executorId)) fail('chat.executorId is invalid');
   return {
     id,
+    ...(executorId === undefined ? {} : { executorId }),
     title: requiredString(raw.title, 'chat.title'),
     agentId: requiredString(raw.agentId, 'chat.agentId'),
     agentOwnershipEpoch: requiredString(

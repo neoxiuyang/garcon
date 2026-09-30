@@ -14,10 +14,11 @@ function makePrompt(schedule: ScheduledPromptSchedule): ScheduledPrompt {
 	};
 }
 
-function renderRow(scheduledPrompt: ScheduledPrompt, currentTime: Date) {
+function renderRow(scheduledPrompt: ScheduledPrompt, currentTime: Date, executorLabel?: string) {
 	return render(ScheduledPromptRow, {
 		scheduledPrompt,
 		currentTime,
+		executorLabel,
 		index: 0,
 		total: 1,
 		onEdit: vi.fn(),
@@ -28,6 +29,23 @@ function renderRow(scheduledPrompt: ScheduledPrompt, currentTime: Date) {
 }
 
 describe('ScheduledPromptRow', () => {
+	it.each([
+		['<garcon-schedule-action />', 'Scheduled action'],
+		[
+			'<garcon-schedule-action>\nReview A &amp; B\nSecond line\n</garcon-schedule-action>',
+			'Review A & B',
+		],
+		[
+			'<garcon-schedule-action>\nMalformed &unknown;\n</garcon-schedule-action>',
+			'<garcon-schedule-action>',
+		],
+	])('renders the action title for %s', (prompt, title) => {
+		renderRow(
+			{ ...makePrompt({ type: 'once', nextRunAt: '2030-01-01T04:00:00.000Z' }), prompt },
+			new Date('2030-01-01T00:00:00.000Z'),
+		);
+		expect(screen.getByRole('heading', { name: title })).toBeTruthy();
+	});
 	it('shows new-chat agent and tags below the target row', () => {
 		const scheduledPrompt: ScheduledPrompt = {
 			...makePrompt({ type: 'once', nextRunAt: '2030-01-01T04:03:59.000Z' }),
@@ -45,6 +63,7 @@ describe('ScheduledPromptRow', () => {
 					codex: { ownerId: 'codex', schemaVersion: 1, values: {} },
 				},
 				tags: ['qa', 'review-needed', 'frontend'],
+				preambleChoice: { mode: 'defaults' },
 			},
 		};
 
@@ -55,7 +74,26 @@ describe('ScheduledPromptRow', () => {
 		expect(screen.getByText('qa')).toBeTruthy();
 		expect(screen.getByText('review-needed')).toBeTruthy();
 		expect(screen.getByText('+1')).toBeTruthy();
+		expect(screen.getByText('Automatic preambles')).toBeTruthy();
 		expect(target.compareDocumentPosition(agent) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	});
+
+	it('shows the executor as a pill above the title', () => {
+		const scheduledPrompt = makePrompt({ type: 'once', nextRunAt: '2030-01-01T04:00:00.000Z' });
+		const rendered = renderRow(scheduledPrompt, new Date('2030-01-01T00:00:00.000Z'), 'Build worker');
+
+		const pill = rendered.container.querySelector('[data-slot="scheduled-prompt-executor"]');
+		expect(pill?.getAttribute('title')).toBe('Executor: Build worker');
+		expect(screen.getByText('Executor: Build worker')).toBeTruthy();
+		expect(pill?.textContent).toContain('Build worker');
+		const heading = screen.getByRole('heading', { name: 'Review the build' });
+		expect(pill!.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+		rendered.unmount();
+		const withoutExecutor = renderRow(scheduledPrompt, new Date('2030-01-01T00:00:00.000Z'));
+		expect(
+			withoutExecutor.container.querySelector('[data-slot="scheduled-prompt-executor"]'),
+		).toBeNull();
 	});
 
 	it('shows the remaining time for a one-off scheduled prompt', () => {
@@ -70,7 +108,7 @@ describe('ScheduledPromptRow', () => {
 	it('shows and updates the next-run countdown for a recurring scheduled prompt', async () => {
 		const scheduledPrompt = makePrompt({
 			type: 'recurring',
-			intervalHours: 2,
+			intervalMinutes: 120,
 			nextRunAt: '2030-01-01T02:03:00.000Z',
 			endAt: null,
 		});
@@ -94,15 +132,19 @@ describe('ScheduledPromptRow', () => {
 	});
 
 	it.each([
-		{ intervalHours: 1, label: 'Hourly, forever' },
-		{ intervalHours: 5, label: 'Every 5 hours, forever' },
-		{ intervalHours: 24, label: 'Daily, forever' },
-		{ intervalHours: 48, label: 'Every 2 days, forever' },
-	])('labels a $intervalHours-hour cadence as "$label"', ({ intervalHours, label }) => {
+		{ intervalMinutes: 1, label: 'Every minute, forever' },
+		{ intervalMinutes: 5, label: 'Every 5 minutes, forever' },
+		{ intervalMinutes: 59, label: 'Every 59 minutes, forever' },
+		{ intervalMinutes: 90, label: 'Every 90 minutes, forever' },
+		{ intervalMinutes: 60, label: 'Hourly, forever' },
+		{ intervalMinutes: 300, label: 'Every 5 hours, forever' },
+		{ intervalMinutes: 1440, label: 'Daily, forever' },
+		{ intervalMinutes: 2880, label: 'Every 2 days, forever' },
+	])('labels a $intervalMinutes-minute cadence as "$label"', ({ intervalMinutes, label }) => {
 		const { container } = renderRow(
 			makePrompt({
 				type: 'recurring',
-				intervalHours,
+				intervalMinutes,
 				nextRunAt: '2030-01-01T02:03:00.000Z',
 				endAt: null,
 			}),

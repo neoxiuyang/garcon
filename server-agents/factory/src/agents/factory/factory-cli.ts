@@ -584,6 +584,8 @@ export class FactoryCliRuntime {
             type: 'run-ended',
             runId: turn.operation.runId,
             outcome: 'finished',
+            ...(!turn.aborted && 'finalText' in event && typeof event.finalText === 'string'
+              ? { finalResponse: { type: 'text' as const, text: visibleFactoryAssistantText(event.finalText) } } : {}),
           });
         }
         break;
@@ -915,6 +917,12 @@ export class FactoryCliRuntime {
         startedAt: new Date(session.activeTurn!.startedAt).toISOString(),
         status: 'running',
       }));
+  }
+
+  releaseSession(chatId: string, agentSessionId: string | null): void {
+    if (!agentSessionId) return;
+    const session = this.#runningSessions.get(agentSessionId);
+    if (session?.chatId === chatId) this.#retireSession(session);
   }
 
   startPurgeTimer(): void {

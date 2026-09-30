@@ -1,12 +1,10 @@
 import {
   normalizePermissionMode,
   normalizeThinkingMode,
-  isPermissionMode,
-  isThinkingMode,
   type PermissionMode,
   type ThinkingMode,
 } from './chat-modes.js';
-import { parseAgentSettingsEnvelope, type AgentSettingsEnvelope } from './agent-integration.js';
+import type { AgentSettingsEnvelope } from './agent-integration.js';
 import type { JsonObject } from './json.js';
 import type { AgentCommandImage } from './ws-requests.js';
 import type { ApiProtocol } from './api-providers.js';
@@ -14,8 +12,40 @@ import type { ChatExecutionControlState } from './chat-execution-control.js';
 import { parseChatTransientControlAction, type ChatTransientControlAction } from './chat-transient-feed.js';
 import type { HttpErrorResponse } from './http-error.js';
 import type { ChatListEntry } from './chat-list.js';
+import type { ParentChatRef } from './chat-parentage.js';
+import type { CommandTagMutationOutcome } from './chat-tag-mutations.js';
 import type { ErrorCode } from './error-codes.js';
 import { normalizeTags } from './tags.js';
+import { isExecutorId } from './executors.js';
+import {
+  optionalAgentHandoffRequest,
+  optionalPermissionMode,
+  optionalThinkingMode,
+  optionalApiProtocol,
+  requiredAgentSettings,
+  optionalAgentSettings,
+} from './chat-execution-command-parsing.js';
+export { parseAgentHandoffCommandRequest } from './chat-execution-command-parsing.js';
+import { parseHandoffForkConsent } from './chat-fork-command-parsing.js';
+import { normalizeAskUserQuestionDecisionResponse } from './ask-user-question-response.js';
+
+export {
+  parseDeleteChatCommandRequest,
+  parseForkChatCommandRequest,
+} from './chat-fork-command-parsing.js';
+export {
+  ASK_USER_QUESTION_ID_MAX_BYTES,
+  ASK_USER_QUESTION_MAX_ANSWERS,
+  ASK_USER_QUESTION_MAX_SELECTED_OPTIONS,
+  ASK_USER_QUESTION_REASON_MAX_BYTES,
+  ASK_USER_QUESTION_RESPONSE_MAX_BYTES,
+  normalizeAskUserQuestionDecisionResponse,
+  type AskUserQuestionAnswerPayload,
+  type AskUserQuestionAnsweredResponse,
+  type AskUserQuestionDecisionResponse,
+  type AskUserQuestionSkippedResponse,
+} from './ask-user-question-response.js';
+import { isPreambleId, PREAMBLE_MAX_COUNT, type PreambleId } from './preambles.js';
 import {
   parseUserMessagePresentation,
   type ChatStopOutcome,
@@ -67,8 +97,9 @@ export type CommandErrorCode = Extract<
   | 'STEER_CAPACITY_EXHAUSTED'
   | 'QUEUE_STEER_FINALIZATION_FAILED'
   | 'QUEUE_STEER_RECOVERY_FAILED'
-  | 'GOAL_CONTROL_NOT_DELIVERED'
-  | 'GOAL_CONTROL_OUTCOME_UNKNOWN'
+  | 'PERMISSION_NOT_ACTIONABLE'
+  | 'PERMISSION_DECISION_NOT_DELIVERED'
+  | 'PERMISSION_DECISION_OUTCOME_UNKNOWN'
   | 'UNSUPPORTED_AGENT'
   | 'EXPECTED_AGENT_MISMATCH'
   | 'EXPLICIT_BYPASS_REQUIRED'
@@ -82,12 +113,16 @@ export type CommandErrorCode = Extract<
   | 'SOURCE_TRANSCRIPT_UNAVAILABLE'
   | 'CARRYOVER_HISTORY_UNAVAILABLE'
   | 'CONTEXT_ENVELOPE_MISMATCH'
+  | 'PREAMBLE_SLASH_COMMAND_BLOCKED'
+  | 'PREAMBLE_SELECTION_COMPOSITION_INVALID'
   | 'CHAT_DELETED'
   | 'OPERATION_UNSUPPORTED'
   | 'SOURCE_REVISION_CHANGED'
   | 'TRANSCRIPT_UNAVAILABLE'
   | 'TRANSCRIPT_NOT_YET_PERSISTED'
   | 'STALE_TRANSCRIPT_VIEW'
+  | 'AGENT_RESUME_NOT_DELEGATED'
+  | 'AGENT_STOP_NOT_DELEGATED'
   | 'PROJECT_PATH_UPDATE_UNSUPPORTED'
   | 'PROJECT_PATH_DESTINATION_REJECTED'
   | 'PROJECT_PATH_UPDATE_OUTCOME_UNKNOWN'
@@ -97,6 +132,7 @@ export type CommandErrorCode = Extract<
   | 'PROJECT_PATH_NOT_FOUND'
   | 'PROJECT_PATH_NOT_DIRECTORY'
   | 'PROJECT_PATH_NATIVE_PATH_UNRESOLVED'
+  | 'PROJECT_UNAVAILABLE'
   | 'SESSION_BUSY'
   | 'REQUEST_NOT_FOUND'
   | 'SERVER_SHUTTING_DOWN'
@@ -111,11 +147,13 @@ export interface CommandAcceptedResponse {
   turnId?: string;
   status: CommandStatus;
   acceptedAt: string;
+  tagMutation?: CommandTagMutationOutcome;
 }
 
 export interface AgentTurnCommandResponse extends CommandAcceptedResponse {
   chatId: string;
   turnId: string;
+  parentChat?: ParentChatRef | null;
   chat?: ChatListEntry | null;
 }
 
@@ -124,6 +162,7 @@ export interface StartChatCommandResponse extends AgentTurnCommandResponse {
 }
 
 export const CHAT_START_ORIGINS = [
+  'agent-command',
   'interactive',
   'cli',
   'scheduled',
@@ -149,6 +188,9 @@ export interface ForkChatCommandRequest {
   // only after asking the user, so an unconfirmed request surfaces the refusal instead.
   allowHandoffFork?: boolean;
   transcriptViewId?: string;
+  // A repeat under the same ID returns the fork it completed. Without one, an existing target
+  // chat is refused.
+  clientRequestId?: string;
 }
 
 export interface DeleteChatCommandRequest {
@@ -164,6 +206,7 @@ export interface CommandErrorResponse extends HttpErrorResponse {
 }
 
 export interface StartChatCommandRequest {
+  executorId?: string | null;
   origin: ClientChatStartOrigin;
   clientRequestId: string;
   clientMessageId: string;
@@ -182,6 +225,9 @@ export interface StartChatCommandRequest {
   images?: AgentCommandImage[];
   tags?: string[];
   userMessagePresentation?: UserMessagePresentation;
+  // Omitted means the server resolves current defaults at actual creation; an
+  // explicit list, including empty, is stored exactly as supplied.
+  orderedPreambleIds?: readonly PreambleId[];
 }
 
 export interface AgentRunCommandRequest {
@@ -200,6 +246,7 @@ export interface AgentRunCommandRequest {
   modelEndpointId?: string | null;
   modelProtocol?: ApiProtocol | null;
   expectedAgentId?: string;
+  expectedAgentOwnershipEpoch?: string;
   tagsToAdd?: string[];
   permissionFallbackPolicy?: 'require-explicit-bypass';
   handoff?: AgentHandoffRequest;
@@ -207,6 +254,8 @@ export interface AgentRunCommandRequest {
 }
 
 export interface AgentHandoffTarget {
+  executorId?: string | null;
+  projectPath?: string;
   agentId: string;
   model: string;
   apiProviderId?: string | null;
@@ -220,6 +269,18 @@ export interface AgentHandoffTarget {
 export interface AgentHandoffRequest {
   target: AgentHandoffTarget;
   expectedAgentOwnershipEpoch: string;
+}
+
+export interface AgentHandoffCommandRequest {
+  chatId: string;
+  clientRequestId: string;
+  handoff: AgentHandoffRequest;
+}
+
+export interface AgentHandoffCommandResponse {
+  success: true;
+  chatId: string;
+  chat: ChatListEntry;
 }
 
 export interface ForkRunCommandRequest {
@@ -298,6 +359,7 @@ export interface SteerCommandResponse extends CommandAcceptedResponse {
   commandType: 'steer';
   chatId: string;
   turnId: string;
+  parentChat?: ParentChatRef | null;
 }
 
 export interface QueueEntrySteerCommandRequest {
@@ -323,21 +385,6 @@ export interface QueueEntrySteerErrorResponse extends HttpErrorResponse {
   control?: ChatExecutionControlState;
 }
 
-export interface GoalControlCommandRequest {
-  clientRequestId: string;
-  clientMessageId: string;
-  chatId: string;
-  transcriptViewId: string;
-  content: string;
-}
-
-export interface GoalControlCommandResponse extends CommandAcceptedResponse {
-  commandType: 'goal-control';
-  delivery: 'active' | 'queued';
-  entryId?: string;
-  control: ChatExecutionControlState;
-}
-
 export interface QueueCommandErrorResponse extends HttpErrorResponse {
   control?: ChatExecutionControlState;
 }
@@ -357,25 +404,6 @@ export interface QueueMutationResponse {
   chatId: string;
   control: ChatExecutionControlState;
 }
-
-export interface AskUserQuestionAnswerPayload {
-  questionId: string;
-  selectedOptionIds: string[];
-}
-
-export interface AskUserQuestionAnsweredResponse extends Record<string, unknown> {
-  type: 'ask-user-question-response';
-  outcome: 'answered';
-  answers: AskUserQuestionAnswerPayload[];
-}
-
-export interface AskUserQuestionSkippedResponse extends Record<string, unknown> {
-  type: 'ask-user-question-response';
-  outcome: 'skipped';
-  reason?: string;
-}
-
-export type AskUserQuestionDecisionResponse = AskUserQuestionAnsweredResponse | AskUserQuestionSkippedResponse;
 
 export interface PermissionDecisionPayload {
   allow: boolean;
@@ -399,6 +427,7 @@ export interface AgentStopCommandRequest {
 export interface AgentStopResponse extends CommandAcceptedResponse {
   outcome: ChatStopOutcome;
   control: ChatExecutionControlState;
+  parentChat?: ParentChatRef | null;
 }
 
 export interface AgentInterruptAndSendCommandRequest {
@@ -421,6 +450,7 @@ export interface CompactCommandRequest {
 
 export interface ExecutionSettingsPatchRequest {
   chatId: string;
+  expectedAgentOwnershipEpoch?: string;
   permissionMode?: PermissionMode;
   thinkingMode?: ThinkingMode;
   agentSettingsPatch?: JsonObject;
@@ -436,6 +466,7 @@ export interface ExecutionSettingsPatchResponse {
 
 export interface ModelPatchRequest {
   chatId: string;
+  expectedAgentOwnershipEpoch?: string;
   model: string;
   apiProviderId?: string | null;
   modelEndpointId?: string | null;
@@ -454,6 +485,9 @@ export interface ModelPatchResponse {
 export interface ProjectPathPatchRequest {
   chatId: string;
   projectPath: string;
+  expectedExecutorId: string;
+  expectedAgentOwnershipEpoch: string;
+  expectedProjectPath: string;
 }
 
 export interface ProjectPathPatchResponse {
@@ -462,7 +496,6 @@ export interface ProjectPathPatchResponse {
   projectPath: string;
   effectiveProjectKey: string;
   previousProjectPath: string;
-  previousEffectiveProjectKey: string | null;
 }
 
 export interface RunningChatsResponse {
@@ -471,6 +504,8 @@ export interface RunningChatsResponse {
 
 export function parseStartChatCommandRequest(value: unknown): StartChatCommandRequest {
   const body = requestRecord(value);
+  const executorId = body.executorId;
+  if (executorId != null && !isExecutorId(executorId)) throw new CommandRequestValidationError('executorId is invalid');
   if ('options' in body) throw new CommandRequestValidationError('options is not supported');
   if ('parentChat' in body) {
     throw new CommandRequestValidationError('parentChat is not supported; use parentChatId');
@@ -485,6 +520,7 @@ export function parseStartChatCommandRequest(value: unknown): StartChatCommandRe
   const command = contentOrImages(body, 'command', images).trim();
   const agentSettings = requiredAgentSettings(body.agentSettings, 'agentSettings');
   const userMessagePresentation = parseCommandUserMessagePresentation(body.userMessagePresentation);
+  const orderedPreambleIds = optionalOrderedPreambleIds(body.orderedPreambleIds);
   if (agentSettings.ownerId !== agentId) {
     throw new CommandRequestValidationError('agentSettings must be owned by agentId');
   }
@@ -496,6 +532,7 @@ export function parseStartChatCommandRequest(value: unknown): StartChatCommandRe
     ...(parentChatId === undefined ? {} : { parentChatId }),
     agentId,
     projectPath: requiredString(body, 'projectPath'),
+    ...(executorId === undefined ? {} : { executorId }),
     model: requiredString(body, 'model'),
     apiProviderId: optionalNullableString(body, 'apiProviderId'),
     modelEndpointId: optionalNullableString(body, 'modelEndpointId'),
@@ -507,7 +544,29 @@ export function parseStartChatCommandRequest(value: unknown): StartChatCommandRe
     ...(images === undefined ? {} : { images }),
     tags: normalizeTags(Array.isArray(body.tags) ? body.tags : []),
     ...(userMessagePresentation === undefined ? {} : { userMessagePresentation }),
+    ...(orderedPreambleIds === undefined ? {} : { orderedPreambleIds }),
   };
+}
+
+function optionalOrderedPreambleIds(value: unknown): readonly PreambleId[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new CommandRequestValidationError('orderedPreambleIds must be an array');
+  }
+  if (value.length > PREAMBLE_MAX_COUNT) {
+    throw new CommandRequestValidationError('orderedPreambleIds is too long');
+  }
+  const ids: PreambleId[] = [];
+  for (const item of value) {
+    if (!isPreambleId(item)) {
+      throw new CommandRequestValidationError('orderedPreambleIds contains an invalid preamble ID');
+    }
+    if (ids.includes(item)) {
+      throw new CommandRequestValidationError('orderedPreambleIds contains a duplicate ID');
+    }
+    ids.push(item);
+  }
+  return ids;
 }
 
 function clientChatStartOrigin(value: unknown): ClientChatStartOrigin {
@@ -551,6 +610,7 @@ export function parseAgentRunCommandRequest(value: unknown): AgentRunCommandRequ
     );
   }
   const expectedAgentId = optionalNonEmptyString(body, 'expectedAgentId');
+  const expectedAgentOwnershipEpoch = optionalNonEmptyString(body, 'expectedAgentOwnershipEpoch');
   const permissionFallbackPolicy = body.permissionFallbackPolicy;
   if (
     permissionFallbackPolicy !== undefined
@@ -582,52 +642,13 @@ export function parseAgentRunCommandRequest(value: unknown): AgentRunCommandRequ
     ...(modelEndpointId === undefined ? {} : { modelEndpointId }),
     ...(modelProtocol === undefined ? {} : { modelProtocol }),
     ...(expectedAgentId === undefined ? {} : { expectedAgentId }),
+    ...(expectedAgentOwnershipEpoch === undefined ? {} : { expectedAgentOwnershipEpoch }),
     ...(tagsToAdd === undefined ? {} : { tagsToAdd }),
     ...(permissionFallbackPolicy === 'require-explicit-bypass'
       ? { permissionFallbackPolicy }
       : {}),
     ...(handoff === undefined ? {} : { handoff }),
     ...(userMessagePresentation === undefined ? {} : { userMessagePresentation }),
-  };
-}
-
-function optionalAgentHandoffRequest(value: unknown): AgentHandoffRequest | undefined {
-  if (value === undefined) return undefined;
-  const handoff = requestRecord(value);
-  const target = requestRecord(handoff.target);
-  const agentId = requiredString(target, 'agentId');
-  const model = requiredString(target, 'model');
-  const apiProviderId = optionalNullableString(target, 'apiProviderId');
-  const modelEndpointId = optionalNullableString(target, 'modelEndpointId');
-  const modelProtocol = optionalApiProtocol(target.modelProtocol);
-  if (modelEndpointId !== undefined && modelEndpointId !== null && apiProviderId == null) {
-    throw new CommandRequestValidationError(
-      'handoff.target.apiProviderId is required with modelEndpointId',
-    );
-  }
-  const permissionMode = optionalPermissionMode(target.permissionMode);
-  const thinkingMode = optionalThinkingMode(target.thinkingMode);
-  const agentSettings = optionalAgentSettings(target.agentSettings, 'handoff.target.agentSettings');
-  if (agentSettings && agentSettings.ownerId !== agentId) {
-    throw new CommandRequestValidationError(
-      'handoff.target.agentSettings must be owned by handoff.target.agentId',
-    );
-  }
-  return {
-    target: {
-      agentId,
-      model,
-      ...(apiProviderId === undefined ? {} : { apiProviderId }),
-      ...(modelEndpointId === undefined ? {} : { modelEndpointId }),
-      ...(modelProtocol === undefined ? {} : { modelProtocol }),
-      ...(permissionMode === undefined ? {} : { permissionMode }),
-      ...(thinkingMode === undefined ? {} : { thinkingMode }),
-      ...(agentSettings === undefined ? {} : { agentSettings }),
-    },
-    expectedAgentOwnershipEpoch: requiredString(
-      handoff,
-      'expectedAgentOwnershipEpoch',
-    ),
   };
 }
 
@@ -657,44 +678,6 @@ export function parseForkRunCommandRequest(value: unknown): ForkRunCommandReques
     modelEndpointId: optionalNullableString(body, 'modelEndpointId'),
     modelProtocol: optionalApiProtocol(body.modelProtocol),
   };
-}
-
-export function parseForkChatCommandRequest(value: unknown): ForkChatCommandRequest {
-  const body = requestRecord(value);
-  const upToOrdinal = body.upToOrdinal;
-  const transcriptViewId = optionalNonEmptyString(body, 'transcriptViewId');
-  if (
-    upToOrdinal !== undefined
-    && (!Number.isSafeInteger(upToOrdinal) || Number(upToOrdinal) <= 0)
-  ) {
-    throw new CommandRequestValidationError('upToOrdinal must be a positive integer');
-  }
-  if (transcriptViewId !== undefined && upToOrdinal === undefined) {
-    throw new CommandRequestValidationError('transcriptViewId requires upToOrdinal');
-  }
-  if (upToOrdinal !== undefined && transcriptViewId === undefined) {
-    throw new CommandRequestValidationError('upToOrdinal requires transcriptViewId');
-  }
-  const allowHandoffFork = parseHandoffForkConsent(body);
-  return {
-    sourceChatId: requiredChatId(body, 'sourceChatId'),
-    chatId: requiredChatId(body, 'chatId'),
-    ...(upToOrdinal === undefined ? {} : { upToOrdinal: Number(upToOrdinal) }),
-    ...(allowHandoffFork ? { allowHandoffFork: true } : {}),
-    ...(transcriptViewId === undefined ? {} : { transcriptViewId }),
-  };
-}
-
-function parseHandoffForkConsent(body: Record<string, unknown>): true | undefined {
-  const consent = body.allowHandoffFork;
-  if (consent !== undefined && typeof consent !== 'boolean') {
-    throw new CommandRequestValidationError('allowHandoffFork must be a boolean');
-  }
-  return consent === true ? true : undefined;
-}
-
-export function parseDeleteChatCommandRequest(value: unknown): DeleteChatCommandRequest {
-  return { chatId: requiredChatId(requestRecord(value), 'chatId') };
 }
 
 export function parseQueueEntryCreateCommandRequest(value: unknown): QueueEntryCreateCommandRequest {
@@ -834,17 +817,6 @@ export function parseQueueEntrySteerCommandRequest(value: unknown): QueueEntrySt
   };
 }
 
-export function parseGoalControlCommandRequest(value: unknown): GoalControlCommandRequest {
-  const body = requestRecord(value);
-  return {
-    clientRequestId: requiredCommandCorrelationId(body, 'clientRequestId'),
-    clientMessageId: requiredCommandCorrelationId(body, 'clientMessageId'),
-    chatId: requiredChatId(body, 'chatId'),
-    transcriptViewId: requiredString(body, 'transcriptViewId'),
-    content: requiredContent(body, 'content'),
-  };
-}
-
 export function parseQueueMutationRequest(value: unknown): QueueMutationRequest {
   return { chatId: requiredChatId(requestRecord(value), 'chatId') };
 }
@@ -861,7 +833,14 @@ export function parsePermissionDecisionCommandRequest(value: unknown): Permissio
   const body = requestRecord(value);
   if (typeof body.allow !== 'boolean') throw new CommandRequestValidationError('allow must be a boolean');
   if (typeof body.alwaysAllow !== 'boolean') throw new CommandRequestValidationError('alwaysAllow must be a boolean');
-  const response = optionalRecord(body.response, 'response');
+  let response = optionalRecord(body.response, 'response');
+  if (response?.type === 'ask-user-question-response') {
+    const normalized = normalizeAskUserQuestionDecisionResponse(response);
+    if (!normalized) {
+      throw new CommandRequestValidationError('response contains an invalid structured answer');
+    }
+    response = normalized;
+  }
   const control = parseChatTransientControlAction(body.control);
   if (!control) throw new CommandRequestValidationError('control is invalid');
   const chatId = requiredChatId(body, 'chatId');
@@ -909,9 +888,14 @@ export function parseCompactCommandRequest(value: unknown): CompactCommandReques
 
 export function parseProjectPathPatchRequest(value: unknown): ProjectPathPatchRequest {
   const body = requestRecord(value);
+  const expectedExecutorId = requiredString(body, 'expectedExecutorId');
+  if (!isExecutorId(expectedExecutorId)) throw new CommandRequestValidationError('expectedExecutorId is invalid');
   return {
     chatId: requiredChatId(body, 'chatId'),
     projectPath: requiredString(body, 'projectPath'),
+    expectedExecutorId,
+    expectedAgentOwnershipEpoch: requiredString(body, 'expectedAgentOwnershipEpoch'),
+    expectedProjectPath: requiredString(body, 'expectedProjectPath'),
   };
 }
 
@@ -925,39 +909,6 @@ function contentOrImages(
     throw new CommandRequestValidationError(`${field} or images are required`);
   }
   return value;
-}
-
-function optionalPermissionMode(value: unknown): PermissionMode | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (!isPermissionMode(value)) {
-    throw new CommandRequestValidationError('permissionMode is invalid');
-  }
-  return value;
-}
-
-function optionalThinkingMode(value: unknown): ThinkingMode | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (!isThinkingMode(value)) {
-    throw new CommandRequestValidationError('thinkingMode is invalid');
-  }
-  return value;
-}
-
-function optionalApiProtocol(value: unknown): ApiProtocol | null | undefined {
-  if (value === undefined || value === null) return value;
-  if (value === 'anthropic-messages' || value === 'openai-compatible') return value;
-  throw new CommandRequestValidationError('modelProtocol is invalid');
-}
-
-function requiredAgentSettings(value: unknown, field: string): AgentSettingsEnvelope {
-  const parsed = parseAgentSettingsEnvelope(value);
-  if (!parsed) throw new CommandRequestValidationError(`${field} is invalid`);
-  return parsed;
-}
-
-function optionalAgentSettings(value: unknown, field: string): AgentSettingsEnvelope | undefined {
-  if (value === undefined || value === null) return undefined;
-  return requiredAgentSettings(value, field);
 }
 
 function optionalImages(value: unknown): AgentCommandImage[] | undefined {

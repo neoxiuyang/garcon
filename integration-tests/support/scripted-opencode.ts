@@ -11,7 +11,7 @@ import { Database } from 'bun:sqlite';
 import { readdirSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AgentSettingsEnvelope } from '../../common/agent-integration.js';
 import type {
   AgentRunCommandRequest,
@@ -21,7 +21,7 @@ import {
   FakeChatCompletionsModel,
   type ChatCompletionsFault,
 } from './fake-chat-completions-model.js';
-import type { IntegrationDirectories } from './integration-fixture.js';
+import type { IntegrationDirectories, IntegrationFixture } from './integration-fixture.js';
 import { waitForPersistedNativeSession } from './persisted-chat.js';
 import {
   buildOpenCodeProviderEnvironment,
@@ -52,7 +52,7 @@ export const OPENCODE_TEST_THINKING_MODE = 'none';
 export const OPENCODE_TEST_REASONING_MODEL_ID = 'fake-reasoning';
 export const OPENCODE_TEST_REASONING_MODEL = `${OPENCODE_TEST_PROVIDER}/${OPENCODE_TEST_REASONING_MODEL_ID}`;
 
-// OpenCode 1.18.22 makes one initial request plus five retries for retryable failures.
+// OpenCode 1.18.31 makes one initial request plus five retries for retryable failures.
 // https://github.com/anomalyco/opencode/blob/2b72179c663cadcb54f54d9f19221b3fb3d11fb6/packages/opencode/src/session/retry.ts#L31-L31
 export const OPENCODE_RETRY_EXHAUSTION_REQUEST_COUNT = 6;
 
@@ -75,7 +75,7 @@ const OPENCODE_AGENT_SETTINGS: AgentSettingsEnvelope = {
   values: {},
 };
 
-// OpenCode 1.18.22 schedules an @opencode-ai/plugin install for every config directory and
+// OpenCode 1.18.31 schedules an @opencode-ai/plugin install for every config directory and
 // skips reification only when node_modules exists and package.json plus package-lock.json
 // already declare the pinned plugin. Seeding these bytes keeps provider runtime offline; the
 // loopback npm registry trap turns any future attempt into an otherRequests() violation.
@@ -108,6 +108,7 @@ export interface OpenCodePaths {
   xdgCache: string;
   npmCache: string;
   managedConfig: string;
+  sessionIdentityProbePlugin: string;
   temp: string;
 }
 
@@ -128,6 +129,7 @@ export function openCodePaths(directories: IntegrationDirectories): OpenCodePath
     xdgCache: join(root, 'xdg-cache'),
     npmCache: join(root, 'npm-cache'),
     managedConfig: join(root, 'managed-config'),
+    sessionIdentityProbePlugin: join(root, 'session-identity-probe-plugin.js'),
     temp: join(root, 'tmp'),
   };
 }
@@ -218,7 +220,7 @@ function assertFixtureOwnedPaths(paths: OpenCodePaths, fixtureRoot: string): voi
   }
 }
 
-// OpenCode 1.18.22 has no hermetic override for macOS managed-preference plist reads, so the
+// OpenCode 1.18.31 has no hermetic override for macOS managed-preference plist reads, so the
 // real-binary tier runs on Linux only; unit coverage remains cross-platform.
 export function assertScriptedOpenCodePlatform(platform: NodeJS.Platform = process.platform): void {
   if (platform !== 'linux') {
@@ -246,6 +248,10 @@ export function startScriptedOpenCodeTestEnvironment(options: {
   proxy?: boolean;
   platform?: NodeJS.Platform;
   reasoningModel?: boolean;
+  sessionIdentityProbe?: {
+    ambientSessionId: string;
+    userPluginMarker: string;
+  };
   subagentDepth?: number;
 } = {}): ScriptedOpenCodeTestEnvironment {
   assertScriptedOpenCodePlatform(options.platform);
@@ -299,6 +305,16 @@ export function startScriptedOpenCodeTestEnvironment(options: {
     if (options.proxy) {
       environment.GARCON_TEST_OPENCODE_PROXY_DIR = paths.proxy;
     }
+    if (options.sessionIdentityProbe) {
+      environment.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+        formatter: false,
+        plugin: [[
+          pathToFileURL(paths.sessionIdentityProbePlugin).href,
+          { marker: options.sessionIdentityProbe.userPluginMarker },
+        ]],
+      });
+      environment.OPENCODE_SESSION_ID = options.sessionIdentityProbe.ambientSessionId;
+    }
     return environment;
   };
 
@@ -332,6 +348,16 @@ export function startScriptedOpenCodeTestEnvironment(options: {
       }), null, 2), {
         mode: 0o600,
       });
+      if (options.sessionIdentityProbe) {
+        await writeFile(paths.sessionIdentityProbePlugin, [
+          'export const SessionIdentityProbe = async (_input, options) => ({',
+          "  'shell.env': async (_hook, output) => {",
+          '    output.env.GARCON_TEST_USER_PLUGIN = options.marker;',
+          '  },',
+          '});',
+          '',
+        ].join('\n'), { mode: 0o600 });
+      }
       await writeOpenCodePluginSeed(paths.globalConfig);
       await writeOpenCodeSupervisorShim(paths.bin);
       const version = await verifyPinnedBinaryVersion({
@@ -472,6 +498,11 @@ export async function writeOpenCodePluginSeed(globalConfigDir: string): Promise<
   for (const [name, contents] of Object.entries(OPENCODE_PLUGIN_SEED_FILES)) {
     await writeFile(join(globalConfigDir, name), contents);
   }
+}
+
+export async function readExecutionSupervisorStates(fixture: IntegrationFixture): Promise<OpenCodeProcessState[]> {
+  return (await readSupervisorStates(fixture.executionDirs))
+    .filter(record => fixture.executionProcessIds.has(record.parentPid));
 }
 
 export async function readSupervisorStates(

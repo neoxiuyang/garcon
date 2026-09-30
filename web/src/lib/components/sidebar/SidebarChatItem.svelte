@@ -13,7 +13,7 @@
 		DropdownMenuContent,
 	} from '$lib/components/ui/dropdown-menu';
 	import { canUseForkAction } from '$lib/chat/actions/fork-at-message-action.js';
-	import SidebarChatSummary from './SidebarChatSummary.svelte';
+	import ChatSummary from '../chat/ChatSummary.svelte';
 	import {
 		DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
 		type SidebarDisplayOptions,
@@ -21,6 +21,7 @@
 	import SidebarChatMenu from './SidebarChatMenu.svelte';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
 	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy.js';
 	import { WORKSPACE_DRAG_MIME } from '$lib/workspace/window-dnd.svelte.js';
 	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 
@@ -42,6 +43,7 @@
 		onStartRenameChat: (chat: ChatSessionRecord) => void;
 		onTogglePinned: (chatId: string) => void;
 		onToggleArchive: (chatId: string) => void;
+		isArchiveMutationPending?: boolean;
 		onShowDetails: (chat: ChatSessionRecord) => void;
 		onForkChat: (sourceChatId: string) => void;
 		onShareChat: (chat: ChatSessionRecord) => void;
@@ -54,7 +56,7 @@
 		onMoveToBottom?: () => void;
 		onSortChatOrder?: (sortKey: ChatOrderSortKey) => void;
 		onOpenInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
-		newWindowBlocked?: boolean;
+		newWindowEdges: WorkspaceSplitAdmissions;
 	}
 
 	let {
@@ -75,6 +77,7 @@
 		onStartRenameChat,
 		onTogglePinned,
 		onToggleArchive,
+		isArchiveMutationPending = false,
 		onShowDetails,
 		onForkChat,
 		onShareChat,
@@ -86,7 +89,7 @@
 		onMoveToBottom,
 		onSortChatOrder,
 		onOpenInNewWindow,
-		newWindowBlocked = false,
+		newWindowEdges,
 	}: SidebarChatItemProps = $props();
 
 	let isProcessing = $derived(session.isProcessing);
@@ -157,9 +160,11 @@
 	}
 
 	const appShell = getAppShell();
-	const modelCatalog = getModelCatalog();
+	const rootModelCatalog = getModelCatalog();
+	const modelCatalog = $derived(rootModelCatalog.forExecutor(session.executorId));
 	const windowDnd = getWorkspaceWindowDnd();
 	const canFork = $derived(modelCatalog.supportsFork(agentId));
+	const hasChatPlacement = $derived(windowDnd.hasChatPlacement(session.id));
 	const canForkNow = $derived(
 		canUseForkAction({
 			supportsFork: canFork,
@@ -266,8 +271,9 @@
 
 {#snippet chatSummary()}
 	<div class="relative flex-1 min-w-0">
-		<SidebarChatSummary
+		<ChatSummary
 			{session}
+			variant="sidebar"
 			{isSelected}
 			{currentTime}
 			showTimestamp={true}
@@ -401,9 +407,11 @@
 						{onMoveToBottom}
 						{onSortChatOrder}
 						{onOpenInNewWindow}
-						{newWindowBlocked}
+						{newWindowEdges}
+						{hasChatPlacement}
 						{onTogglePinned}
 						{onToggleArchive}
+						{isArchiveMutationPending}
 						onRename={requestRename}
 						onDetails={requestDetails}
 						onShare={() => onShareChat(session)}

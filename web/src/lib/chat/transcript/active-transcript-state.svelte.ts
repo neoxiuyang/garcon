@@ -10,7 +10,7 @@ import {
 	ChatTranscriptCache,
 	type ChatTranscriptApplyResult,
 	type ChatTranscriptSnapshot,
-} from './chat-transcript-cache.svelte';
+} from './chat-transcript-cache.svelte.ts';
 import type {
 	ConversationTranscriptOverlayMutation,
 	ConversationTranscriptOverlayView,
@@ -25,12 +25,16 @@ import {
 	mergeTranscriptEntriesByOrdinal,
 	retainTranscriptEntries,
 	retainedEarlierPageCursor,
-	type TranscriptPageApplicationGate,
 	type TranscriptPageLoadResult,
 	type TranscriptWindowLoadResult,
 	type TranscriptWindowTarget,
 } from './transcript-page-progress.js';
-import { TranscriptPageLoader } from './transcript-page-loader.js';
+import { TranscriptPageLoader, type TranscriptPageLoadOptions } from './transcript-page-loader.js';
+import {
+	loadTranscriptRowPage,
+	type TranscriptRowTarget,
+	type TranscriptRowWindowResult,
+} from './transcript-row-navigation.js';
 import {
 	collapseBackwardTranscriptDemand,
 	loadTranscriptPageDemand,
@@ -351,8 +355,10 @@ export class ActiveTranscriptState extends ActiveTranscriptPresentationState imp
 			this.transcriptViewId = restored.transcriptViewId;
 			this.entries = retainTranscriptEntries(restored.messages, 'later');
 			this.lastOrdinal = restored.lastOrdinal;
+			this.loadedThroughOrdinal = restored.lastOrdinal;
 			this.nextBeforeOrdinal = restored.nextBeforeOrdinal;
 			this.hasEarlierMessages = restored.nextBeforeOrdinal !== null;
+			this.hasLaterMessages = false;
 		}
 		if (entriesChanged) {
 			this.clearLocalNotices(noticeRevision);
@@ -711,16 +717,16 @@ export class ActiveTranscriptState extends ActiveTranscriptPresentationState imp
 
 	async loadEarlierPage(
 		chatId: string,
-		applicationGate?: TranscriptPageApplicationGate,
+		options?: TranscriptPageLoadOptions,
 	): Promise<TranscriptPageLoadResult> {
-		return this.#pageLoader.load('earlier', chatId, applicationGate);
+		return this.#pageLoader.load('earlier', chatId, options);
 	}
 
 	async loadLaterPage(
 		chatId: string,
-		applicationGate?: TranscriptPageApplicationGate,
+		options?: TranscriptPageLoadOptions,
 	): Promise<TranscriptPageLoadResult> {
-		return this.#pageLoader.load('later', chatId, applicationGate);
+		return this.#pageLoader.load('later', chatId, options);
 	}
 
 	invalidatePendingHistoryLoad(): void {
@@ -729,6 +735,38 @@ export class ActiveTranscriptState extends ActiveTranscriptPresentationState imp
 
 	invalidatePendingWindowNavigation(): void {
 		this.#windowNavigationEpoch += 1;
+	}
+
+	suspendForParking(): boolean {
+		const chatId = this.activeChatId;
+		if (!chatId || !this.transcriptViewId || this.entries.length === 0) return false;
+		const cached = this.transcriptCache.readAppliedCursor(chatId);
+		if (!cached || cached.stale || cached.transcriptViewId !== this.transcriptViewId) {
+			return false;
+		}
+
+		this.#loadEpoch += 1;
+		this.#windowNavigationEpoch += 1;
+		this.#invalidatePageLoad();
+		const buffered = this.#snapshotBuffer ?? [];
+		this.#snapshotBuffer = null;
+		this.isLoadingMessages = false;
+		for (const batch of buffered) {
+			if (batch.transcriptViewId !== this.transcriptViewId) return false;
+			const result = this.#applyCommittedAppend(
+				chatId,
+				batch.transcriptViewId,
+				batch.messages,
+				batch.firstOrdinal,
+				batch.lastOrdinal,
+				batch.resendCandidates,
+				batch.noticeRevision,
+				{ status: 'applied', changed: true, lastOrdinal: batch.lastOrdinal },
+			);
+			if (result !== 'applied') return false;
+		}
+		this.loadStatus = 'loaded';
+		return this.lastOrdinal === cached.lastOrdinal;
 	}
 
 	#invalidatePageLoad(): void {
@@ -821,26 +859,7 @@ export class ActiveTranscriptState extends ActiveTranscriptPresentationState imp
 					: 'invalidated';
 			}
 
-			this.expandedVisibleStartOrdinal = null;
-			this.windowRevision += 1;
-			const { retainedMessages, nextBeforeOrdinal } = retainedWindow(
-				page.messages,
-				'earlier',
-				page.nextBeforeOrdinal,
-			);
-			this.entries = retainedMessages;
-			this.lastOrdinal = page.lastOrdinal;
-			this.nextBeforeOrdinal = nextBeforeOrdinal;
-			this.loadedThroughOrdinal = page.pageNewestOrdinal;
-			this.hasEarlierMessages = nextBeforeOrdinal !== null;
-			this.hasLaterMessages = page.pageNewestOrdinal < page.lastOrdinal;
-			this.visibleMessageCount = retainedMessages.length;
-			if (this.hasLaterMessages) {
-				this.isUserScrolledUp = true;
-			}
-			this.loadStatus = page.messages.length === 0 ? 'empty' : 'loaded';
-			this.loadError = null;
-			this.feedMutations.record('replacement');
+			this.#replaceWindowPage(page);
 			return 'loaded';
 		} catch (error) {
 			if (
@@ -854,6 +873,58 @@ export class ActiveTranscriptState extends ActiveTranscriptPresentationState imp
 			console.error(`Error loading ${target} messages:`, error);
 			return 'failed';
 		}
+	}
+
+	async navigateToRow(
+		target: TranscriptRowTarget,
+		signal: AbortSignal,
+		ownsNavigation: () => boolean,
+	): Promise<TranscriptRowWindowResult> {
+		if (signal.aborted || !ownsNavigation() || this.activeChatId !== target.chatId)
+			return 'cancelled';
+		if (!this.transcriptViewId) throw new Error('Transcript has not loaded');
+		if (this.transcriptViewId !== target.transcriptViewId) return 'view-changed';
+		if (this.#snapshotBuffer) return 'unavailable';
+		const windowEpoch = ++this.#windowNavigationEpoch;
+		const loadEpoch = this.#beginLoadEpoch();
+		this.#invalidatePageLoad();
+		const ownsWindow = () =>
+			!signal.aborted &&
+			ownsNavigation() &&
+			this.activeChatId === target.chatId &&
+			windowEpoch === this.#windowNavigationEpoch;
+		const result = await loadTranscriptRowPage(target, signal);
+		if (!ownsWindow()) return 'cancelled';
+		if (loadEpoch !== this.#loadEpoch) return 'unavailable';
+		if (this.transcriptViewId !== target.transcriptViewId || result.kind === 'view-changed')
+			return 'view-changed';
+		if (result.kind !== 'loaded') return result.kind;
+		this.#replaceWindowPage({
+			...result.page,
+			lastOrdinal: Math.max(this.lastOrdinal, result.page.lastOrdinal),
+		});
+		return 'loaded';
+	}
+
+	#replaceWindowPage(page: TranscriptPage): void {
+		this.expandedVisibleStartOrdinal = null;
+		this.windowRevision += 1;
+		const { retainedMessages, nextBeforeOrdinal } = retainedWindow(
+			page.messages,
+			'earlier',
+			page.nextBeforeOrdinal,
+		);
+		this.entries = retainedMessages;
+		this.lastOrdinal = page.lastOrdinal;
+		this.nextBeforeOrdinal = nextBeforeOrdinal;
+		this.loadedThroughOrdinal = page.pageNewestOrdinal;
+		this.hasEarlierMessages = nextBeforeOrdinal !== null;
+		this.hasLaterMessages = page.pageNewestOrdinal < page.lastOrdinal;
+		this.visibleMessageCount = retainedMessages.length;
+		if (this.hasLaterMessages) this.isUserScrolledUp = true;
+		this.loadStatus = page.messages.length === 0 ? 'empty' : 'loaded';
+		this.loadError = null;
+		this.feedMutations.record('replacement');
 	}
 
 	#beginLoadEpoch(): number {

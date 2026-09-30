@@ -8,8 +8,8 @@ async function openRemoteSettings(app: SpaDriver): Promise<void> {
   await app.clickButton('More actions');
   await app.waitForMenuItemEnabled('Settings');
   await app.clickMenuItem('Settings');
-  await app.waitForButton('Remote Settings');
-  await app.clickButton('Remote Settings');
+  await app.waitForButton('General');
+  await app.clickButton('General');
 }
 
 async function setSwitch(
@@ -59,6 +59,9 @@ describe('Lightpanda agent command settings', () => {
       );
 
       await setSwitch(fixture.page, '#send-message-enabled', false);
+      await setSwitch(fixture.page, '#start-agent-enabled', false);
+      await setSwitch(fixture.page, '#resume-agent-enabled', false);
+      await setSwitch(fixture.page, '#schedule-enabled', false);
       await setSwitch(fixture.page, '#agent-commands-enabled', false);
       await fixture.page.waitForFunction(
         () => document.querySelector('#send-message-enabled') === null,
@@ -98,6 +101,10 @@ describe('Lightpanda agent command settings', () => {
         enabled: true,
         chatIdDiscovery: true,
         sendMessage: false,
+        startAgent: false,
+        resumeAgent: false,
+        schedule: false,
+        tickets: true,
       });
       fixture.assertNoBrowserErrors();
     });

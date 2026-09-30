@@ -1,5 +1,5 @@
 import { Terminal, type ITheme } from '@xterm/xterm';
-import '@xterm/xterm/css/xterm.css';
+import terminalStylesheetUrl from '@xterm/xterm/css/xterm.css?url';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { copyToClipboard } from '$lib/utils/clipboard';
@@ -14,9 +14,33 @@ import {
 } from '$lib/terminal/runtime/terminal-font.js';
 import * as m from '$lib/paraglide/messages.js';
 
+let stylesheetPromise: Promise<void> | null = null;
+const MAX_QUEUED_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+function loadTerminalStylesheet(): Promise<void> {
+	if (stylesheetPromise) return stylesheetPromise;
+	const link = document.createElement('link');
+	link.rel = 'stylesheet';
+	link.href = terminalStylesheetUrl;
+	link.dataset.terminalRuntimeStylesheet = '';
+	stylesheetPromise = new Promise<void>((resolve, reject) => {
+		link.addEventListener('load', () => resolve(), { once: true });
+		link.addEventListener('error', () => reject(new Error(m.terminal_unavailable())), {
+			once: true,
+		});
+		document.head.append(link);
+	}).catch((error) => {
+		stylesheetPromise = null;
+		link.remove();
+		throw error;
+	});
+	return stylesheetPromise;
+}
+
 export interface TerminalRuntimeOptions {
 	onInput(data: string): void;
 	onResize(size: { cols: number; rows: number }): void;
+	onOutputDrained(): void;
 	initialTheme: ITheme;
 	fontResolver?: TerminalFontResolver;
 }
@@ -24,6 +48,13 @@ export interface TerminalRuntimeOptions {
 export interface TerminalRendererAttachment {
 	lease: number;
 	ready: Promise<void>;
+}
+
+export async function createTerminalRuntime(
+	options: TerminalRuntimeOptions,
+): Promise<TerminalRuntime> {
+	await loadTerminalStylesheet();
+	return new TerminalRuntime(options);
 }
 
 export class TerminalRuntime {
@@ -42,6 +73,7 @@ export class TerminalRuntime {
 	#pasteCleanup: (() => void) | null = null;
 	#focusCleanup: (() => void) | null = null;
 	#disposed = false;
+	#queuedOutputBytes = 0;
 
 	isFocused = $state(false);
 	clipboardMessage = $state('');
@@ -56,6 +88,7 @@ export class TerminalRuntime {
 			fontFamily: TERMINAL_FALLBACK_FONT_FAMILY,
 			fontWeight: 400,
 			fontWeightBold: 700,
+			minimumContrastRatio: 4.5,
 			allowProposedApi: true,
 			allowTransparency: false,
 			tabStopWidth: 2,
@@ -139,8 +172,17 @@ export class TerminalRuntime {
 		this.scheduleFit();
 	}
 
-	write(data: string): void {
-		this.terminal.write(data);
+	write(data: string): boolean {
+		const bytes = data.length * 2;
+		if (this.#disposed) throw new Error('Terminal runtime is disposed');
+		if (bytes > MAX_QUEUED_OUTPUT_BYTES) throw new Error('Terminal renderer capacity exceeded');
+		if (this.#queuedOutputBytes + bytes > MAX_QUEUED_OUTPUT_BYTES) return false;
+		this.#queuedOutputBytes += bytes;
+		this.terminal.write(data, () => {
+			this.#queuedOutputBytes -= bytes;
+			if (!this.#disposed && this.#queuedOutputBytes === 0) this.#options.onOutputDrained();
+		});
+		return true;
 	}
 
 	applyTheme(theme: ITheme): void {

@@ -11,6 +11,7 @@ import type { ChatProcessingPhase } from '$shared/chat-types';
 export type ChatStatus = 'draft' | 'running';
 
 export interface ChatStartupConfig {
+	executorId?: string;
 	agentId: SessionAgentId;
 	model: string;
 	apiProviderId?: string | null;
@@ -22,14 +23,14 @@ export interface ChatStartupConfig {
 	firstMessage: string;
 	initialImages?: File[];
 	tags?: string[];
+	orderedPreambleIds?: readonly string[];
 }
 
 export interface ChatSessionRecord {
+	executorId?: string | null;
 	id: string;
 	parentChat: ParentChatRef | null;
 	projectPath: string;
-	effectiveProjectKey: string | null;
-	projectIdentityState: 'pending' | 'available';
 	orderGroup: ChatOrderGroup | null;
 	title: string;
 	agentId: SessionAgentId;

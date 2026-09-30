@@ -10,6 +10,11 @@ import type { GitQuickSummaryReady } from '$lib/api/git.js';
 import { ImageAttachmentState } from '$lib/chat/composer/image-attachment.svelte.js';
 import { chatDraftStorageKey, LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence.js';
 import * as snippetsApi from '$lib/api/snippets';
+import * as commandsApi from '$lib/api/commands.js';
+import { PromptComposerHeightState } from '../prompt-composer-height-state.svelte.js';
+import type { ProjectResolutionResponse, ProjectTarget } from '$shared/project-resolution';
+import { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
+import { localExecutor, remoteExecutor } from '$lib/executors/__tests__/fixtures';
 
 const appCss = readFileSync('src/app.css', 'utf8');
 
@@ -76,11 +81,239 @@ describe('PromptComposer focus', () => {
 		localStorage.removeItem(LOCAL_STORAGE_KEYS.composerHeight);
 	});
 
+	it('loads a cold remote catalog and blocks click and Enter until it is validated, including reconnect', async () => {
+		const catalog = new ModelCatalogStore();
+		const remote = catalog.forExecutor(remoteExecutor.id);
+		remote.invalidate();
+		const coldLoad = Promise.withResolvers<void>();
+		const reconnectLoad = Promise.withResolvers<void>();
+		const load = vi
+			.fn()
+			.mockReturnValueOnce(coldLoad.promise)
+			.mockReturnValueOnce(reconnectLoad.promise);
+		vi.spyOn(remote, 'refreshIfStale').mockImplementation(async () => {
+			if (!remote.isValidated) {
+				await load();
+				remote.lastValidatedAt = Date.now();
+			}
+		});
+		vi.spyOn(catalog, 'refreshIfStale').mockResolvedValue();
+		const onsubmit = vi.fn();
+		render(PromptComposerTestHost, {
+			selectedExecutorId: remoteExecutor.id,
+			executors: [localExecutor, remoteExecutor],
+			catalog,
+			onsubmit,
+		});
+		const textarea = screen.getByRole('textbox');
+		await fireEvent.input(textarea, { target: { value: 'Synthetic remote input' } });
+		const send = screen.getByRole<HTMLButtonElement>('button', { name: 'Loading models...' });
+		expect(send.title).toBe('Loading models...');
+		expect(screen.queryByText('Loading models...')).toBeNull();
+		await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+		expect(send.disabled).toBe(true);
+		await fireEvent.click(send);
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		expect(onsubmit).not.toHaveBeenCalled();
+		coldLoad.resolve();
+		await waitFor(() => expect(send.disabled).toBe(false));
+		expect(send.getAttribute('aria-label')).toBe('Send message');
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		expect(onsubmit).toHaveBeenCalledTimes(1);
+
+		remote.invalidate();
+		await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+		expect(send.disabled).toBe(true);
+		expect(send.getAttribute('aria-label')).toBe('Loading models...');
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		expect(onsubmit).toHaveBeenCalledTimes(1);
+		reconnectLoad.resolve();
+		await waitFor(() => expect(send.disabled).toBe(false));
+		await fireEvent.click(send);
+		expect(onsubmit).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['offline', 'cold-catalog'])(
+		'allows controller commands through click, Enter and steer shortcut with %s',
+		async (availability) => {
+			const catalog = new ModelCatalogStore();
+			const remote = catalog.forExecutor(remoteExecutor.id);
+			remote.invalidate();
+			vi.spyOn(catalog, 'refreshIfStale').mockResolvedValue();
+			vi.spyOn(remote, 'refreshIfStale').mockResolvedValue();
+			const onsubmit = vi.fn();
+			const onSteerPreferredSubmit = vi.fn();
+			render(PromptComposerTestHost, {
+				selectedExecutorId: remoteExecutor.id,
+				executors: [
+					localExecutor,
+					{
+						...remoteExecutor,
+						availability: availability === 'offline' ? 'offline' : 'ready',
+					},
+				],
+				catalog,
+				onsubmit,
+				onSteerPreferredSubmit,
+			});
+			const textarea = screen.getByRole('textbox');
+			for (const text of [
+				'/rename Synthetic title',
+				'/move top',
+				'/tag add urgent',
+				'/in 1h Synthetic follow-up',
+			]) {
+				onsubmit.mockClear();
+				onSteerPreferredSubmit.mockClear();
+				await fireEvent.input(textarea, { target: { value: text } });
+				const send = screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' });
+				expect(send.disabled).toBe(false);
+				await fireEvent.click(send);
+				await fireEvent.keyDown(textarea, { key: 'Enter' });
+				await fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+				expect(onsubmit).toHaveBeenCalledTimes(2);
+				expect(onSteerPreferredSubmit).toHaveBeenCalledOnce();
+			}
+			onsubmit.mockClear();
+			onSteerPreferredSubmit.mockClear();
+			await fireEvent.input(textarea, { target: { value: '/compact' } });
+			await fireEvent.keyDown(textarea, { key: 'Enter' });
+			await fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+			expect(onsubmit).not.toHaveBeenCalled();
+			expect(onSteerPreferredSubmit).not.toHaveBeenCalled();
+		},
+	);
+
+	it('keeps offline draft commands gated across click, Enter and the steer shortcut', async () => {
+		const onsubmit = vi.fn();
+		const onSteerPreferredSubmit = vi.fn();
+		render(PromptComposerTestHost, {
+			selectedStatus: 'draft',
+			selectedExecutorId: remoteExecutor.id,
+			executors: [localExecutor, { ...remoteExecutor, availability: 'offline' }],
+			onsubmit,
+			onSteerPreferredSubmit,
+		});
+		const textarea = screen.getByRole('textbox');
+		for (const text of [
+			'/rename Synthetic title',
+			'/move top',
+			'/tag add urgent',
+			'/in 1h Synthetic follow-up',
+		]) {
+			await fireEvent.input(textarea, { target: { value: text } });
+			const send = screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' });
+			expect(send.disabled).toBe(true);
+			await fireEvent.click(send);
+			await fireEvent.keyDown(textarea, { key: 'Enter' });
+			await fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+		}
+		expect(onsubmit).not.toHaveBeenCalled();
+		expect(onSteerPreferredSubmit).not.toHaveBeenCalled();
+	});
+
+	it('keeps remote submission blocked after catalog failure and offers an explicit retry', async () => {
+		const catalog = new ModelCatalogStore();
+		const remote = catalog.forExecutor(remoteExecutor.id);
+		remote.invalidate();
+		vi.spyOn(catalog, 'refreshIfStale').mockResolvedValue();
+		vi.spyOn(remote, 'refreshIfStale').mockImplementation(async () => {
+			if (remote.lastValidatedAt === null) remote.error = 'Catalog unavailable';
+		});
+		const retry = vi.spyOn(remote, 'forceRefresh').mockImplementation(async () => {
+			remote.error = null;
+			remote.lastValidatedAt = Date.now();
+		});
+		const onsubmit = vi.fn();
+		const onAvailabilityNoticeChange = vi.fn();
+		const { container } = render(PromptComposerTestHost, {
+			selectedExecutorId: remoteExecutor.id,
+			executors: [localExecutor, remoteExecutor],
+			catalog,
+			onsubmit,
+			onAvailabilityNoticeChange,
+		});
+		const textarea = screen.getByRole('textbox');
+		const surface = container.querySelector<HTMLElement>('[data-composer]')!;
+		const surfaceMarkup = surface.className;
+		await fireEvent.input(textarea, { target: { value: 'Synthetic retry input' } });
+		await screen.findByText('Catalog unavailable');
+		const notice = container.querySelector('[data-composer-availability-notice="catalog-failed"]');
+		expect(notice?.textContent).toContain('Failed to load model catalog');
+		expect(notice?.contains(surface)).toBe(false);
+		expect(surface.contains(notice)).toBe(false);
+		expect(notice?.parentElement?.contains(surface)).toBe(true);
+		expect(surface.querySelector('[role="status"]')).toBeNull();
+		expect(surface.className).toBe(surfaceMarkup);
+		expect(onAvailabilityNoticeChange).toHaveBeenLastCalledWith(true);
+		expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' }).disabled).toBe(
+			true,
+		);
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		expect(onsubmit).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(retry).toHaveBeenCalledOnce();
+		expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' }).disabled).toBe(
+			false,
+		);
+		expect(container.querySelector('[data-composer-availability-notice]')).toBeNull();
+		expect(onAvailabilityNoticeChange).toHaveBeenLastCalledWith(false);
+		expect(screen.getByRole('textbox')).toBe(textarea);
+		expect(surface.className).toBe(surfaceMarkup);
+	});
+
+	it('submits file mentions with click and Enter when the ready executor has no Files capability', async () => {
+		const catalog = new ModelCatalogStore();
+		catalog.forExecutor(remoteExecutor.id).lastValidatedAt = Date.now();
+		vi.spyOn(catalog, 'refreshIfStale').mockResolvedValue();
+		vi.spyOn(catalog.forExecutor(remoteExecutor.id), 'refreshIfStale').mockResolvedValue();
+		const onsubmit = vi.fn();
+		render(PromptComposerTestHost, {
+			selectedExecutorId: remoteExecutor.id,
+			executors: [localExecutor, remoteExecutor],
+			catalog,
+			onsubmit,
+		});
+		const textarea = screen.getByRole<HTMLTextAreaElement>('textbox');
+		const text = 'Read @README.md';
+		await inputAtCaret(textarea, text, text.length);
+		const send = screen.getByRole<HTMLButtonElement>('button', { name: 'Send message' });
+		expect(send.disabled).toBe(false);
+		await fireEvent.click(send);
+		expect(onsubmit).toHaveBeenCalledTimes(1);
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		expect(onsubmit).toHaveBeenCalledTimes(2);
+	});
+
+	it('refreshes again when an unvalidated catalog is invalidated during its first load', async () => {
+		const catalog = new ModelCatalogStore();
+		const remote = catalog.forExecutor(remoteExecutor.id);
+		remote.invalidate();
+		const pending = Promise.withResolvers<void>();
+		const refresh = vi.spyOn(remote, 'refreshIfStale').mockReturnValue(pending.promise);
+		vi.spyOn(catalog, 'refreshIfStale').mockResolvedValue();
+		render(PromptComposerTestHost, {
+			selectedExecutorId: remoteExecutor.id,
+			executors: [localExecutor, remoteExecutor],
+			catalog,
+		});
+		try {
+			await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+			expect(remote.lastValidatedAt).toBeNull();
+			remote.invalidate();
+			await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+			expect(
+				screen.getByRole<HTMLButtonElement>('button', { name: 'Loading models...' }).disabled,
+			).toBe(true);
+		} finally {
+			pending.resolve();
+		}
+	});
+
 	it('renders without a surface shadow', () => {
 		const { container } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 		});
 		const composer = container.querySelector('[data-composer]');
 
@@ -88,12 +321,27 @@ describe('PromptComposer focus', () => {
 		expect(composer?.className).not.toContain('shadow-sm');
 	});
 
+	it('measures content once after an input update', async () => {
+		const fitToContent = vi.spyOn(PromptComposerHeightState.prototype, 'fitToContent');
+		try {
+			render(PromptComposerTestHost, { selectedChatId: 'chat-single-input-measurement' });
+			const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+			await waitFor(() => expect(fitToContent).toHaveBeenCalled());
+			fitToContent.mockClear();
+
+			await fireEvent.input(textarea, { target: { value: 'First line\nSecond line' } });
+
+			await waitFor(() => expect(fitToContent).toHaveBeenCalledOnce());
+		} finally {
+			fitToContent.mockRestore();
+		}
+	});
+
 	it('keeps manual resizing live after content auto-expands while the selected chat is processing', async () => {
 		const { rerender } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: true,
-			isSubmitting: false,
 		});
 		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
 		const slider = screen.getByRole('slider', { name: 'Resize message composer' });
@@ -119,7 +367,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: true,
-			isSubmitting: false,
 			quickCommitRefreshing: true,
 		});
 		expect(textarea.style.height).toBe('160px');
@@ -387,6 +634,33 @@ describe('PromptComposer focus', () => {
 		expect(onsubmit).not.toHaveBeenCalled();
 	});
 
+	it.each([false, true])(
+		'uses the shared submission gate for bare /goal with admission pending=%s',
+		async (directAdmissionPending) => {
+			const commands = vi.spyOn(commandsApi, 'getSlashCommands').mockResolvedValue([]);
+			try {
+				const onsubmit = vi.fn();
+				render(PromptComposerTestHost, {
+					selectedAgentId: 'codex',
+					directAdmissionPending,
+					onsubmit,
+				});
+				const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+				await inputAtCaret(textarea, '/goal', 5);
+				await screen.findByText('No matching commands');
+
+				await fireEvent.keyDown(textarea, { key: 'Enter' });
+				expect(onsubmit).toHaveBeenCalledTimes(directAdmissionPending ? 0 : 1);
+				expect(textarea.value).toBe('/goal');
+
+				await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+				expect(onsubmit).toHaveBeenCalledTimes(directAdmissionPending ? 0 : 2);
+			} finally {
+				commands.mockRestore();
+			}
+		},
+	);
+
 	it('resizes and reveals a draft block appended from another surface', async () => {
 		const { rerender } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-append',
@@ -428,7 +702,6 @@ describe('PromptComposer focus', () => {
 		const { rerender } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 		});
 		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
 
@@ -440,7 +713,6 @@ describe('PromptComposer focus', () => {
 		await rerender({
 			selectedChatId: 'chat-2',
 			selectedStatus: 'running',
-			isSubmitting: false,
 		});
 		await nextAnimationFrame();
 		expect(document.activeElement).toBe(outsideButton);
@@ -585,7 +857,7 @@ describe('PromptComposer focus', () => {
 		const { rerender } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'draft',
-			isSubmitting: true,
+			directAdmissionPending: true,
 			focusRequestToken: 0,
 		});
 		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
@@ -596,7 +868,7 @@ describe('PromptComposer focus', () => {
 		await rerender({
 			selectedChatId: 'chat-1',
 			selectedStatus: 'draft',
-			isSubmitting: true,
+			directAdmissionPending: true,
 			focusRequestToken: 1,
 		});
 		await nextAnimationFrame();
@@ -607,7 +879,7 @@ describe('PromptComposer focus', () => {
 		await rerender({
 			selectedChatId: 'chat-1',
 			selectedStatus: 'draft',
-			isSubmitting: false,
+			directAdmissionPending: false,
 			focusRequestToken: 1,
 		});
 		await expectComposerFocus(textarea);
@@ -672,7 +944,6 @@ describe('PromptComposer focus', () => {
 		const { rerender } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 			quickCommitTrayVisible: true,
 			quickCommitSummary: quickSummary(),
 			quickCommitRefreshing: false,
@@ -686,7 +957,6 @@ describe('PromptComposer focus', () => {
 		await rerender({
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 			quickCommitTrayVisible: true,
 			quickCommitSummary: quickSummary({ fingerprint: 'v1:refreshing' }),
 			quickCommitRefreshing: true,
@@ -702,7 +972,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: true,
-			isSubmitting: false,
 			quickCommitTrayVisible: false,
 		});
 		const composer = container.querySelector('[data-composer]');
@@ -727,7 +996,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: false,
-			isSubmitting: false,
 			quickCommitTrayVisible: true,
 			quickCommitSummary: quickSummary(),
 		});
@@ -749,7 +1017,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: false,
-			isSubmitting: false,
 			reduceMotion: false,
 		});
 		const frame = container.querySelector('[data-composer]')?.parentElement;
@@ -764,7 +1031,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: true,
-			isSubmitting: false,
 			reduceMotion: false,
 		});
 		expect(frame?.className).toContain('composer-thinking-active');
@@ -776,7 +1042,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: true,
-			isSubmitting: false,
 			reduceMotion: true,
 		});
 		expect(frame?.className).toContain('composer-thinking-active');
@@ -809,8 +1074,8 @@ describe('PromptComposer focus', () => {
 		expect(staticTreatmentRule?.groups?.body).toContain(
 			'--composer-thinking-status-border: hsl(var(--composer-thinking-static-start));',
 		);
-		expect(motionAllowedRule?.groups?.body).toContain(
-			'--composer-thinking-animation: composer-thinking-border-pulse 2.4s ease-in-out infinite;',
+		expect(motionAllowedRule?.groups?.body).toMatch(
+			/--composer-thinking-animation: composer-thinking-border-pulse var\(--processing-pulse-duration\)\s+ease-in-out infinite;/,
 		);
 		expect(motionAllowedRule?.groups?.body).not.toContain('composer-thinking-static-start');
 	});
@@ -822,7 +1087,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: true,
-			isSubmitting: false,
 			quickCommitTrayVisible: false,
 			quickCommitSummary: quickSummary({ additions: 3, deletions: 1 }),
 			onAbort,
@@ -853,7 +1117,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
 			selectedIsProcessing: true,
-			isSubmitting: false,
 			quickCommitTrayVisible: false,
 			quickCommitSummary: quickSummary({
 				changedFiles: 0,
@@ -880,7 +1143,6 @@ describe('PromptComposer focus', () => {
 		const { rerender } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 			isVisible: false,
 			focusRequestToken: 1,
 		});
@@ -897,7 +1159,6 @@ describe('PromptComposer focus', () => {
 		await rerender({
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 			isVisible: true,
 			focusRequestToken: 1,
 		});
@@ -908,7 +1169,6 @@ describe('PromptComposer focus', () => {
 		const { rerender } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 			focusRequestToken: 0,
 		});
 		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
@@ -919,7 +1179,6 @@ describe('PromptComposer focus', () => {
 		await rerender({
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 			focusRequestToken: 1,
 		});
 		await expectComposerFocus(textarea);
@@ -932,7 +1191,6 @@ describe('PromptComposer focus', () => {
 		render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 			selectableAgents: ['claude', 'codex'],
 			recentAgentSettings: [
 				{
@@ -1075,7 +1333,6 @@ describe('PromptComposer focus', () => {
 			selectedChatId: 'chat-1',
 			selectedAgentId: 'amp',
 			selectedStatus: 'running',
-			isSubmitting: false,
 		});
 		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
 
@@ -1085,11 +1342,26 @@ describe('PromptComposer focus', () => {
 		expect(screen.queryByText('/fork')).toBeNull();
 	});
 
+	it('keeps completion project resolution stable across selected chat record updates', async () => {
+		const { component, rerender } = render(PromptComposerTestHost, {
+			selectedChatId: 'chat-completion-resolution',
+			selectedStatus: 'running',
+			selectedIsProcessing: false,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: '/' } });
+		await waitFor(() => expect(component.getProjectResolutionRequestCount()).toBe(1));
+
+		await rerender({ selectedIsProcessing: true });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(component.getProjectResolutionRequestCount()).toBe(1);
+	});
+
 	it('offers /in only for an existing chat', async () => {
 		const { unmount } = render(PromptComposerTestHost, {
 			selectedChatId: 'chat-1',
 			selectedStatus: 'running',
-			isSubmitting: false,
 		});
 		let textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
 		await fireEvent.input(textarea, { target: { value: '/in' } });
@@ -1099,7 +1371,6 @@ describe('PromptComposer focus', () => {
 		render(PromptComposerTestHost, {
 			selectedChatId: 'chat-draft',
 			selectedStatus: 'draft',
-			isSubmitting: false,
 		});
 		textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
 		await fireEvent.input(textarea, { target: { value: '/in' } });
@@ -1109,9 +1380,11 @@ describe('PromptComposer focus', () => {
 	it('expands /s for review and sends only on a second explicit submit', async () => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'Review the API in /workspace/project',
 		});
@@ -1150,9 +1423,11 @@ describe('PromptComposer focus', () => {
 	it('uses a new-chat expansion context for a local draft', async () => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'draft expansion',
 		});
@@ -1172,6 +1447,7 @@ describe('PromptComposer focus', () => {
 				arguments: { type: 'default' },
 				context: {
 					type: 'new-chat',
+					executorId: 'local',
 					chatId: '1787471053739199',
 					projectPath: '/workspace/project',
 				},
@@ -1183,9 +1459,11 @@ describe('PromptComposer focus', () => {
 	it('distinguishes omitted slash arguments from an explicit empty value', async () => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValue({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'expanded',
 		});
@@ -1259,14 +1537,49 @@ describe('PromptComposer focus', () => {
 
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
 		await pending.promise;
 		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(textarea.value).toBe('/snippet review cancellable');
+	});
+
+	it('lets Escape cancel project resolution before snippet expansion starts', async () => {
+		const pending = deferredProjectResolution();
+		let signal!: AbortSignal;
+		let requestedTarget!: ProjectTarget;
+		const fetchProjectResolution = vi.fn((target: ProjectTarget, requestSignal: AbortSignal) => {
+			signal = requestSignal;
+			requestedTarget = target;
+			return pending.promise;
+		});
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-snippet-resolution-cancel',
+			selectedStatus: 'running',
+			fetchProjectResolution,
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: '/snippet review cancellable' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+		await screen.findByRole('button', { name: 'Expanding snippet' });
+		expect(snippetsApi.expandSnippet).not.toHaveBeenCalled();
+
+		await fireEvent.keyDown(textarea, { key: 'Escape' });
+		expect(signal.aborted).toBe(true);
+		pending.resolve({
+			target: requestedTarget,
+			resolution: { kind: 'available', effectiveProjectKey: requestedTarget.projectPath },
+		});
+		await pending.promise;
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Send message' })).toBeTruthy());
+
+		expect(snippetsApi.expandSnippet).not.toHaveBeenCalled();
 		expect(textarea.value).toBe('/snippet review cancellable');
 	});
 
@@ -1295,9 +1608,11 @@ describe('PromptComposer focus', () => {
 		expect(onsubmit).not.toHaveBeenCalled();
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -1310,9 +1625,11 @@ describe('PromptComposer focus', () => {
 	it('inserts a menu-selected snippet at the current selection without sending', async () => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'EXPANDED',
 		});
@@ -1371,9 +1688,11 @@ describe('PromptComposer focus', () => {
 		await fireEvent.input(textarea, { target: { value: 'User edit wins' } });
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -1397,6 +1716,7 @@ describe('PromptComposer focus', () => {
 		await fireEvent.click(await screen.findByRole('menuitem', { name: /Snippets/ }));
 		await fireEvent.click(await screen.findByRole('option', { name: /^review/ }));
 		await screen.findByRole('button', { name: 'Expanding snippet' });
+		await waitFor(() => expect(snippetsApi.expandSnippet).toHaveBeenCalledOnce());
 
 		const attachment = new File(['image'], 'dropped.png', { type: 'image/png' });
 		const dropTarget = textarea.closest('[role="region"]');
@@ -1408,9 +1728,11 @@ describe('PromptComposer focus', () => {
 		expect(expansionOptions?.signal?.aborted).toBe(true);
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -1423,9 +1745,11 @@ describe('PromptComposer focus', () => {
 	it('opens from an inline trigger and replaces only the captured span', async () => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'EXPANDED',
 		});
@@ -1452,6 +1776,56 @@ describe('PromptComposer focus', () => {
 				shortName: 'review',
 				arguments: { type: 'value', value: '' },
 				context: { type: 'chat', chatId: 'chat-inline-snippet' },
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+	});
+
+	it('inserts a named preamble from the palette without collecting snippet arguments', async () => {
+		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
+			success: true,
+			source: 'preamble',
+			sourceId: '00000000-0000-4000-8000-000000000001',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'manual',
+			contextExecutorId: 'local',
+			contextProjectPath: '/workspace/project',
+			expandedText: 'PREAMBLE',
+		});
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-preamble-snippet',
+			selectedStatus: 'running',
+			preambleSnapshot: {
+				revision: 1,
+				preambles: [
+					{
+						id: '00000000-0000-4000-8000-000000000001',
+						enabled: false,
+						title: 'Manual',
+						snippetShortName: 'manual',
+						content: 'Literal {{arguments}} for {{chat_id}}',
+						scope: { type: 'global' },
+						agentIds: [],
+						tagFilter: { mode: 'any', tags: [] },
+						createdAt: '2026-01-01T00:00:00.000Z',
+						updatedAt: '2026-01-01T00:00:00.000Z',
+					},
+				],
+			},
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await inputAtCaret(textarea, 'Before ;;manual after', 'Before ;;manual'.length);
+		const option = await screen.findByRole('option', { name: /^manual\b/ });
+		expect(option.textContent).toContain('preamble');
+		await fireEvent.click(option);
+
+		await waitFor(() => expect(textarea.value).toBe('Before PREAMBLE after'));
+		expect(screen.queryByRole('textbox', { name: 'Arguments' })).toBeNull();
+		expect(snippetsApi.expandSnippet).toHaveBeenCalledWith(
+			{
+				shortName: 'manual',
+				arguments: { type: 'value', value: '' },
+				context: { type: 'chat', chatId: 'chat-preamble-snippet' },
 			},
 			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
@@ -1544,7 +1918,9 @@ describe('PromptComposer focus', () => {
 		);
 
 		await inputAtCaret(textarea, ';;reviewx', 9);
-		expect(screen.queryByRole('dialog', { name: 'Insert Snippet' })).toBeNull();
+		await waitFor(() =>
+			expect(screen.queryByRole('dialog', { name: 'Insert Snippet' })).toBeNull(),
+		);
 	});
 
 	it('retries failed inline arguments against the original trigger span', async () => {
@@ -1552,9 +1928,11 @@ describe('PromptComposer focus', () => {
 			.mockRejectedValueOnce(new Error('server unavailable'))
 			.mockResolvedValueOnce({
 				success: true,
-				snippetId: 'snippet-review',
-				snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+				source: 'snippet',
+				sourceId: 'snippet-review',
+				sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 				shortName: 'review',
+				contextExecutorId: 'local',
 				contextProjectPath: '/workspace/project',
 				expandedText: 'EXPANDED',
 			});
@@ -1598,17 +1976,21 @@ describe('PromptComposer focus', () => {
 		expect(screen.getByRole('button', { name: 'Send message' })).toBeTruthy();
 	});
 
-	it('rejects a menu expansion when the selected snippet identity changed', async () => {
+	it.each([
+		['source', { source: 'preamble' as const, sourceId: 'snippet-review' }],
+		['ID', { source: 'snippet' as const, sourceId: 'replacement-review' }],
+	])('rejects a menu expansion when the selected snippet %s changed', async (change, identity) => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'replacement-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			...identity,
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
 		render(PromptComposerTestHost, {
-			selectedChatId: 'chat-snippet-replaced',
+			selectedChatId: `chat-snippet-changed-${change}`,
 			selectedStatus: 'running',
 		});
 		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
@@ -1628,9 +2010,11 @@ describe('PromptComposer focus', () => {
 	it('rejects a menu expansion when the selected snippet was edited in place', async () => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-02T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-02T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not apply',
 		});
@@ -1720,9 +2104,11 @@ describe('PromptComposer focus', () => {
 	it('rejects a response expanded for an intervening server project path', async () => {
 		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/two',
 			expandedText: 'must not apply',
 		});
@@ -1744,6 +2130,119 @@ describe('PromptComposer focus', () => {
 		expect(textarea.value).toBe('Keep this draft');
 	});
 
+	it('rejects a slash expansion resolved for another project path', async () => {
+		vi.mocked(snippetsApi.expandSnippet).mockResolvedValueOnce({
+			success: true,
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
+			shortName: 'review',
+			contextExecutorId: 'local',
+			contextProjectPath: '/workspace/two',
+			expandedText: 'must not apply',
+		});
+		render(PromptComposerTestHost, {
+			selectedChatId: 'chat-snippet-response-path',
+			selectedStatus: 'running',
+			projectPath: '/workspace/one',
+		});
+		const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: '/snippet review keep this' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Send message' })).toBeTruthy());
+		expect(textarea.value).toBe('/snippet review keep this');
+	});
+
+	it.each(['missing', 'request-failed'])(
+		'prioritizes executor, project (%s), then catalog notices across disconnect and recovery without losing the draft',
+		async (failure) => {
+			const catalog = new ModelCatalogStore();
+			const remote = catalog.forExecutor(remoteExecutor.id);
+			remote.invalidate();
+			remote.error = 'Synthetic catalog failure';
+			vi.spyOn(remote, 'refreshIfStale').mockResolvedValue();
+			vi.spyOn(catalog, 'refreshIfStale').mockResolvedValue();
+			let pathAvailable = false;
+			const fetchProjectResolution = vi.fn(
+				async (target: ProjectTarget): Promise<ProjectResolutionResponse> => {
+					if (!pathAvailable && failure === 'request-failed')
+						throw new Error('Synthetic project check failure');
+					return {
+						target,
+						resolution: pathAvailable
+							? { kind: 'available', effectiveProjectKey: target.projectPath }
+							: { kind: 'unavailable', reason: 'not-found' },
+					};
+				},
+			);
+			const { component, container } = render(PromptComposerTestHost, {
+				selectedExecutorId: remoteExecutor.id,
+				executors: [localExecutor, remoteExecutor],
+				catalog,
+				fetchProjectResolution,
+			});
+			const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+			await fireEvent.input(textarea, { target: { value: '/synthetic-preserved-draft' } });
+			await screen.findByText('Project folder unavailable');
+			expect(screen.queryByText('Synthetic catalog failure')).toBeNull();
+			expect(screen.queryByRole('listbox')).toBeNull();
+			component.applyExecutors([localExecutor, { ...remoteExecutor, availability: 'offline' }]);
+			await screen.findByText('Worker is unavailable.');
+			expect(container.querySelector('[data-project-availability-notice]')).toBeNull();
+			expect(screen.queryByText('Synthetic catalog failure')).toBeNull();
+			expect(screen.queryByRole('listbox')).toBeNull();
+			component.applyExecutors([localExecutor]);
+			await screen.findByText("This chat's executor is no longer configured.");
+			expect(screen.queryByText('Project folder unavailable')).toBeNull();
+			pathAvailable = true;
+			component.applyExecutors([localExecutor, remoteExecutor]);
+			await waitFor(() => expect(fetchProjectResolution).toHaveBeenCalledTimes(2));
+			await screen.findByText('Synthetic catalog failure');
+			expect(screen.queryByText('Project folder unavailable')).toBeNull();
+			remote.error = null;
+			remote.lastValidatedAt = Date.now();
+			await waitFor(() => expect(screen.queryByText('Synthetic catalog failure')).toBeNull());
+			expect(screen.getByRole('textbox')).toBe(textarea);
+			expect(textarea.value).toBe('/synthetic-preserved-draft');
+		},
+	);
+
+	it.each(['/', '@'])(
+		'presents unavailable project recovery actions instead of the %s completion menu',
+		async (trigger) => {
+			const fetchProjectResolution = vi.fn(async (target: ProjectTarget) => ({
+				target,
+				resolution: { kind: 'unavailable' as const, reason: 'not-found' as const },
+			}));
+			const onChooseProjectFolder = vi.fn();
+			const { container } = render(PromptComposerTestHost, {
+				selectedChatId: 'chat-project-unavailable',
+				selectedStatus: 'running',
+				chatMaxWidth: 'small',
+				fetchProjectResolution,
+				onChooseProjectFolder,
+			});
+			const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+			await fireEvent.input(textarea, { target: { value: trigger } });
+
+			await screen.findByText('Project folder unavailable');
+			expect(screen.queryByRole('listbox')).toBeNull();
+			const notice = container.querySelector('[data-project-availability-notice]');
+			const noticeContent = notice?.querySelector<HTMLElement>('[role="status"]');
+			const noticeFrame = notice?.parentElement;
+			expect(noticeContent?.className).toContain('mx-auto');
+			expect(noticeFrame?.querySelector('[data-composer]')).toBeTruthy();
+			expect(noticeFrame?.className).toContain('w-full');
+			expect(noticeFrame?.className).toContain('lg:mx-auto');
+			expect(noticeFrame?.className).toContain('lg:max-w-3xl');
+			await fireEvent.click(screen.getByRole('button', { name: 'Choose folder' }));
+			expect(onChooseProjectFolder).toHaveBeenCalledWith('chat-project-unavailable');
+			await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+			await waitFor(() => expect(fetchProjectResolution).toHaveBeenCalledTimes(2));
+		},
+	);
+
 	it('reports a missing project path instead of swallowing a snippet command', async () => {
 		render(PromptComposerTestHost, {
 			selectedChatId: 'chat-snippet-missing-path',
@@ -1755,7 +2254,7 @@ describe('PromptComposer focus', () => {
 
 		await fireEvent.keyDown(textarea, { key: 'Enter' });
 
-		await screen.findByText('Project path is required.');
+		await screen.findByText('Snippet expansion failed: Project path is required.');
 		expect(snippetsApi.expandSnippet).not.toHaveBeenCalled();
 		expect(textarea.value).toBe('/snippet review this');
 	});
@@ -1778,9 +2277,11 @@ describe('PromptComposer focus', () => {
 		});
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/project',
 			expandedText: 'must not cross chats',
 		});
@@ -1811,9 +2312,11 @@ describe('PromptComposer focus', () => {
 		await waitFor(() => expect(textarea.readOnly).toBe(false));
 		pending.resolve({
 			success: true,
-			snippetId: 'snippet-review',
-			snippetUpdatedAt: '2026-01-01T00:00:00.000Z',
+			source: 'snippet',
+			sourceId: 'snippet-review',
+			sourceUpdatedAt: '2026-01-01T00:00:00.000Z',
 			shortName: 'review',
+			contextExecutorId: 'local',
 			contextProjectPath: '/workspace/one',
 			expandedText: 'must not cross project paths',
 		});
@@ -1830,4 +2333,15 @@ function deferredSnippetExpansion() {
 		resolve = done;
 	});
 	return { promise, resolve };
+}
+
+function deferredProjectResolution() {
+	let resolve!: (value: ProjectResolutionResponse) => void;
+	const promise = new Promise<ProjectResolutionResponse>((done) => {
+		resolve = done;
+	});
+	return {
+		promise,
+		resolve,
+	};
 }

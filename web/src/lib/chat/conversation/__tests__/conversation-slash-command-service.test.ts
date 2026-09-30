@@ -6,6 +6,8 @@ import { ApiError } from '$lib/api/client.js';
 import { AssistantMessage } from '$shared/chat-types';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
 import type { LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
+import type { ChatTagReconciliationKind } from '$lib/chat/sessions/chat-sessions-contract.js';
+import { ChatTagMutationBlockedError } from '$lib/chat/sessions/chat-tag-mutation-result.js';
 import {
 	ConversationSlashCommandService,
 	type ConversationSlashCommandDeps,
@@ -20,7 +22,6 @@ vi.mock('$lib/api/chats.js', () => ({
 	runChat: vi.fn(),
 	steerChat: vi.fn(),
 	steerQueuedEntry: vi.fn(),
-	submitGoalControl: vi.fn(),
 	startChat: vi.fn(),
 }));
 
@@ -48,8 +49,6 @@ function createChat(overrides: Partial<ChatSessionRecord> = {}): ChatSessionReco
 	return {
 		id: 'chat-1',
 		projectPath: '/workspace/project',
-		effectiveProjectKey: '/workspace/project',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title: 'Chat',
 		agentId: 'claude',
@@ -103,6 +102,8 @@ function createServerEntry(id: string) {
 		canReloadFromNativeHistory: false,
 	};
 }
+
+type SlashCommandModelCatalog = ReturnType<ConversationSlashCommandDeps['modelCatalogForExecutor']>;
 
 function createDeps(chat = createChat()) {
 	const cursor = { transcriptViewId: 'view-1', lastOrdinal: 9 };
@@ -164,14 +165,47 @@ function createDeps(chat = createChat()) {
 			orderGroup: 'normal',
 			changed: true,
 		}),
-		setChatTags: vi.fn(async (chatId: string, tags: string[]) => {
-			const current = sessions.byId[chatId];
-			if (!current) return false;
-			sessions.byId[chatId] = { ...current, tags };
-			return true;
-		}),
+		tagReconciliationKind: vi.fn((_chatId: string): ChatTagReconciliationKind => null),
+		applyChatTagDelta: vi.fn(
+			async (request: {
+				chatId: string;
+				addTags?: readonly string[];
+				removeTags?: readonly string[];
+			}) => {
+				const current = sessions.byId[request.chatId];
+				if (!current) throw new Error('Chat not found');
+				const removed = new Set(request.removeTags ?? []);
+				const tags = [
+					...new Set([
+						...current.tags.filter((tag) => !removed.has(tag)),
+						...(request.addTags ?? []),
+					]),
+				].sort();
+				const before = new Set(current.tags);
+				const after = new Set(tags);
+				sessions.byId[request.chatId] = { ...current, tags };
+				return {
+					success: true as const,
+					chatId: request.chatId,
+					tags,
+					addedTags: tags.filter((tag) => !before.has(tag)),
+					removedTags: current.tags.filter((tag) => !after.has(tag)),
+				};
+			},
+		),
 		upsertServerChat: vi.fn(),
 		setSelectedChatId: vi.fn(),
+	};
+	const modelCatalog = {
+		selectionFor: vi.fn<SlashCommandModelCatalog['selectionFor']>((_agentId, model) => ({
+			model,
+			apiProviderId: null,
+			modelEndpointId: null,
+			modelProtocol: null,
+		})),
+		supportsFork: vi.fn(() => false),
+		supportsForkWhileRunning: vi.fn(() => false),
+		supportsSteering: vi.fn(() => false),
 	};
 	const deps = {
 		sessions,
@@ -196,27 +230,14 @@ function createDeps(chat = createChat()) {
 			beginTurn: vi.fn(),
 			setCurrentChatId: vi.fn(),
 		},
-		modelCatalog: {
-			selectionFor: vi.fn(
-				(_agentId, model): ReturnType<ConversationSlashCommandDeps['modelCatalog']['selectionFor']> => ({
-					model,
-					apiProviderId: null,
-					modelEndpointId: null,
-					modelProtocol: null,
-				}),
-			),
-			supportsFork: vi.fn(() => false),
-			supportsForkWhileRunning: vi.fn(() => false),
-			supportsSteering: vi.fn(() => false),
-			supportsGoals: vi.fn(() => false),
-		},
+		modelCatalogForExecutor: vi.fn((_executorId: string) => modelCatalog),
 		navigation: { navigateToChat: vi.fn() },
 		refetchTranscript: vi.fn().mockResolvedValue(undefined),
 		confirmHandoffFork: vi.fn().mockResolvedValue(true),
 		scrollToBottom: vi.fn(),
 	} satisfies ConversationSlashCommandDeps;
 	return {
-		deps,
+		deps: { ...deps, modelCatalog },
 		composerState,
 		appendLocalNotice,
 		appendLocalNoticeForChat,
@@ -246,7 +267,6 @@ describe('ConversationSlashCommandService', () => {
 			text: '/steer Focus on the failing assertion',
 			images: [],
 			ownsComposer: true,
-			handoffPending: false,
 		});
 
 		expect(result).toEqual({ kind: 'steer', content: 'Focus on the failing assertion' });
@@ -261,7 +281,6 @@ describe('ConversationSlashCommandService', () => {
 			text: '/steer Focus here',
 			images: [] as File[],
 			ownsComposer: true,
-			handoffPending: false,
 		};
 
 		expect(service.dispatchSubmission(input)).toEqual({ kind: 'handled', outcome: 'rejected' });
@@ -277,40 +296,6 @@ describe('ConversationSlashCommandService', () => {
 			'error',
 			'Remove attachments before steering the active turn.',
 		);
-
-		input.images = [];
-		input.handoffPending = true;
-		expect(service.dispatchSubmission(input)).toEqual({ kind: 'handled', outcome: 'rejected' });
-		expect(appendLocalNotice).toHaveBeenLastCalledWith(
-			'error',
-			'Wait for the current work and queued messages to finish before handing this chat to another agent.',
-		);
-	});
-
-	it('keeps active goal controls distinct from ordinary goal submissions', () => {
-		const chat = createChat({ agentId: 'codex', isProcessing: true });
-		const { deps } = createDeps(chat);
-		deps.modelCatalog.supportsGoals.mockReturnValue(true);
-		const service = new ConversationSlashCommandService(deps);
-		const input = {
-			chatId: 'chat-1',
-			chat,
-			text: '/goal pause',
-			images: [],
-			ownsComposer: true,
-			handoffPending: false,
-		};
-
-		expect(service.dispatchSubmission(input)).toEqual({
-			kind: 'goal-control',
-			content: '/goal pause',
-		});
-
-		chat.isProcessing = false;
-		expect(service.dispatchSubmission(input)).toEqual({
-			kind: 'continue',
-			content: '/goal pause',
-		});
 	});
 
 	it('restores rename text and attachments when rename fails', async () => {
@@ -393,6 +378,23 @@ describe('ConversationSlashCommandService', () => {
 		expect(composerState.restoreDraftIfRevision).toHaveReturnedWith(true);
 	});
 
+	it('leaves former goal commands on the ordinary submission path', () => {
+		const chat = createChat({ agentId: 'codex' });
+		const { deps, composerState } = createDeps(chat);
+		const service = new ConversationSlashCommandService(deps);
+
+		expect(
+			service.dispatchSubmission({
+				chatId: chat.id,
+				chat,
+				text: '/goal pause',
+				images: [],
+				ownsComposer: true,
+			}),
+		).toEqual({ kind: 'continue', content: '/goal pause' });
+		expect(composerState.clearAfterSubmit).not.toHaveBeenCalled();
+	});
+
 	it('claims a busy move command, clears immediately, and appends its source notice', async () => {
 		const chat = createChat({ isProcessing: true, processingPhase: 'running' });
 		const { deps, composerState, appendLocalNotice } = createDeps(chat);
@@ -406,7 +408,6 @@ describe('ConversationSlashCommandService', () => {
 			text: '/move top',
 			images: [],
 			ownsComposer: true,
-			handoffPending: false,
 		});
 
 		expect(dispatch.kind).toBe('handled');
@@ -441,7 +442,6 @@ describe('ConversationSlashCommandService', () => {
 			text: '/MOVE BOTTOM ',
 			images: [],
 			ownsComposer: true,
-			handoffPending: false,
 		});
 
 		expect(dispatch.kind).toBe('handled');
@@ -470,7 +470,6 @@ describe('ConversationSlashCommandService', () => {
 				text: input.text,
 				images: input.images,
 				ownsComposer: true,
-				handoffPending: false,
 			});
 
 			expect(dispatch.kind).toBe('handled');
@@ -609,22 +608,20 @@ describe('ConversationSlashCommandService', () => {
 			text: composerState.inputText,
 			images: [],
 			ownsComposer: true,
-			handoffPending: false,
 		});
 
 		expect(dispatch.kind).toBe('handled');
 		if (dispatch.kind !== 'handled') throw new Error('tag command was not handled');
 		await expect(dispatch.outcome).resolves.toBe('accepted');
-		expect(deps.sessions.setChatTags).toHaveBeenCalledWith(chat.id, [
-			'existing',
-			'review',
-			'urgent',
-		]);
+		expect(deps.sessions.applyChatTagDelta).toHaveBeenCalledWith({
+			chatId: chat.id,
+			addTags: ['existing', 'urgent'],
+		});
 		expect(appendLocalNotice).toHaveBeenCalledWith('info', 'Added tags: urgent.');
 		expect(composerState.inputText).toBe('');
 	});
 
-	it('accepts adding only existing tags without issuing a mutation', async () => {
+	it('lets the server confirm adding only existing tags', async () => {
 		const chat = createChat({ tags: ['existing'] });
 		const { deps, appendLocalNotice } = createDeps(chat);
 
@@ -637,23 +634,44 @@ describe('ConversationSlashCommandService', () => {
 		);
 
 		expect(result).toBe('accepted');
-		expect(deps.sessions.setChatTags).not.toHaveBeenCalled();
+		expect(deps.sessions.applyChatTagDelta).toHaveBeenCalledWith({
+			chatId: chat.id,
+			addTags: ['existing'],
+		});
 		expect(appendLocalNotice).toHaveBeenCalledWith('info', 'Tags are already up to date.');
 	});
 
 	it('serializes overlapping tag additions and rebases the second mutation', async () => {
 		const chat = createChat();
 		const { deps, composerState, appendLocalNotice } = createDeps(chat);
-		const first = deferred<boolean>();
-		deps.sessions.setChatTags
-			.mockImplementationOnce(async (chatId, tags) => {
-				const updated = await first.promise;
-				if (updated) deps.sessions.byId[chatId] = { ...deps.sessions.byId[chatId], tags };
-				return updated;
+		const first = deferred<void>();
+		deps.sessions.applyChatTagDelta
+			.mockImplementationOnce(async (request) => {
+				await first.promise;
+				deps.sessions.byId[request.chatId] = {
+					...deps.sessions.byId[request.chatId],
+					tags: ['alpha'],
+				};
+				return {
+					success: true,
+					chatId: request.chatId,
+					tags: ['alpha'],
+					addedTags: ['alpha'],
+					removedTags: [],
+				};
 			})
-			.mockImplementationOnce(async (chatId, tags) => {
-				deps.sessions.byId[chatId] = { ...deps.sessions.byId[chatId], tags };
-				return true;
+			.mockImplementationOnce(async (request) => {
+				deps.sessions.byId[request.chatId] = {
+					...deps.sessions.byId[request.chatId],
+					tags: ['alpha', 'beta'],
+				};
+				return {
+					success: true,
+					chatId: request.chatId,
+					tags: ['alpha', 'beta'],
+					addedTags: ['beta'],
+					removedTags: [],
+				};
 			});
 		const service = new ConversationSlashCommandService(deps);
 
@@ -675,10 +693,13 @@ describe('ConversationSlashCommandService', () => {
 		);
 
 		await Promise.resolve();
-		expect(deps.sessions.setChatTags).toHaveBeenCalledTimes(1);
-		first.resolve(true);
+		expect(deps.sessions.applyChatTagDelta).toHaveBeenCalledTimes(1);
+		first.resolve();
 		await expect(Promise.all([addAlpha, addBeta])).resolves.toEqual(['accepted', 'accepted']);
-		expect(deps.sessions.setChatTags).toHaveBeenNthCalledWith(2, chat.id, ['alpha', 'beta']);
+		expect(deps.sessions.applyChatTagDelta).toHaveBeenNthCalledWith(2, {
+			chatId: chat.id,
+			addTags: ['beta'],
+		});
 		expect(deps.sessions.byId[chat.id].tags).toEqual(['alpha', 'beta']);
 		expect(appendLocalNotice).toHaveBeenCalledWith('info', 'Added tags: alpha.');
 		expect(appendLocalNotice).toHaveBeenCalledWith('info', 'Added tags: beta.');
@@ -687,16 +708,34 @@ describe('ConversationSlashCommandService', () => {
 	it('rebases a queued tag removal after an overlapping addition', async () => {
 		const chat = createChat({ tags: ['existing'] });
 		const { deps } = createDeps(chat);
-		const first = deferred<boolean>();
-		deps.sessions.setChatTags
-			.mockImplementationOnce(async (chatId, tags) => {
-				const updated = await first.promise;
-				if (updated) deps.sessions.byId[chatId] = { ...deps.sessions.byId[chatId], tags };
-				return updated;
+		const first = deferred<void>();
+		deps.sessions.applyChatTagDelta
+			.mockImplementationOnce(async (request) => {
+				await first.promise;
+				deps.sessions.byId[request.chatId] = {
+					...deps.sessions.byId[request.chatId],
+					tags: ['existing', 'urgent'],
+				};
+				return {
+					success: true,
+					chatId: request.chatId,
+					tags: ['existing', 'urgent'],
+					addedTags: ['urgent'],
+					removedTags: [],
+				};
 			})
-			.mockImplementationOnce(async (chatId, tags) => {
-				deps.sessions.byId[chatId] = { ...deps.sessions.byId[chatId], tags };
-				return true;
+			.mockImplementationOnce(async (request) => {
+				deps.sessions.byId[request.chatId] = {
+					...deps.sessions.byId[request.chatId],
+					tags: ['urgent'],
+				};
+				return {
+					success: true,
+					chatId: request.chatId,
+					tags: ['urgent'],
+					addedTags: [],
+					removedTags: ['existing'],
+				};
 			});
 		const service = new ConversationSlashCommandService(deps);
 
@@ -715,17 +754,23 @@ describe('ConversationSlashCommandService', () => {
 			true,
 		);
 
-		first.resolve(true);
+		first.resolve();
 		await expect(Promise.all([addition, removal])).resolves.toEqual(['accepted', 'accepted']);
-		expect(deps.sessions.setChatTags).toHaveBeenNthCalledWith(2, chat.id, ['urgent']);
+		expect(deps.sessions.applyChatTagDelta).toHaveBeenNthCalledWith(2, {
+			chatId: chat.id,
+			removeTags: ['existing'],
+		});
 		expect(deps.sessions.byId[chat.id].tags).toEqual(['urgent']);
 	});
 
 	it('continues a queued tag mutation after the preceding mutation fails', async () => {
 		const chat = createChat();
-		const { deps, composerState } = createDeps(chat);
-		const first = deferred<boolean>();
-		deps.sessions.setChatTags.mockImplementationOnce(() => first.promise);
+		const { deps, composerState, appendLocalNoticeForChat } = createDeps(chat);
+		const first = deferred<void>();
+		deps.sessions.applyChatTagDelta.mockImplementationOnce(async () => {
+			await first.promise;
+			throw new Error('save failed');
+		});
 		const service = new ConversationSlashCommandService(deps);
 
 		composerState.inputText = '/tag add alpha';
@@ -745,12 +790,68 @@ describe('ConversationSlashCommandService', () => {
 			true,
 		);
 
-		first.resolve(false);
+		first.resolve();
 		await expect(Promise.all([addAlpha, addBeta])).resolves.toEqual(['rejected', 'accepted']);
-		expect(deps.sessions.setChatTags).toHaveBeenNthCalledWith(2, chat.id, ['beta']);
+		expect(deps.sessions.applyChatTagDelta).toHaveBeenNthCalledWith(2, {
+			chatId: chat.id,
+			addTags: ['beta'],
+		});
 		expect(deps.sessions.byId[chat.id].tags).toEqual(['beta']);
 		expect(composerState.inputText).toBe('');
 		expect(composerState.restoreDraftIfRevision).toHaveReturnedWith(false);
+		expect(appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
+			'error',
+			'Failed to update chat tags.',
+		);
+	});
+
+	it('reports an ambiguous tag outcome as requiring durability confirmation', async () => {
+		const chat = createChat();
+		const { deps, appendLocalNoticeForChat } = createDeps(chat);
+		deps.sessions.applyChatTagDelta.mockRejectedValue(
+			new ApiError(503, 'Confirmation required', 'CHAT_TAG_SAVE_UNKNOWN'),
+		);
+		deps.sessions.tagReconciliationKind.mockReturnValue('durability');
+
+		const result = await new ConversationSlashCommandService(deps).submitTagCommand(
+			chat.id,
+			chat,
+			{ kind: 'valid', action: 'add', tags: ['urgent'] },
+			[],
+			true,
+		);
+
+		expect(result).toBe('rejected');
+		expect(appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
+			'error',
+			'Garcon could not confirm whether the tag change was saved. Confirm the saved tags before editing again.',
+		);
+	});
+
+	it('reports when an earlier reconciliation blocks the tag command before dispatch', async () => {
+		const chat = createChat();
+		const { deps, appendLocalNoticeForChat } = createDeps(chat);
+		deps.sessions.applyChatTagDelta.mockRejectedValue(
+			new ChatTagMutationBlockedError('committed-refresh'),
+		);
+		deps.sessions.tagReconciliationKind.mockReturnValue('committed-refresh');
+
+		const result = await new ConversationSlashCommandService(deps).submitTagCommand(
+			chat.id,
+			chat,
+			{ kind: 'valid', action: 'add', tags: ['urgent'] },
+			[],
+			true,
+		);
+
+		expect(result).toBe('rejected');
+		expect(appendLocalNoticeForChat).toHaveBeenCalledWith(
+			'chat-1',
+			'error',
+			'This tag change was not submitted because an earlier tag change still needs attention. Refresh or confirm the saved tags before trying again.',
+		);
 	});
 
 	it('removes existing tags and ignores requested tags that are absent', async () => {
@@ -766,11 +867,14 @@ describe('ConversationSlashCommandService', () => {
 		);
 
 		expect(result).toBe('accepted');
-		expect(deps.sessions.setChatTags).toHaveBeenCalledWith(chat.id, ['urgent']);
+		expect(deps.sessions.applyChatTagDelta).toHaveBeenCalledWith({
+			chatId: chat.id,
+			removeTags: ['existing', 'missing'],
+		});
 		expect(appendLocalNotice).toHaveBeenCalledWith('info', 'Removed tags: existing.');
 	});
 
-	it('accepts removing only absent tags without issuing a mutation', async () => {
+	it('lets the server confirm removing only absent tags', async () => {
 		const chat = createChat({ tags: ['existing'] });
 		const { deps, appendLocalNotice } = createDeps(chat);
 
@@ -783,7 +887,10 @@ describe('ConversationSlashCommandService', () => {
 		);
 
 		expect(result).toBe('accepted');
-		expect(deps.sessions.setChatTags).not.toHaveBeenCalled();
+		expect(deps.sessions.applyChatTagDelta).toHaveBeenCalledWith({
+			chatId: chat.id,
+			removeTags: ['missing'],
+		});
 		expect(appendLocalNotice).toHaveBeenCalledWith('info', 'Tags are already up to date.');
 	});
 
@@ -802,14 +909,13 @@ describe('ConversationSlashCommandService', () => {
 				text: input.text,
 				images: input.images,
 				ownsComposer: true,
-				handoffPending: false,
 			});
 
 			expect(dispatch.kind).toBe('handled');
 			if (dispatch.kind !== 'handled') throw new Error('tag command was not handled');
 			await expect(dispatch.outcome).resolves.toBe('rejected');
 			expect(composerState.clearAfterSubmit).not.toHaveBeenCalled();
-			expect(deps.sessions.setChatTags).not.toHaveBeenCalled();
+			expect(deps.sessions.applyChatTagDelta).not.toHaveBeenCalled();
 		}
 	});
 
@@ -817,7 +923,7 @@ describe('ConversationSlashCommandService', () => {
 		const chat = createChat({ tags: ['existing'] });
 		const { deps, composerState } = createDeps(chat);
 		composerState.inputText = '/tag add urgent';
-		deps.sessions.setChatTags.mockResolvedValueOnce(false);
+		deps.sessions.applyChatTagDelta.mockRejectedValueOnce(new Error('save failed'));
 
 		const result = await new ConversationSlashCommandService(deps).submitTagCommand(
 			chat.id,
@@ -842,7 +948,6 @@ describe('ConversationSlashCommandService', () => {
 				text: '/move-to-top',
 				images: [],
 				ownsComposer: true,
-				handoffPending: false,
 			}),
 		).toEqual({
 			kind: 'continue',
@@ -969,6 +1074,55 @@ describe('ConversationSlashCommandService', () => {
 		expect(deps.lifecycle.beginTurn).toHaveBeenCalledWith('chat-2');
 	});
 
+	it('resolves fork capabilities and models from the target chat executor rather than the selected chat', async () => {
+		const executorId = '22222222-2222-4222-8222-222222222222';
+		const chat = createChat({ executorId });
+		const { deps } = createDeps(chat);
+		deps.sessions.selectedChatId = 'another-chat';
+		const remoteCatalog = {
+			...deps.modelCatalog,
+			supportsFork: vi.fn(() => true),
+			selectionFor: vi.fn<SlashCommandModelCatalog['selectionFor']>(() => ({
+				model: 'remote-model',
+				apiProviderId: 'remote-provider',
+				modelEndpointId: 'remote-endpoint',
+				modelProtocol: 'openai-compatible',
+			})),
+		};
+		deps.modelCatalogForExecutor.mockImplementation((id) =>
+			id === executorId ? remoteCatalog : deps.modelCatalog,
+		);
+		mockForkRunChat.mockResolvedValueOnce({
+			success: true,
+			commandType: 'fork-run',
+			clientRequestId: 'request-1',
+			chatId: 'chat-2',
+			turnId: 'turn-1',
+			status: 'accepted',
+			acceptedAt: '2026-07-14T00:00:00.000Z',
+			chat: createServerEntry('chat-2'),
+		});
+		const result = new ConversationSlashCommandService(deps).dispatchSubmission({
+			chatId: chat.id,
+			chat,
+			text: '/fork Continue remotely',
+			images: [],
+			ownsComposer: false,
+		});
+		expect(result.kind).toBe('handled');
+		if (result.kind !== 'handled') throw new Error('Fork was not handled');
+		expect(await result.outcome).toBe('accepted');
+		expect(mockForkRunChat).toHaveBeenCalledWith(
+			expect.objectContaining({
+				model: 'remote-model',
+				apiProviderId: 'remote-provider',
+				modelEndpointId: 'remote-endpoint',
+			}),
+		);
+		expect(deps.modelCatalog.supportsFork).not.toHaveBeenCalled();
+		expect(deps.modelCatalog.selectionFor).not.toHaveBeenCalled();
+	});
+
 	it('preserves stale endpoint routing when a fork model is absent from the catalog', async () => {
 		const chat = createChat({
 			model: 'gpt-stale',
@@ -997,12 +1151,14 @@ describe('ConversationSlashCommandService', () => {
 			true,
 		);
 
-		expect(mockForkRunChat).toHaveBeenCalledWith(expect.objectContaining({
-			model: 'gpt-stale',
-			apiProviderId: 'stale',
-			modelEndpointId: 'stale_openai',
-			modelProtocol: 'openai-compatible',
-		}));
+		expect(mockForkRunChat).toHaveBeenCalledWith(
+			expect.objectContaining({
+				model: 'gpt-stale',
+				apiProviderId: 'stale',
+				modelEndpointId: 'stale_openai',
+				modelProtocol: 'openai-compatible',
+			}),
+		);
 	});
 
 	it('asks before a fork run falls back and repeats it with the same command identities', async () => {
@@ -1103,6 +1259,28 @@ describe('ConversationSlashCommandService', () => {
 		);
 	});
 
+	it('does not restore a bare fork command after two lost replies', async () => {
+		const { deps, composerState, appendLocalNotice } = createDeps();
+		mockForkChat.mockRejectedValue(new TypeError('connection closed'));
+
+		const outcome = await new ConversationSlashCommandService(deps).submitForkCommand(
+			'chat-1',
+			deps.sessions.byId['chat-1'],
+			'',
+			[],
+			true,
+		);
+
+		expect(outcome).toBe('unknown');
+		expect(mockForkChat).toHaveBeenCalledTimes(2);
+		expect(mockForkChat.mock.calls[1][0]).toEqual(mockForkChat.mock.calls[0][0]);
+		expect(composerState.restoreDraftIfRevision).not.toHaveBeenCalled();
+		expect(appendLocalNotice).toHaveBeenCalledWith(
+			'error',
+			'Could not confirm whether the fork was created. Check the chat list before trying again.',
+		);
+	});
+
 	it('clears the forking progress notice through its captured revision on success', async () => {
 		const { deps, appendLocalNotice, noticeRevisionForChat, clearLocalNoticesForChat } =
 			createDeps();
@@ -1195,6 +1373,7 @@ describe('ConversationSlashCommandService', () => {
 		expect(mockForkChat).toHaveBeenCalledWith({
 			sourceChatId: 'chat-1',
 			chatId: expect.stringMatching(/^\d+$/),
+			clientRequestId: expect.any(String),
 		});
 		expect(clearLocalNoticesForChat).toHaveBeenCalledWith('chat-1', 1);
 	});
@@ -1259,10 +1438,28 @@ describe('ConversationSlashCommandService', () => {
 			chatId: expect.stringMatching(/^\d+$/),
 			upToOrdinal: 9,
 			transcriptViewId: 'view-1',
+			clientRequestId: expect.any(String),
 		});
 		expect(deps.sessions.upsertServerChat).toHaveBeenCalledWith(forked);
 		expect(deps.lifecycle.setCurrentChatId).toHaveBeenCalledWith('chat-2');
 		expect(deps.sessions.setSelectedChatId).toHaveBeenCalledWith('chat-2');
+	});
+
+	it('shows fork progress on the source chat until the fork settles', async () => {
+		const { deps, appendLocalNotice, clearLocalNoticesForChat } = createDeps();
+		let resolveFork!: (value: { success: true; chat: ReturnType<typeof createServerEntry> }) => void;
+		mockForkChat.mockReturnValueOnce(new Promise((resolve) => {
+			resolveFork = resolve;
+		}));
+
+		const forking = new ConversationSlashCommandService(deps).forkChat('chat-1', 9);
+		await Promise.resolve();
+
+		expect(appendLocalNotice).toHaveBeenCalledExactlyOnceWith('progress', 'Forking chat...');
+		expect(clearLocalNoticesForChat).not.toHaveBeenCalled();
+		resolveFork({ success: true, chat: createServerEntry('chat-2') });
+		await forking;
+		expect(clearLocalNoticesForChat).toHaveBeenCalledWith('chat-1', 1);
 	});
 
 	it('forks from the explicitly supplied panel transcript', async () => {
@@ -1288,6 +1485,7 @@ describe('ConversationSlashCommandService', () => {
 			chatId: expect.stringMatching(/^\d+$/),
 			upToOrdinal: 4,
 			transcriptViewId: 'view-panel',
+			clientRequestId: expect.any(String),
 		});
 	});
 
@@ -1322,8 +1520,12 @@ describe('ConversationSlashCommandService', () => {
 			upToOrdinal: 12,
 			transcriptViewId: 'view-2',
 		});
+		// A different fork point is a new request, so it cannot conflict with the stale one.
+		expect(mockForkChat.mock.calls[1]?.[0].clientRequestId).not.toBe(
+			mockForkChat.mock.calls[0]?.[0].clientRequestId,
+		);
 		expect(deps.refetchTranscript).toHaveBeenCalledWith('chat-1');
-		expect(appendLocalNotice).not.toHaveBeenCalled();
+		expect(appendLocalNotice).toHaveBeenCalledExactlyOnceWith('progress', 'Forking chat...');
 		expect(deps.sessions.setSelectedChatId).toHaveBeenCalledWith('chat-2');
 	});
 
@@ -1368,10 +1570,11 @@ describe('ConversationSlashCommandService', () => {
 		expect(mockForkChat.mock.calls[0]?.[0]).not.toHaveProperty('allowHandoffFork');
 		expect(mockForkChat.mock.calls[1]?.[0]).toMatchObject({
 			chatId: mockForkChat.mock.calls[0]?.[0].chatId,
+			clientRequestId: mockForkChat.mock.calls[0]?.[0].clientRequestId,
 			upToOrdinal: 9,
 			allowHandoffFork: true,
 		});
-		expect(appendLocalNotice).not.toHaveBeenCalled();
+		expect(appendLocalNotice).toHaveBeenCalledExactlyOnceWith('progress', 'Forking chat...');
 		expect(deps.sessions.setSelectedChatId).toHaveBeenCalledWith('chat-2');
 	});
 
@@ -1391,7 +1594,7 @@ describe('ConversationSlashCommandService', () => {
 		await new ConversationSlashCommandService(deps).forkChat('chat-1', 9);
 
 		expect(mockForkChat).toHaveBeenCalledTimes(1);
-		expect(appendLocalNotice).not.toHaveBeenCalled();
+		expect(appendLocalNotice).toHaveBeenCalledExactlyOnceWith('progress', 'Forking chat...');
 		expect(deps.sessions.setSelectedChatId).not.toHaveBeenCalled();
 	});
 });

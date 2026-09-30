@@ -1,6 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RemoteSettingsSnapshot } from '$shared/settings';
 import {
 	beginTelegramRecipientLink,
 	clearTelegramBotToken,
@@ -13,7 +12,6 @@ import {
 import { ApiError } from '$lib/api/client.js';
 import { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 import RemoteSettingsSectionTestHost from './RemoteSettingsSectionTestHost.svelte';
-import { makeTestGhCapability, setTestGhCapability } from './gh-capability-test-context';
 import { setTestRemoteSettingsStore } from './remote-settings-test-context';
 import { generationModelTestConfigurationKey } from '$shared/generation-test-contracts';
 import {
@@ -21,6 +19,10 @@ import {
 	DEFAULT_PROMPT_REFINEMENT_PROMPT,
 	GENERATION_PROMPT_TEMPLATE_MAX_LENGTH,
 } from '$shared/generation-prompts';
+import {
+	makeRemoteSettingsSnapshot,
+	mockRemoteSettingsUpdate,
+} from '$lib/stores/__tests__/remote-settings-snapshot-fixture';
 
 vi.mock('$lib/api/settings.js', () => ({
 	beginTelegramRecipientLink: vi.fn(),
@@ -35,164 +37,75 @@ vi.mock('$lib/api/settings.js', () => ({
 	updateRemoteSettings: vi.fn(),
 }));
 
-type SnapshotOverrides = Partial<Omit<RemoteSettingsSnapshot, 'paths' | 'executionDefaults'>> & {
-	paths?: Partial<RemoteSettingsSnapshot['paths']>;
-	executionDefaults?: {
-		global?: Partial<RemoteSettingsSnapshot['executionDefaults']['global']>;
-		byAgent?: RemoteSettingsSnapshot['executionDefaults']['byAgent'];
-	};
-};
-
-function makeSnapshot(overrides: SnapshotOverrides = {}): RemoteSettingsSnapshot {
-	const snapshot: RemoteSettingsSnapshot = {
-		version: 1,
-		features: {
-			transcriptSearch: { enabled: false },
-			agentCommands: {
-				enabled: true,
-				chatIdDiscovery: true,
-				sendMessage: true,
-			},
-		},
-		ui: {},
-		uiEffective: {},
-		paths: { pinnedProjectPaths: [], browseStartPath: '', recentProjectPaths: [] },
-		pinnedChatIds: [],
-		recentAgentSettings: [
-			{
-				agentId: 'claude',
-				model: 'opus',
-				apiProviderId: null,
-				modelEndpointId: null,
-				modelProtocol: null,
-			},
-		],
-		executionDefaults: {
-			global: {
-				permissionMode: 'default',
-				thinkingMode: 'none',
-				agentSettingsById: {},
-			},
-			byAgent: {},
-		},
-		projectBasePath: '/workspace',
-		telegram: {
-			botTokenAvailable: false,
-			botUsername: null,
-			botFirstName: null,
-			recipientUsername: null,
-			recipientDisplayName: null,
-			recipientLinked: false,
-			pendingLink: false,
-			linkUrl: null,
-		},
-	};
-	return {
-		...snapshot,
-		...overrides,
-		paths: {
-			...snapshot.paths,
-			...(overrides.paths ?? {}),
-		},
-		executionDefaults: {
-			global: {
-				...snapshot.executionDefaults.global,
-				...(overrides.executionDefaults?.global ?? {}),
-			},
-			byAgent: {
-				...snapshot.executionDefaults.byAgent,
-				...(overrides.executionDefaults?.byAgent ?? {}),
-			},
-		},
-	};
-}
-
-function mockRemoteSettingsUpdate(store: RemoteSettingsStore): void {
-	vi.mocked(updateRemoteSettings).mockImplementation(async (patch) => {
-		const current = store.snapshot ?? makeSnapshot();
-		const nextUi = {
-			...current.ui,
-			...(patch.ui ?? {}),
-		};
-		const nextUiEffective = {
-			...current.uiEffective,
-		};
-		const nextFeatures = {
-			...current.features,
-			transcriptSearch: {
-				...current.features.transcriptSearch,
-				...(patch.features?.transcriptSearch ?? {}),
-			},
-			agentCommands: {
-				...current.features.agentCommands,
-				...(patch.features?.agentCommands ?? {}),
-			},
-		};
-		if (patch.ui?.chatTitle) {
-			nextUiEffective.chatTitle = {
-				...(current.uiEffective.chatTitle ?? {
-					enabled: true,
-					agentId: 'claude',
-					model: 'opus',
-					thinkingMode: 'none',
-				}),
-				...patch.ui.chatTitle,
-			};
-		}
-		if (patch.ui?.agentSwitchCompaction) {
-			nextUiEffective.agentSwitchCompaction = {
-				...(current.uiEffective.agentSwitchCompaction ?? {
-					enabled: false,
-					agentId: 'claude',
-					model: 'opus',
-					thinkingMode: 'none',
-					contextWindowTokens: 500_000,
-				}),
-				...patch.ui.agentSwitchCompaction,
-			};
-		}
-		if (patch.ui?.commitMessage) {
-			nextUiEffective.commitMessage = {
-				...(current.uiEffective.commitMessage ?? {
-					agentId: 'claude',
-					model: 'opus',
-					thinkingMode: 'none',
-				}),
-				...patch.ui.commitMessage,
-			};
-		}
-		if (patch.ui?.promptRefinement) {
-			nextUiEffective.promptRefinement = {
-				...(current.uiEffective.promptRefinement ?? {
-					agentId: 'claude',
-					model: 'opus',
-					thinkingMode: 'none',
-				}),
-				...patch.ui.promptRefinement,
-			};
-		}
-		return {
-			success: true,
-			settings: makeSnapshot({
-				...current,
-				version: current.version + 1,
-				ui: nextUi,
-				uiEffective: nextUiEffective,
-				features: nextFeatures,
-			}),
-		};
-	});
-}
-
-describe('RemoteSettingsSection', () => {
+describe('remote settings sections', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		setTestGhCapability(makeTestGhCapability());
 	});
+
+	it.each(['not-a-executor', '', '22222222-2222-4222-8222-222222222222'])(
+		'shows an unavailable saved generator and requires explicit Auto repair (%s)',
+		async (executorId) => {
+			const store = new RemoteSettingsStore();
+			store.applySnapshot(
+				makeRemoteSettingsSnapshot({
+					ui: { chatTitle: { executorId, enabled: true } },
+					uiEffective: {},
+				}),
+			);
+			setTestRemoteSettingsStore(store);
+			mockRemoteSettingsUpdate(store);
+			render(RemoteSettingsSectionTestHost);
+			expect(screen.getByText(/Unavailable executor/)).toBeTruthy();
+			const auto = screen.getAllByRole('button', { name: 'Auto (Local)' })[0];
+			expect(auto.getAttribute('aria-pressed')).toBe('false');
+			expect(updateRemoteSettings).not.toHaveBeenCalled();
+			await fireEvent.click(auto);
+			await waitFor(() =>
+				expect(updateRemoteSettings).toHaveBeenCalledWith({ ui: { chatTitle: { enabled: true } } }),
+			);
+			await waitFor(() => expect(screen.queryByText(/Unavailable executor/)).toBeNull());
+		},
+	);
+
+	it.each([
+		['chatTitle', 'Automatically generate chat titles'],
+		['agentSwitchCompaction', 'Enable agent switch compaction'],
+	] as const)(
+		'repairs a disabled unavailable %s selection without enabling it',
+		async (settingsKey, label) => {
+			const store = new RemoteSettingsStore();
+			const preferences = settingsKey === 'chatTitle' ? { enabled: false } : {};
+			store.applySnapshot(
+				makeRemoteSettingsSnapshot({
+					ui: {
+						[settingsKey]: {
+							...preferences,
+							executorId: '22222222-2222-4222-8222-222222222222',
+							model: 'synthetic-model',
+						},
+					},
+					uiEffective: {},
+				}),
+			);
+			setTestRemoteSettingsStore(store);
+			mockRemoteSettingsUpdate(store);
+			render(RemoteSettingsSectionTestHost);
+			const toggle = screen.getByRole('switch', { name: label });
+			expect(toggle.getAttribute('aria-checked')).toBe('false');
+			const card = within(toggle.parentElement!.parentElement!);
+			expect(card.getByText(/Unavailable executor/)).toBeTruthy();
+			await fireEvent.click(card.getByRole('button', { name: 'Auto (Local)' }));
+			await waitFor(() =>
+				expect(updateRemoteSettings).toHaveBeenCalledWith({ ui: { [settingsKey]: preferences } }),
+			);
+			await waitFor(() => expect(card.queryByRole('button', { name: 'Auto (Local)' })).toBeNull());
+			expect(toggle.getAttribute('aria-checked')).toBe('false');
+		},
+	);
 
 	it('enables transcript search through the remote feature patch', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
+		store.applySnapshot(makeRemoteSettingsSnapshot());
 		setTestRemoteSettingsStore(store);
 		mockRemoteSettingsUpdate(store);
 		render(RemoteSettingsSectionTestHost);
@@ -209,17 +122,21 @@ describe('RemoteSettingsSection', () => {
 		});
 	});
 
-	it('shows the hidden bash commands card while remote settings have not loaded', () => {
-		setTestRemoteSettingsStore(new RemoteSettingsStore());
+	it('shows the hidden bash commands card only after remote settings load', async () => {
+		const store = new RemoteSettingsStore();
+		setTestRemoteSettingsStore(store);
 		render(RemoteSettingsSectionTestHost);
 
-		expect(screen.getByText('Hide bash commands')).toBeTruthy();
+		expect(screen.queryByText('Hide bash commands')).toBeNull();
+		store.applySnapshot(makeRemoteSettingsSnapshot());
+
+		expect(await screen.findByText('Hide bash commands')).toBeTruthy();
 		expect(screen.getByLabelText('Command pattern')).toBeTruthy();
 	});
 
 	it('persists agent command settings while the parent hides and restores them', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
+		store.applySnapshot(makeRemoteSettingsSnapshot());
 		setTestRemoteSettingsStore(store);
 		mockRemoteSettingsUpdate(store);
 		render(RemoteSettingsSectionTestHost);
@@ -227,9 +144,9 @@ describe('RemoteSettingsSection', () => {
 		const parent = screen.getByRole('switch', { name: 'Enable agent commands' });
 		expect(parent.getAttribute('aria-checked')).toBe('true');
 		expect(screen.getByText(/Allows agents to discover chat IDs/)).toBeTruthy();
-		expect(screen.getByRole('link', { name: 'Learn more in Garcon Skills' }).getAttribute('href')).toBe(
-			'https://github.com/cfal/garcon-skills',
-		);
+		expect(
+			screen.getByRole('link', { name: 'Learn more in Garcon Skills' }).getAttribute('href'),
+		).toBe('https://github.com/cfal/garcon-skills');
 		expect(screen.getByRole('switch', { name: 'Enable chat ID auto-discovery' })).toBeTruthy();
 		expect(screen.getByRole('switch', { name: 'Enable send message' })).toBeTruthy();
 
@@ -252,14 +169,15 @@ describe('RemoteSettingsSection', () => {
 		await fireEvent.click(parent);
 		await waitFor(() => {
 			expect(store.snapshot?.features.agentCommands.enabled).toBe(true);
-			expect(screen.getByRole('switch', { name: 'Enable send message' }).getAttribute('aria-checked'))
-				.toBe('false');
+			expect(
+				screen.getByRole('switch', { name: 'Enable send message' }).getAttribute('aria-checked'),
+			).toBe('false');
 		});
 	});
 
 	it('keeps agent command state unchanged when saving fails', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
+		store.applySnapshot(makeRemoteSettingsSnapshot());
 		setTestRemoteSettingsStore(store);
 		vi.mocked(updateRemoteSettings).mockRejectedValueOnce(new Error('Settings are unavailable.'));
 		render(RemoteSettingsSectionTestHost);
@@ -272,10 +190,30 @@ describe('RemoteSettingsSection', () => {
 		expect(store.snapshot?.features.agentCommands.sendMessage).toBe(true);
 	});
 
+	it.each([
+		['startAgent', 'Enable start agent'],
+		['resumeAgent', 'Enable child lifecycle commands'],
+		['schedule', 'Enable scheduling'],
+		['tickets', 'Enable ticket commands'],
+	] as const)('persists the %s command gate', async (key, name) => {
+		const store = new RemoteSettingsStore();
+		store.applySnapshot(makeRemoteSettingsSnapshot());
+		setTestRemoteSettingsStore(store);
+		mockRemoteSettingsUpdate(store);
+		render(RemoteSettingsSectionTestHost);
+		await fireEvent.click(screen.getByRole('switch', { name }));
+		await waitFor(() => {
+			expect(updateRemoteSettings).toHaveBeenCalledWith({
+				features: { agentCommands: { [key]: false } },
+			});
+			expect(store.snapshot?.features.agentCommands[key]).toBe(false);
+		});
+	});
+
 	it('creates and resolves a Telegram recipient link without exposing a chat ID field', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				version: 1,
 				telegram: {
 					botTokenAvailable: true,
@@ -293,7 +231,7 @@ describe('RemoteSettingsSection', () => {
 		vi.mocked(beginTelegramRecipientLink).mockResolvedValueOnce({
 			success: true,
 			linkUrl: 'https://t.me/garcon_bot?start=abc',
-			settings: makeSnapshot({
+			settings: makeRemoteSettingsSnapshot({
 				version: 2,
 				telegram: {
 					botTokenAvailable: true,
@@ -309,7 +247,7 @@ describe('RemoteSettingsSection', () => {
 		});
 		vi.mocked(resolveTelegramRecipientLink).mockResolvedValueOnce({
 			success: true,
-			settings: makeSnapshot({
+			settings: makeRemoteSettingsSnapshot({
 				version: 3,
 				telegram: {
 					botTokenAvailable: true,
@@ -363,7 +301,7 @@ describe('RemoteSettingsSection', () => {
 	it('renders prompt refinement after commit generation without an enabled switch', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				uiEffective: {
 					chatTitle: { enabled: true, agentId: 'claude', model: 'opus', thinkingMode: 'none' },
 					commitMessage: {
@@ -384,28 +322,28 @@ describe('RemoteSettingsSection', () => {
 		const commitModel = screen.getByText('Commit message model');
 		const refinementModel = screen.getByText('Prompt refinement model');
 		expect(
-			compactionToggle.compareDocumentPosition(commitModel)
-				& Node.DOCUMENT_POSITION_FOLLOWING,
+			compactionToggle.compareDocumentPosition(commitModel) & Node.DOCUMENT_POSITION_FOLLOWING,
 		).toBeTruthy();
 		expect(
 			chatTitle.compareDocumentPosition(commitModel) & Node.DOCUMENT_POSITION_FOLLOWING,
 		).toBeTruthy();
 		expect(
-			commitModel.compareDocumentPosition(refinementModel)
-				& Node.DOCUMENT_POSITION_FOLLOWING,
+			commitModel.compareDocumentPosition(refinementModel) & Node.DOCUMENT_POSITION_FOLLOWING,
 		).toBeTruthy();
 		expect(screen.queryByText('Generate commit messages')).toBeNull();
 		expect(screen.getByText('Add common directory prefix')).toBeTruthy();
 		expect(screen.queryByRole('textbox', { name: /generation prompt/i })).toBeNull();
 		expect(screen.getAllByRole('button', { name: 'Edit generation prompt' })).toHaveLength(2);
 		expect(screen.getAllByRole('button', { name: 'Test model' })).toHaveLength(3);
-		expect(refinementModel.parentElement?.parentElement?.querySelector('[role="switch"]')).toBeNull();
+		expect(
+			refinementModel.parentElement?.parentElement?.querySelector('[role="switch"]'),
+		).toBeNull();
 	});
 
 	it('configures the compaction context window and preserves it across nested saves', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				ui: {
 					agentSwitchCompaction: {
 						enabled: true,
@@ -452,6 +390,7 @@ describe('RemoteSettingsSection', () => {
 						modelProtocol: null,
 						thinkingMode: 'none',
 						contextWindowTokens: 200_000,
+						executorId: 'local',
 					},
 				},
 			});
@@ -491,7 +430,7 @@ describe('RemoteSettingsSection', () => {
 
 	it('disables the compaction context-window selector while saving', async () => {
 		const store = new RemoteSettingsStore();
-		const snapshot = makeSnapshot({
+		const snapshot = makeRemoteSettingsSnapshot({
 			uiEffective: {
 				agentSwitchCompaction: {
 					enabled: true,
@@ -506,12 +445,14 @@ describe('RemoteSettingsSection', () => {
 		setTestRemoteSettingsStore(store);
 		let finishSave!: () => void;
 		vi.mocked(updateRemoteSettings).mockImplementationOnce(
-			() => new Promise((resolve) => {
-				finishSave = () => resolve({
-					success: true,
-					settings: snapshot,
-				});
-			}),
+			() =>
+				new Promise((resolve) => {
+					finishSave = () =>
+						resolve({
+							success: true,
+							settings: snapshot,
+						});
+				}),
 		);
 		render(RemoteSettingsSectionTestHost);
 
@@ -527,7 +468,7 @@ describe('RemoteSettingsSection', () => {
 	it('keeps direct agents available in title and commit generation selectors', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				uiEffective: {
 					chatTitle: { enabled: true, agentId: 'claude', model: 'opus', thinkingMode: 'none' },
 					commitMessage: {
@@ -569,7 +510,7 @@ describe('RemoteSettingsSection', () => {
 	it('tests title, commit, and prompt-refinement models independently', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				uiEffective: {
 					chatTitle: {
 						enabled: true,
@@ -593,18 +534,17 @@ describe('RemoteSettingsSection', () => {
 		setTestRemoteSettingsStore(store);
 		vi.mocked(testGenerationModel)
 			.mockResolvedValueOnce({ success: true, target: 'chatTitle', durationMs: 8_432 })
-			.mockRejectedValueOnce(
-				new ApiError(422, 'unsupported', 'GENERATION_TEST_UNSUPPORTED_EFFORT'),
-			)
-			.mockRejectedValueOnce(
-				new ApiError(422, 'unsafe', 'GENERATION_TEST_UNSAFE_AGENT'),
-			);
+			.mockRejectedValueOnce(new ApiError(422, 'unsupported', 'GENERATION_TEST_UNSUPPORTED_EFFORT'))
+			.mockRejectedValueOnce(new ApiError(422, 'unsafe', 'GENERATION_TEST_UNSAFE_AGENT'));
 
 		render(RemoteSettingsSectionTestHost);
 
-		const [titleTestButton, commitTestButton, refinementTestButton] = screen.getAllByRole('button', {
-			name: 'Test model',
-		});
+		const [titleTestButton, commitTestButton, refinementTestButton] = screen.getAllByRole(
+			'button',
+			{
+				name: 'Test model',
+			},
+		);
 		const [titleTestStatus] = screen.getAllByRole('status');
 		expect(titleTestStatus.textContent).toBe('');
 		await fireEvent.click(titleTestButton);
@@ -635,7 +575,7 @@ describe('RemoteSettingsSection', () => {
 			thinkingMode: 'max' as const,
 		};
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				ui: { chatTitle },
 				uiEffective: { chatTitle },
 			}),
@@ -661,7 +601,7 @@ describe('RemoteSettingsSection', () => {
 	it('keeps the Test model button name while a request is running', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				uiEffective: {
 					chatTitle: {
 						enabled: true,
@@ -695,7 +635,7 @@ describe('RemoteSettingsSection', () => {
 	it('persists title and commit effort as independent generation settings', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				ui: {
 					chatTitle: { enabled: true, agentId: 'claude', model: 'opus', thinkingMode: 'none' },
 					commitMessage: { agentId: 'codex', model: 'gpt-5.4', thinkingMode: 'low' },
@@ -710,9 +650,7 @@ describe('RemoteSettingsSection', () => {
 		mockRemoteSettingsUpdate(store);
 		render(RemoteSettingsSectionTestHost);
 
-		await fireEvent.click(
-			screen.getAllByRole('button', { name: /Claude .* Opus .* Default/ })[0],
-		);
+		await fireEvent.click(screen.getAllByRole('button', { name: /Claude .* Opus .* Default/ })[0]);
 		await fireEvent.click(await screen.findByRole('button', { name: /High Thorough reasoning/ }));
 		await waitFor(() => {
 			expect(updateRemoteSettings).toHaveBeenCalledWith({
@@ -736,78 +674,41 @@ describe('RemoteSettingsSection', () => {
 		});
 	});
 
-	it('renders custom app title below Telegram notifications', async () => {
+	it('separates the custom app title from Telegram notifications', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
+		store.applySnapshot(makeRemoteSettingsSnapshot());
+		setTestRemoteSettingsStore(store);
+
+		const general = render(RemoteSettingsSectionTestHost, { section: 'general' });
+		expect(screen.getByText('Use custom app title')).toBeTruthy();
+		expect(screen.queryByText('Telegram notifications')).toBeNull();
+		general.unmount();
+
+		render(RemoteSettingsSectionTestHost, { section: 'notifications' });
+		expect(screen.getByText('Telegram notifications')).toBeTruthy();
+		expect(screen.queryByText('Use custom app title')).toBeNull();
+	});
+
+	it('renders pinned chats settings without GitHub status', async () => {
+		const store = new RemoteSettingsStore();
+		store.applySnapshot(makeRemoteSettingsSnapshot());
 		setTestRemoteSettingsStore(store);
 
 		render(RemoteSettingsSectionTestHost);
 
-		const telegramTitle = screen.getByText('Telegram notifications');
-		const appTitleToggle = screen.getByText('Use custom app title');
+		expect(screen.queryByText('GitHub CLI')).toBeNull();
+		const pinnedChatsSelect = screen.getByRole('combobox', { name: 'Pinned chats are added to' });
 		expect(
-			telegramTitle.compareDocumentPosition(appTitleToggle) & Node.DOCUMENT_POSITION_FOLLOWING,
+			screen.getByText(/recent-activity sorting also places the newest pinned chats/),
 		).toBeTruthy();
-	});
-
-	it('renders GitHub CLI status above pinned chats settings', async () => {
-		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
-		setTestRemoteSettingsStore(store);
-		setTestGhCapability(makeTestGhCapability());
-
-		render(RemoteSettingsSectionTestHost);
-
-		const githubCliTitle = screen.getByText('GitHub CLI');
-		const pinnedChatsSetting = screen.getByText('Pinned chats are added to');
-		expect(
-			githubCliTitle.compareDocumentPosition(pinnedChatsSetting) & Node.DOCUMENT_POSITION_FOLLOWING,
-		).toBeTruthy();
-	});
-
-	it('renders GitHub CLI guidance even while remote settings are loading', async () => {
-		const refresh = vi.fn(() => Promise.resolve());
-		setTestRemoteSettingsStore(new RemoteSettingsStore());
-		setTestGhCapability(
-			makeTestGhCapability({
-				available: false,
-				authenticated: false,
-				reason: 'unauthenticated',
-				login: null,
-				host: null,
-				hasChecked: true,
-				refresh,
-			}),
+		expect(pinnedChatsSelect.getAttribute('aria-describedby')).toBe(
+			'remote-pinned-insert-position-hint',
 		);
-
-		render(RemoteSettingsSectionTestHost);
-
-		expect(screen.getByText('GitHub CLI')).toBeTruthy();
-		expect(screen.getByText('On the Garcon host, run:')).toBeTruthy();
-		expect(screen.getByText('gh auth login')).toBeTruthy();
-		await fireEvent.click(screen.getByRole('button', { name: 'Refresh GitHub CLI status' }));
-		expect(refresh).toHaveBeenCalled();
-	});
-
-	it('renders connected GitHub CLI status from the shared capability store', async () => {
-		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
-		setTestRemoteSettingsStore(store);
-		setTestGhCapability(makeTestGhCapability());
-
-		render(RemoteSettingsSectionTestHost);
-
-		expect(screen.getByText('Connected as octocat@github.com')).toBeTruthy();
-		expect(
-			screen.getByText(
-				'Pull Requests is available. Garcon uses the GitHub CLI (gh) on this server.',
-			),
-		).toBeTruthy();
 	});
 
 	it('saves a custom app title from remote settings', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
+		store.applySnapshot(makeRemoteSettingsSnapshot());
 		setTestRemoteSettingsStore(store);
 		mockRemoteSettingsUpdate(store);
 
@@ -838,7 +739,7 @@ describe('RemoteSettingsSection', () => {
 
 	it('rejects a blank custom app title without saving', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
+		store.applySnapshot(makeRemoteSettingsSnapshot());
 		setTestRemoteSettingsStore(store);
 		mockRemoteSettingsUpdate(store);
 
@@ -862,7 +763,9 @@ describe('RemoteSettingsSection', () => {
 
 	it('clears a saved custom app title when disabled', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot({ ui: { appIdentity: { title: 'Garcon - Work' } } }));
+		store.applySnapshot(
+			makeRemoteSettingsSnapshot({ ui: { appIdentity: { title: 'Garcon - Work' } } }),
+		);
 		setTestRemoteSettingsStore(store);
 		mockRemoteSettingsUpdate(store);
 
@@ -884,7 +787,7 @@ describe('RemoteSettingsSection', () => {
 	it('persists the commit directory prefix setting through remote settings', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				ui: {
 					commitMessage: {
 						agentId: 'codex',
@@ -930,7 +833,7 @@ describe('RemoteSettingsSection', () => {
 	it('edits the commit generation prompt transactionally in a dialog', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				ui: {
 					commitMessage: {
 						agentId: 'codex',
@@ -987,9 +890,11 @@ describe('RemoteSettingsSection', () => {
 
 		await fireEvent.click(editCommitPrompt);
 		expect(
-			(screen.getByRole('textbox', {
-				name: 'Edit commit generation prompt',
-			}) as HTMLTextAreaElement).value,
+			(
+				screen.getByRole('textbox', {
+					name: 'Edit commit generation prompt',
+				}) as HTMLTextAreaElement
+			).value,
 		).toBe('Summarize {{files}} with {{diff}}');
 		vi.mocked(updateRemoteSettings).mockClear();
 
@@ -1006,7 +911,7 @@ describe('RemoteSettingsSection', () => {
 	it('validates and persists prompt-refinement instructions', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				ui: {
 					promptRefinement: {
 						agentId: 'claude',
@@ -1039,19 +944,13 @@ describe('RemoteSettingsSection', () => {
 		expect(screen.getByText('{{USER_PROMPT}}')).toBeTruthy();
 
 		await fireEvent.input(prompt, { target: { value: 'Rewrite this draft.' } });
-		expect(
-			screen.getByText('The generation prompt must include {{USER_PROMPT}}.'),
-		).toBeTruthy();
-		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
-			true,
-		);
+		expect(screen.getByText('The generation prompt must include {{USER_PROMPT}}.')).toBeTruthy();
+		expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
 
 		await fireEvent.input(prompt, {
 			target: { value: 'x'.repeat(GENERATION_PROMPT_TEMPLATE_MAX_LENGTH + 1) },
 		});
-		expect(
-			screen.getByText('The generation prompt cannot exceed 32000 characters.'),
-		).toBeTruthy();
+		expect(screen.getByText('The generation prompt cannot exceed 32000 characters.')).toBeTruthy();
 
 		await fireEvent.input(prompt, { target: { value: 'Rewrite: {{USER_PROMPT}}' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -1068,7 +967,7 @@ describe('RemoteSettingsSection', () => {
 
 	it('keeps a failed prompt save in the dialog for retry', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
+		store.applySnapshot(makeRemoteSettingsSnapshot());
 		setTestRemoteSettingsStore(store);
 		vi.mocked(updateRemoteSettings).mockRejectedValueOnce(new Error('Settings are unavailable.'));
 		render(RemoteSettingsSectionTestHost);
@@ -1088,7 +987,7 @@ describe('RemoteSettingsSection', () => {
 
 	it('keeps the generation prompt dialog open when Escape is pressed during save', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot());
+		store.applySnapshot(makeRemoteSettingsSnapshot());
 		setTestRemoteSettingsStore(store);
 		let rejectUpdate!: (reason?: unknown) => void;
 		const updatePromise = new Promise<Awaited<ReturnType<typeof updateRemoteSettings>>>(
@@ -1119,11 +1018,11 @@ describe('RemoteSettingsSection', () => {
 
 	it('saves the Telegram bot token and applies the redacted settings snapshot', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot({ version: 1 }));
+		store.applySnapshot(makeRemoteSettingsSnapshot({ version: 1 }));
 		setTestRemoteSettingsStore(store);
 		vi.mocked(saveTelegramBotToken).mockResolvedValueOnce({
 			success: true,
-			settings: makeSnapshot({
+			settings: makeRemoteSettingsSnapshot({
 				version: 2,
 				telegram: {
 					botTokenAvailable: true,
@@ -1168,7 +1067,7 @@ describe('RemoteSettingsSection', () => {
 	it('clears the Telegram token and returns to the unset token actions', async () => {
 		const store = new RemoteSettingsStore();
 		store.applySnapshot(
-			makeSnapshot({
+			makeRemoteSettingsSnapshot({
 				version: 1,
 				ui: { notifications: { telegram: { enabled: true } } },
 				telegram: {
@@ -1186,7 +1085,7 @@ describe('RemoteSettingsSection', () => {
 		setTestRemoteSettingsStore(store);
 		vi.mocked(clearTelegramBotToken).mockResolvedValueOnce({
 			success: true,
-			settings: makeSnapshot({
+			settings: makeRemoteSettingsSnapshot({
 				version: 2,
 				ui: { notifications: { telegram: { enabled: false } } },
 			}),
@@ -1208,7 +1107,7 @@ describe('RemoteSettingsSection', () => {
 
 	it('shows the token validation error code when saving fails', async () => {
 		const store = new RemoteSettingsStore();
-		store.applySnapshot(makeSnapshot({ version: 1 }));
+		store.applySnapshot(makeRemoteSettingsSnapshot({ version: 1 }));
 		setTestRemoteSettingsStore(store);
 		vi.mocked(saveTelegramBotToken).mockRejectedValueOnce(
 			new ApiError(400, 'Raw server token failure', 'telegram_token_test_failed', 'Unauthorized'),

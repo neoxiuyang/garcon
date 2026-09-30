@@ -10,9 +10,10 @@ import {
   type AgentRuntimePublisher,
 } from '@garcon/server-agent-common/execution/runtime-events';
 import type {
+  AgentFinalResponse,
   AgentLogger,
-  AgentPermissionResponseCapability,
 } from '@garcon/server-agent-interface';
+import type { RuntimePermissionResponse as AgentPermissionResponseCapability } from '@garcon/server-agent-common/execution/runtime-events';
 import type { CodexRuntimeOperation } from '../runtime-types.js';
 
 // A Codex call together with the capability core handed it. Each operation captures its own
@@ -100,8 +101,10 @@ export function publishFinished(
   logger: AgentLogger,
   chatId: string,
   operation: CodexOperation | undefined,
+  finalResponse?: AgentFinalResponse,
 ): void {
-  publish(logger, chatId, operation, (runId) => ({ type: 'run-ended', runId, outcome: 'finished' }));
+  publish(logger, chatId, operation, (runId) => ({ type: 'run-ended', runId, outcome: 'finished',
+    ...(finalResponse ? { finalResponse } : {}) }));
 }
 
 export function publishFailed(

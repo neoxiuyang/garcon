@@ -7,6 +7,11 @@ import {
 	installResizeObserverHarness,
 	ResizeObserverHarness,
 } from '$lib/components/shared/__tests__/resize-observer-harness.js';
+import { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte.js';
+import { makeRemoteSettingsSnapshot } from '$lib/stores/__tests__/remote-settings-snapshot-fixture.js';
+import { LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence.js';
+import { createChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
+import { FileSessionRegistry } from '$lib/files/sessions/file-session-registry.svelte.js';
 
 async function showFeedScrollbar(container: HTMLElement): Promise<{
 	scrollbar: HTMLElement;
@@ -108,9 +113,139 @@ describe('ConversationFeed', () => {
 		expect(screen.getByTestId('sidebar-recenter-request-count').textContent).toBe('0');
 	});
 
+	it('combines ordinary tool rows behind an accessible disclosure without changing the off path', async () => {
+		const { container } = render(ConversationFeedTestHost, { transcriptScenario: 'tool-run' });
+		await waitFor(() => expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(3));
+		expect(container.querySelector('[data-chat-tool-group]')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle combination' }));
+		const group = await screen.findByRole('button', { name: 'Execute 3 commands' });
+		expect(group.getAttribute('aria-expanded')).toBe('false');
+		expect(group.hasAttribute('aria-controls')).toBe(false);
+		expect(group.firstElementChild?.querySelector('svg')).not.toBeNull();
+		expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(0);
+		await fireEvent.click(group);
+		await waitFor(() => expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(3));
+		expect(group.getAttribute('aria-expanded')).toBe('true');
+		expect(group.nextElementSibling?.classList.contains('h-2')).toBe(true);
+		await fireEvent.click(group);
+		await waitFor(() => expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(0));
+		expect(group.getAttribute('aria-expanded')).toBe('false');
+	});
+
+	it('moves focus to a surviving member when combination is disabled in another tab', async () => {
+		const { container } = render(ConversationFeedTestHost, { transcriptScenario: 'tool-run' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle combination' }));
+		const group = await screen.findByRole('button', { name: 'Execute 3 commands' });
+		group.focus();
+
+		const snapshot = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}');
+		const newValue = JSON.stringify({ ...snapshot, combineToolUseMessages: false });
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, newValue);
+		window.dispatchEvent(new StorageEvent('storage', {
+			key: LOCAL_STORAGE_KEYS.localSettings,
+			newValue,
+			storageArea: localStorage,
+		}));
+
+		await waitFor(() => expect(container.querySelector('[data-chat-tool-group]')).toBeNull());
+		await waitFor(() => {
+			expect(document.activeElement).not.toBe(document.body);
+			expect((document.activeElement as HTMLElement).dataset.chatRowId).toBe('generation-1:1');
+		});
+	});
+
+	it('moves focus from a member to the summary before explicitly collapsing', async () => {
+		const { container } = render(ConversationFeedTestHost, { transcriptScenario: 'tool-run' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle combination' }));
+		const group = await screen.findByRole('button', { name: 'Execute 3 commands' });
+		await fireEvent.click(group);
+		await waitFor(() => expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(3));
+		const member = container.querySelector<HTMLElement>('[data-chat-row-id]');
+		expect(member).not.toBeNull();
+		member!.tabIndex = -1;
+		member?.focus();
+
+		group.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+		await waitFor(() => expect(group.getAttribute('aria-expanded')).toBe('false'));
+		expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(0);
+		expect(document.activeElement).toBe(group);
+	});
+
+	it('keeps a large expanded tool run individually virtualized', async () => {
+		const { container } = render(ConversationFeedTestHost, { transcriptScenario: 'large-tool-run' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle combination' }));
+		const group = await screen.findByRole('button', { name: 'Execute 200 commands' });
+		expect(screen.getByRole('button', { name: 'Load earlier messages' })).toBeTruthy();
+		expect(Number(container.querySelector('[data-chat-virtual-sizer]')?.getAttribute('data-chat-virtual-model-count'))).toBe(4);
+		await fireEvent.click(group);
+		await waitFor(() => {
+			const sizer = container.querySelector('[data-chat-virtual-sizer]');
+			expect(Number(sizer?.getAttribute('data-chat-virtual-model-count'))).toBe(203);
+			expect(Number(sizer?.getAttribute('data-chat-virtual-count'))).toBeLessThan(100);
+		});
+		expect(screen.queryByRole('button', { name: 'Load earlier messages' })).toBeNull();
+	});
+
+	it('restores a collapsed summary but reveals exact durable members for row navigation', async () => {
+		const { container } = render(ConversationFeedTestHost, { transcriptScenario: 'tool-run' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Toggle combination' }));
+		const group = await screen.findByRole('button', { name: 'Execute 3 commands' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore group summary' }));
+		await waitFor(() => expect(screen.getByTestId('tool-navigation-result').textContent).toBe('completed'));
+		expect(group.getAttribute('aria-expanded')).toBe('false');
+		for (const [name, ordinal] of [
+			['Navigate first tool', 1],
+			['Navigate middle tool', 2],
+			['Navigate last tool', 3],
+		] as const) {
+			await fireEvent.click(screen.getByRole('button', { name }));
+			await waitFor(() => {
+				expect(screen.getByTestId('tool-navigation-result').textContent).toBe('completed');
+				expect(container.querySelector(`[data-chat-row-id="generation-1:${ordinal}"]`)).toBeTruthy();
+			});
+		}
+		expect(group.getAttribute('aria-expanded')).toBe('true');
+	});
+
+	it('keeps simultaneous message and permission file links bound to their panel executor', async () => {
+		const sessionsStore = createChatSessionsStore();
+		const contexts = [
+			{ chatId: 'chat-local', executorId: 'local', projectPath: '/workspace/local' },
+			{ chatId: 'chat-remote', executorId: '22222222-2222-4222-8222-222222222222', projectPath: '/workspace/remote' },
+		];
+		for (const context of contexts) sessionsStore.createDraft({
+			id: context.chatId, projectPath: context.projectPath,
+			startup: { executorId: context.executorId, agentId: 'codex', model: 'synthetic', permissionMode: 'default', thinkingMode: 'none', agentSettings: { ownerId: 'codex', schemaVersion: 1, values: {} }, firstMessage: 'Synthetic chat' },
+		});
+		const open = vi.spyOn(FileSessionRegistry.prototype, 'open').mockResolvedValue(null);
+		const feeds = contexts.map((chatContext) => render(ConversationFeedTestHost, {
+			chatContext, sessionsStore, transcriptScenario: 'file-links',
+		}));
+		for (const selected of contexts) {
+			sessionsStore.setSelectedChatId(selected.chatId);
+			await tick();
+			for (const [index, context] of contexts.entries()) {
+				const links = await waitFor(() => {
+					const elements = feeds[index].container.querySelectorAll<HTMLAnchorElement>('a[href$=".txt"]');
+					expect(elements).toHaveLength(2);
+					return elements;
+				});
+				open.mockClear();
+				for (const link of links) await fireEvent.click(link);
+				if (context.executorId === 'local') {
+					expect(open.mock.calls.map(([request]) => request.relativePath)).toEqual(['local/message.txt', 'local/plan.txt']);
+				} else {
+					expect(open).not.toHaveBeenCalled();
+				}
+			}
+		}
+	});
+
 	afterEach(() => {
 		cleanup();
 		vi.restoreAllMocks();
+		localStorage.removeItem(LOCAL_STORAGE_KEYS.localSettings);
 		if (originalOffsetHeight) {
 			Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
 		}
@@ -129,6 +264,22 @@ describe('ConversationFeed', () => {
 		expect(container.querySelector('[data-chat-feed-viewport-end-spacer]')).toBeTruthy();
 		expect(viewport.classList.contains('pt-3')).toBe(false);
 		expect(viewport.classList.contains('pb-3')).toBe(false);
+	});
+
+	it('bottom-aligns non-empty feeds without changing empty-state alignment', async () => {
+		const populated = render(ConversationFeedTestHost, { transcriptScenario: 'row-ids' });
+		await waitFor(() =>
+			expect(populated.container.querySelector('[data-chat-virtual-sizer]')).toBeTruthy(),
+		);
+		const populatedContent = populated.container.querySelector('[data-chat-feed-content]');
+		expect(populatedContent?.classList.contains('min-h-full')).toBe(true);
+		expect(populatedContent?.classList.contains('justify-end')).toBe(true);
+		populated.unmount();
+
+		const empty = render(ConversationFeedTestHost, { transcriptScenario: 'empty' });
+		const emptyContent = empty.container.querySelector('[data-chat-feed-content]');
+		expect(emptyContent?.classList.contains('min-h-full')).toBe(false);
+		expect(emptyContent?.classList.contains('justify-end')).toBe(false);
 	});
 
 	it('uses fixed transcript typography without CSS zoom', async () => {
@@ -157,6 +308,21 @@ describe('ConversationFeed', () => {
 		expect(content.className).not.toContain('invisible');
 		for (const scrollbar of container.querySelectorAll('[data-chat-feed-scrollbar]')) {
 			expect(scrollbar.className).not.toContain('invisible');
+		}
+	});
+
+	it('widens the draggable scrollbar for fine pointers', async () => {
+		const restoreResizeObserver = installResizeObserverHarness();
+		try {
+			const { container } = render(ConversationFeedTestHost, {
+				transcriptScenario: 'twenty-thousand',
+			});
+			const { scrollbar } = await showFeedScrollbar(container);
+
+			expect(scrollbar.classList.contains('w-1.5')).toBe(true);
+			expect(scrollbar.classList.contains('pointer-fine:w-3')).toBe(true);
+		} finally {
+			restoreResizeObserver();
 		}
 	});
 
@@ -331,7 +497,7 @@ describe('ConversationFeed', () => {
 		expect(announcer?.closest('[data-chat-virtual-sizer]')).toBeNull();
 	});
 
-	it('publishes a fresh live-region node for repeated identical announcements', async () => {
+	it('publishes a fresh live-region executor for repeated identical announcements', async () => {
 		const { container } = render(ConversationFeedTestHost, {
 			transcriptScenario: 'row-ids',
 			showAnnouncementTrigger: true,
@@ -493,5 +659,37 @@ describe('ConversationFeed', () => {
 		} finally {
 			restoreResizeObserver();
 		}
+	});
+
+	it('updates Bash filtering from remote settings snapshots', async () => {
+		const remoteSettingsStore = new RemoteSettingsStore();
+		const { container } = render(ConversationFeedTestHost, {
+			transcriptScenario: 'bash-filter',
+			remoteSettingsStore,
+		});
+
+		await waitFor(() => {
+			expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(1);
+		});
+
+		remoteSettingsStore.applySnapshot(
+			makeRemoteSettingsSnapshot({
+				version: 1,
+				ui: { hiddenBashCommandPatterns: [{ pattern: 'git *', mode: 'glob' }] },
+			}),
+		);
+		await waitFor(() => {
+			expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(0);
+		});
+
+		remoteSettingsStore.applySnapshot(
+			makeRemoteSettingsSnapshot({
+				version: 2,
+				ui: { hiddenBashCommandPatterns: [] },
+			}),
+		);
+		await waitFor(() => {
+			expect(container.querySelectorAll('[data-chat-row-id]')).toHaveLength(1);
+		});
 	});
 });

@@ -1,4 +1,13 @@
 import { tick } from 'svelte';
+import {
+	jumpToLoadedTranscriptRow,
+	navigateTranscriptRowViewport,
+} from './transcript-row-viewport-navigation.js';
+import type {
+	TranscriptRowNavigationResult,
+	TranscriptRowTarget,
+	TranscriptRowWindowResult,
+} from './transcript-row-navigation.js';
 import type { ConversationScrollControllerDeps } from '$lib/chat/transcript/conversation-scroll-controller-contract.js';
 import type {
 	TranscriptPageApplicationGate,
@@ -7,6 +16,9 @@ import type {
 	TranscriptWindowTarget,
 } from '$lib/chat/transcript/transcript-page-progress.js';
 import { ConversationNativeScrollSettlement } from '$lib/chat/transcript/conversation-native-scroll-settlement.js';
+import { ConversationCompressedAutoFillBudget } from './conversation-compressed-autofill-budget.js';
+import { fillConversationViewport } from './conversation-viewport-auto-fill.js';
+import { observeConversationQueueResize } from './conversation-queue-resize.js';
 import type { ConversationNativeTouchPhase } from '$lib/chat/transcript/conversation-scroll-gesture.js';
 import type {
 	ConversationViewportIntentCancellationResult,
@@ -48,6 +60,7 @@ export class ConversationScrollController {
 	#isAutoFillingViewport = $state(false);
 	#isViewportAtStart = $state(true);
 	#refillViewportAfterCurrentFill = false;
+	#compressedAutoFillBudget = new ConversationCompressedAutoFillBudget();
 	#isViewportVisible = true;
 	#initialBottomRestoreChatId = $state<string | null>(null);
 	#initialBottomPaintChatId = $state<string | null>(null);
@@ -236,8 +249,7 @@ export class ConversationScrollController {
 	}
 
 	prepareInitialBottomRestore(chatId: string | null): void {
-		// The next chat's paint gate must not be completed by a deferred end restore
-		// that still belongs to the prior virtual surface.
+		// Prevents a prior surface's deferred restore from completing the next paint gate.
 		this.deps.getViewport()?.cancelPendingLayoutMutation();
 		this.cancelNativeScroll();
 		this.#cancelViewportOperations();
@@ -245,12 +257,27 @@ export class ConversationScrollController {
 		this.#initialBottomRestoreChatId = chatId;
 		this.#initialBottomPaintChatId = chatId;
 	}
-
-	completeInitialBottomRestore(): void {
-		if (this.#initialBottomRestoreChatId !== this.deps.getChatId()) return;
-		if (this.deps.chatState.displayMessageCount === 0) return;
+	completeInitialBottomRestore(waitForReady: () => Promise<void> = () => Promise.resolve()): void {
+		const chatId = this.deps.getChatId();
+		if (!chatId || this.#initialBottomRestoreChatId !== chatId) return;
+		if (!this.deps.chatState.displayMessageCount) return;
 		this.#initialBottomPaintChatId = null;
 		this.#initialBottomRestoreChatId = null;
+		const intentEpoch = this.#userScrollIntent.epoch;
+		// Defers filling until a cancelling gesture has recorded its intent.
+		queueMicrotask(async () => {
+			await waitForReady().catch(() => undefined);
+			if (
+				this.deps.getChatId() === chatId &&
+				this.#isViewportVisible &&
+				this.isPinnedToBottom &&
+				!this.deps.chatState.isUserScrolledUp &&
+				this.#userScrollIntent.epoch === intentEpoch &&
+				this.deps.getViewport()?.hasCollapsedToolGroups()
+			) {
+				void this.fillUnderfilledViewport();
+			}
+		});
 	}
 
 	reconcileInitialBottomRestore(autoScrollToBottom: boolean): void {
@@ -400,8 +427,8 @@ export class ConversationScrollController {
 						if (this.deps.chatState.revealEarlierLoadedRows()) return 'loaded';
 					}
 					return direction === 'earlier'
-						? this.deps.chatState.loadEarlierPage(chatId, applicationGate)
-						: this.deps.chatState.loadLaterPage(chatId, applicationGate);
+						? this.deps.chatState.loadEarlierPage(chatId, { applicationGate })
+						: this.deps.chatState.loadLaterPage(chatId, { applicationGate });
 				},
 				reason === 'scroll' ? 'after-native-scroll' : 'immediate',
 			);
@@ -472,7 +499,7 @@ export class ConversationScrollController {
 
 	async jumpToMessageRow(
 		target: UserMessageNavigatorTarget,
-		options: { viewportOffset?: number } = {},
+		options: { viewportOffset?: number; presentation?: 'group-summary' } = {},
 	): Promise<UserMessageNavigatorSelectionResult> {
 		if (
 			this.deps.getChatId() !== target.chatId ||
@@ -480,43 +507,58 @@ export class ConversationScrollController {
 		) {
 			return 'unavailable';
 		}
-		const wasPinned = this.isPinnedToBottom;
 		let shouldResumeAutoFill = false;
 		this.#activeTargetNavigations += 1;
+		const operationEpoch = this.#beginViewportOperation();
 		try {
 			this.deps.chatState.invalidatePendingHistoryLoad();
-			await tick();
-			if (
-				this.deps.getChatId() !== target.chatId ||
-				this.deps.chatState.transcriptViewId !== target.transcriptViewId
-			) {
-				return 'cancelled';
-			}
-			const operationEpoch = this.#beginViewportOperation();
-			const viewport = this.deps.getViewport();
-			if (!viewport) return 'unavailable';
-			this.#preserveHistoryBrowsing();
-			const result = await viewport.scrollToTarget(
-				{ kind: 'row', id: target.rowId },
-				options.viewportOffset === undefined
-					? { align: 'center' }
-					: { viewportOffset: options.viewportOffset },
+			const result = await jumpToLoadedTranscriptRow(
+				target,
+				options,
+				() => this.#isCurrentViewportOperation(target.chatId, operationEpoch),
+				{
+					wasPinned: this.isPinnedToBottom,
+					viewId: () => this.deps.chatState.transcriptViewId,
+					viewport: this.deps.getViewport,
+					preserveHistoryBrowsing: () => this.#preserveHistoryBrowsing(),
+					setPinned: (pinned) => this.setPinnedToBottom(pinned),
+				},
 			);
-			if (!this.#isCurrentViewportOperation(target.chatId, operationEpoch)) return 'cancelled';
-			if (result === 'cancelled') return 'cancelled';
-			if (result !== 'completed') {
-				if (wasPinned) {
-					viewport.scrollToEnd();
-					this.setPinnedToBottom(true);
-				}
-				return 'unavailable';
-			}
-			const atLiveEnd = viewport.isAtEnd();
-			this.setPinnedToBottom(atLiveEnd);
-			shouldResumeAutoFill = true;
-			return 'completed';
+			shouldResumeAutoFill = result === 'completed';
+			return result;
 		} finally {
 			this.#finishTargetNavigation(shouldResumeAutoFill);
+		}
+	}
+
+	async navigateToTranscriptRow(
+		target: TranscriptRowTarget,
+		signal: AbortSignal,
+		loadWindow: (isCurrent: () => boolean) => Promise<TranscriptRowWindowResult>,
+		ownsNavigation: () => boolean,
+	): Promise<TranscriptRowNavigationResult> {
+		const epoch = this.#beginViewportOperation();
+		const current = () =>
+			!signal.aborted && ownsNavigation() && this.#isCurrentViewportOperation(target.chatId, epoch);
+		const cancel = () => {
+			if (epoch !== this.#viewportOperationEpoch) return;
+			this.#cancelViewportOperations();
+			this.deps.getViewport()?.cancelPendingLayoutMutation();
+		};
+		signal.addEventListener('abort', cancel, { once: true });
+		this.#activeTargetNavigations += 1;
+		this.#initialBottomRestoreChatId = null;
+		this.#initialBottomPaintChatId = null;
+		this.#preserveHistoryBrowsing();
+		try {
+			return await navigateTranscriptRowViewport(target, current, loadWindow, {
+				windowLoaded: () => this.#resetPagingContext(),
+				viewId: () => this.deps.chatState.transcriptViewId,
+				viewport: this.deps.getViewport,
+			});
+		} finally {
+			signal.removeEventListener('abort', cancel);
+			this.#finishTargetNavigation(false);
 		}
 	}
 
@@ -561,38 +603,28 @@ export class ConversationScrollController {
 
 		const viewport = this.deps.getViewport();
 		if (!viewport) return;
+		const transcriptViewId = this.deps.chatState.transcriptViewId;
+		const intentEpoch = this.#userScrollIntent.epoch;
+		const ownsFill = () =>
+			this.deps.getChatId() === chatId &&
+			this.deps.chatState.transcriptViewId === transcriptViewId &&
+			this.#isViewportVisible &&
+			this.#userScrollIntent.epoch === intentEpoch &&
+			this.#activeTargetNavigations === 0;
 		this.#isAutoFillingViewport = true;
 		try {
-			// Deliberately chains pages only while the visible viewport remains underfilled.
-			// This is the sole geometry-driven paging path.
-			while (this.deps.getChatId() === chatId && this.#isViewportVisible) {
-				if (this.#activeTargetNavigations > 0) return;
-				const layout = await viewport.waitForLayout({
-					minimumDataRevision: this.deps.chatState.feedMutationClock.dataRevision,
-				});
-				if (layout !== 'settled') return;
-				if ((await viewport.measureViewportFill()) !== 'underfilled') return;
-				if (this.#activeTargetNavigations > 0) return;
-
-				let result: TranscriptPageLoadResult;
-				if (this.deps.chatState.hasLaterMessages) {
-					if (!this.#canRequestPage('later')) return;
-					result = await this.#mutatePage('later', () => this.deps.chatState.loadLaterPage(chatId));
-				} else if (this.deps.chatState.canLoadEarlier) {
-					if (!this.#canRequestPage('earlier')) return;
-					if (this.deps.chatState.revealEarlierLoadedRows()) {
-						result = await this.#waitForCurrentLayout('loaded');
-					} else {
-						result = await this.#mutatePage('earlier', () =>
-							this.deps.chatState.loadEarlierPage(chatId),
-						);
-					}
-				} else {
-					return;
-				}
-				if (result !== 'loaded') return;
-				if (this.isPinnedToBottom && !this.deps.chatState.hasLaterMessages) viewport.scrollToEnd();
-			}
+			await fillConversationViewport({
+				chatId,
+				transcriptViewId,
+				viewport,
+				chatState: this.deps.chatState,
+				budget: this.#compressedAutoFillBudget,
+				isCurrent: ownsFill,
+				canRequestPage: (direction) => this.#canRequestPage(direction),
+				mutatePage: (direction, load) => this.#mutatePage(direction, load),
+				waitForCurrentLayout: () => this.#waitForCurrentLayout('loaded'),
+				isPinnedToBottom: () => this.isPinnedToBottom,
+			});
 		} finally {
 			this.#isAutoFillingViewport = false;
 			if (this.#refillViewportAfterCurrentFill) {
@@ -603,21 +635,13 @@ export class ConversationScrollController {
 	}
 
 	observeQueueResize(): (() => void) | undefined {
-		const host = this.deps.getQueueContainer();
-		if (!host || typeof ResizeObserver === 'undefined') return undefined;
-		let previousHeight = host.offsetHeight;
-		const observer = new ResizeObserver((entries) => {
-			const nextHeight = entries[0]?.contentRect.height ?? host.offsetHeight;
-			const delta = nextHeight - previousHeight;
-			previousHeight = nextHeight;
-			if (!this.#isViewportVisible || this.#activeTargetNavigations > 0 || delta === 0) return;
-			const viewport = this.deps.getViewport();
-			if (!viewport) return;
-			if (this.isPinnedToBottom) this.scrollToBottom();
-			else viewport.scrollBy(delta);
-		});
-		observer.observe(host);
-		return () => observer.disconnect();
+		return observeConversationQueueResize(
+			this.deps.getQueueContainer(),
+			() => this.#isViewportVisible && this.#activeTargetNavigations === 0,
+			() => this.deps.getViewport(),
+			() => this.isPinnedToBottom,
+			() => this.scrollToBottom(),
+		);
 	}
 
 	observeScrollContainerResize(): (() => void) | undefined {
@@ -640,10 +664,10 @@ export class ConversationScrollController {
 		if (isVisible === this.#isViewportVisible) return;
 		this.#isViewportVisible = isVisible;
 		if (!isVisible) this.cancelNativeScroll();
-		this.#cancelViewportOperations();
+		if (!isVisible || this.#activeTargetNavigations === 0) this.#cancelViewportOperations();
 		this.#previousLogicalOffset =
 			this.deps.getViewport()?.viewportPosition()?.logicalOffset ?? null;
-		if (!isVisible) return;
+		if (!isVisible || this.#activeTargetNavigations > 0) return;
 		void this.#restoreVisibleViewport();
 	}
 
@@ -821,10 +845,7 @@ export class ConversationScrollController {
 	}
 
 	#isCurrentViewportOperation(chatId: string, operationEpoch: number): boolean {
-		return (
-			this.deps.getChatId() === chatId &&
-			this.#viewportOperationEpoch === operationEpoch
-		);
+		return this.deps.getChatId() === chatId && this.#viewportOperationEpoch === operationEpoch;
 	}
 
 	#beginViewportOperation(): number {

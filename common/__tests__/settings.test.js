@@ -10,6 +10,21 @@ import {
 import { GENERATION_PROMPT_TEMPLATE_MAX_LENGTH } from '../generation-prompts.js';
 
 describe('generation settings contracts', () => {
+  it('normalizes the independent ticket command gate', () => {
+    for (const tickets of [true, false, 'false', null, 0]) {
+      const commands = normalizeRemoteFeatureSettings({ agentCommands: { tickets, schedule: false } }).agentCommands;
+      expect(commands.tickets).toBe(typeof tickets === 'boolean' ? tickets : true);
+      expect(commands.schedule).toBe(false);
+    }
+  });
+  it('normalizes the independent resume gate without changing start or send authority', () => {
+    for (const resumeAgent of [false, true, null, 'false', 0]) {
+      const commands = normalizeRemoteFeatureSettings({ agentCommands: { resumeAgent, startAgent: false, sendMessage: false } }).agentCommands;
+      expect(commands.resumeAgent).toBe(typeof resumeAgent === 'boolean' ? resumeAgent : true);
+      expect(commands.startAgent).toBe(false);
+      expect(commands.sendMessage).toBe(false);
+    }
+  });
   it('defaults agent commands to enabled and normalizes partial command settings', () => {
     expect(normalizeRemoteFeatureSettings(undefined)).toEqual({
       transcriptSearch: { enabled: false },
@@ -17,6 +32,10 @@ describe('generation settings contracts', () => {
         enabled: true,
         chatIdDiscovery: true,
         sendMessage: true,
+        startAgent: true,
+        resumeAgent: true,
+        schedule: true,
+        tickets: true,
       },
     });
     expect(normalizeRemoteFeatureSettings({
@@ -25,6 +44,10 @@ describe('generation settings contracts', () => {
       enabled: false,
       chatIdDiscovery: true,
       sendMessage: false,
+      startAgent: true,
+      resumeAgent: true,
+      schedule: true,
+      tickets: true,
     });
   });
 
@@ -35,6 +58,10 @@ describe('generation settings contracts', () => {
       enabled: true,
       chatIdDiscovery: false,
       sendMessage: true,
+      startAgent: true,
+      resumeAgent: true,
+      schedule: true,
+      tickets: true,
     });
     expect(normalizeRemoteFeatureSettings({
       agentCommands: { enabled: true },
@@ -274,5 +301,62 @@ describe('generation settings contracts', () => {
         },
       })?.uiEffective.agentSwitchCompaction).toBeUndefined();
     }
+  });
+});
+
+describe('remote hidden bash command settings', () => {
+  function makeSnapshot(ui) {
+    return {
+      version: 1,
+      features: { transcriptSearch: { enabled: false } },
+      ui,
+      uiEffective: {},
+      paths: { pinnedProjectPaths: [], browseStartPath: '', recentProjectPaths: [] },
+      pinnedChatIds: [],
+      recentAgentSettings: [],
+      executionDefaults: {
+        global: {
+          permissionMode: 'default',
+          thinkingMode: 'none',
+          agentSettingsById: {},
+        },
+        byAgent: {},
+      },
+      projectBasePath: '',
+      telegram: {
+        botTokenAvailable: false,
+        botUsername: null,
+        botFirstName: null,
+        recipientUsername: null,
+        recipientDisplayName: null,
+        recipientLinked: false,
+        pendingLink: false,
+        linkUrl: null,
+      },
+    };
+  }
+
+  it('normalizes and deduplicates the canonical list', () => {
+    const snapshot = normalizeRemoteSettingsSnapshot(makeSnapshot({
+      hiddenBashCommandPatterns: [
+        { pattern: 'git *', mode: 'glob' },
+        { pattern: '^cargo', mode: 'regex' },
+        { pattern: 'git *', mode: 'glob' },
+      ],
+    }));
+
+    expect(snapshot?.ui.hiddenBashCommandPatterns).toEqual([
+      { pattern: 'git *', mode: 'glob' },
+      { pattern: '^cargo', mode: 'regex' },
+    ]);
+  });
+
+  it('drops a malformed optional list without rejecting the snapshot', () => {
+    const snapshot = normalizeRemoteSettingsSnapshot(makeSnapshot({
+      pinnedInsertPosition: 'bottom',
+      hiddenBashCommandPatterns: [{ pattern: '([unclosed', mode: 'regex' }],
+    }));
+
+    expect(snapshot?.ui).toEqual({ pinnedInsertPosition: 'bottom' });
   });
 });

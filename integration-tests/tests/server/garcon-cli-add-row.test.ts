@@ -3,12 +3,14 @@ import { fileURLToPath } from 'node:url';
 import type { CliBodyDisclosure, CliPresentationStyle } from '../../../common/cli-presentation.js';
 import type { ChatMessage } from '../../../common/chat-types.js';
 import type { ChatMessagesMessage } from '../../../common/ws-events.js';
+import { cliEnvironment } from '../../support/cli-environment.js';
 import {
-  withIntegrationFixture,
+  withCliFixture,
+  cliConnectionArguments,
   type IntegrationFixture,
-} from '../../support/integration-fixture.js';
+} from '../../support/cli-fixture.js';
 
-const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const WORKSPACE = 'cli-add-row';
 
 interface AddRowCliResult {
@@ -27,29 +29,29 @@ async function runAddRow(
   type: CliPresentationStyle,
   title: string,
   content: string,
-  options: { readonly color?: string; readonly markdown?: boolean; readonly collapsible?: boolean } = {},
+  options: {
+    readonly color?: string;
+    readonly markdown?: boolean;
+    readonly collapsible?: boolean;
+    readonly json?: boolean;
+  } = {},
 ): Promise<AddRowCliResult> {
   const child = Bun.spawn({
     cmd: [
       process.execPath,
       'cli/main.ts',
-      '--config-dir', fixture.dirs.config,
-      '--workspace', WORKSPACE,
-      '--server', fixture.garcon.baseUrl,
+      ...cliConnectionArguments(fixture),
       'add-row', chatId,
       '--type', type,
       '--title', title,
       ...(options.color ? ['--color', options.color] : []),
       ...(options.markdown ? ['--markdown'] : []),
       ...(options.collapsible ? ['--collapsible'] : []),
+      ...(options.json ? ['--json'] : []),
       content,
     ],
     cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      GARCON_CONFIG_DIR: '',
-      GARCON_WORKSPACE: '',
-    },
+    env: cliEnvironment(),
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -61,6 +63,29 @@ async function runAddRow(
   expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' });
   expect(stdout).not.toContain(content);
   expect(stdout).not.toContain(title);
+  if (options.json) {
+    const envelope = JSON.parse(stdout);
+    const result: AddRowCliResult = {
+      chatId: envelope.response.chatId,
+      transcriptViewId: envelope.response.transcriptViewId,
+      ordinal: envelope.response.ordinal,
+      type: envelope.response.presentation.style,
+      format: envelope.response.format,
+      disclosure: envelope.response.disclosure,
+      status: envelope.response.status,
+    };
+    expect(envelope).toMatchObject({
+      schemaVersion: 1,
+      command: 'add-row',
+      workspace: WORKSPACE,
+      response: {
+        chatId,
+      },
+    });
+    expect(Number.isSafeInteger(result.ordinal)).toBeTrue();
+    expect(['appended', 'duplicate']).toContain(result.status);
+    return result;
+  }
   const match = stdout.match(
     /^chat id: (\d{16})\ntranscript view id: ([^\n]+)\nordinal: (\d+)\ntype: (info|notice|error|custom)\nformat: (plain|markdown)\ndisclosure: (expanded|collapsed)\nstatus: (appended|duplicate)\n$/,
   );
@@ -83,18 +108,12 @@ async function runStatus(fixture: IntegrationFixture, chatId: string): Promise<s
     cmd: [
       process.execPath,
       'cli/main.ts',
-      '--config-dir', fixture.dirs.config,
-      '--workspace', WORKSPACE,
-      '--server', fixture.garcon.baseUrl,
+      ...cliConnectionArguments(fixture),
       'status', chatId,
       '--messages', '200',
     ],
     cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      GARCON_CONFIG_DIR: '',
-      GARCON_WORKSPACE: '',
-    },
+    env: cliEnvironment(),
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -133,7 +152,7 @@ function titleOf(message: ChatMessage): string | undefined {
 
 describe('garcon-cli add-row', () => {
   test('[TLV5-CHAT-ROW.05-SERVER-01] persists presentation-only rows without creating agent work', async () => {
-    await withIntegrationFixture('garcon-cli-add-row', async (fixture) => {
+    await withCliFixture('garcon-cli-add-row', async (fixture) => {
       const searchSettings = await fixture.client.updateSettings({
         features: { transcriptSearch: { enabled: true } },
       });
@@ -143,7 +162,7 @@ describe('garcon-cli add-row', () => {
       const started = await fixture.client.startDirectChat({
         chatId,
         content: 'chat-row-server-seed',
-        projectPath: fixture.dirs.project,
+        projectPath: fixture.executionDirs.project,
         agent: fixture.directAgents.openAi,
       });
       expect((await fixture.client.waitForTurnTerminal(chatId, started.turnId)).type).toBe(
@@ -176,7 +195,14 @@ describe('garcon-cli add-row', () => {
       const errorTitle = 'chatrowerrortitlevisible Release validation';
       const customContent = '**chatrowcustomvisible deployment complete**';
       const customTitle = 'chatrowcustomtitlevisible Custom deployment';
-      const info = await runAddRow(fixture, chatId, 'info', infoTitle, infoContent);
+      const info = await runAddRow(
+        fixture,
+        chatId,
+        'info',
+        infoTitle,
+        infoContent,
+        { json: true },
+      );
       const notice = await runAddRow(fixture, chatId, 'notice', noticeTitle, noticeContent);
       const error = await runAddRow(fixture, chatId, 'error', errorTitle, errorContent);
       const custom = await runAddRow(

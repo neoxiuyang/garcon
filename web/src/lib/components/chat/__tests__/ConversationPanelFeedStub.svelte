@@ -1,8 +1,10 @@
 <script lang="ts">
 	import type { ConversationFeedPresentationPort } from '$lib/chat/transcript/conversation-feed-presentation-port.js';
 	import type { ConversationViewportPort } from '$lib/chat/transcript/conversation-viewport-port.js';
+	import type { ConversationMessageChatContext } from '$lib/chat/transcript/conversation-message-context.js';
 
 	let {
+		chatContext,
 		scrollContainer = $bindable<HTMLDivElement | null>(null),
 		announcementsEnabled = false,
 		reserveComposerTraySpace = false,
@@ -12,6 +14,7 @@
 		onViewportPortChange,
 		onPresentationPortChange,
 	}: {
+		chatContext: ConversationMessageChatContext;
 		scrollContainer?: HTMLDivElement | null;
 		announcementsEnabled?: boolean;
 		reserveComposerTraySpace?: boolean;
@@ -33,6 +36,7 @@
 	};
 	const viewport: ConversationViewportPort = {
 		isReady: () => true,
+		hasCollapsedToolGroups: () => false,
 		isAtEnd: () => false,
 		ownsScrollPosition: () => false,
 		viewportPosition: () => null,
@@ -63,6 +67,7 @@
 <div
 	bind:this={scrollContainer}
 	data-conversation-feed-stub
+	data-chat-context={JSON.stringify(chatContext)}
 	data-announcements-enabled={announcementsEnabled}
 	data-reserve-composer-tray-space={reserveComposerTraySpace}
 >
@@ -71,5 +76,12 @@
 	<button type="button" onclick={() => onForkChat?.(7)}>Fork</button>
 	<button type="button" data-detach-feed onclick={() => onPresentationPortChange?.(null)}>
 		Detach feed
+	</button>
+	<button
+		type="button"
+		data-replace-viewport
+		onclick={() => onViewportPortChange?.({ ...viewport })}
+	>
+		Replace viewport
 	</button>
 </div>

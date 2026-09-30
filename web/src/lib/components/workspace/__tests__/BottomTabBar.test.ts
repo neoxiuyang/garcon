@@ -6,20 +6,36 @@ import BottomTabBar from '../BottomTabBar.svelte';
 afterEach(cleanup);
 
 describe('BottomTabBar', () => {
-	it('presents Chat Map as a dedicated current mobile destination', async () => {
+	it('keeps only the primary mobile destinations and routes their actions', async () => {
 		const onTabChange = vi.fn();
+		const onMenuClick = vi.fn();
 		render(BottomTabBar, {
-			activeItem: 'chat-map',
-			pullRequestsAvailable: false,
+			activeItem: 'git',
 			onTabChange,
-			onMenuClick: vi.fn(),
+			onMenuClick,
 		});
 
-		const map = screen.getByRole('button', { name: m.workspace_surface_chat_map_short() });
-		expect(map.getAttribute('aria-current')).toBe('page');
-		expect(screen.queryByRole('button', { name: m.sidebar_navigation_pull_requests() })).toBeNull();
+		expect(screen.getAllByRole('button').map((button) => button.textContent?.trim())).toEqual([
+			m.mobile_menu(),
+			m.sidebar_navigation_chat(),
+			m.sidebar_navigation_git(),
+			m.sidebar_navigation_files(),
+			m.sidebar_navigation_terminal(),
+		]);
+		expect(
+			screen.getByRole('button', { name: m.sidebar_navigation_git() }).getAttribute('aria-current'),
+		).toBe('page');
 
-		await fireEvent.click(screen.getByRole('button', { name: m.sidebar_navigation_chat() }));
-		expect(onTabChange).toHaveBeenCalledWith('chat');
+		await fireEvent.click(screen.getByRole('button', { name: m.mobile_menu() }));
+		expect(onMenuClick).toHaveBeenCalledOnce();
+		for (const [id, label] of [
+			['chat', m.sidebar_navigation_chat()],
+			['git', m.sidebar_navigation_git()],
+			['files', m.sidebar_navigation_files()],
+			['terminal', m.sidebar_navigation_terminal()],
+		]) {
+			await fireEvent.click(screen.getByRole('button', { name: label }));
+			expect(onTabChange).toHaveBeenLastCalledWith(id);
+		}
 	});
 });

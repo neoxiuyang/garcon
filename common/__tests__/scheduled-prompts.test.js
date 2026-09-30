@@ -1,16 +1,19 @@
 import { describe, expect, it } from 'bun:test';
 import {
   SCHEDULED_PROMPT_CHAT_ID_TOKEN,
-  SCHEDULED_PROMPT_INTERVAL_HOURS_MAX,
-  SCHEDULED_PROMPT_INTERVAL_HOURS_MIN,
+  SCHEDULED_PROMPT_INTERVAL_MINUTES_MAX,
+  SCHEDULED_PROMPT_INTERVAL_MINUTES_MIN,
   SCHEDULED_PROMPT_MAX_LENGTH,
   normalizeScheduledPrompt,
   normalizeScheduledPromptDefinitionInput,
   renderScheduledPrompt,
   scheduledPromptFitsRenderedLimit,
 } from '../scheduled-prompts.js';
+import { PREAMBLE_MAX_COUNT } from '../preambles.js';
 
 const CHAT_ID = '1783725900000000';
+const PREAMBLE_A = '00000000-0000-4000-8000-000000000001';
+const PREAMBLE_B = '00000000-0000-4000-8000-000000000002';
 
 function definition(prompt) {
   return {
@@ -20,12 +23,72 @@ function definition(prompt) {
   };
 }
 
-function recurringDefinition(intervalHours) {
+function newChatDefinition(preambleChoice) {
+  return {
+    schedule: { type: 'once', runAtUtc: '2030-01-01T09:00:00.000Z' },
+    target: {
+      type: 'new-chat',
+      agentId: 'codex',
+      projectPath: '/workspace/project',
+      model: 'gpt-5',
+      apiProviderId: null,
+      modelEndpointId: null,
+      modelProtocol: null,
+      permissionMode: 'default',
+      thinkingMode: 'none',
+      agentSettingsById: {
+        codex: { ownerId: 'codex', schemaVersion: 1, values: {} },
+      },
+      tags: [],
+      ...(preambleChoice === undefined ? {} : { preambleChoice }),
+    },
+    prompt: 'Review the project',
+  };
+}
+
+describe('scheduled new-chat preamble choices', () => {
+  it('preserves defaults and explicit ordered selections, including explicit none', () => {
+    for (const preambleChoice of [
+      { mode: 'defaults' },
+      { mode: 'explicit', orderedPreambleIds: [] },
+      { mode: 'explicit', orderedPreambleIds: [PREAMBLE_B, PREAMBLE_A] },
+    ]) {
+      expect(normalizeScheduledPromptDefinitionInput(newChatDefinition(preambleChoice))?.target)
+        .toMatchObject({ preambleChoice });
+    }
+  });
+
+  it('rejects missing and malformed choices without repairing them', () => {
+    const tooMany = Array.from({ length: PREAMBLE_MAX_COUNT + 1 }, (_, index) => (
+      `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`
+    ));
+    for (const preambleChoice of [
+      undefined,
+      { mode: 'defaults', orderedPreambleIds: [] },
+      { mode: 'explicit' },
+      { mode: 'explicit', orderedPreambleIds: ['invalid'] },
+      { mode: 'explicit', orderedPreambleIds: [PREAMBLE_A, PREAMBLE_A] },
+      { mode: 'explicit', orderedPreambleIds: tooMany },
+      { mode: 'unknown' },
+    ]) {
+      expect(normalizeScheduledPromptDefinitionInput(newChatDefinition(preambleChoice))).toBeNull();
+    }
+  });
+
+  it('rejects a preamble choice on an existing-chat target', () => {
+    const value = definition('Continue the work');
+    value.target.preambleChoice = { mode: 'defaults' };
+
+    expect(normalizeScheduledPromptDefinitionInput(value)).toBeNull();
+  });
+});
+
+function recurringDefinition(intervalMinutes) {
   return {
     schedule: {
       type: 'recurring',
       firstRunAtUtc: '2030-01-01T09:00:00.000Z',
-      intervalHours,
+      intervalMinutes,
       endAtUtc: null,
     },
     target: { type: 'existing-chat', chatId: CHAT_ID, busyBehavior: 'queue' },
@@ -77,21 +140,25 @@ describe('scheduled prompt variables', () => {
 });
 
 describe('scheduled prompt recurring intervals', () => {
-  it('accepts the inclusive hourly interval bounds', () => {
-    for (const intervalHours of [SCHEDULED_PROMPT_INTERVAL_HOURS_MIN, SCHEDULED_PROMPT_INTERVAL_HOURS_MAX]) {
-      expect(normalizeScheduledPromptDefinitionInput(recurringDefinition(intervalHours))?.schedule).toMatchObject({
+  it('accepts the inclusive minute interval bounds', () => {
+    for (const intervalMinutes of [SCHEDULED_PROMPT_INTERVAL_MINUTES_MIN, 5, 59, 60, 90, 1440, SCHEDULED_PROMPT_INTERVAL_MINUTES_MAX]) {
+      expect(normalizeScheduledPromptDefinitionInput(recurringDefinition(intervalMinutes))?.schedule).toMatchObject({
         type: 'recurring',
-        intervalHours,
+        intervalMinutes,
       });
     }
   });
 
-  it('rejects invalid hourly intervals and the retired day-based field', () => {
-    for (const intervalHours of [0, 1.5, SCHEDULED_PROMPT_INTERVAL_HOURS_MAX + 1]) {
-      expect(normalizeScheduledPromptDefinitionInput(recurringDefinition(intervalHours))).toBeNull();
+  it('rejects invalid minute intervals and the retired day-based field', () => {
+    for (const intervalMinutes of [0, 1.5, SCHEDULED_PROMPT_INTERVAL_MINUTES_MAX + 1]) {
+      expect(normalizeScheduledPromptDefinitionInput(recurringDefinition(intervalMinutes))).toBeNull();
     }
-    const legacy = recurringDefinition(undefined);
-    legacy.schedule.intervalDays = 1;
-    expect(normalizeScheduledPromptDefinitionInput(legacy)).toBeNull();
+    for (const field of ['intervalDays', 'intervalHours']) {
+      for (const interval of [undefined, 90]) {
+        const legacy = recurringDefinition(interval);
+        legacy.schedule[field] = 1;
+        expect(normalizeScheduledPromptDefinitionInput(legacy)).toBeNull();
+      }
+    }
   });
 });

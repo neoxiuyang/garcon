@@ -115,6 +115,14 @@ export class TransientLayerRegistry {
 		return Boolean(this.#topVisibleLayer('main-inert')?.element()?.contains(target));
 	}
 
+	topVisibleKind(): TransientLayerKind | null {
+		return this.#topVisibleLayer()?.kind ?? null;
+	}
+
+	get hasVisibleLayer(): boolean {
+		return this.#topVisibleLayer() !== null;
+	}
+
 	#topVisibleLayer(modality?: TransientLayerModality): RegisteredLayer | null {
 		return (
 			this.#layers

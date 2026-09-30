@@ -160,6 +160,40 @@ describe('FactoryCliRuntime lifecycle', () => {
     Bun.spawn = originalSpawn;
   });
 
+  it.each(['idle', 'active'])('releases %s session sources without killing a sibling', async (phase) => {
+    const provider = new FactoryCliRuntime();
+    const first = createFakeProc();
+    const sibling = createFakeProc();
+    spawnMock.mockReturnValueOnce(first).mockReturnValueOnce(sibling);
+    const request = {
+      chatId: 'chat-1', agentSessionId: 'factory-session-1', command: 'synthetic input',
+      projectPath: '/proj', model: 'claude-opus-4-6', permissionMode: 'default', thinkingMode: 'none',
+      operation: noopOperation(),
+    };
+    const turn = provider.runTurn(request);
+    await first.waitForStdoutReadRequests(1);
+    if (phase === 'idle') {
+      first.pushJson({ type: 'completion', session_id: request.agentSessionId });
+      await turn;
+    }
+    const siblingTurn = provider.runTurn({ ...request, chatId: 'chat-2', agentSessionId: 'factory-session-2' });
+    await sibling.waitForStdoutReadRequests(1);
+    try {
+      provider.releaseSession('wrong-chat', request.agentSessionId);
+      provider.releaseSession(request.chatId, null);
+      expect(first.killed).toBe(false);
+      provider.releaseSession(request.chatId, request.agentSessionId);
+      provider.releaseSession(request.chatId, request.agentSessionId);
+      await turn;
+      expect(first.killed).toBe(true);
+      expect(sibling.killed).toBe(false);
+      expect(provider.isRunning('factory-session-2')).toBe(true);
+    } finally {
+      provider.shutdown();
+      await siblingTurn;
+    }
+  });
+
   it('does not spawn after admission closes during asynchronous setup', async () => {
     let releaseMetadata;
     let metadataStarted;
@@ -632,13 +666,14 @@ describe('FactoryCliRuntime lifecycle', () => {
       timestamp: '2026-03-29T00:00:00.000Z',
       session_id: 'factory-session-2',
     });
-    proc.pushJson({ type: 'completion', session_id: 'factory-session-2' });
+    proc.pushJson({ type: 'completion', session_id: 'factory-session-2', finalText: 'hidden reasoning</think>Final A.\n\nFinal B.' });
     proc.close(0);
 
     await turnPromise;
 
     expect(observed.events.map((event) => event.type)).toEqual(['rows', 'run-ended']);
     expect(observed.events[0].rows[0].message.content).toBe('factory reply');
+    expect(observed.events.at(-1).finalResponse).toEqual({ type: 'text', text: 'Final A.\n\nFinal B.' });
     expect(runningWhenFinished).toBe(false);
     expect(spawnMock.mock.calls[0][1].env.FACTORY_AIRGAP_ENABLED).toBeUndefined();
   });

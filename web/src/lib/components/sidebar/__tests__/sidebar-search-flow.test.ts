@@ -3,7 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SidebarHost from './SidebarHost.svelte';
 
 import { getSavedSearches } from '$lib/api/settings';
+import { createSidebarSearchStore } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 import type { ChatSessionRecord } from '$lib/types/chat-session';
+import {
+	installResizeObserverHarness,
+	ResizeObserverHarness,
+} from '$lib/components/shared/__tests__/resize-observer-harness.js';
 
 vi.mock('$lib/api/settings', async () => {
 	const actual = await vi.importActual<typeof import('$lib/api/settings')>('$lib/api/settings');
@@ -25,8 +30,6 @@ function createChat(
 	return {
 		id,
 		projectPath: '/tmp/project',
-		effectiveProjectKey: '/tmp/project',
-		projectIdentityState: 'available',
 		orderGroup: 'normal',
 		title,
 		agentId: 'claude',
@@ -74,6 +77,52 @@ describe('sidebar search dialog flow', () => {
 					.workspaceScrollRegion,
 			).toBe('primary');
 		});
+	});
+
+	it('revalidates an activity-only mutation without restarting page zero', async () => {
+		let chats = [createChat('chat-1', 'Transcript result')];
+		const refreshTranscriptSearch = vi.fn(async () => {});
+		const scheduleTranscriptSearchRevalidation = vi.fn();
+		const sidebarSearch = createSidebarSearchStore({
+			getTranscriptSearchEnabled: () => true,
+			getSearchResultSort: () => 'activity',
+			getChats: () => chats,
+			getSelectedChatId: () => null,
+			notifyError: vi.fn(),
+		});
+		sidebarSearch.searchDialogOpen = true;
+		sidebarSearch.draftQuery = 'needle';
+		sidebarSearch.transcriptSearchQuery = 'needle';
+		sidebarSearch.transcriptSearchPage = {
+			offset: 400,
+			limit: 100,
+			total: 600,
+			hasMore: true,
+			nextOffset: 500,
+		};
+		sidebarSearch.refreshTranscriptSearch = refreshTranscriptSearch;
+		sidebarSearch.scheduleTranscriptSearchRevalidation = scheduleTranscriptSearchRevalidation;
+		const view = render(SidebarHost, {
+			chats,
+			sidebarSearch,
+			sidebarSearchResultSort: 'activity',
+			autoLoadSavedSearches: false,
+		});
+		await waitFor(() => expect(refreshTranscriptSearch).toHaveBeenCalledTimes(1));
+		refreshTranscriptSearch.mockClear();
+		scheduleTranscriptSearchRevalidation.mockClear();
+
+		chats = [{ ...chats[0], lastActivityAt: '2025-02-01T00:00:00.000Z' }];
+		await view.rerender({
+			chats,
+			sidebarSearch,
+			sidebarSearchResultSort: 'activity',
+			autoLoadSavedSearches: false,
+		});
+
+		await waitFor(() => expect(scheduleTranscriptSearchRevalidation).toHaveBeenCalledTimes(1));
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(refreshTranscriptSearch).not.toHaveBeenCalled();
 	});
 
 	it('restores the search dialog draft after cancelling add saved search', async () => {
@@ -197,6 +246,40 @@ describe('sidebar search dialog flow', () => {
 		expect(screen.getByText('Active')).toBeTruthy();
 	});
 
+	it('groups chats by processing and unread status from the sidebar actions menu', async () => {
+		render(SidebarHost, {
+			chats: [
+				createChat('chat-processing', 'Processing chat', {
+					status: 'running',
+					isProcessing: true,
+					processingPhase: 'running',
+					isUnread: true,
+				}),
+				createChat('chat-unread', 'Unread chat', { isUnread: true }),
+				createChat('chat-caught-up', 'Caught up chat'),
+			],
+			autoLoadSavedSearches: false,
+		});
+
+		const [menuTrigger] = screen.getAllByRole('button', { name: 'More actions' });
+		await fireEvent.click(menuTrigger);
+		const status = await screen.findByRole('menuitemradio', { name: 'Status' });
+		await fireEvent.click(status);
+
+		await waitFor(() => {
+			expect(document.querySelector('[data-sidebar-section-header="in-progress"]')).toBeTruthy();
+		});
+		expect(
+			Array.from(document.querySelectorAll('[data-sidebar-section-header]')).map((header) =>
+				header.getAttribute('data-sidebar-section-header'),
+			),
+		).toEqual(['in-progress', 'ready-for-review', 'caught-up']);
+		expect(screen.getByText('In Progress')).toBeTruthy();
+		expect(screen.getByText('Ready for Review')).toBeTruthy();
+		expect(screen.getByText('Caught Up')).toBeTruthy();
+		expect(document.querySelector('[data-sidebar-project-header]')).toBeNull();
+	});
+
 	it('uses the configured inactivity duration for project activity grouping', async () => {
 		const chats = [
 			createChat('chat-recent', 'Recently active chat', {
@@ -226,7 +309,7 @@ describe('sidebar search dialog flow', () => {
 		await waitFor(() => {
 			expect(document.querySelector('[data-sidebar-section-header="inactive"]')).toBeTruthy();
 		});
-		expect(document.querySelector('[data-sidebar-project-header="/tmp/project-a"]')).toBeNull();
+		expect(document.querySelector('[data-sidebar-project-header="/tmp/project-a"]')).toBeTruthy();
 	});
 
 	it('toggles nested project grouping from the sidebar actions menu when project grouping is enabled', async () => {
@@ -310,9 +393,9 @@ describe('sidebar search dialog flow', () => {
 		const [menuTrigger] = screen.getAllByRole('button', { name: 'More actions' });
 		await fireEvent.click(menuTrigger);
 
-		const defaultLayout = await screen.findByRole('menuitemradio', { name: 'Default' });
-		expect(defaultLayout.getAttribute('aria-checked')).toBe('true');
-		const compactLayout = screen.getByRole('menuitemradio', { name: 'Compact chat items' });
+		const detailedLayout = await screen.findByRole('menuitemradio', { name: 'Detailed' });
+		expect(detailedLayout.getAttribute('aria-checked')).toBe('true');
+		const compactLayout = screen.getByRole('menuitemradio', { name: 'Compact' });
 		expect(compactLayout.getAttribute('aria-checked')).toBe('false');
 
 		await fireEvent.click(compactLayout);
@@ -335,7 +418,7 @@ describe('sidebar search dialog flow', () => {
 		await fireEvent.click(menuTrigger);
 
 		const singleLineLayout = await screen.findByRole('menuitemradio', {
-			name: 'Single-line chat items',
+			name: 'Single-line',
 		});
 		expect(singleLineLayout.getAttribute('aria-checked')).toBe('false');
 
@@ -362,5 +445,84 @@ describe('sidebar search dialog flow', () => {
 		);
 		expect(processingIndicator).toBeTruthy();
 		expect(processingIndicator?.closest('.sidebar-reduce-motion')).toBeTruthy();
+	});
+});
+
+describe('sidebar back-to-top control', () => {
+	let restoreResizeObserver: () => void;
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		vi.mocked(getSavedSearches).mockResolvedValue({ savedSearches: [] });
+		restoreResizeObserver = installResizeObserverHarness();
+	});
+
+	afterEach(() => {
+		cleanup();
+		restoreResizeObserver();
+	});
+
+	it('returns the scroll viewport to the top without losing keyboard focus', async () => {
+		const chats = Array.from({ length: 20 }, (_, index) =>
+			createChat(`chat-${index}`, `Chat ${index}`),
+		);
+		const { container } = render(SidebarHost, {
+			chats,
+			isMobile: true,
+			autoLoadSavedSearches: false,
+		});
+		const viewport = container.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
+		if (!viewport) throw new Error('Expected the sidebar scroll viewport');
+
+		Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 400 });
+		const scrollTo = vi.fn((options: ScrollToOptions) => {
+			viewport.scrollTop = options.top ?? viewport.scrollTop;
+			viewport.dispatchEvent(new Event('scroll'));
+		});
+		Object.defineProperty(viewport, 'scrollTo', { configurable: true, value: scrollTo });
+
+		viewport.scrollTop = 401;
+		await fireEvent.scroll(viewport);
+		const button = await screen.findByRole('button', { name: 'Back to top' });
+		expect(button.className).toContain('min-h-11');
+		expect(button.className).toContain('dark:bg-card');
+		expect(button.className).not.toContain('bg-input');
+		expect(viewport.getAttribute('role')).toBe('region');
+		expect(viewport.getAttribute('aria-label')).toBe('Chat list');
+		expect(viewport.tabIndex).toBe(-1);
+
+		await fireEvent.click(button);
+
+		expect(scrollTo).toHaveBeenCalledWith({ top: 0, behavior: 'auto' });
+		expect(document.activeElement).toBe(viewport);
+		await waitFor(() => expect(screen.queryByRole('button', { name: 'Back to top' })).toBeNull());
+	});
+
+	it('updates for pane resizes and preserves focus when a resize hides the control', async () => {
+		const chats = Array.from({ length: 20 }, (_, index) =>
+			createChat(`chat-${index}`, `Chat ${index}`),
+		);
+		const { container } = render(SidebarHost, {
+			chats,
+			autoLoadSavedSearches: false,
+		});
+		const viewport = container.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
+		if (!viewport) throw new Error('Expected the sidebar scroll viewport');
+
+		Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 400 });
+		viewport.scrollTop = 401;
+		await fireEvent.scroll(viewport);
+		const button = await screen.findByRole('button', { name: 'Back to top' });
+		button.focus();
+
+		Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 1_000 });
+		for (const observer of ResizeObserverHarness.instances) {
+			if (observer.observed.has(viewport)) {
+				ResizeObserverHarness.emitFrom(observer, viewport, 300, 1_000);
+			}
+		}
+
+		await waitFor(() => expect(screen.queryByRole('button', { name: 'Back to top' })).toBeNull());
+		expect(document.activeElement).toBe(viewport);
 	});
 });

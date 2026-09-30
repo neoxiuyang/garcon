@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { setExecutorsTestContext } from '$lib/executors/__tests__/executors-test-context';
+	setExecutorsTestContext();
 	import NewChatForm from '../NewChatForm.svelte';
 	import { setCanonicalWorkspaceLayout } from './workspace-layout-test-context.js';
 	import {
@@ -8,14 +10,17 @@
 		setRemoteSettings,
 		setChatSessions,
 		setNotifications,
+		setPreambles,
 		setSnippets,
 		setTransientLayers,
 	} from '$lib/context';
 	import { createRemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 	import type { NewChatConfig } from '$lib/types/app.js';
+	import type { PreamblesSnapshot } from '$shared/preambles';
 	import type { ChatId } from '$shared/chat-id';
 	import { createSnippetsStore } from '$lib/snippets/snippets-store.svelte.js';
 	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
+	import { PreamblesStore } from '$lib/preambles/preambles-store.svelte.js';
 	import { WorkspaceInteractionGate } from '$lib/workspace/workspace-interaction-gate.svelte';
 	import { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte';
 	import { agentLabelFor } from '$lib/agents/agent-labels.js';
@@ -30,10 +35,14 @@
 		modelValueForSelection,
 		resolveModelSelection,
 	} from '../../../../test/model-catalog';
+	import { untrack } from 'svelte';
 
 	interface Props {
 		allowDirectChats?: boolean;
 		catalogVersion?: number;
+		catalogValidated?: boolean;
+		catalogError?: string | null;
+		onRetryCatalog?: () => Promise<void>;
 		endpointBackedDirectModel?: boolean;
 		modelsAvailable?: boolean;
 		supportsImages?: boolean;
@@ -41,11 +50,17 @@
 		snippetTemplate?: string;
 		snippetDefaultArguments?: string;
 		onStartChat?: (config: NewChatConfig, chatId: ChatId) => void;
+		preambleSnapshot?: PreamblesSnapshot | null;
+		loadPreambles?: () => Promise<PreamblesSnapshot>;
+		onPreambles?: (store: PreamblesStore) => void;
 	}
 
 	let {
 		allowDirectChats = false,
 		catalogVersion = 0,
+		catalogValidated = true,
+		catalogError = null,
+		onRetryCatalog = async () => {},
 		endpointBackedDirectModel = false,
 		modelsAvailable = true,
 		supportsImages = true,
@@ -53,6 +68,9 @@
 		snippetTemplate = 'Review {{arguments}} in {{project_path}}',
 		snippetDefaultArguments = '',
 		onStartChat = () => {},
+		preambleSnapshot = { revision: 0, preambles: [] },
+		loadPreambles,
+		onPreambles,
 	}: Props = $props();
 	const notifications = createNotificationsStore();
 	let snippetLoadCount = $state(0);
@@ -75,6 +93,12 @@
 	} as never);
 
 	setNotifications(notifications);
+	const preambleDeps = untrack(() => (loadPreambles ? { get: loadPreambles } : {}));
+	const preambles = new PreamblesStore(preambleDeps);
+	const initialPreambleSnapshot = untrack(() => preambleSnapshot);
+	if (initialPreambleSnapshot) preambles.applySnapshot(initialPreambleSnapshot);
+	untrack(() => onPreambles?.(preambles));
+	setPreambles(preambles);
 	setCanonicalWorkspaceLayout();
 
 	let seedListener = () => {};
@@ -124,9 +148,10 @@
 	function modelsForAgent(agentId: string): ModelOption[] {
 		if (
 			agentId === DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID &&
-				endpointBackedDirectModel &&
-				!modelsAvailable
-			) return [];
+			endpointBackedDirectModel &&
+			!modelsAvailable
+		)
+			return [];
 		return [modelForAgent(agentId)];
 	}
 
@@ -160,6 +185,11 @@
 	);
 
 	setModelCatalog({
+		forExecutor() { return this; },
+		get isValidated() { return catalogValidated; },
+		get error() { return catalogError; },
+		get lastValidatedAt() { return catalogValidated ? 1 : null; },
+		isRefreshing: false,
 		get version() {
 			return catalogVersion;
 		},
@@ -254,6 +284,7 @@
 		refreshIfStale() {
 			return Promise.resolve();
 		},
+		forceRefresh() { return onRetryCatalog(); },
 		findEndpoint() {
 			return null;
 		},

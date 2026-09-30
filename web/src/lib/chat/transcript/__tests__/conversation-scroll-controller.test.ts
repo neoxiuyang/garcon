@@ -7,7 +7,7 @@ import type { ConversationViewportPort } from '../conversation-viewport-port';
 import { ActiveTranscriptState } from '../active-transcript-state.svelte.js';
 import { NATIVE_SCROLL_SETTLE_DELAY_MS } from '../conversation-native-scroll-settlement.js';
 import { AssistantMessage } from '$shared/chat-types';
-import type { TranscriptMessage } from '$shared/chat-view';
+import { CHAT_MESSAGES_MAX_LIMIT, type TranscriptMessage } from '$shared/chat-view';
 import { mountInitialBottomRestoreEffect } from './conversation-scroll-controller-effect-harness.svelte';
 
 const RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS = 180_000;
@@ -86,6 +86,7 @@ function expandedTranscriptState(): ActiveTranscriptState {
 
 interface FakeViewport extends ConversationViewportPort {
 	isReady: ReturnType<typeof vi.fn<() => boolean>>;
+	hasCollapsedToolGroups: ReturnType<typeof vi.fn<() => boolean>>;
 	isAtEnd: ReturnType<typeof vi.fn<(threshold?: number) => boolean>>;
 	viewportPosition: ReturnType<typeof vi.fn<ConversationViewportPort['viewportPosition']>>;
 	scrollToStart: ReturnType<typeof vi.fn<() => void>>;
@@ -108,6 +109,7 @@ interface FakeViewport extends ConversationViewportPort {
 function fakeViewport(overrides: Partial<ConversationViewportPort> = {}): FakeViewport {
 	return {
 		isReady: vi.fn(() => true),
+		hasCollapsedToolGroups: vi.fn(() => false),
 		isAtEnd: vi.fn(() => false),
 		ownsScrollPosition: vi.fn(() => false),
 		viewportPosition: vi.fn(),
@@ -619,7 +621,8 @@ describe('ConversationScrollController', () => {
 		let applied = false;
 		const clock = mutationClock();
 		const loadEarlierPage = vi.fn<ConversationScrollState['loadEarlierPage']>(
-			async (_chatId, applicationGate) => {
+			async (_chatId, options) => {
+				const applicationGate = options?.applicationGate;
 				expect(applicationGate).toBeDefined();
 				const application = applicationGate?.();
 				expect(applicationGate?.()).toBe(application);
@@ -662,8 +665,8 @@ describe('ConversationScrollController', () => {
 	it('invalidates a staged page when its viewport is hidden', async () => {
 		let applied = false;
 		const loadEarlierPage = vi.fn<ConversationScrollState['loadEarlierPage']>(
-			async (_chatId, applicationGate) => {
-				if ((await applicationGate?.()) !== 'apply') return 'invalidated';
+			async (_chatId, options) => {
+				if ((await options?.applicationGate?.()) !== 'apply') return 'invalidated';
 				applied = true;
 				return 'loaded';
 			},
@@ -1166,6 +1169,145 @@ describe('ConversationScrollController', () => {
 		expect(viewport.scrollToEnd).toHaveBeenCalledOnce();
 	});
 
+	it('continues through compressed history without visible growth, then bounds automatic requests', async () => {
+		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
+		const viewport = fakeViewport({
+			hasCollapsedToolGroups: vi.fn(() => true),
+			measureViewportFill: vi.fn<ConversationViewportPort['measureViewportFill']>(async () => 'underfilled'),
+		});
+		const fixture = controllerFixture({
+			viewport,
+			state: { canLoadEarlier: true, loadEarlierPage },
+		});
+		await fixture.controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(10);
+		await fixture.controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(10);
+		await expect(fixture.controller.requestPage('earlier', 'button')).resolves.toBe('loaded');
+		expect(loadEarlierPage).toHaveBeenCalledTimes(11);
+		fixture.sessions.selectedChatId = 'chat-2';
+		fixture.state.isUserScrolledUp = false;
+		await fixture.controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(21);
+	});
+
+	it('resets the compressed-history budget when the transcript view changes', async () => {
+		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
+		const { controller, state } = controllerFixture({
+			viewport: fakeViewport({
+				hasCollapsedToolGroups: vi.fn(() => true),
+				measureViewportFill: vi.fn<ConversationViewportPort['measureViewportFill']>(
+					async () => 'underfilled',
+				),
+			}),
+			state: { canLoadEarlier: true, loadEarlierPage },
+		});
+		await controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(10);
+		state.transcriptViewId = 'generation-2';
+		await controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(20);
+	});
+
+	it('does not charge cached-row reveals against the compressed request budget', async () => {
+		const revealEarlierLoadedRows = vi
+			.fn()
+			.mockReturnValueOnce(true)
+			.mockReturnValueOnce(true)
+			.mockReturnValueOnce(true)
+			.mockReturnValue(false);
+		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
+		const { controller } = controllerFixture({
+			viewport: fakeViewport({
+				hasCollapsedToolGroups: vi.fn(() => true),
+				measureViewportFill: vi.fn<ConversationViewportPort['measureViewportFill']>(
+					async () => 'underfilled',
+				),
+			}),
+			state: { canLoadEarlier: true, revealEarlierLoadedRows, loadEarlierPage },
+		});
+		await controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(10);
+		expect(revealEarlierLoadedRows).toHaveBeenCalledTimes(14);
+	});
+
+	it('counts a failed compressed request toward the automatic work limit', async () => {
+		const loadEarlierPage = vi.fn()
+			.mockResolvedValueOnce('failed')
+			.mockResolvedValue('loaded');
+		const viewport = fakeViewport({
+			hasCollapsedToolGroups: vi.fn(() => true),
+			measureViewportFill: vi.fn<ConversationViewportPort['measureViewportFill']>(async () => 'underfilled'),
+		});
+		const { controller } = controllerFixture({
+			viewport,
+			state: { canLoadEarlier: true, loadEarlierPage },
+		});
+		await controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledOnce();
+		await controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(10);
+	});
+
+	it('fills through eight compressed pages before measured content overflows', async () => {
+		let loadedPages = 0;
+		const loadEarlierPage = vi.fn(async () => {
+			loadedPages += 1;
+			return 'loaded' as const;
+		});
+		const { controller } = controllerFixture({
+			viewport: fakeViewport({
+				hasCollapsedToolGroups: vi.fn(() => true),
+				measureViewportFill: vi.fn(async () =>
+					loadedPages < 8 ? 'underfilled' : 'overflow',
+				),
+			}),
+			state: { canLoadEarlier: true, loadEarlierPage },
+		});
+		await controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(8);
+		expect(loadEarlierPage).toHaveBeenNthCalledWith(1, 'chat-1', {
+			visibleLimit: CHAT_MESSAGES_MAX_LIMIT,
+		});
+	});
+
+	it('does not limit uncompressed viewport filling', async () => {
+		let loadedPages = 0;
+		const loadEarlierPage = vi.fn(async () => {
+			loadedPages += 1;
+			return 'loaded' as const;
+		});
+		const { controller } = controllerFixture({
+			viewport: fakeViewport({
+				measureViewportFill: vi.fn(async () =>
+					loadedPages < 12 ? 'underfilled' : 'overflow',
+				),
+			}),
+			state: { canLoadEarlier: true, loadEarlierPage },
+		});
+		await controller.fillUnderfilledViewport();
+		expect(loadEarlierPage).toHaveBeenCalledTimes(12);
+		expect(loadEarlierPage).toHaveBeenNthCalledWith(1, 'chat-1');
+	});
+
+	it('does not request another auto page after the reader takes scroll ownership', async () => {
+		let resolveMeasurement!: (result: 'underfilled') => void;
+		const measureViewportFill = vi.fn<ConversationViewportPort['measureViewportFill']>(
+			() => new Promise<'underfilled'>((resolve) => (resolveMeasurement = resolve)),
+		);
+		const loadEarlierPage = vi.fn(async () => 'loaded' as const);
+		const { controller } = controllerFixture({
+			viewport: fakeViewport({ measureViewportFill }),
+			state: { canLoadEarlier: true, loadEarlierPage },
+		});
+		const fill = controller.fillUnderfilledViewport();
+		await vi.waitFor(() => expect(measureViewportFill).toHaveBeenCalledOnce());
+		controller.noteUserScrollIntent();
+		resolveMeasurement('underfilled');
+		await fill;
+		expect(loadEarlierPage).not.toHaveBeenCalled();
+	});
+
 	it('loads later history to fill an underfilled older window', async () => {
 		const measureViewportFill = vi
 			.fn<ConversationViewportPort['measureViewportFill']>()
@@ -1182,6 +1324,31 @@ describe('ConversationScrollController', () => {
 		});
 		await controller.fillUnderfilledViewport();
 		expect(loadLaterPage).toHaveBeenCalledWith('chat-1');
+	});
+
+	it('uses larger logical pages for a compressed older window', async () => {
+		const measureViewportFill = vi
+			.fn<ConversationViewportPort['measureViewportFill']>()
+			.mockResolvedValueOnce('underfilled')
+			.mockResolvedValueOnce('overflow');
+		const page = { hasLaterMessages: true };
+		const loadLaterPage = vi.fn(async () => {
+			page.hasLaterMessages = false;
+			return 'loaded' as const;
+		});
+		const { controller } = controllerFixture({
+			viewport: fakeViewport({
+				hasCollapsedToolGroups: vi.fn(() => true),
+				measureViewportFill,
+			}),
+			state: { ...page, loadLaterPage },
+		});
+
+		await controller.fillUnderfilledViewport();
+
+		expect(loadLaterPage).toHaveBeenCalledWith('chat-1', {
+			visibleLimit: CHAT_MESSAGES_MAX_LIMIT,
+		});
 	});
 
 	it('stops autofill when measured geometry cannot settle', async () => {
@@ -1489,13 +1656,79 @@ describe('ConversationScrollController', () => {
 		expect(viewport.restoreHiddenReadingPosition).not.toHaveBeenCalled();
 	});
 
-	it('tracks and completes initial end restoration', () => {
-		const { controller, viewport } = controllerFixture();
+	it('starts viewport filling after initial restoration and snapshot validation complete', async () => {
+		let loadedPages = 0;
+		let finishSnapshot!: () => void;
+		let finishFirstPage!: (result: 'loaded') => void;
+		const snapshot = new Promise<void>((resolve) => (finishSnapshot = resolve));
+		const firstPage = new Promise<'loaded'>((resolve) => (finishFirstPage = resolve));
+		const loadEarlierPage = vi.fn(async () => {
+			loadedPages += 1;
+			if (loadedPages === 1) return firstPage;
+			return 'loaded' as const;
+		});
+		const viewport = fakeViewport({
+			hasCollapsedToolGroups: vi.fn(() => true),
+			measureViewportFill: vi.fn(async () => (loadedPages < 3 ? 'underfilled' : 'overflow')),
+		});
+		const { controller } = controllerFixture({
+			viewport,
+			state: { canLoadEarlier: true, loadEarlierPage },
+		});
 		controller.prepareInitialBottomRestore('chat-1');
 		expect(viewport.cancelPendingLayoutMutation).toHaveBeenCalledOnce();
 		expect(controller.isPreparingInitialScroll).toBe(true);
-		controller.completeInitialBottomRestore();
+		controller.completeInitialBottomRestore(() => snapshot);
 		expect(controller.isPreparingInitialScroll).toBe(false);
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(loadEarlierPage).not.toHaveBeenCalled();
+		finishSnapshot();
+		await vi.waitFor(() => expect(loadEarlierPage).toHaveBeenCalledOnce());
+		finishFirstPage('loaded');
+		await vi.waitFor(() => expect(loadEarlierPage).toHaveBeenCalledTimes(3));
+	});
+
+	it('does not start viewport filling after restoring a non-combined feed', async () => {
+		const viewport = fakeViewport();
+		const { controller } = controllerFixture({ viewport });
+		const fill = vi.spyOn(controller, 'fillUnderfilledViewport').mockResolvedValue();
+		controller.prepareInitialBottomRestore('chat-1');
+		controller.completeInitialBottomRestore();
+		await vi.waitFor(() => expect(viewport.hasCollapsedToolGroups).toHaveBeenCalledOnce());
+
+		expect(fill).not.toHaveBeenCalled();
+	});
+
+	it('does not fill when an initial end restore is cancelled by user intent', async () => {
+		const viewport = fakeViewport({
+			hasCollapsedToolGroups: vi.fn(() => true),
+			cancelForUserIntent: vi.fn<ConversationViewportPort['cancelForUserIntent']>(() => {
+				fixture.controller.completeInitialBottomRestore();
+				return 'cancelled';
+			}),
+		});
+		const fixture = controllerFixture({ viewport });
+		const fill = vi.spyOn(fixture.controller, 'fillUnderfilledViewport').mockResolvedValue();
+		fixture.controller.prepareInitialBottomRestore('chat-1');
+		fixture.controller.noteUserScrollIntent();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+		expect(fill).not.toHaveBeenCalled();
+	});
+
+	it('does not start a completed restore for a chat that was switched away', async () => {
+		const fixture = controllerFixture({
+			viewport: fakeViewport({
+				hasCollapsedToolGroups: vi.fn(() => true),
+			}),
+		});
+		const fill = vi.spyOn(fixture.controller, 'fillUnderfilledViewport').mockResolvedValue();
+		fixture.controller.prepareInitialBottomRestore('chat-1');
+		fixture.controller.completeInitialBottomRestore();
+		fixture.sessions.selectedChatId = 'chat-2';
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+		expect(fill).not.toHaveBeenCalled();
 	});
 
 	it('retries initial-end reconciliation after viewport autofill finishes', async () => {

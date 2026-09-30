@@ -80,8 +80,12 @@ function searchRequest(chatId: string, viewId: string, throughOrdinal: number, m
       }],
     },
     allowedChats: [{ chatId, transcriptViewId: viewId, throughOrdinal }],
+    order: 'relevance' as const,
+    mode: 'page' as const,
+    offset: 0,
     limit: 20,
-    signal: new AbortController().signal,
+    snippetLimit: 3,
+    executionSignal: new AbortController().signal,
   };
 }
 
@@ -180,8 +184,28 @@ describe('transcript search service v9', () => {
     const result = await service.search(searchRequest(
       'chat-0001', 'view-0001', 700, 'servicemarkera',
     ));
+    expect(result).toMatchObject({ mode: 'page', snippetLimit: 3 });
     expect(result.results).toHaveLength(1);
     expect(result.index).toMatchObject({ indexedChatCount: 1, pendingChatCount: 0 });
+    const compactPrefix = await service.search({
+      ...searchRequest('chat-0001', 'view-0001', 700, 'servicemarkera'),
+      mode: 'prefix',
+      limit: 500,
+      snippetLimit: 1,
+    });
+    expect(compactPrefix).toMatchObject({
+      mode: 'prefix',
+      snippetLimit: 1,
+      page: {
+        offset: 0,
+        limit: 500,
+        total: 1,
+        hasMore: false,
+        nextOffset: null,
+      },
+    });
+    expect(compactPrefix.results).toHaveLength(1);
+    expect(compactPrefix.results[0]?.snippets).toHaveLength(1);
     await service.close();
   });
 
@@ -498,26 +522,19 @@ describe('transcript search service v9', () => {
     await service.close();
   });
 
-  test('[TLV5-SEARCH.08-SVC-01] caller abandonment retires only its reader', async () => {
+  test('[TLV5-SEARCH.08-SVC-01] admitted caller cancellation preserves its reader', async () => {
     const records: Array<{ message: string; fields: unknown }> = [];
     const searchReaders: number[] = [];
-    let suppressFirstResult = true;
+    let markStarted = () => {};
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
     const service = new TranscriptSearchService({
       workspaceDirectory: workspace(),
       logger: logger(records),
       workerFactory: instrumentingWorkerFactory({
-        onEvent: (role, reader, event, deliver) => {
-          const type = (event.data as { type?: unknown }).type;
-          if (role === 'reader' && reader === 0 && type === 'search-result'
-              && suppressFirstResult) {
-            suppressFirstResult = false;
-            return;
-          }
-          deliver(event);
-        },
         onPost: (role, reader, message) => {
           if (role === 'reader' && (message as { type?: unknown }).type === 'search-start') {
             searchReaders.push(reader);
+            markStarted();
           }
         },
       }),
@@ -527,21 +544,78 @@ describe('transcript search service v9', () => {
     const abort = new AbortController();
     const abandoned = service.search({
       ...searchRequest('chat-abandon', 'view-abandon', 100, 'abandonmarker'),
-      signal: abort.signal,
+      admissionSignal: abort.signal,
     });
-    setTimeout(() => abort.abort(), 5);
-    await expect(abandoned).rejects.toThrow('SEARCH_TIMEOUT');
+    await started;
+    abort.abort();
+    await expect(abandoned).resolves.toMatchObject({
+      results: [expect.objectContaining({ chatId: 'chat-abandon' })],
+    });
     await expect(service.search(searchRequest(
       'chat-abandon', 'view-abandon', 100, 'abandonmarker',
     ))).resolves.toMatchObject({ results: [expect.objectContaining({ chatId: 'chat-abandon' })] });
-    expect(searchReaders.slice(0, 2)).toEqual([0, 1]);
-    await waitFor(() => records.some((record) => (
+    expect(searchReaders.slice(0, 2)).toEqual([0, 0]);
+    expect(service.queryStats().timedOut).toBe(0);
+    expect(records.some((record) => (
       (record.fields as { code?: string } | undefined)?.code === 'SEARCH_READER_RESTARTED'
-    )), 5_000);
+    ))).toBe(false);
     await service.close();
   });
 
   test('[TLV5-SEARCH.08-SVC-02] two readers plus four waiters bound admission', async () => {
+    const held: Array<{
+      event: MessageEvent<unknown>;
+      deliver: (event: MessageEvent<unknown>) => void;
+    }> = [];
+    const records: Array<{ message: string; fields: unknown }> = [];
+    let hold = true;
+    const service = new TranscriptSearchService({
+      workspaceDirectory: workspace(),
+      logger: logger(records),
+      workerFactory: interceptingWorkerFactory((_reader, event, deliver) => {
+        if (hold && (event.data as { type?: unknown }).type === 'search-result') {
+          held.push({ event, deliver });
+          return;
+        }
+        deliver(event);
+      }),
+    });
+    await service.enable(new AbortController().signal);
+    await build(service, 'chat-queue', 'view-queue', 20, 'queuemarker');
+    const pending = Array.from({ length: 6 }, () => service.search(searchRequest(
+      'chat-queue', 'view-queue', 20, 'queuemarker',
+    )));
+    await Bun.sleep(25);
+    expect(held).toHaveLength(2);
+    expect(service.queryStats()).toMatchObject({
+      served: 0,
+      timedOut: 0,
+      rejectedBusy: 0,
+      p50Ms: 0,
+      admissionP50Ms: 0,
+      totalP50Ms: 0,
+    });
+    hold = false;
+    for (const item of held.splice(0)) item.deliver(item.event);
+    await expect(Promise.all(pending)).resolves.toHaveLength(6);
+    const queryStats = service.queryStats();
+    expect(queryStats.served).toBe(6);
+    expect(queryStats.timedOut).toBe(0);
+    expect(queryStats.rejectedBusy).toBe(0);
+    expect(queryStats.admissionP50Ms).toBeGreaterThan(0);
+    expect(queryStats.admissionP50Ms).toBeGreaterThan(queryStats.p50Ms);
+    expect(queryStats.totalP50Ms).toBeGreaterThanOrEqual(queryStats.admissionP50Ms);
+    expect(queryStats.totalP50Ms + 1)
+      .toBeGreaterThanOrEqual(queryStats.admissionP50Ms + queryStats.p50Ms);
+    expect(queryStats.totalMaxMs).toBeGreaterThanOrEqual(queryStats.maxMs);
+    expect(queryStats.totalMaxMs).toBeGreaterThanOrEqual(queryStats.admissionMaxMs);
+    expect(records.some((record) => (
+      (record.fields as { code?: string } | undefined)?.code === 'SEARCH_READER_RESTARTED'
+    ))).toBe(false);
+    await service.close();
+  });
+
+  test('a seventh simultaneous search is rejected without a latency sample', async () => {
     const held: Array<{
       event: MessageEvent<unknown>;
       deliver: (event: MessageEvent<unknown>) => void;
@@ -559,18 +633,72 @@ describe('transcript search service v9', () => {
       }),
     });
     await service.enable(new AbortController().signal);
-    await build(service, 'chat-queue', 'view-queue', 20, 'queuemarker');
-    const pending = Array.from({ length: 6 }, () => service.search(searchRequest(
-      'chat-queue', 'view-queue', 20, 'queuemarker',
+    await build(service, 'chat-busy', 'view-busy', 20, 'busymarker');
+    const admitted = Array.from({ length: 6 }, () => service.search(searchRequest(
+      'chat-busy', 'view-busy', 20, 'busymarker',
     )));
-    await Bun.sleep(25);
+    await waitFor(() => held.length === 2);
+
     await expect(service.search(searchRequest(
-      'chat-queue', 'view-queue', 20, 'queuemarker',
+      'chat-busy', 'view-busy', 20, 'busymarker',
     ))).rejects.toThrow('SEARCH_INDEX_BUSY');
-    expect(held).toHaveLength(2);
+    expect(service.queryStats()).toMatchObject({
+      served: 0,
+      rejectedBusy: 1,
+      p50Ms: 0,
+      admissionP50Ms: 0,
+      totalP50Ms: 0,
+    });
+
     hold = false;
     for (const item of held.splice(0)) item.deliver(item.event);
-    await expect(Promise.all(pending)).resolves.toHaveLength(6);
+    await expect(Promise.all(admitted)).resolves.toHaveLength(6);
+    expect(service.queryStats()).toMatchObject({ served: 6, rejectedBusy: 1 });
+    await service.close();
+  });
+
+  test('queued caller cancellation removes its waiter without retiring a reader', async () => {
+    const held: Array<{
+      event: MessageEvent<unknown>;
+      deliver: (event: MessageEvent<unknown>) => void;
+    }> = [];
+    const records: Array<{ message: string; fields: unknown }> = [];
+    const service = new TranscriptSearchService({
+      workspaceDirectory: workspace(),
+      logger: logger(records),
+      workerFactory: interceptingWorkerFactory((_reader, event, deliver) => {
+        if ((event.data as { type?: unknown }).type === 'search-result') {
+          held.push({ event, deliver });
+          return;
+        }
+        deliver(event);
+      }),
+    });
+    await service.enable(new AbortController().signal);
+    await build(service, 'chat-cancel-queue', 'view-cancel-queue', 20, 'cancelqueuemarker');
+    const admitted = Array.from({ length: 2 }, () => service.search(searchRequest(
+      'chat-cancel-queue', 'view-cancel-queue', 20, 'cancelqueuemarker',
+    )));
+    await waitFor(() => held.length === 2);
+    const abort = new AbortController();
+    const queued = service.search({
+      ...searchRequest('chat-cancel-queue', 'view-cancel-queue', 20, 'cancelqueuemarker'),
+      admissionSignal: abort.signal,
+    });
+    abort.abort();
+    await expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+    expect(service.queryStats()).toMatchObject({
+      served: 0,
+      timedOut: 0,
+      p50Ms: 0,
+      admissionP50Ms: 0,
+      totalP50Ms: 0,
+    });
+    for (const item of held.splice(0)) item.deliver(item.event);
+    await expect(Promise.all(admitted)).resolves.toHaveLength(2);
+    expect(records.some((record) => (
+      (record.fields as { code?: string } | undefined)?.code === 'SEARCH_READER_RESTARTED'
+    ))).toBe(false);
     await service.close();
   });
 

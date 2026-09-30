@@ -1,7 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { CURRENT_WORKSPACE_VERSION } from '../../../server/migrations/index.js';
 import {
   assistantContents,
   userContents,
@@ -110,6 +109,20 @@ describe('scripted Pi persistence', () => {
     let nativePath = '';
 
     await withIntegrationFixture('pi-scripted-legacy-resume', async (fixture) => {
+      await fixture.restartGarcon({
+        beforeStart: async () => {
+          nativePath = await writeLegacyPiSession({
+            workspace: fixture.dirs.workspace,
+            projectPath: fixture.executionDirs.project,
+            sessionRoot: fixture.executionDirs.home,
+            executorId: fixture.client.executorId,
+            chatId,
+            agentSessionId,
+            legacyPrompt,
+            legacyReply,
+          });
+        },
+      });
       const restored = await fixture.client.getMessages(chatId);
       expect(userContents(restored.messages)).toEqual([legacyPrompt]);
       expect(assistantContents(restored.messages)).toEqual([legacyReply]);
@@ -137,21 +150,7 @@ describe('scripted Pi persistence', () => {
       expect(userContents((await fixture.client.getMessages(chatId)).messages))
         .toEqual([legacyPrompt, resumedPrompt]);
       testEnvironment.model.assertSettled();
-    }, {
-      serverEnvironment: testEnvironment.serverEnvironment,
-      async prepareWorkspace(directories) {
-        await testEnvironment.prepareWorkspace(directories);
-        nativePath = await writeLegacyPiSession({
-          workspace: directories.workspace,
-          projectPath: directories.project,
-          sessionRoot: directories.home,
-          chatId,
-          agentSessionId,
-          legacyPrompt,
-          legacyReply,
-        });
-      },
-    });
+    }, withScriptedPi());
   }, 120_000);
 
   test('restarts empty after a crash and resumes the session on the next turn', async () => {
@@ -378,13 +377,14 @@ async function writeLegacyPiSession(input: {
   workspace: string;
   projectPath: string;
   sessionRoot: string;
+  executorId: string;
   chatId: string;
   agentSessionId: string;
   legacyPrompt: string;
   legacyReply: string;
 }): Promise<string> {
   // Recreates Pi 0.80.10's v3 header and message-entry contract.
-  // https://github.com/earendil-works/pi-mono/blob/8dc78834cde4e329284cf505f9e3f99763df5529/packages/coding-agent/src/core/session-manager.ts#L30-L58
+  // https://github.com/earendil-works/pi/blob/8dc78834cde4e329284cf505f9e3f99763df5529/packages/coding-agent/src/core/session-manager.ts#L30-L58
   const sessionDirectory = join(input.sessionRoot, '.pi', 'agent', 'sessions');
   const nativePath = join(
     sessionDirectory,
@@ -433,15 +433,12 @@ async function writeLegacyPiSession(input: {
       },
     },
   ].map((entry) => JSON.stringify(entry)).join('\n')}\n`);
-  await writeFile(
-    join(input.workspace, 'workspace-version.json'),
-    JSON.stringify({ version: CURRENT_WORKSPACE_VERSION }),
-  );
   await writeFile(join(input.workspace, 'chats.json'), JSON.stringify({
     version: 5,
     sessions: {
       [input.chatId]: {
         agentId: 'pi',
+        executorId: input.executorId,
         nativeSession: {
           ownerId: 'pi',
           schemaVersion: 1,
@@ -452,7 +449,6 @@ async function writeLegacyPiSession(input: {
         projectPath: input.projectPath,
         tags: [],
         agentSessionId: input.agentSessionId,
-        nextForkOrdinal: 1,
         model: PI_TEST_MODEL,
         apiProviderId: null,
         modelEndpointId: null,

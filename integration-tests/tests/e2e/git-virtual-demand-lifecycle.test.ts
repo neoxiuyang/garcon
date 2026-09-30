@@ -26,7 +26,10 @@ async function switchWorkspaceSurface(
   readySelector: string,
 ): Promise<void> {
   await page.evaluate(() => {
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true }));
+    // Keeps Lightpanda's CDP acknowledgement outside the palette's DOM update.
+    setTimeout(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true }));
+    }, 0);
   });
   await page.waitForSelector('[role="dialog"][aria-label="Command palette"]');
   await page.evaluate((label) => {
@@ -168,6 +171,7 @@ describe('Lightpanda Git virtual demand lifecycle', () => {
       });
 
       const app = new SpaDriver(fixture.page, fixture.integration);
+      await app.setViewport(1_600, 900);
       await app.open();
       await fixture.waitForSpaWebSocket();
       await app.startOpenAiDirectChat('git-virtual-demand-seed');

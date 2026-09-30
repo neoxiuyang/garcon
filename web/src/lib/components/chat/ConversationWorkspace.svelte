@@ -6,6 +6,7 @@
 	import PromptComposer from './PromptComposer.svelte';
 	import QueuedInputsDialog from './QueuedInputsDialog.svelte';
 	import HandoffForkDialog from './HandoffForkDialog.svelte';
+	import ExecutorHandoffDialog from './ExecutorHandoffDialog.svelte';
 	import ReloadChatDialog from './ReloadChatDialog.svelte';
 	import UserMessageNavigatorDialog from './UserMessageNavigatorDialog.svelte';
 	import {
@@ -13,14 +14,19 @@
 		type ConversationPanelActions,
 	} from './conversation-panel-actions.js';
 	import { INITIAL_VISIBLE_MESSAGES } from '$lib/chat/transcript/active-transcript-state.svelte.js';
-	import type { ResendCandidate } from '$shared/chat-view';
-	import { searchResultNavigation } from '$lib/chat/actions/search-result-navigation.svelte.js';
+	import { sameGitProject } from '$lib/git/targets/git-target.js';
+	import type { ProjectTarget } from '$shared/project-resolution';
 	import { ChatTranscriptCache } from '$lib/chat/transcript/chat-transcript-cache.svelte.js';
 	import { ComposerState } from '$lib/chat/composer/composer.svelte.js';
 	import type { ChatDraftAppend } from '$lib/chat/composer/chat-draft-append.js';
 	import type { SubagentToolbarState } from '$lib/chat/transcript/subagent-toolbar-state.svelte.js';
 	import { AgentState } from '$lib/chat/conversation/agent-state.svelte.js';
-	import { reloadChatFromNative } from '$lib/chat/conversation/reload-chat.js';
+	import {
+		reloadChatFromNative,
+		type ChatReloadOptions,
+		type ChatReloadOutcome,
+	} from '$lib/chat/conversation/reload-chat.js';
+	import { ReloadChatDialogState } from './reload-chat-dialog-state.svelte.js';
 	import { gotoChat } from '$lib/chat/actions/chat-navigation.js';
 	import { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
 	import { createDrainCursor } from '$lib/ws/drain';
@@ -28,6 +34,7 @@
 	import { mountConversationRouter } from '$lib/chat/conversation/conversation-router-adapter.svelte.js';
 	import { applyChatMessageBatchActivity } from '$lib/chat/sessions/chat-message-batch-activity.js';
 	import { ConversationSessionController } from '$lib/chat/conversation/conversation-session-controller.svelte.js';
+	import type { ConversationPanelRegistration } from '$lib/chat/conversation/conversation-panel-registry.svelte.js';
 	import { requiresQueuedSubmission } from '$lib/chat/conversation/submission-classifier.js';
 	import { CurrentConversationPanelTranscript } from '$lib/chat/conversation/current-conversation-panel-transcript.js';
 	import { CurrentConversationLifecycle } from '$lib/chat/conversation/current-conversation-lifecycle.js';
@@ -50,11 +57,14 @@
 		setAgentState,
 		getReadReceiptOutbox,
 		getModelCatalog,
+		getExecutors,
 		getRemoteSettings,
 		getNotifications,
 		getWorkspaceCoordinator,
+		getSingletonSurfaces,
 		getWorkspaceShortcuts,
 		getGitQuickSummary,
+		getProjectResolution,
 		getGitBranchActions,
 		getChatDrafts,
 		getConversationUi,
@@ -77,19 +87,14 @@
 		onRegisterPrepareHide?: (prepare: (() => void) | null) => void;
 		onRegisterPanelActions?: (actions: ConversationPanelActions | null) => void;
 		onComposerHeightChange?: (height: number) => void;
+		onComposerNoticeChange?: (shown: boolean) => void;
+		onChooseProjectFolder?: (chatId: string) => void;
 		subagentToolbar: SubagentToolbarState;
 		transcriptCache?: ChatTranscriptCache;
 		reserveMobileToolbar?: boolean;
 		isVisible?: boolean;
 		isPresented?: boolean;
 	}
-
-	type ReloadRequest = {
-		readonly chatId: string;
-		readonly candidates: readonly ResendCandidate[];
-		readonly complete: () => void;
-		readonly fail: (error: unknown) => void;
-	};
 
 	const fallbackTranscriptCache = new ChatTranscriptCache({ limit: INITIAL_VISIBLE_MESSAGES });
 
@@ -101,6 +106,8 @@
 		onRegisterPrepareHide,
 		onRegisterPanelActions,
 		onComposerHeightChange,
+		onComposerNoticeChange,
+		onChooseProjectFolder,
 		subagentToolbar,
 		transcriptCache: providedTranscriptCache,
 		reserveMobileToolbar = false,
@@ -118,10 +125,12 @@
 	const appShell = getAppShell();
 	const ws = getWs();
 	const readReceiptOutbox = getReadReceiptOutbox();
-	const modelCatalog = getModelCatalog();
+	const rootModelCatalog = getModelCatalog();
+	const executors = getExecutors();
 	const remoteSettings = getRemoteSettings();
 	const notifications = getNotifications();
 	const workspace = getWorkspaceCoordinator();
+	const singletonSurfaces = getSingletonSurfaces();
 	const composerAnchorSurfaceId = $derived(workspace.composerAnchorSurfaceId);
 	const workspaceShortcuts = getWorkspaceShortcuts();
 	const chatDrafts = getChatDrafts();
@@ -139,6 +148,7 @@
 		},
 	});
 	const agentState = new AgentState();
+	const modelCatalog = $derived(rootModelCatalog.forExecutor(agentState.executorId));
 	const lifecycle = new CurrentConversationLifecycle({
 		lifecycles: conversationLifecycles,
 		getSelectedChatId: () => sessions.selectedChatId,
@@ -148,8 +158,7 @@
 	let queuedInputsDialogOpen = $state(false);
 	let queuedInputsDialogChatId = $state<string | null>(null);
 	let composerEditorOpenRequestId = $state(0);
-	let reloadRequest = $state.raw<ReloadRequest | null>(null);
-	let reloadInProgress = $state(false);
+	const reloadDialog = new ReloadChatDialogState();
 	const dialogControl = $derived(conversationUi.getExecutionControl(queuedInputsDialogChatId));
 	const dialogQueue = $derived(dialogControl?.queue ?? null);
 	const composerRequiresQueuedSubmission = $derived.by(() => {
@@ -166,6 +175,9 @@
 	});
 	const quickGit = getGitQuickSummary();
 	const quickGitBranches = getGitBranchActions();
+	const projectResolution = getProjectResolution();
+	let branchCommandGeneration = 0;
+	let branchDropdownGeneration: number | null = null;
 	const startupCoordinator = new StartupCoordinator();
 	const reconnectCoordinator = new ChatReconnectCoordinator({
 		ws,
@@ -173,7 +185,7 @@
 		conversationUi,
 		sessions,
 		getBackgroundCursors: () => transcriptCache.listCursors(20),
-		markBackgroundStale: (chatId) => transcriptCache.markStale(chatId),
+		markBackgroundStale: (chatId) => conversationPanels.markChatStale(chatId),
 		onBackgroundMessages: (chatId, transcriptViewId, messages, firstOrdinal, lastOrdinal) => {
 			const applied = transcriptCache.applyMessages(chatId, transcriptViewId, {
 				messages,
@@ -206,8 +218,8 @@
 	);
 	const drainHandle = createDrainCursor(ws);
 	onDestroy(() => {
-		reloadRequest?.complete();
-		reloadRequest = null;
+		controller.executorHandoff.cancel();
+		reloadDialog.dispose();
 		drainHandle.cleanup();
 		transcriptCache.flush();
 	});
@@ -265,8 +277,14 @@
 		lifecycleForChat: (chatId) => conversationLifecycles.forChat(chatId),
 		conversationUi,
 		startupCoordinator,
-		modelCatalog,
-		getExecutionDefaults: (agentId) => {
+		get modelCatalog() {
+			return modelCatalog;
+		},
+		modelCatalogForExecutor: (executorId) => rootModelCatalog.forExecutor(executorId),
+		canSubmitToExecutor: (executorId) =>
+			executors.isReady(executorId) && rootModelCatalog.forExecutor(executorId).isValidated,
+		getExecutionDefaults: (agentId, executorId) => {
+			const modelCatalog = rootModelCatalog.forExecutor(executorId ?? agentState.executorId);
 			const defaults = executionDefaultsForAgent(
 				remoteSettings.snapshot?.executionDefaults,
 				agentId,
@@ -293,6 +311,30 @@
 			},
 		},
 		requestProcessingSnapshot: (source) => ws.requestProcessingSnapshot(source),
+		onProjectUnavailable: async (target) => {
+			if (
+				target.kind === 'chat' &&
+				(sessions.byId[target.chatId]?.projectPath !== target.projectPath ||
+					(sessions.byId[target.chatId]?.executorId ?? 'local') !== (target.executorId ?? 'local'))
+			)
+				return;
+			const lease = projectResolution.retain(target);
+			try {
+				await lease.retry();
+			} finally {
+				lease.release();
+			}
+		},
+		isProjectUnavailable: (chatId) => {
+			const chat = sessions.byId[chatId];
+			if (!chat?.projectPath) return false;
+			const executorId = chat.executorId ?? 'local';
+			const target: ProjectTarget =
+				chat.status === 'draft'
+					? { kind: 'path', executorId, projectPath: chat.projectPath }
+					: { kind: 'chat', executorId, chatId, projectPath: chat.projectPath };
+			return projectResolution.snapshotFor(target).kind === 'unavailable';
+		},
 		setIsViewportPinnedToBottom: (v) => {
 			currentPanel()?.scroll.setPinnedToBottom(v);
 		},
@@ -381,18 +423,15 @@
 		},
 		toggleBranch(surfaceId, chatId) {
 			assertRenderedPanel(surfaceId, chatId);
-			toggleCommitBranchDropdown(chatId);
+			return toggleCommitBranchDropdown(surfaceId, chatId);
 		},
 		closeBranch(surfaceId, chatId) {
 			assertRenderedPanel(surfaceId, chatId);
-			quickGitBranches.closeBranchDropdown();
+			closeCommitBranchDropdown();
 		},
 		createBranch(surfaceId, chatId) {
 			assertRenderedPanel(surfaceId, chatId);
-			const chat = sessions.byId[chatId];
-			if (chat?.projectPath && chat.effectiveProjectKey) {
-				quickGitBranches.openNewBranchDialog(chat.projectPath, surfaceId, chat.effectiveProjectKey);
-			}
+			void openNewBranchDialog(surfaceId, chatId);
 		},
 		switchBranch(surfaceId, chatId, branch) {
 			assertRenderedPanel(surfaceId, chatId);
@@ -415,22 +454,6 @@
 			}
 		},
 	};
-	// Consumes an epoch-validated search navigation exactly once, after the
-	// selected chat's transcript has the target row loaded.
-	$effect(() => {
-		const chatId = chatState.activeChatId;
-		if (!chatId || chatState.loadStatus !== 'loaded') return;
-		if (!searchResultNavigation.peek(chatId)) return;
-		if (chatState.transcriptViewId === '') return;
-		const ordinal = searchResultNavigation.take(chatId);
-		if (ordinal === null || ordinal > chatState.lastOrdinal) return;
-		void currentPanel()?.scroll.jumpToMessageRow({
-			chatId,
-			transcriptViewId: chatState.transcriptViewId,
-			rowId: `${chatState.transcriptViewId}:${ordinal}`,
-		});
-	});
-
 	const userMessageNavigator = new UserMessageNavigatorController({
 		transcript: chatState,
 		getSelectedChatId: () => sessions.selectedChatId,
@@ -474,7 +497,9 @@
 		if (queuedInputsDialogOpen && queuedInputsDialogChatId !== chatId) {
 			closeQueuedInputsDialog();
 		}
-		if (reloadRequest && reloadRequest.chatId !== chatId) cancelReload();
+		if (reloadDialog.open && !reloadDialog.running && reloadDialog.chatId !== chatId) {
+			reloadDialog.cancel();
+		}
 		controller.handleChatSwitchIfChanged(chatId);
 	});
 
@@ -577,50 +602,39 @@
 
 	async function reloadSelectedChat(chatId: string): Promise<void> {
 		if (!chatId || chatId !== sessions.selectedChatId) {
-			throw new Error(m.sidebar_chats_reload_failed());
+			throw new Error(m.sidebar_chats_reload_requires_open_chat());
 		}
-		if (reloadRequest) throw new Error(m.sidebar_chats_reload_failed());
-		return new Promise<void>((resolve, reject) => {
-			reloadRequest = {
-				chatId,
-				candidates: [...chatState.resendCandidates],
-				complete: resolve,
-				fail: reject,
-			};
-		});
+		if (reloadDialog.open) throw new Error(m.sidebar_chats_reload_already_pending());
+		return reloadDialog.request(chatId, [...chatState.resendCandidates]);
 	}
 
-	function cancelReload(): void {
-		if (reloadInProgress || !reloadRequest) return;
-		const request = reloadRequest;
-		reloadRequest = null;
-		request.complete();
-	}
-
-	async function confirmReload(): Promise<void> {
-		const request = reloadRequest;
-		if (!request || reloadInProgress) return;
-		reloadInProgress = true;
-		try {
-			const panel = panelForChat(request.chatId);
-			if (!panel) throw new Error(m.sidebar_chats_reload_failed());
-			await reloadChatFromNative(ws, panel.transcript, request.chatId);
-			if (request.chatId === sessions.selectedChatId && panel.scroll.isPinnedToBottom) {
-				panel.scroll.prepareInitialBottomRestore(request.chatId);
-			}
-			reloadRequest = null;
-			request.complete();
-		} catch (error) {
-			reloadRequest = null;
-			request.fail(error);
-		} finally {
-			reloadInProgress = false;
+	async function reloadFromNative(
+		chatId: string,
+		options: ChatReloadOptions,
+	): Promise<ChatReloadOutcome> {
+		const panel = panelForChat(chatId);
+		if (!panel) throw new Error(m.sidebar_chats_reload_requires_open_chat());
+		const outcome = await reloadChatFromNative(ws, panel.transcript, chatId, options);
+		if (
+			outcome === 'reloaded' &&
+			chatId === sessions.selectedChatId &&
+			panel.scroll.isPinnedToBottom
+		) {
+			panel.scroll.prepareInitialBottomRestore(chatId);
 		}
+		return outcome;
 	}
 
 	function openCommitForPanel(surfaceId: ChatViewSurfaceId, chatId: string): void {
+		const executorId = sessions.byId[chatId]?.executorId ?? 'local';
+		if (!executors.gitAvailable(executorId)) return;
 		const projectPath = sessions.byId[chatId]?.projectPath;
-		if (!projectPath || !quickGit.summaryFor(projectPath)) return;
+		if (!projectPath || !quickGit.summaryFor({ executorId, projectPath })) return;
+		const target = { executorId, projectPath };
+		const commit = singletonSurfaces.commit();
+		if (!commit.target.selectProject(target) && !sameGitProject(commit.target.requestTarget, target)) {
+			notifications.info(m.commit_surface_busy_target_retained(), { key: 'commit-busy-target' });
+		}
 		const targetWindowId = workspace.windowOf(surfaceId);
 		let opening: Promise<void> | null = null;
 		if (appShell.isMobile) {
@@ -634,17 +648,113 @@
 		});
 	}
 
-	function toggleCommitBranchDropdown(chatId: string): void {
+	async function toggleCommitBranchDropdown(
+		surfaceId: ChatViewSurfaceId,
+		chatId: string,
+	): Promise<void> {
+		const command = beginBranchCommand(surfaceId, chatId, true);
+		if (!command) return;
 		const projectPath = sessions.byId[chatId]?.projectPath;
 		if (!projectPath) return;
 		if (
+			quickGitBranches.executorId === command.executorId &&
 			quickGitBranches.currentProjectPath === projectPath &&
 			quickGitBranches.showBranchDropdown
 		) {
-			quickGitBranches.closeBranchDropdown();
+			closeCommitBranchDropdown();
 			return;
 		}
-		void quickGitBranches.openBranchDropdown(projectPath);
+		const project = await resolveChatProject(chatId);
+		if (!project || !ownsBranchCommand(command)) return;
+		quickGitBranches.setProject(
+			project.projectPath,
+			quickGit.summaryFor(project)?.branch,
+			project.effectiveProjectKey,
+			project.executorId,
+		);
+		await quickGitBranches.openBranchDropdown(project.projectPath, project.effectiveProjectKey);
+		if (command.generation === branchCommandGeneration && !ownsBranchCommand(command)) {
+			quickGitBranches.closeBranchDropdown();
+		}
+	}
+
+	type BranchCommand = {
+		readonly executorId: string;
+		readonly projectPath: string;
+		readonly generation: number;
+		readonly surfaceId: ChatViewSurfaceId;
+		readonly chatId: string;
+		readonly focusOwnerRevision: number;
+		readonly panel: ConversationPanelRegistration;
+	};
+
+	function beginBranchCommand(
+		surfaceId: ChatViewSurfaceId,
+		chatId: string,
+		opensDropdown = false,
+	): BranchCommand | null {
+		const chat = sessions.byId[chatId];
+		const executorId = chat?.executorId ?? 'local';
+		if (!chat?.projectPath || !executors.gitAvailable(executorId)) return null;
+		const panel = conversationPanels.panel(surfaceId);
+		const owner = workspace.focusOwner;
+		if (
+			!panel ||
+			panel.chatId !== chatId ||
+			owner.kind === 'chat-list' ||
+			owner.surfaceId !== surfaceId
+		) {
+			return null;
+		}
+		const generation = ++branchCommandGeneration;
+		if (opensDropdown) branchDropdownGeneration = generation;
+		return {
+			executorId,
+			projectPath: chat.projectPath,
+			generation,
+			surfaceId,
+			chatId,
+			focusOwnerRevision: workspace.focusOwnerRevision,
+			panel,
+		};
+	}
+
+	function ownsBranchCommand(command: BranchCommand): boolean {
+		return (
+			(sessions.byId[command.chatId]?.executorId ?? 'local') === command.executorId &&
+			sessions.byId[command.chatId]?.projectPath === command.projectPath &&
+			executors.gitAvailable(command.executorId) &&
+			command.generation === branchCommandGeneration &&
+			workspace.focusOwnerRevision === command.focusOwnerRevision &&
+			workspace.focusOwner.kind !== 'chat-list' &&
+			workspace.focusOwner.surfaceId === command.surfaceId &&
+			conversationPanels.panel(command.surfaceId) === command.panel &&
+			command.panel.chatId === command.chatId
+		);
+	}
+
+	function closeCommitBranchDropdown(): void {
+		if (branchDropdownGeneration === branchCommandGeneration) branchCommandGeneration += 1;
+		branchDropdownGeneration = null;
+		quickGitBranches.closeBranchDropdown();
+	}
+
+	async function openNewBranchDialog(surfaceId: ChatViewSurfaceId, chatId: string): Promise<void> {
+		const command = beginBranchCommand(surfaceId, chatId);
+		if (!command) return;
+		const project = await resolveChatProject(chatId);
+		if (!project || !ownsBranchCommand(command)) return;
+		quickGitBranches.setProject(
+			project.projectPath,
+			quickGit.summaryFor(project)?.branch,
+			project.effectiveProjectKey,
+			project.executorId,
+		);
+		quickGitBranches.openNewBranchDialog(
+			project.projectPath,
+			surfaceId,
+			project.effectiveProjectKey,
+		);
 	}
 
 	async function switchCommitBranch(
@@ -652,15 +762,58 @@
 		chatId: string,
 		branch: string,
 	): Promise<void> {
-		const chat = sessions.byId[chatId];
-		if (!chat?.projectPath || !chat.effectiveProjectKey) return;
+		const command = beginBranchCommand(surfaceId, chatId);
+		if (!command) return;
+		const project = await resolveChatProject(chatId);
+		if (!project || !ownsBranchCommand(command)) return;
+		quickGitBranches.setProject(
+			project.projectPath,
+			quickGit.summaryFor(project)?.branch,
+			project.effectiveProjectKey,
+			project.executorId,
+		);
 		await quickGitBranches.switchBranch(
-			chat.projectPath,
+			project.projectPath,
 			branch,
 			undefined,
 			surfaceId,
-			chat.effectiveProjectKey,
+			project.effectiveProjectKey,
 		);
+	}
+
+	async function resolveChatProject(chatId: string): Promise<{
+		executorId: string;
+		projectPath: string;
+		effectiveProjectKey: string;
+	} | null> {
+		const chat = sessions.byId[chatId];
+		const executorId = chat?.executorId ?? 'local';
+		const executorContextKey = executors.gitContextKey(executorId);
+		if (!chat?.projectPath || !executors.gitAvailable(executorId)) return null;
+		const target =
+			chat.status === 'draft'
+				? { kind: 'path' as const, executorId, projectPath: chat.projectPath }
+				: { kind: 'chat' as const, executorId, chatId, projectPath: chat.projectPath };
+		const lease = projectResolution.retain(target);
+		try {
+			await lease.resolve();
+			if (
+				sessions.byId[chatId]?.projectPath !== target.projectPath ||
+				(sessions.byId[chatId]?.executorId ?? 'local') !== executorId ||
+				executorContextKey !== executors.gitContextKey(executorId) ||
+				!executors.gitAvailable(executorId)
+			)
+				return null;
+			return lease.snapshot.kind === 'available'
+				? {
+						executorId,
+						projectPath: target.projectPath,
+						effectiveProjectKey: lease.snapshot.effectiveProjectKey,
+					}
+				: null;
+		} finally {
+			lease.release();
+		}
 	}
 
 	let composerHost = $state<HTMLDivElement | null>(null);
@@ -699,7 +852,15 @@
 			{composerEditorOpenRequestId}
 			onsubmit={onSubmit}
 			{onSteerPreferredSubmit}
+			{onChooseProjectFolder}
+			onAvailabilityNoticeChange={onComposerNoticeChange}
 			onModelChange={(next) => controller.handleModelSelectionChange(next)}
+			onExecutorChange={(executorId) =>
+				controller.handleModelSelectionChange({
+					executorId,
+					agentId: agentState.agentId,
+					modelValue: agentState.model,
+				})}
 			onPermissionModeChange={(m) => controller.handlePermissionModeChange(m)}
 			onThinkingModeChange={(m) => controller.handleThinkingModeChange(m)}
 			onAgentSettingChange={(descriptor, value) =>
@@ -753,12 +914,15 @@
 	{/if}
 
 	<ReloadChatDialog
-		open={reloadRequest !== null}
-		candidates={reloadRequest?.candidates ?? []}
-		busy={reloadInProgress}
-		onCancel={cancelReload}
-		onConfirm={() => void confirmReload()}
+		open={reloadDialog.open}
+		candidates={reloadDialog.candidates}
+		busy={reloadDialog.running}
+		cancelling={reloadDialog.cancelling}
+		progress={reloadDialog.progress}
+		onCancel={() => reloadDialog.cancel()}
+		onConfirm={() => void reloadDialog.confirm(reloadFromNative)}
 	/>
+	<ExecutorHandoffDialog handoff={controller.executorHandoff} />
 	<HandoffForkDialog
 		open={controller.handoffForkConfirmation.isOpen}
 		onCancel={() => controller.handoffForkConfirmation.cancel()}

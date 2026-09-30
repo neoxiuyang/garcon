@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { appendFile, chmod, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser, CDPSession, Page } from 'playwright';
+import type { Browser, CDPSession, Page, Request } from 'playwright';
 import {
   AssistantMessage,
   BashToolUseMessage,
@@ -13,8 +13,8 @@ import {
   type ChatMessage,
 } from '../../../common/chat-types.js';
 import type { TranscriptMessage } from '../../../common/chat-view.js';
-import type { LedgerRowDraft } from '../../../server/ledger/contracts.js';
-import { TranscriptLedgerStore } from '../../../server/ledger/store.js';
+import type { LedgerRowDraft } from '../../../server/controller/ledger/contracts.js';
+import { TranscriptLedgerStore } from '../../../server/controller/ledger/store.js';
 import type { IntegrationFixture } from '../../support/integration-fixture.js';
 import {
   closeChromiumBrowser,
@@ -33,7 +33,11 @@ import {
   type ScriptedClaudeTestEnvironment,
 } from '../../support/scripted-claude.js';
 import { waitForPersistedNativeSession } from '../../support/persisted-chat.js';
-import { canonicalFilesWindowId } from '../../support/chromium-workspace.js';
+import { seedLocalSettings } from '../../support/local-settings-seed.js';
+import {
+  canonicalFilesWindowId,
+  clickWorkspaceWindowAddAction,
+} from '../../support/chromium-workspace.js';
 
 const FEED_SELECTOR = '[data-chat-scroll-viewport]';
 const SIZER_SELECTOR = '[data-chat-virtual-sizer]';
@@ -153,6 +157,18 @@ interface TranscriptLayoutSnapshot {
   } | null;
 }
 
+interface ShortTranscriptLayoutSnapshot {
+  feedHeight: number;
+  lastRowBottomGap: number | null;
+  leadingSpace: number;
+  pinned: boolean;
+  scrollHeight: number;
+  scrollTop: number;
+  sizerBottomGap: number;
+  sizerHeight: number;
+  sizerLeadingPosition: number;
+}
+
 async function withDiagnosticTimeout<T>(
   description: string,
   operation: Promise<T>,
@@ -249,6 +265,8 @@ function mixedOrderingRows(firstOrdinal: number): {
               message,
               attachments: [],
               steer: false,
+              preambleBoundary: null,
+              preamblePrefixReceipt: null,
             },
             providerMeta: null,
           }
@@ -367,6 +385,23 @@ async function appendLedgerRows(
       }
     },
   });
+}
+
+async function setCombineToolUses(page: Page, enabled: boolean): Promise<void> {
+  await page.evaluate((combineToolUseMessages) => {
+    const key = 'pref_local_settings';
+    const previous = JSON.parse(localStorage.getItem(key) ?? '{}') as Record<string, unknown>;
+    const newValue = JSON.stringify({ ...previous, combineToolUseMessages });
+    localStorage.setItem(key, newValue);
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue, storageArea: localStorage }));
+  }, enabled);
+}
+
+async function initializeCombineToolUses(
+  fixture: ChromiumFixture,
+  enabled: boolean,
+): Promise<void> {
+  await fixture.context.addInitScript(seedLocalSettings, { combineToolUseMessages: enabled });
 }
 
 async function selectSidebarChat(page: Page, chatId: string, marker: string): Promise<void> {
@@ -717,6 +752,28 @@ async function waitForStablePinnedTranscriptLayout(
 async function waitForTranscriptReady(page: Page): Promise<void> {
   await page.locator(FEED_SELECTOR).waitFor({ state: 'visible' });
   await page.locator(`${FEED_SELECTOR}[aria-busy="false"]`).waitFor({ state: 'visible' });
+}
+
+async function shortTranscriptLayout(page: Page): Promise<ShortTranscriptLayoutSnapshot> {
+  return page.locator(FEED_SELECTOR).evaluate((feedElement, sizerSelector) => {
+    const feed = feedElement as HTMLElement;
+    const sizer = feed.querySelector<HTMLElement>(sizerSelector);
+    if (!sizer) throw new Error('The transcript virtual sizer is missing.');
+    const feedRect = feed.getBoundingClientRect();
+    const sizerRect = sizer.getBoundingClientRect();
+    const lastRow = [...feed.querySelectorAll<HTMLElement>('[data-chat-row-id]')].at(-1);
+    return {
+      feedHeight: feed.clientHeight,
+      lastRowBottomGap: lastRow ? feedRect.bottom - lastRow.getBoundingClientRect().bottom : null,
+      leadingSpace: sizerRect.top - feedRect.top,
+      pinned: feed.dataset.chatPinnedToBottom === 'true',
+      scrollHeight: feed.scrollHeight,
+      scrollTop: feed.scrollTop,
+      sizerBottomGap: feedRect.bottom - sizerRect.bottom,
+      sizerHeight: sizerRect.height,
+      sizerLeadingPosition: sizerRect.top - feedRect.top + feed.scrollTop,
+    };
+  }, SIZER_SELECTOR);
 }
 
 async function surfaceIdentity(page: Page): Promise<string> {
@@ -1623,16 +1680,6 @@ async function openCurrentWorkspaceTabActionsMenu(page: Page): Promise<void> {
   });
 }
 
-async function openCurrentWorkspaceAddMenu(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const trigger = document.querySelector<HTMLButtonElement>(
-      '[data-workspace-window-current="true"] [data-workspace-window-add-trigger]',
-    );
-    if (!trigger) throw new Error('Current workspace window add menu is missing.');
-    if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
-  });
-}
-
 async function clickMenuItem(page: Page, name: string): Promise<void> {
   await page.getByRole('menuitem', { name, exact: true }).click();
 }
@@ -1654,8 +1701,7 @@ async function openNewWorkspaceWindow(page: Page, name: string): Promise<string>
     'data-workspace-window-active-surface',
   );
   if (!sourceWindowId) throw new Error('Current workspace window has no ID.');
-  await openCurrentWorkspaceAddMenu(page);
-  await clickMenuItem(page, name);
+  await clickWorkspaceWindowAddAction(page, name);
   await page.waitForFunction(
     ({ expectedWindowId, previousSurfaceId }) => {
       const workspaceWindow = document.querySelector<HTMLElement>(
@@ -3455,8 +3501,7 @@ async function verifyAppendGeometry(fixture: ChromiumFixture, chatId: string): P
     userScrolledUp: true,
   });
   const chatIdentity = await currentWorkspaceIdentity(fixture.page);
-  await openCurrentWorkspaceAddMenu(fixture.page);
-  await clickMenuItem(fixture.page, 'New Terminal');
+  await clickWorkspaceWindowAddAction(fixture.page, 'New Terminal');
   await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'hidden' });
   await appendTurn(fixture.integration, chatId, 'chromium-hidden-append');
   await selectWorkspaceWindowSurface(fixture.page, chatIdentity.windowId, chatIdentity.surfaceId);
@@ -3480,8 +3525,7 @@ async function verifyAppendGeometry(fixture: ChromiumFixture, chatId: string): P
   await waitForStablePinnedTranscriptLayout(fixture.page, 'pinned-append');
 
   const pinnedIdentity = await currentWorkspaceIdentity(fixture.page);
-  await openCurrentWorkspaceAddMenu(fixture.page);
-  await clickMenuItem(fixture.page, 'New Terminal');
+  await clickWorkspaceWindowAddAction(fixture.page, 'New Terminal');
   await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'hidden' });
   await appendTurn(fixture.integration, chatId, 'chromium-pinned-hidden-append');
   await selectWorkspaceWindowSurface(
@@ -3926,6 +3970,7 @@ async function verifyDetachedNativeReload(
   environment: ScriptedClaudeTestEnvironment,
   viewport: { height: number; width: number },
 ): Promise<void> {
+  await initializeCombineToolUses(fixture, false);
   const chatId = await seedHeterogeneousTranscript(fixture, environment);
   const beforeReload = await fixture.integration.client.getMessages(chatId, {
     limit: 200,
@@ -4213,8 +4258,7 @@ async function verifyHiddenPortalCleanup(fixture: ChromiumFixture, chatId: strin
   await prepareTranscript(fixture, chatId);
   await scrollToPosition(fixture.page, 'middle');
   const chatIdentity = await currentWorkspaceIdentity(fixture.page);
-  await openCurrentWorkspaceAddMenu(fixture.page);
-  await clickMenuItem(fixture.page, 'New Terminal');
+  await clickWorkspaceWindowAddAction(fixture.page, 'New Terminal');
   await fixture.page.locator(FEED_SELECTOR).waitFor({ state: 'hidden' });
   const terminalIdentity = await currentWorkspaceIdentity(fixture.page);
   await selectWorkspaceWindowSurface(fixture.page, chatIdentity.windowId, chatIdentity.surfaceId);
@@ -4484,7 +4528,7 @@ async function verifyLiveEdgeRetention(
     pinned: true,
     userScrolledUp: false,
   });
-  await fixture.page.clock.runFor(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
+  await fixture.page.clock.fastForward(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
   expect(await transcriptEntryCount(fixture.page)).toBe(expectedEntryCount);
   expect(await viewportPolicy(fixture.page)).toEqual({
     pinned: true,
@@ -4524,7 +4568,7 @@ async function verifyLiveEdgeRetention(
   const expectedAfterGrowth = expectedEntryCount + laterPrompts.length * 2;
   expect(await transcriptEntryCount(fixture.page)).toBe(expectedAfterGrowth);
 
-  await fixture.page.clock.runFor(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
+  await fixture.page.clock.fastForward(RETIRED_LIVE_EDGE_PRUNE_INTERVAL_MS + 1);
   expect(await transcriptEntryCount(fixture.page)).toBe(expectedAfterGrowth);
 
   const canonicalAfterGrowth = await readCompleteCanonicalTranscript(fixture, chatId);
@@ -4646,6 +4690,7 @@ async function verifyDetachedWindowRetention(fixture: ChromiumFixture): Promise<
 }
 
 async function verifyMixedTranscriptOrdering(fixture: ChromiumFixture): Promise<void> {
+  await initializeCombineToolUses(fixture, false);
   const chatId = await seedTranscript(fixture.integration, 1, 'mixed-ordering-ledger-baseline');
   const initial = await fixture.integration.client.getMessages(chatId, {
     limit: 200,
@@ -4737,6 +4782,7 @@ async function verifyCrossPageToolPairPrepend(
   fixture: ChromiumFixture,
   viewport: { height: number; width: number },
 ): Promise<void> {
+  await initializeCombineToolUses(fixture, false);
   const chatId = await seedTranscript(fixture.integration, 1, 'tool-boundary-baseline');
   const initial = await fixture.integration.client.getMessages(chatId, {
     limit: 200,
@@ -5233,7 +5279,7 @@ async function verifyReusedPermissionOccurrence(
     async (input) => {
       const stale = await fetch('/api/v1/chats/permissions/decision', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${localStorage.getItem('bearer-token')}` },
         body: JSON.stringify(input),
       });
       return { status: stale.status, body: (await stale.json()) as unknown };
@@ -5249,7 +5295,7 @@ async function verifyReusedPermissionOccurrence(
   );
   expect(staleResponse).toMatchObject({
     status: 409,
-    body: { errorCode: 'VALIDATION_FAILED', retryable: false },
+    body: { errorCode: 'PERMISSION_NOT_ACTIONABLE', retryable: false },
   });
   await fixture.page.evaluate(
     () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
@@ -5330,6 +5376,402 @@ async function verifyReusedPermissionOccurrence(
   fixture.assertNoBrowserErrors();
 }
 
+describe('Chromium short transcript alignment', () => {
+  test('bottom-aligns underfilled content and follows growth into overflow', async () => {
+    await withChromiumFixture('short-transcript-alignment', async (fixture) => {
+      await fixture.page.setViewportSize({ width: 1280, height: 900 });
+      const chatId = await seedTranscript(fixture.integration, 1, 'short-alignment');
+      const response = await fixture.page.goto(
+        `${fixture.integration.garcon.baseUrl}/chat/${encodeURIComponent(chatId)}`,
+        { waitUntil: 'domcontentloaded' },
+      );
+      if (!response?.ok()) throw new Error(`SPA navigation failed with ${response?.status()}.`);
+      await waitForTranscriptReady(fixture.page);
+      await fixture.page.waitForFunction(
+        ({ feedSelector, sizerSelector }) => {
+          const feed = document.querySelector<HTMLElement>(feedSelector);
+          const sizer = feed?.querySelector<HTMLElement>(sizerSelector);
+          if (!feed || !sizer || sizer.getBoundingClientRect().height >= feed.clientHeight) {
+            return false;
+          }
+          return Math.abs(feed.getBoundingClientRect().bottom - sizer.getBoundingClientRect().bottom) <= 1;
+        },
+        { feedSelector: FEED_SELECTOR, sizerSelector: SIZER_SELECTOR },
+      );
+
+      const underfilled = await shortTranscriptLayout(fixture.page);
+      expect(underfilled.sizerHeight).toBeLessThan(underfilled.feedHeight);
+      expect(underfilled.leadingSpace).toBeGreaterThan(0);
+      expect(Math.abs(underfilled.sizerBottomGap)).toBeLessThanOrEqual(1);
+      expect(underfilled.scrollHeight).toBe(underfilled.feedHeight);
+      expect(underfilled.scrollTop).toBe(0);
+
+      const longContent = Array.from(
+        { length: 80 },
+        (_, index) => `short-alignment-overflow-paragraph-${index}`,
+      ).join('\n\n');
+      await appendTurn(fixture.integration, chatId, longContent);
+      await fixture.page.waitForFunction(
+        ({ feedSelector, sizerSelector }) => {
+          const feed = document.querySelector<HTMLElement>(feedSelector);
+          const sizer = feed?.querySelector<HTMLElement>(sizerSelector);
+          const lastRow = [...(feed?.querySelectorAll<HTMLElement>('[data-chat-row-id]') ?? [])].at(
+            -1,
+          );
+          const feedRect = feed?.getBoundingClientRect();
+          const lastRowRect = lastRow?.getBoundingClientRect();
+          return Boolean(
+            feed &&
+              sizer &&
+              feedRect &&
+              lastRowRect &&
+              Number(sizer.dataset.chatTranscriptEntryCount ?? 0) >= 4 &&
+              sizer.getBoundingClientRect().height > feed.clientHeight &&
+              feed.dataset.chatPinnedToBottom === 'true' &&
+              lastRowRect.bottom <= feedRect.bottom + 1 &&
+              lastRowRect.bottom > feedRect.top,
+          );
+        },
+        { feedSelector: FEED_SELECTOR, sizerSelector: SIZER_SELECTOR },
+      );
+
+      const overflowing = await shortTranscriptLayout(fixture.page);
+      expect(overflowing.sizerHeight).toBeGreaterThan(overflowing.feedHeight);
+      expect(overflowing.scrollHeight).toBeGreaterThan(overflowing.feedHeight);
+      expect(overflowing.pinned).toBe(true);
+      expect(overflowing.lastRowBottomGap).not.toBeNull();
+      expect(overflowing.lastRowBottomGap ?? overflowing.feedHeight).toBeLessThan(
+        overflowing.feedHeight,
+      );
+      expect(Math.abs(overflowing.sizerLeadingPosition)).toBeLessThanOrEqual(2);
+      fixture.assertNoBrowserErrors();
+    }, diagnostics);
+  }, 180_000);
+});
+
+describe('Chromium combined tool-use presentation', () => {
+  test('fills cold compressed history and restores the warm window without paging', async () => {
+    await withChromiumFixture('combined-tool-history-refill', async (fixture) => {
+      await initializeCombineToolUses(fixture, true);
+      const chatId = await seedTranscript(fixture.integration, 1, 'compressed-history');
+      const otherChatId = await seedTranscript(fixture.integration, 1, 'compressed-switch-target');
+      const initial = await fixture.integration.client.getMessages(chatId, { limit: 200 });
+      const timestamp = '2026-08-15T00:00:00.000Z';
+      const context: LedgerRowDraft[] = Array.from({ length: 20 }, (_, index) => ({
+        kind: 'provider-row',
+        at: timestamp,
+        message: new AssistantMessage(timestamp, `earlier-context-${index}`),
+        providerMeta: null,
+      }));
+      const toolRows = Array.from({ length: 600 }, (_, index): LedgerRowDraft[] => {
+        const toolId = `compressed-tool-${index}`;
+        return [
+          {
+            kind: 'provider-row',
+            at: timestamp,
+            message: new BashToolUseMessage(timestamp, toolId, 'pwd'),
+            providerMeta: null,
+          },
+          {
+            kind: 'provider-row',
+            at: timestamp,
+            message: new ToolResultMessage(timestamp, toolId, { raw: 'ok' }, false),
+            providerMeta: null,
+          },
+        ];
+      }).flat();
+      await appendLedgerRows(fixture, chatId, initial.transcriptViewId, [...context, ...toolRows]);
+
+
+      const earlierRequestLimits: number[] = [];
+      const recordEarlierRequest = (request: Request) => {
+        const url = new URL(request.url());
+        if (
+          url.pathname.endsWith('/chats/messages') &&
+          url.searchParams.get('chatId') === chatId &&
+          url.searchParams.has('beforeOrdinal')
+        ) {
+          earlierRequestLimits.push(Number(url.searchParams.get('limit')));
+        }
+      };
+      fixture.page.on('request', recordEarlierRequest);
+      await prepareTranscript(fixture, chatId, 1);
+      const waitForContext = async () => {
+        await fixture.page.waitForFunction(
+          (selector) => {
+            const sizer = document.querySelector<HTMLElement>(selector);
+            return Number(sizer?.dataset.chatTranscriptEntryCount) > 1_200;
+          },
+          SIZER_SELECTOR,
+          { timeout: 45_000 },
+        );
+        await fixture.page.locator(FEED_SELECTOR).getByText('earlier-context-19').waitFor({ state: 'visible' });
+        expect(await fixture.page.locator('[data-chat-tool-group]').count()).toBe(1);
+        expect((await transcriptGeometry(fixture.page)).overlaps).toEqual([]);
+      };
+      await waitForContext();
+      expect(earlierRequestLimits).toContain(200);
+
+      await selectSidebarChat(fixture.page, otherChatId, 'compressed-switch-target-0');
+      earlierRequestLimits.length = 0;
+      try {
+        for (let switchIndex = 0; switchIndex < 2; switchIndex += 1) {
+          await selectSidebarChat(fixture.page, chatId, 'compressed-history-0');
+          await waitForContext();
+          if (switchIndex === 0) {
+            await selectSidebarChat(fixture.page, otherChatId, 'compressed-switch-target-0');
+          }
+        }
+        expect(earlierRequestLimits).toEqual([]);
+      } finally {
+        fixture.page.off('request', recordEarlierRequest);
+      }
+      fixture.assertNoBrowserErrors();
+    }, diagnostics);
+  }, 180_000);
+
+  test('combines a tool run without losing virtualized expansion or feed geometry', async () => {
+    await withChromiumFixture(
+      'transcript-combined-tool-uses',
+      async (fixture, markPhase) => {
+        await initializeCombineToolUses(fixture, false);
+        markPhase('seeding a contiguous tool-use run');
+        const chatId = await seedTranscript(fixture.integration, 1, 'combined-tool-baseline');
+        const initial = await fixture.integration.client.getMessages(chatId, { limit: 200 });
+        const timestamp = '2026-08-15T00:00:00.000Z';
+        const drafts: LedgerRowDraft[] = Array.from({ length: 40 }, (_, index) => ({
+          kind: 'provider-row',
+          at: timestamp,
+          message: new BashToolUseMessage(timestamp, `combined-tool-${index}`, 'pwd'),
+          providerMeta: null,
+        }));
+        await appendLedgerRows(fixture, chatId, initial.transcriptViewId, drafts);
+        await prepareTranscript(fixture, chatId, 1);
+
+        for (const viewport of TRANSCRIPT_VIEWPORTS) {
+          markPhase(`checking ${viewport.label} combined-feed geometry`);
+          await fixture.page.setViewportSize(viewport);
+          await setCombineToolUses(fixture.page, true);
+          const summary = fixture.page.getByRole('button', { name: 'Execute 40 commands' });
+          await summary.waitFor({ state: 'visible' });
+          expect(await summary.getAttribute('aria-expanded')).toBe('false');
+          expect(await fixture.page.locator('[data-chat-tool-group]').count()).toBe(1);
+          const restingStyle = await summary.evaluate((button) => {
+            const style = getComputedStyle(button);
+            const item = button.closest<HTMLElement>('[data-chat-virtual-item]')!;
+            const chevronPath = button.querySelector('svg path')!;
+            return {
+              backgroundColor: style.backgroundColor,
+              borderBottomWidth: style.borderBottomWidth,
+              borderTopWidth: style.borderTopWidth,
+              chevronVisualOffset: chevronPath.getBoundingClientRect().left - item.getBoundingClientRect().left,
+              fontStyle: style.fontStyle,
+              paddingBottom: style.paddingBottom,
+              paddingLeft: style.paddingLeft,
+              paddingRight: style.paddingRight,
+              paddingTop: style.paddingTop,
+            };
+          });
+          expect(restingStyle).toMatchObject({
+            borderBottomWidth: '0px',
+            borderTopWidth: '0px',
+            fontStyle: 'italic',
+            paddingBottom: '0px',
+            paddingLeft: '0px',
+            paddingRight: '0px',
+            paddingTop: '0px',
+          });
+          expect(restingStyle.chevronVisualOffset).toBeGreaterThanOrEqual(1);
+          expect(restingStyle.chevronVisualOffset).toBeLessThanOrEqual(3);
+          await summary.hover();
+          expect(await summary.evaluate((button) => getComputedStyle(button).backgroundColor))
+            .toBe(restingStyle.backgroundColor);
+          expect((await transcriptGeometry(fixture.page)).overlaps).toEqual([]);
+
+          await summary.click();
+          await fixture.page.waitForFunction(() => {
+            const sizer = document.querySelector<HTMLElement>('[data-chat-virtual-sizer]');
+            return Number(sizer?.dataset.chatVirtualModelCount) > 40;
+          });
+          const expanded = await transcriptGeometry(fixture.page);
+          expect(expanded.modelCount).toBeGreaterThan(40);
+          expect(expanded.itemCount).toBeLessThan(100);
+          expect(expanded.overlaps).toEqual([]);
+
+          await setCombineToolUses(fixture.page, false);
+          await fixture.page.locator('[data-chat-tool-group]').waitFor({ state: 'detached' });
+          expect((await transcriptGeometry(fixture.page)).overlaps).toEqual([]);
+        }
+        fixture.assertNoBrowserErrors();
+      },
+      diagnostics,
+    );
+  }, 180_000);
+
+  test.each([60, 300])('keeps a shorter summary visible after scrolling %ipx into a tool row', async (scrollDepth) => {
+    await withChromiumFixture('combined-tool-anchor', async (fixture) => {
+      await initializeCombineToolUses(fixture, false);
+      const chatId = await seedTranscript(fixture.integration, 1, 'anchor-baseline');
+      const initial = await fixture.integration.client.getMessages(chatId, { limit: 200 });
+      const timestamp = '2026-08-15T00:00:00.000Z';
+      const messages = [
+        new BashToolUseMessage(timestamp, 'long-tool', Array.from({ length: 80 }, (_, index) => `echo line-${index}`).join('\n')),
+        new BashToolUseMessage(timestamp, 'short-tool', 'pwd'),
+        ...Array.from({ length: 30 }, (_, index) => new AssistantMessage(timestamp, `following message ${index}`)),
+      ];
+      await appendLedgerRows(fixture, chatId, initial.transcriptViewId, messages.map((message) => ({
+        kind: 'provider-row' as const, at: timestamp, message, providerMeta: null,
+      })));
+      await prepareTranscript(fixture, chatId, 1);
+      await scrollToPosition(fixture.page, 'start');
+      await fixture.page.locator('[data-chat-bash-command]').first().evaluate((node, scrollDepth) => {
+        const viewport = document.querySelector<HTMLElement>('[data-chat-scroll-viewport]')!;
+        const row = node.closest<HTMLElement>('[data-chat-virtual-item]')!;
+        viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -1 }));
+        viewport.scrollTop += row.getBoundingClientRect().top - viewport.getBoundingClientRect().top + scrollDepth;
+        viewport.dispatchEvent(new Event('scroll', { bubbles: true }));
+      }, scrollDepth);
+      await setCombineToolUses(fixture.page, true);
+      const summary = fixture.page.locator('[data-chat-tool-group]');
+      await summary.waitFor({ state: 'visible' });
+      const position = await summary.evaluate((node) => {
+        const viewport = node.closest<HTMLElement>('[data-chat-scroll-viewport]')!;
+        return {
+          top: node.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+          bottom: node.getBoundingClientRect().bottom - viewport.getBoundingClientRect().top,
+          viewportHeight: viewport.clientHeight,
+        };
+      });
+      expect(position.top).toBeGreaterThanOrEqual(-1);
+      expect(position.top).toBeLessThan(position.viewportHeight);
+      expect(position.bottom).toBeGreaterThan(0);
+      fixture.assertNoBrowserErrors();
+    }, diagnostics);
+  }, 180_000);
+
+  test('preserves a selection spanning from outside the virtual feed into a grouped tool row', async () => {
+    await withChromiumFixture('combined-tool-selection', async (fixture) => {
+      await initializeCombineToolUses(fixture, false);
+      const chatId = await seedTranscript(fixture.integration, 1, 'selection-baseline');
+      const initial = await fixture.integration.client.getMessages(chatId, { limit: 200 });
+      const timestamp = '2026-08-15T00:00:00.000Z';
+      await appendLedgerRows(fixture, chatId, initial.transcriptViewId, [0, 1].map((index) => ({
+        kind: 'provider-row' as const,
+        at: timestamp,
+        message: new BashToolUseMessage(timestamp, `selected-tool-${index}`, `echo selected-${index}`),
+        providerMeta: null,
+      })));
+      await prepareTranscript(fixture, chatId, 1);
+      await fixture.page.evaluate(() => {
+        const command = document.querySelector('[data-chat-bash-command]')!;
+        const virtualRoot = command.closest('[data-chat-virtual-sizer]')!;
+        const selectionStart = document.createElement('span');
+        selectionStart.textContent = 'Selection starts outside the virtual feed';
+        virtualRoot.before(selectionStart);
+        const range = document.createRange();
+        range.setStart(selectionStart.firstChild!, 0);
+        range.setEndAfter(command);
+        const selection = document.getSelection()!;
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.dispatchEvent(new Event('selectionchange'));
+      });
+      await setCombineToolUses(fixture.page, true);
+      const summary = fixture.page.locator('[data-chat-tool-group]');
+      await summary.waitFor({ state: 'visible' });
+      expect(await summary.getAttribute('aria-expanded')).toBe('true');
+      expect(await fixture.page.evaluate(() => document.getSelection()?.toString())).toContain('echo selected-0');
+      fixture.assertNoBrowserErrors();
+    }, diagnostics);
+  }, 180_000);
+
+  test('keeps summary focus when earlier history extends its run', async () => {
+    await withChromiumFixture('combined-tool-focus', async (fixture) => {
+      await initializeCombineToolUses(fixture, false);
+      const chatId = await seedTranscript(fixture.integration, 1, 'focus-baseline');
+      const initial = await fixture.integration.client.getMessages(chatId, { limit: 200 });
+      const timestamp = '2026-08-15T00:00:00.000Z';
+      await appendLedgerRows(fixture, chatId, initial.transcriptViewId, Array.from({ length: 300 }, (_, index) => ({
+        kind: 'provider-row' as const,
+        at: timestamp,
+        message: new BashToolUseMessage(timestamp, `focus-tool-${index}`, 'pwd'),
+        providerMeta: null,
+      })));
+      await prepareTranscript(fixture, chatId, 1);
+      await setCombineToolUses(fixture.page, true);
+      const summary = fixture.page.locator('[data-chat-tool-group]');
+      await summary.waitFor({ state: 'visible' });
+      await summary.focus();
+      const oldAnchorId = await summary.getAttribute('data-chat-anchor-id');
+      await fixture.page.locator(FEED_SELECTOR).evaluate((viewport) =>
+        viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 })));
+      await fixture.page.waitForFunction((oldId) =>
+        document.querySelector('[data-chat-tool-group]')?.getAttribute('data-chat-anchor-id') !== oldId,
+        oldAnchorId);
+      await fixture.page.waitForFunction(() => {
+        const header = document.querySelector('[data-chat-tool-group]');
+        return header !== null && header === document.activeElement;
+      });
+      expect(await summary.getAttribute('data-chat-tool-group-count')).toBe('100');
+      await summary.click();
+      await fixture.page.waitForFunction(() => {
+        const sizer = document.querySelector<HTMLElement>('[data-chat-virtual-sizer]');
+        return Number(sizer?.dataset.chatVirtualModelCount) > 100;
+      });
+      const expanded = await transcriptGeometry(fixture.page);
+      expect(expanded.modelCount).toBeGreaterThan(100);
+      expect(expanded.itemCount).toBeLessThan(80);
+      expect(expanded.overlaps).toEqual([]);
+      fixture.assertNoBrowserErrors();
+    }, diagnostics);
+  }, 180_000);
+
+  test('preserves focus when combination changes or a focused member collapses', async () => {
+    await withChromiumFixture('combined-tool-focus-transitions', async (fixture) => {
+      await initializeCombineToolUses(fixture, false);
+      const chatId = await seedTranscript(fixture.integration, 1, 'focus-transition-baseline');
+      const initial = await fixture.integration.client.getMessages(chatId, { limit: 200 });
+      const timestamp = '2026-08-15T00:00:00.000Z';
+      await appendLedgerRows(fixture, chatId, initial.transcriptViewId, [0, 1].map((index) => ({
+        kind: 'provider-row' as const,
+        at: timestamp,
+        message: new BashToolUseMessage(timestamp, `focus-transition-tool-${index}`, 'pwd'),
+        providerMeta: null,
+      })));
+      await prepareTranscript(fixture, chatId, 1);
+      await setCombineToolUses(fixture.page, true);
+      let summary = fixture.page.locator('[data-chat-tool-group]');
+      await summary.waitFor({ state: 'visible' });
+      await summary.focus();
+      await setCombineToolUses(fixture.page, false);
+      await summary.waitFor({ state: 'detached' });
+      await fixture.page.waitForFunction(() =>
+        document.activeElement?.hasAttribute('data-chat-row-id'));
+
+      await fixture.page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await setCombineToolUses(fixture.page, true);
+      summary = fixture.page.locator('[data-chat-tool-group]');
+      await summary.waitFor({ state: 'visible' });
+      await fixture.page.waitForFunction(() =>
+        document.querySelector('[data-chat-tool-group]')?.getAttribute('aria-expanded') === 'false');
+      await summary.click();
+      await fixture.page.waitForFunction(() =>
+        document.querySelector('[data-chat-tool-group]')?.getAttribute('aria-expanded') === 'true');
+      await fixture.page.locator('[data-chat-bash-command]').first().evaluate((command) => {
+        const row = command.closest<HTMLElement>('[data-chat-row-id]')!;
+        row.tabIndex = -1;
+        row.focus();
+      });
+      await summary.evaluate((button) =>
+        button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      await fixture.page.waitForFunction(() =>
+        document.querySelector('[data-chat-tool-group]')?.getAttribute('aria-expanded') === 'false');
+      expect(await summary.evaluate((button) => button === document.activeElement)).toBe(true);
+      fixture.assertNoBrowserErrors();
+    }, diagnostics);
+  }, 180_000);
+});
+
 describe('Chromium transcript virtualization', () => {
   let environment: ScriptedClaudeTestEnvironment | undefined;
   let browser: Browser | undefined;
@@ -5359,6 +5801,7 @@ describe('Chromium transcript virtualization', () => {
     await withChromiumFixture(
       'transcript-virtualization-geometry',
       async (fixture, markPhase) => {
+        await fixture.page.setViewportSize({ width: 3_200, height: 900 });
         markPhase('creating the geometry transcript');
         const chatId = await createTranscript(fixture);
         markPhase('verifying bounded prepend geometry');

@@ -1,15 +1,19 @@
 import { untrack } from 'svelte';
-import type { GhCapabilityStore } from '$lib/stores/gh-capability.svelte.js';
+import { effectiveExecutorId } from '$shared/executors';
 import type { GitBranchSelectorState } from '$lib/git/targets/git-branch-selector-state.svelte.js';
 import { gitProjectInvalidations } from '$lib/git/surface/git-project-invalidation.svelte.js';
 import type { GitQuickSummaryStore } from '$lib/git/surface/git-quick-summary.svelte.js';
 import type { LocalSettingsStore } from '$lib/stores/local-settings.svelte.js';
 import type { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
 import type { WorkspaceContextStore } from './workspace-context.svelte.js';
+import type {
+	ProjectResolutionLease,
+	ProjectResolutionStore,
+} from './project-resolution-store.svelte.js';
 
 interface WorkspaceDomainBindingsDeps {
 	workspaceContext: WorkspaceContextStore;
-	ghCapability: GhCapabilityStore;
+	projectResolution: ProjectResolutionStore;
 	localSettings: LocalSettingsStore;
 	singletons: SingletonSurfaceRegistry;
 	gitQuickSummary: GitQuickSummaryStore;
@@ -23,15 +27,38 @@ export class WorkspaceDomainBindings {
 		let lastCommitInvalidationKey = '';
 		// Bindings run for the application lifetime, so every sink tolerates absent pre-auth context.
 		this.#destroyEffects = $effect.root(() => {
-			$effect(() => {
-				deps.singletons.setProjectState(deps.workspaceContext.projectState);
+			const currentTargetKey = $derived.by(() => {
+				const target = deps.workspaceContext.currentTarget;
+				return target ? deps.projectResolution.lifecycleKey(target) : null;
 			});
 
 			$effect(() => {
-				deps.singletons.setPullRequestsCapability(
-					deps.ghCapability.hasChecked,
-					deps.ghCapability.available,
-				);
+				if (!currentTargetKey) return;
+				const target = untrack(() => deps.workspaceContext.currentTarget);
+				if (!target) return;
+				const lease = untrack(() => deps.projectResolution.retain(target));
+				return () => lease.release();
+			});
+
+			$effect(() => {
+				if (!currentTargetKey) return;
+				const hasDemand =
+					deps.singletons.hasVisibleProjectSurface || deps.localSettings.showQuickCommitTray;
+				if (!hasDemand) return;
+				const target = untrack(() => deps.workspaceContext.currentTarget);
+				if (!target) return;
+				const lease: ProjectResolutionLease = untrack(() => {
+					const retained = deps.projectResolution.retain(target);
+					void retained.resolve();
+					return retained;
+				});
+				return () => lease.release();
+			});
+
+			$effect(() => {
+				const project = deps.workspaceContext.projectState;
+				const filesProject = deps.workspaceContext.filesProjectState;
+				untrack(() => deps.singletons.setProjectState(project, filesProject));
 			});
 
 			$effect(() => {
@@ -43,19 +70,23 @@ export class WorkspaceDomainBindings {
 				}
 				const currentProject = projectState.kind === 'available' ? projectState.project : null;
 				const projectPath = currentProject?.projectPath ?? null;
-				deps.gitQuickSummary.setProject(projectPath);
+				const executorId = effectiveExecutorId(currentProject?.executorId);
+				const project = projectPath ? { executorId, projectPath } : null;
+				deps.gitQuickSummary.setProject(project);
 				deps.gitBranchActions.setProject(
 					projectPath,
-					deps.gitQuickSummary.summaryFor(projectPath)?.branch,
+					deps.gitQuickSummary.summaryFor(project)?.branch,
 					currentProject?.effectiveProjectKey ?? null,
+					executorId,
 				);
 			});
 
 			$effect(() => {
 				const currentProject = deps.workspaceContext.currentProject;
 				if (!currentProject) return;
-				const version = gitProjectInvalidations.version(currentProject.effectiveProjectKey);
-				const key = `${currentProject.effectiveProjectKey}:${version}`;
+				const executorId = effectiveExecutorId(currentProject.executorId);
+				const version = gitProjectInvalidations.version(executorId);
+				const key = JSON.stringify([executorId, currentProject.effectiveProjectKey, version]);
 				if (version === 0 || key === lastCommitInvalidationKey) return;
 				lastCommitInvalidationKey = key;
 				untrack(() => deps.gitQuickSummary.scheduleRefresh('invalidation', 100));

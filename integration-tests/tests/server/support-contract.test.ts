@@ -11,6 +11,7 @@ import { FakeCodexModel } from '../../support/fake-codex-model.js';
 import { FakeOpenAiServer } from '../../support/fake-openai-server.js';
 import { FakeOpenAiResponsesServer } from '../../support/fake-openai-responses-server.js';
 import { GarconTestClient } from '../../support/garcon-client.js';
+import { reusableListenPort } from '../../support/execution-backend.js';
 import { redactSensitiveEnvironmentText } from '../../support/garcon-process.js';
 import { fakeAnthropicRequestHeaders } from '../../support/anthropic-test-contract.js';
 import {
@@ -507,6 +508,14 @@ describe('integration support contracts', () => {
     expect(log.values()).toEqual([2, 3]);
   });
 
+  test('keeps reusable listen ports out of the kernel ephemeral range', async () => {
+    const [ephemeralFloor] = (await readFile('/proc/sys/net/ipv4/ip_local_port_range', 'utf8'))
+      .trim().split(/\s+/).map(Number);
+    const port = await reusableListenPort();
+    expect(port).toBeGreaterThanOrEqual(1024);
+    expect(port).toBeLessThan(ephemeralFloor!);
+  });
+
   test('matches the pinned Codex rollout filename contract', () => {
     const threadId = 'ec12a984-cbd3-4b3b-9203-9377c3ec665e';
     const fileName = createCodexRolloutFileName(threadId, new Date('2026-07-24T11:26:22.999Z'));
@@ -678,6 +687,34 @@ describe('integration support contracts', () => {
         userTexts: ['first', 'second\nthird'],
         lastUserText: 'second\nthird',
       });
+      fake.assertSettled();
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test('answers Claude context-usage probes without consuming scripted turns', async () => {
+    const fake = FakeClaudeModel.start();
+    try {
+      fake.scriptTurn([]);
+      const body = { model: 'scripted', messages: [{ role: 'user', content: 'synthetic probe' }] };
+      const count = await fetch(`${fake.baseUrl}/v1/messages/count_tokens`, {
+        method: 'POST', body: JSON.stringify(body),
+      });
+      expect(await count.json()).toEqual({ input_tokens: 100 });
+      const completion = await fetch(`${fake.baseUrl}/v1/messages`, {
+        method: 'POST', body: JSON.stringify({ ...body, max_tokens: 1 }),
+      });
+      expect(await completion.json()).toMatchObject({
+        type: 'message', stop_reason: 'max_tokens', usage: { input_tokens: 100, output_tokens: 1 },
+      });
+      expect(fake.requests()).toHaveLength(0);
+      expect(fake.otherRequests()).toEqual(['POST /v1/messages/count_tokens', 'POST /v1/messages (token count)']);
+      const streamed = await fetch(`${fake.baseUrl}/v1/messages`, {
+        method: 'POST', body: JSON.stringify({ ...body, max_tokens: 1, stream: true }),
+      });
+      expect(await streamed.text()).toContain('message_stop');
+      expect(fake.requests()).toHaveLength(1);
       fake.assertSettled();
     } finally {
       fake.stop();

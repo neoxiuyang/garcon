@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { Snippet } from 'svelte';
 	import AlertCircle from '@lucide/svelte/icons/alert-circle';
 	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
@@ -17,14 +18,32 @@
 		selectedPath = null,
 		onFileSelect,
 		onImageSelect,
+		executorCrumb,
+		contentGate,
+		onGoToChatProject,
+		canGoToChatProject,
+		isAtChatProject,
 	}: {
 		store: FileTreeStore;
 		selectedPath?: string | null;
 		onFileSelect: (file: FileTreeEntry) => void;
 		onImageSelect?: (file: FileTreeEntry) => void;
+		executorCrumb?: Snippet;
+		contentGate?: Snippet<[Snippet]>;
+		onGoToChatProject?: () => void;
+		canGoToChatProject?: boolean;
+		isAtChatProject?: boolean;
 	} = $props();
 
+	let treeRoot = $state<HTMLDivElement | null>(null);
 	let navigationRetryButton = $state<HTMLButtonElement | null>(null);
+	// Moving focus to Retry serves someone navigating from the tree. A load that
+	// fails while focus is elsewhere, such as one started by an executor
+	// reconnect, must not pull focus out of another surface. Plain rather than
+	// $state so gaining focus never re-runs the effect below. Focus that leaves
+	// for nowhere, as when a focused row is removed while loading, keeps the
+	// claim until it lands outside the tree, which the tree hears no event for.
+	let treeHoldsFocus = false;
 	let containerWidth = $state(0);
 	const observeFileTreeWidth = observeContainerWidth((width) => {
 		containerWidth = width;
@@ -40,24 +59,45 @@
 	$effect(() => {
 		const navigation = store.navigation;
 		const retryButton = navigationRetryButton;
-		if (navigation.kind === 'error' && retryButton) retryButton.focus();
+		if (navigation.kind !== 'error' || !retryButton || !treeHoldsFocus) return;
+		const focused = document.activeElement;
+		if (focused && focused !== document.body && !treeRoot?.contains(focused)) treeHoldsFocus = false;
+		else retryButton.focus();
 	});
+
+	function noteFocusOut(event: FocusEvent & { currentTarget: HTMLElement }): void {
+		const next = event.relatedTarget;
+		if (next instanceof Node && !event.currentTarget.contains(next)) treeHoldsFocus = false;
+	}
 </script>
 
 <div
 	class="flex h-full min-h-0 min-w-0 flex-col bg-background"
+	bind:this={treeRoot}
 	data-file-tree-root
 	data-file-tree-layout={viewMode}
+	onfocusin={() => (treeHoldsFocus = true)}
+	onfocusout={noteFocusOut}
 	{@attach observeFileTreeWidth}
 >
-	<FileTreeToolbar {store} {viewMode} />
-	{#if store.showBreadcrumbs && store.currentBreadcrumbs.length > 0}
+	<FileTreeToolbar {store} {viewMode} {onGoToChatProject} {canGoToChatProject} {isAtChatProject} />
+	{#if executorCrumb || (store.showBreadcrumbs && store.currentBreadcrumbs.length > 0)}
 		<FileTreeBreadcrumbs
-			breadcrumbs={store.currentBreadcrumbs}
+			breadcrumbs={store.showBreadcrumbs ? store.currentBreadcrumbs : []}
+			{executorCrumb}
 			onNavigate={(index) => void store.navigateToBreadcrumb(index)}
 		/>
 	{/if}
+	<div class="flex min-h-0 flex-1 flex-col">
+		{#if contentGate}
+			{@render contentGate(contents)}
+		{:else}
+			{@render contents()}
+		{/if}
+	</div>
+</div>
 
+{#snippet contents()}
 	{#if store.refreshError && store.navigation.kind === 'ready'}
 		<div
 			class="flex shrink-0 items-center gap-2 border-b border-border bg-destructive/10 px-3 py-2 text-sm text-destructive"
@@ -98,7 +138,9 @@
 					class="truncate text-sm font-medium text-foreground"
 					title={store.navigation.target.path}
 				>
-					{m.filetree_loading_directory({ name: store.navigation.target.label })}
+					{store.navigation.target.label
+						? m.filetree_loading_directory({ name: store.navigation.target.label })
+						: m.filetree_loading()}
 				</div>
 			</div>
 		</div>
@@ -140,4 +182,4 @@
 			{m.filetree_no_files_found()}
 		</div>
 	{/if}
-</div>
+{/snippet}

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import TerminalSurfaceTestHost from './TerminalSurfaceTestHost.svelte';
 import { ApiError } from '$lib/api/client';
@@ -16,17 +16,59 @@ describe('TerminalSurface', () => {
 	it('labels the terminal path as its initial directory rather than its current directory', () => {
 		render(TerminalSurfaceTestHost, { host: 'mobile' });
 
-		expect(screen.getByText('Started in /workspace/project')).toBeTruthy();
+		expect(screen.getByText('Started in Local: /workspace/project')).toBeTruthy();
 	});
 
 	it('labels placed sessions with their workspace window number', () => {
 		render(TerminalSurfaceTestHost, { host: 'mobile' });
 
-		expect(screen.getByRole('option', { name: 'Terminal 1 - running - Window 1' })).toBeTruthy();
-		expect(screen.getByRole('option', { name: 'Build logs - running' })).toBeTruthy();
+		expect(screen.getByRole('option', { name: 'Local 1 - running - Window 1' })).toBeTruthy();
+		expect(screen.getByRole('option', { name: 'Local: Build logs - running' })).toBeTruthy();
 	});
 
-	it('shows input helpers on a coarse-pointer desktop', () => {
+	it.each(['detached', 'taken-over'] as const)(
+		'exposes %s status outside hover-only context',
+		(attachmentState) => {
+			render(TerminalSurfaceTestHost, { host: 'mobile', attachmentState });
+			const status = screen.getByRole('status', {
+				name: attachmentState === 'detached' ? 'Detached' : 'Taken over',
+			});
+			expect(status.classList.contains('terminal-context')).toBe(false);
+		},
+	);
+
+	it('shows and retries only the missing terminal host inventory', async () => {
+		const onList = vi.fn();
+		render(TerminalSurfaceTestHost, {
+			host: 'mobile',
+			terminalId: 'missing',
+			executorError: 'Local inventory failed',
+			onList,
+		});
+		expect(screen.getByText('Local inventory failed')).toBeTruthy();
+		expect(screen.queryByText('Another host failed')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(onList).toHaveBeenCalledWith('local');
+	});
+
+	it('keeps attachment status in the mobile session picker title', async () => {
+		const view = render(TerminalSurfaceTestHost, { host: 'mobile' });
+		const picker = screen.getByRole('combobox', { name: 'Terminal session' });
+		expect(picker.getAttribute('title')).toBe('Local 1 - Local: /workspace/project - Attached');
+		await view.rerender({ attachmentState: 'taken-over' });
+		expect(picker.getAttribute('title')).toBe('Local 1 - Local: /workspace/project - Taken over');
+	});
+
+	it('updates the mobile picker title for custom titles and missing sessions', async () => {
+		const view = render(TerminalSurfaceTestHost, { host: 'mobile' });
+		const picker = screen.getByRole('combobox', { name: 'Terminal session' });
+		await view.rerender({ terminalId: 'terminal-2' });
+		expect(picker.getAttribute('title')).toBe('Build logs - Local: /workspace/project - Attached');
+		await view.rerender({ terminalId: 'missing' });
+		expect(picker.hasAttribute('title')).toBe(false);
+	});
+
+	it('shows input helpers on a coarse-pointer desktop', async () => {
 		const originalMatchMedia = window.matchMedia;
 		Object.defineProperty(window, 'matchMedia', {
 			configurable: true,
@@ -43,7 +85,7 @@ describe('TerminalSurface', () => {
 		});
 		try {
 			render(TerminalSurfaceTestHost, { host: 'window-main' });
-			expect(screen.getByRole('button', { name: 'Ctrl' })).toBeTruthy();
+			expect(await screen.findByRole('button', { name: 'Ctrl' })).toBeTruthy();
 		} finally {
 			Object.defineProperty(window, 'matchMedia', {
 				configurable: true,
@@ -76,13 +118,43 @@ describe('TerminalSurface', () => {
 		expect(screen.queryByRole('button', { name: 'Close terminal tab' })).toBeNull();
 
 		await rerender({ host: 'mobile', onClose, onModifier, onToolbarKey });
-		await fireEvent.click(screen.getByRole('button', { name: 'Ctrl' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Ctrl' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Esc' }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Close terminal tab' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Exit terminal' }));
 
 		expect(onModifier).toHaveBeenCalledWith('ctrl');
 		expect(onToolbarKey).toHaveBeenCalledWith('escape');
 		expect(onClose).toHaveBeenCalledWith('terminal:terminal-1');
+	});
+
+	it('keeps terminal focus and prevents pointer focus transfer for mobile modifiers', async () => {
+		const onFocus = vi.fn();
+		render(TerminalSurfaceTestHost, { host: 'mobile', onFocus });
+		const focusTarget = screen.getByTestId('terminal-focus-target');
+		focusTarget.focus();
+
+		for (const name of ['Ctrl', 'Alt']) {
+			const modifier = await screen.findByRole('button', { name });
+			const pointerDown = createEvent.pointerDown(modifier, {
+				bubbles: true,
+				cancelable: true,
+				pointerType: 'touch',
+			});
+
+			fireEvent(modifier, pointerDown);
+
+			expect(pointerDown.defaultPrevented).toBe(true);
+			expect(document.activeElement).toBe(focusTarget);
+			await fireEvent.click(modifier);
+		}
+
+		expect(onFocus).toHaveBeenCalledTimes(2);
+	});
+
+	it('shows a discoverable mobile exit control', async () => {
+		render(TerminalSurfaceTestHost, { host: 'mobile' });
+
+		expect(await screen.findByRole('button', { name: 'Exit terminal' })).toBeTruthy();
 	});
 
 	it('shows an exited-terminal cleanup failure from mobile Close', async () => {
@@ -91,7 +163,7 @@ describe('TerminalSurface', () => {
 			closeError: new Error('Terminal cleanup failed'),
 		});
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Close terminal tab' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Exit terminal' }));
 
 		expect(await screen.findByText('Terminal cleanup failed')).toBeTruthy();
 	});
@@ -138,7 +210,7 @@ describe('TerminalSurface', () => {
 			createError: new ApiError(409, 'Limit reached', 'terminal-limit'),
 		});
 
-		await fireEvent.click(screen.getByRole('button', { name: 'New terminal' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'New Terminal' }));
 		await Promise.resolve();
 		expect(document.activeElement).toBe(screen.getByRole('combobox', { name: 'Terminal session' }));
 	});
@@ -158,22 +230,90 @@ describe('TerminalSurface', () => {
 		const onCreateReplacing = vi.fn();
 		render(TerminalSurfaceTestHost, { host: 'mobile', onCreateReplacing });
 
-		await fireEvent.click(screen.getByRole('button', { name: 'New terminal' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'New Terminal' }));
 
 		expect(onCreateReplacing).toHaveBeenCalledWith('terminal-1');
 	});
 
 	it('delegates primary focus to the terminal runtime', async () => {
 		const onFocus = vi.fn();
+		const onFontSize = vi.fn();
 		const { rerender } = render(TerminalSurfaceTestHost, {
 			host: 'window-main',
 			onFocus,
+			onFontSize,
 			focusRequestToken: 0,
 		});
+		await waitFor(() => expect(onFontSize).toHaveBeenCalled());
 
-		await rerender({ host: 'window-main', onFocus, focusRequestToken: 1 });
+		await rerender({ host: 'window-main', onFocus, onFontSize, focusRequestToken: 1 });
 
-		expect(onFocus).toHaveBeenCalledOnce();
+		await waitFor(() => expect(onFocus).toHaveBeenCalledOnce());
+	});
+
+	it('ignores runtime completion after the surface unmounts', async () => {
+		let releaseRuntime!: () => void;
+		const runtimeDelay = new Promise<void>((resolve) => {
+			releaseRuntime = resolve;
+		});
+		const onFontSize = vi.fn();
+		const view = render(TerminalSurfaceTestHost, {
+			host: 'window-main',
+			runtimeDelay,
+			onFontSize,
+		});
+
+		view.unmount();
+		releaseRuntime();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(onFontSize).not.toHaveBeenCalled();
+	});
+
+	it('ignores runtime completion after switching terminal sessions', async () => {
+		let releaseFirstRuntime!: () => void;
+		const firstRuntimeDelay = new Promise<void>((resolve) => {
+			releaseFirstRuntime = resolve;
+		});
+		const onFontSize = vi.fn();
+		const runtimeDelays = {
+			'terminal-1': firstRuntimeDelay,
+			'terminal-2': Promise.resolve(),
+		};
+		const { rerender } = render(TerminalSurfaceTestHost, {
+			host: 'window-main',
+			terminalId: 'terminal-1',
+			runtimeDelays,
+			onFontSize,
+		});
+
+		await rerender({
+			host: 'window-main',
+			terminalId: 'terminal-2',
+			runtimeDelays,
+			onFontSize,
+		});
+		await waitFor(() => expect(onFontSize).toHaveBeenCalledOnce());
+		releaseFirstRuntime();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(onFontSize).toHaveBeenCalledOnce();
+	});
+
+	it('shows a retry action for runtime loading failures', async () => {
+		const onReattach = vi.fn();
+		render(TerminalSurfaceTestHost, {
+			host: 'window-main',
+			runtimeError: 'Terminal chunk unavailable',
+			onReattach,
+		});
+
+		expect(screen.getByText('Terminal chunk unavailable')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+		expect(onReattach).toHaveBeenCalledWith('terminal-1');
 	});
 
 	it('changes and persists the terminal font size from the toolbar settings', async () => {

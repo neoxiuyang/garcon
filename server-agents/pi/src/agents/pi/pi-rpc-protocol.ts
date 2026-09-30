@@ -1,4 +1,6 @@
 import type { AgentAttachment } from '@garcon/common/agent-execution';
+import { CompactionMessage } from '@garcon/common/chat-types';
+import { isRecord } from '@garcon/common/json';
 import { parseAttachmentDataUrl } from '@garcon/server-agent-common/shared/attachments';
 import type { ModelThinkingLevel } from '@earendil-works/pi-ai';
 import {
@@ -68,6 +70,30 @@ export function piUserMessageText(value: unknown): string | null {
   return typeof text?.text === 'string' ? text.text : null;
 }
 
+export function piCompactionMessage(
+  event: Record<string, unknown>,
+  timestamp: string,
+): CompactionMessage | null {
+  if (event.type !== 'compaction_end' || event.aborted !== false) return null;
+  if (!isRecord(event.result)) return null;
+  const { summary, tokensBefore, estimatedTokensAfter } = event.result;
+  if (typeof summary !== 'string' || !isPiTokenCount(tokensBefore)) return null;
+  if (estimatedTokensAfter !== undefined && !isPiTokenCount(estimatedTokensAfter)) return null;
+  const reason = event.reason;
+  if (reason !== 'manual' && reason !== 'threshold' && reason !== 'overflow') return null;
+  return new CompactionMessage(
+    timestamp,
+    reason === 'manual' ? 'manual' : 'auto',
+    summary,
+    tokensBefore,
+    estimatedTokensAfter,
+  );
+}
+
+function isPiTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 export function occurrenceCounts(values: readonly string[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
@@ -75,7 +101,7 @@ export function occurrenceCounts(values: readonly string[]): Map<string, number>
 }
 
 // Mirrors Pi's upward-first clamp for levels unsupported by the resolved model.
-// https://github.com/earendil-works/pi-mono/blob/845d6ff1f6643aba440341cce877ce1c43ebbc39/packages/ai/src/models.ts#L661-L692
+// https://github.com/earendil-works/pi/blob/d981de1229ef899957bbe968bc8dcda02a21f477/packages/ai/src/models.ts#L913-L945
 export function resolvePiThinkingLevel(
   model: Readonly<Record<string, unknown>>,
   requested: ModelThinkingLevel,
@@ -116,7 +142,7 @@ export function classifyPiSteerRejection(error: PiRpcCommandError): AgentSteerRe
   if (/extension command|cannot be queued/i.test(message)) {
     return rejectedPiSteer('invalid-input', 'Pi rejected the steering input');
   }
-  // Defensive: Pi 0.84.2 accepts steers unconditionally, so no idle rejection exists today.
+  // Defensive: Pi 0.85.1 accepts steers unconditionally, so no idle rejection exists today.
   if (/not (?:streaming|running)|no active turn/i.test(message)) {
     return rejectedPiSteer('no-active-turn', 'No active Pi turn');
   }

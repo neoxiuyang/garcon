@@ -1,18 +1,22 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  ASK_USER_QUESTION_MAX_ANSWERS,
+  ASK_USER_QUESTION_MAX_SELECTED_OPTIONS,
   COMMAND_CORRELATION_ID_MAX_BYTES,
   QUEUE_ENTRY_ID_MAX_BYTES,
   CommandRequestValidationError,
+  normalizeAskUserQuestionDecisionResponse,
   parseAgentRunCommandRequest,
+  parseAgentHandoffCommandRequest,
   parseForkChatCommandRequest,
   parseForkRunCommandRequest,
-  parseGoalControlCommandRequest,
   parsePermissionDecisionCommandRequest,
   parseQueueEntryMoveCommandRequest,
   parseQueueEntrySteerCommandRequest,
   parseQueueEntryReplaceCommandRequest,
   parseStartChatCommandRequest,
   parseSteerCommandRequest,
+  parseProjectPathPatchRequest,
 } from '../chat-command-contracts.ts';
 import {
   CHAT_STOP_OUTCOMES,
@@ -29,6 +33,28 @@ function agentSettings(ownerId = 'claude') {
 }
 
 describe('chat command request parsers', () => {
+  it('requires the captured executor, ownership epoch and path for folder changes', () => {
+    const input = {
+      chatId: CHAT_ID, projectPath: '/next', expectedExecutorId: 'local',
+      expectedAgentOwnershipEpoch: 'epoch-1', expectedProjectPath: '/previous',
+    };
+    expect(parseProjectPathPatchRequest(input)).toEqual(input);
+    for (const key of ['expectedExecutorId', 'expectedAgentOwnershipEpoch', 'expectedProjectPath']) {
+      expect(() => parseProjectPathPatchRequest({ ...input, [key]: undefined })).toThrow();
+      expect(() => parseProjectPathPatchRequest({ ...input, [key]: '' })).toThrow();
+    }
+    expect(() => parseProjectPathPatchRequest({ ...input, expectedExecutorId: 'not-an-executor' })).toThrow();
+  });
+  it('parses a promptless handoff with explicit ownership and bounded request identity', () => {
+    const input = { chatId: CHAT_ID, clientRequestId: 'request-handoff', handoff: {
+      expectedAgentOwnershipEpoch: 'epoch-source', target: { executorId: 'local', agentId: 'codex', model: 'synthetic-model' },
+    } };
+    expect(parseAgentHandoffCommandRequest(input)).toMatchObject(input);
+    expect(() => parseAgentHandoffCommandRequest({ ...input, handoff: undefined })).toThrow('handoff is required');
+    expect(() => parseAgentHandoffCommandRequest({ ...input, chatId: '../invalid' })).toThrow();
+    expect(() => parseAgentHandoffCommandRequest({ ...input, clientRequestId: 'x'.repeat(COMMAND_CORRELATION_ID_MAX_BYTES + 1) })).toThrow();
+    expect(() => parseAgentHandoffCommandRequest({ ...input, handoff: { ...input.handoff, expectedAgentOwnershipEpoch: '' } })).toThrow();
+  });
   it('classifies every Stop outcome by command satisfaction and provider acknowledgement', () => {
     expect(CHAT_STOP_OUTCOMES.map((outcome) => ({
       outcome,
@@ -120,7 +146,7 @@ describe('chat command request parsers', () => {
     };
 
     expect(parseStartChatCommandRequest(input).origin).toBe('cli');
-    for (const origin of [undefined, 'scheduled', 'other']) {
+    for (const origin of [undefined, 'scheduled', 'agent-command', 'other']) {
       expect(() => parseStartChatCommandRequest({ ...input, origin })).toThrow(
         'origin must be interactive or cli',
       );
@@ -137,6 +163,7 @@ describe('chat command request parsers', () => {
       agentSettings: agentSettings(),
       model: 'opus',
       expectedAgentId: 'claude',
+      expectedAgentOwnershipEpoch: 'epoch-1',
       tagsToAdd: ['CLI', 'cli', ' Review '],
       permissionFallbackPolicy: 'require-explicit-bypass',
     });
@@ -145,6 +172,7 @@ describe('chat command request parsers', () => {
     expect(parsed.thinkingMode).toBeUndefined();
     expect(parsed.agentSettings).toEqual(agentSettings());
     expect(parsed.expectedAgentId).toBe('claude');
+    expect(parsed.expectedAgentOwnershipEpoch).toBe('epoch-1');
     expect(parsed.tagsToAdd).toEqual(['cli', 'review']);
     expect(parsed.permissionFallbackPolicy).toBe('require-explicit-bypass');
   });
@@ -387,22 +415,6 @@ describe('chat command request parsers', () => {
     })).toThrow(`entryId must be at most ${QUEUE_ENTRY_ID_MAX_BYTES} bytes`);
   });
 
-  it('qualifies goal control with logical message and transcript identities', () => {
-    expect(parseGoalControlCommandRequest({
-      clientRequestId: 'request-goal',
-      clientMessageId: 'message-goal',
-      chatId: CHAT_ID,
-      transcriptViewId: TRANSCRIPT_VIEW_ID,
-      content: '/goal pause',
-    })).toEqual({
-      clientRequestId: 'request-goal',
-      clientMessageId: 'message-goal',
-      chatId: CHAT_ID,
-      transcriptViewId: TRANSCRIPT_VIEW_ID,
-      content: '/goal pause',
-    });
-  });
-
   it('rejects malformed command identities and fork cutoffs', () => {
     expect(() => parseAgentRunCommandRequest({
       clientRequestId: 'request-3',
@@ -454,6 +466,18 @@ describe('chat command request parsers', () => {
       .toThrow('allowHandoffFork must be a boolean');
   });
 
+  it('carries an optional request identity on bare fork requests', () => {
+    const fork = { sourceChatId: SOURCE_CHAT_ID, chatId: CHAT_ID };
+
+    expect(parseForkChatCommandRequest({ ...fork, clientRequestId: ' request-fork ' }))
+      .toMatchObject({ clientRequestId: 'request-fork' });
+    expect(parseForkChatCommandRequest(fork)).not.toHaveProperty('clientRequestId');
+    expect(() => parseForkChatCommandRequest({ ...fork, clientRequestId: '' }))
+      .toThrow('clientRequestId is required');
+    expect(() => parseForkChatCommandRequest({ ...fork, clientRequestId: 'x'.repeat(257) }))
+      .toThrow('clientRequestId must be at most 256 bytes');
+  });
+
   it('rejects malformed structured command fields', () => {
     expect(() => parseQueueEntryReplaceCommandRequest({
       clientRequestId: 'request-4',
@@ -497,6 +521,39 @@ describe('chat command request parsers', () => {
       ...request,
       control: { ...control, runId: '' },
     })).toThrow('control is invalid');
+  });
+
+  it('strictly normalizes bounded structured question answers', () => {
+    const response = {
+      type: 'ask-user-question-response',
+      outcome: 'answered',
+      answers: [{ questionId: 'question-1', selectedOptionIds: ['option-1', 'option-2'] }],
+    };
+    expect(normalizeAskUserQuestionDecisionResponse(response)).toEqual(response);
+
+    for (const invalid of [
+      { ...response, extra: true },
+      { ...response, answers: [{ ...response.answers[0], extra: true }] },
+      { ...response, answers: [{ questionId: '', selectedOptionIds: ['option-1'] }] },
+      { ...response, answers: [{ questionId: 'question-1', selectedOptionIds: ['same', 'same'] }] },
+      {
+        ...response,
+        answers: Array.from(
+          { length: ASK_USER_QUESTION_MAX_ANSWERS + 1 },
+          (_, index) => ({ questionId: `question-${index}`, selectedOptionIds: [] }),
+        ),
+      },
+      {
+        ...response,
+        answers: [{
+          questionId: 'question-1',
+          selectedOptionIds: Array.from(
+            { length: ASK_USER_QUESTION_MAX_SELECTED_OPTIONS + 1 },
+            (_, index) => `option-${index}`,
+          ),
+        }],
+      },
+    ]) expect(normalizeAskUserQuestionDecisionResponse(invalid)).toBeNull();
   });
 
   it('parses queue entry moves with explicit concurrency preconditions', () => {

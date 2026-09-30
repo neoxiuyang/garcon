@@ -3,8 +3,10 @@ import {
 	createLocalSettingsStore,
 	HIDEABLE_TOOL_GROUPS,
 	SIDEBAR_INACTIVITY_DURATION_VALUES,
-} from '../local-settings.svelte';
+} from '../local-settings.svelte.ts';
 import { LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence';
+import { DEFAULT_THEME_PREFERENCE } from '$lib/theme/themes.js';
+import { CHAT_BOARD_MAX_COUNT, type ChatBoard } from '$shared/chat-boards';
 
 describe('LocalSettingsStore', () => {
 	beforeEach(() => {
@@ -14,17 +16,23 @@ describe('LocalSettingsStore', () => {
 	it('defaults max chat width and file opening preferences', () => {
 		const store = createLocalSettingsStore();
 
+		expect(store.themePreference).toEqual(DEFAULT_THEME_PREFERENCE);
 		expect(store.chatListDock).toBe('left');
 		expect(store.chatListAutohide).toBe(false);
 		expect(store.chatMaxWidth).toBe('none');
 		expect(store.overlayBackdropEffects).toBe(true);
 		expect(store.alwaysExpandCliMessages).toBe(false);
+		expect(store.combineToolUseMessages).toBe(true);
 		expect(store.allowDirectChats).toBe(false);
 		expect(store.sidebarGrouping).toBe('project-and-activity');
 		expect(store.sidebarInactivityDuration).toBe('3-days');
 		expect(store.sidebarGroupNestedProjectPaths).toBe(false);
 		expect(store.sidebarChatItemLayout).toBe('compact');
+		expect(store.selectedChatBoardId).toBeNull();
+		expect(store.chatBoardItemLayout).toBeNull();
+		expect(store.chatBoardActiveColumnByBoardId).toEqual({});
 		expect(store.sidebarSortMode).toBe('manual');
+		expect(store.sidebarSearchResultSort).toBe('relevance');
 		expect(store.reduceMotion).toBe(false);
 		expect(store.showQuickCommitTray).toBe(true);
 		expect(store.textEditorOpenPlacement).toBe('same-window');
@@ -33,8 +41,163 @@ describe('LocalSettingsStore', () => {
 		expect(store.terminalFontSize).toBe('13');
 		expect(store.hiddenToolTypes).toEqual([]);
 		expect(store.steerWithCtrlEnter).toBe(true);
+		expect(store.codeEditorVimMode).toBe(false);
 
 		store.destroy();
+	});
+
+	it('persists the Vim toggle', () => {
+		const store = createLocalSettingsStore();
+		store.set('codeEditorVimMode', true);
+		const restored = createLocalSettingsStore();
+		expect(restored.codeEditorVimMode).toBe(true);
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('defaults, clamps, and restores the workspace titlebar adjustment', () => {
+		const store = createLocalSettingsStore();
+		expect(store.workspaceWindowTitlebarHeightDeltaPx).toBe(0);
+		store.set('workspaceWindowTitlebarHeightDeltaPx', 6);
+		expect(store.snapshot().workspaceWindowTitlebarHeightDeltaPx).toBe(6);
+		const restored = createLocalSettingsStore();
+		expect(restored.workspaceWindowTitlebarHeightDeltaPx).toBe(6);
+		store.set('workspaceWindowTitlebarHeightDeltaPx', -9);
+		expect(store.workspaceWindowTitlebarHeightDeltaPx).toBe(-2);
+		store.set('workspaceWindowTitlebarHeightDeltaPx', 9);
+		expect(store.workspaceWindowTitlebarHeightDeltaPx).toBe(6);
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('normalizes malformed persisted workspace titlebar adjustments', () => {
+		for (const [value, expected] of [
+			[-9, -2],
+			[9, 6],
+			[2.4, 2],
+			['6', 0],
+			[null, 0],
+		] as const) {
+			localStorage.setItem(
+				LOCAL_STORAGE_KEYS.localSettings,
+				JSON.stringify({ workspaceWindowTitlebarHeightDeltaPx: value }),
+			);
+			const store = createLocalSettingsStore();
+			expect(store.workspaceWindowTitlebarHeightDeltaPx).toBe(expected);
+			store.destroy();
+		}
+	});
+
+	it('applies workspace titlebar adjustments from another tab and storage clear', () => {
+		const store = createLocalSettingsStore();
+		const changed = JSON.stringify({
+			...store.snapshot(),
+			workspaceWindowTitlebarHeightDeltaPx: -2,
+		});
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, changed);
+		window.dispatchEvent(
+			new StorageEvent('storage', {
+				key: LOCAL_STORAGE_KEYS.localSettings,
+				newValue: changed,
+				storageArea: localStorage,
+			}),
+		);
+		expect(store.workspaceWindowTitlebarHeightDeltaPx).toBe(-2);
+		localStorage.removeItem(LOCAL_STORAGE_KEYS.localSettings);
+		window.dispatchEvent(
+			new StorageEvent('storage', {
+				key: LOCAL_STORAGE_KEYS.localSettings,
+				newValue: null,
+				storageArea: localStorage,
+			}),
+		);
+		expect(store.workspaceWindowTitlebarHeightDeltaPx).toBe(0);
+		store.destroy();
+	});
+
+	it('persists tool-use combination independently of tool expansion', () => {
+		const store = createLocalSettingsStore();
+		store.toggle('combineToolUseMessages');
+		expect(store.combineToolUseMessages).toBe(false);
+		expect(store.autoExpandTools).toBe(false);
+		expect(JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'))
+			.toMatchObject({ combineToolUseMessages: false, autoExpandTools: false });
+		const restored = createLocalSettingsStore();
+		expect(restored.combineToolUseMessages).toBe(false);
+		restored.set('combineToolUseMessages', true);
+		expect(restored.combineToolUseMessages).toBe(true);
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('ignores malformed persisted tool-use combination values', () => {
+		for (const value of [null, 1, 'true', {}, []]) {
+			localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, JSON.stringify({ combineToolUseMessages: value }));
+			const store = createLocalSettingsStore();
+			expect(store.combineToolUseMessages).toBe(true);
+			store.destroy();
+		}
+	});
+
+	it('synchronizes tool-use combination from another tab and storage clear', () => {
+		const store = createLocalSettingsStore();
+		const changed = JSON.stringify({ ...store.snapshot(), combineToolUseMessages: false });
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, changed);
+		window.dispatchEvent(new StorageEvent('storage', {
+			key: LOCAL_STORAGE_KEYS.localSettings, newValue: changed, storageArea: localStorage,
+		}));
+		expect(store.combineToolUseMessages).toBe(false);
+		localStorage.removeItem(LOCAL_STORAGE_KEYS.localSettings);
+		window.dispatchEvent(new StorageEvent('storage', {
+			key: LOCAL_STORAGE_KEYS.localSettings, newValue: null, storageArea: localStorage,
+		}));
+		expect(store.combineToolUseMessages).toBe(true);
+		store.destroy();
+	});
+
+	it('persists fixed and System theme preferences atomically', () => {
+		const store = createLocalSettingsStore();
+		store.set('themePreference', { mode: 'fixed', themeId: 'classic-dark' });
+
+		let restored = createLocalSettingsStore();
+		expect(restored.themePreference).toEqual({ mode: 'fixed', themeId: 'classic-dark' });
+		restored.destroy();
+
+		store.set('themePreference', {
+			mode: 'system',
+			lightThemeId: 'colorblind-light',
+			darkThemeId: 'phosphor-dark',
+		});
+		restored = createLocalSettingsStore();
+		expect(restored.themePreference).toEqual({
+			mode: 'system',
+			lightThemeId: 'colorblind-light',
+			darkThemeId: 'phosphor-dark',
+		});
+
+		store.destroy();
+		restored.destroy();
+	});
+
+	it('cleanly cuts legacy and malformed theme settings over to the default', () => {
+		for (const value of [
+			{ theme: 'dark', colorblindMode: true },
+			{ themePreference: { mode: 'fixed', themeId: 'unknown' } },
+			{
+				themePreference: {
+					mode: 'system',
+					lightThemeId: 'classic-dark',
+					darkThemeId: 'classic-light',
+				},
+			},
+		]) {
+			localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, JSON.stringify(value));
+			const store = createLocalSettingsStore();
+			expect(store.themePreference).toEqual(DEFAULT_THEME_PREFERENCE);
+			expect(store.snapshot()).not.toHaveProperty('theme');
+			expect(store.snapshot()).not.toHaveProperty('colorblindMode');
+			store.destroy();
+		}
 	});
 
 	it('persists the CLI message expansion preference', () => {
@@ -71,6 +234,112 @@ describe('LocalSettingsStore', () => {
 		const malformed = createLocalSettingsStore();
 		expect(malformed.sidebarChatItemLayout).toBe('compact');
 		malformed.destroy();
+	});
+
+	it('migrates the legacy default chat layout to detailed', () => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ sidebarChatItemLayout: 'default' }),
+		);
+
+		const store = createLocalSettingsStore();
+		expect(store.sidebarChatItemLayout).toBe('detailed');
+		store.set('sidebarChatItemLayout', store.sidebarChatItemLayout);
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ sidebarChatItemLayout: 'detailed' });
+		store.destroy();
+	});
+
+	it('persists and validates browser-local Chat Board presentation', () => {
+		const boardId = '11111111-1111-4111-8111-111111111111';
+		const columnId = '22222222-2222-4222-8222-222222222222';
+		const store = createLocalSettingsStore();
+		store.set('selectedChatBoardId', boardId);
+		store.set('chatBoardItemLayout', 'detailed');
+		store.set('chatBoardActiveColumnByBoardId', { [boardId]: columnId });
+		store.destroy();
+
+		const restored = createLocalSettingsStore();
+		expect(restored.selectedChatBoardId).toBe(boardId);
+		expect(restored.chatBoardItemLayout).toBe('detailed');
+		expect(restored.chatBoardActiveColumnByBoardId).toEqual({ [boardId]: columnId });
+		restored.destroy();
+
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({
+				selectedChatBoardId: 'invalid',
+				chatBoardItemLayout: 'wide',
+				chatBoardActiveColumnByBoardId: { invalid: columnId, [boardId]: 'invalid' },
+			}),
+		);
+		const malformed = createLocalSettingsStore();
+		expect(malformed.selectedChatBoardId).toBeNull();
+		expect(malformed.chatBoardItemLayout).toBeNull();
+		expect(malformed.chatBoardActiveColumnByBoardId).toEqual({});
+		malformed.destroy();
+	});
+
+	it('keeps the newest active-column preference after deleted boards are pruned', () => {
+		const boardIds = Array.from(
+			{ length: CHAT_BOARD_MAX_COUNT + 1 },
+			(_, index) => `${String(index + 1).padStart(8, '0')}-1111-4111-8111-111111111111`,
+		);
+		const columnIds = Array.from(
+			{ length: CHAT_BOARD_MAX_COUNT + 1 },
+			(_, index) => `${String(index + 1).padStart(8, '0')}-2222-4222-8222-222222222222`,
+		);
+		const store = createLocalSettingsStore();
+		store.set(
+			'chatBoardActiveColumnByBoardId',
+			Object.fromEntries(
+				boardIds
+					.slice(0, CHAT_BOARD_MAX_COUNT)
+					.map((boardId, index) => [boardId, columnIds[index]!]),
+			),
+		);
+		const retainedBoards: ChatBoard[] = boardIds
+			.slice(1, CHAT_BOARD_MAX_COUNT)
+			.map((boardId, index) => ({
+				id: boardId,
+				name: boardId,
+				columns: [{ id: columnIds[index + 1]!, name: 'Ready', match: 'all', tags: ['ready'] }],
+			}));
+		store.pruneChatBoardActiveColumns(retainedBoards);
+		store.set('chatBoardActiveColumnByBoardId', {
+			...store.chatBoardActiveColumnByBoardId,
+			[boardIds[CHAT_BOARD_MAX_COUNT]!]: columnIds[CHAT_BOARD_MAX_COUNT]!,
+		});
+		store.destroy();
+
+		const restored = createLocalSettingsStore();
+		expect(Object.keys(restored.chatBoardActiveColumnByBoardId)).toHaveLength(CHAT_BOARD_MAX_COUNT);
+		expect(restored.chatBoardActiveColumnByBoardId[boardIds[CHAT_BOARD_MAX_COUNT]!]).toBe(
+			columnIds[CHAT_BOARD_MAX_COUNT],
+		);
+		restored.destroy();
+	});
+
+	it('restores the newest active-column preferences from an oversized snapshot', () => {
+		const columnId = '22222222-2222-4222-8222-222222222222';
+		const boardIds = Array.from(
+			{ length: CHAT_BOARD_MAX_COUNT + 1 },
+			(_, index) => `${String(index + 1).padStart(8, '0')}-3333-4333-8333-333333333333`,
+		);
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({
+				chatBoardActiveColumnByBoardId: Object.fromEntries(
+					boardIds.map((boardId) => [boardId, columnId]),
+				),
+			}),
+		);
+
+		const restored = createLocalSettingsStore();
+		expect(restored.chatBoardActiveColumnByBoardId[boardIds[0]!]).toBeUndefined();
+		expect(restored.chatBoardActiveColumnByBoardId[boardIds[CHAT_BOARD_MAX_COUNT]!]).toBe(columnId);
+		restored.destroy();
 	});
 
 	it('persists Ctrl+Enter steering and defaults malformed values to enabled', () => {
@@ -420,89 +689,6 @@ describe('LocalSettingsStore', () => {
 		store.destroy();
 	});
 
-	it('persists and restores hidden bash command patterns', () => {
-		const store = createLocalSettingsStore();
-		store.addHiddenBashCommandPattern({ pattern: 'git *', mode: 'glob' });
-		store.addHiddenBashCommandPattern({ pattern: '^cargo', mode: 'regex' });
-
-		expect(
-			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
-		).toMatchObject({
-			hiddenBashCommandPatterns: [
-				{ pattern: 'git *', mode: 'glob' },
-				{ pattern: '^cargo', mode: 'regex' },
-			],
-		});
-
-		const restored = createLocalSettingsStore();
-		expect(restored.hiddenBashCommandPatterns).toEqual([
-			{ pattern: 'git *', mode: 'glob' },
-			{ pattern: '^cargo', mode: 'regex' },
-		]);
-		restored.removeHiddenBashCommandPattern({ pattern: 'git *', mode: 'glob' });
-		expect(restored.hiddenBashCommandPatterns).toEqual([{ pattern: '^cargo', mode: 'regex' }]);
-
-		store.destroy();
-		restored.destroy();
-	});
-
-	it('preserves the hidden bash command pattern reference across unrelated writes', () => {
-		const store = createLocalSettingsStore();
-		store.addHiddenBashCommandPattern({ pattern: 'git *', mode: 'glob' });
-		const patterns = store.hiddenBashCommandPatterns;
-
-		store.set('sidebarWidth', 360);
-
-		expect(store.hiddenBashCommandPatterns).toBe(patterns);
-		store.destroy();
-	});
-
-	it('preserves the hidden bash command pattern reference across unrelated storage events', () => {
-		localStorage.setItem(
-			LOCAL_STORAGE_KEYS.localSettings,
-			JSON.stringify({ hiddenBashCommandPatterns: [{ pattern: 'git *', mode: 'glob' }] }),
-		);
-		const store = createLocalSettingsStore();
-		const patterns = store.hiddenBashCommandPatterns;
-		localStorage.setItem(
-			LOCAL_STORAGE_KEYS.localSettings,
-			JSON.stringify({ ...store.snapshot(), sidebarWidth: 360 }),
-		);
-
-		window.dispatchEvent(
-			new StorageEvent('storage', {
-				key: LOCAL_STORAGE_KEYS.localSettings,
-				newValue: localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings),
-			}),
-		);
-
-		expect(store.sidebarWidth).toBe(360);
-		expect(store.hiddenBashCommandPatterns).toBe(patterns);
-		store.destroy();
-	});
-
-	it('drops malformed and duplicate persisted bash command patterns', () => {
-		localStorage.setItem(
-			LOCAL_STORAGE_KEYS.localSettings,
-			JSON.stringify({
-				hiddenBashCommandPatterns: [
-					{ pattern: 'git *', mode: 'glob' },
-					{ pattern: 'git *', mode: 'glob' },
-					{ pattern: '', mode: 'glob' },
-					{ pattern: '([unclosed', mode: 'regex' },
-					{ pattern: 'x', mode: 'shell' },
-					'string',
-					null,
-				],
-			}),
-		);
-
-		const store = createLocalSettingsStore();
-
-		expect(store.hiddenBashCommandPatterns).toEqual([{ pattern: 'git *', mode: 'glob' }]);
-		store.destroy();
-	});
-
 	it('persists and restores the sidebar sort mode', () => {
 		const store = createLocalSettingsStore();
 		store.set('sidebarSortMode', 'recent');
@@ -529,6 +715,25 @@ describe('LocalSettingsStore', () => {
 		expect(store.sidebarSortMode).toBe('manual');
 
 		store.destroy();
+	});
+
+	it('persists search result sorting and rejects invalid values', () => {
+		const store = createLocalSettingsStore();
+		for (const sort of ['activity', 'created', 'relevance'] as const) {
+			store.set('sidebarSearchResultSort', sort);
+			const restored = createLocalSettingsStore();
+			expect(restored.sidebarSearchResultSort).toBe(sort);
+			restored.destroy();
+		}
+		store.destroy();
+
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ sidebarSearchResultSort: 'oldest' }),
+		);
+		const malformed = createLocalSettingsStore();
+		expect(malformed.sidebarSearchResultSort).toBe('relevance');
+		malformed.destroy();
 	});
 
 	it('persists every sidebar inactivity duration and rejects malformed values', () => {
@@ -571,6 +776,16 @@ describe('LocalSettingsStore', () => {
 		const oldToken = createLocalSettingsStore();
 		expect(oldToken.sidebarGrouping).toBe('project-and-activity');
 		oldToken.destroy();
+	});
+
+	it('persists status grouping', () => {
+		const store = createLocalSettingsStore();
+		store.set('sidebarGrouping', 'status');
+
+		const restored = createLocalSettingsStore();
+		expect(restored.sidebarGrouping).toBe('status');
+		store.destroy();
+		restored.destroy();
 	});
 
 	it('persists max chat width', () => {
@@ -625,13 +840,14 @@ describe('LocalSettingsStore', () => {
 				textEditorOpenPlacement: 'same-window',
 				imageViewerOpenPlacement: 'new-window',
 				markdownViewerOpenPlacement: 'same-window',
-				hiddenBashCommandPatterns: [{ pattern: 'git *', mode: 'glob' }],
+				themePreference: { mode: 'fixed', themeId: 'colorblind-dark' },
 			}),
 		);
 		window.dispatchEvent(
 			new StorageEvent('storage', {
 				key: LOCAL_STORAGE_KEYS.localSettings,
 				newValue: localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings),
+				storageArea: localStorage,
 			}),
 		);
 
@@ -649,10 +865,77 @@ describe('LocalSettingsStore', () => {
 		expect(secondStore.textEditorOpenPlacement).toBe('same-window');
 		expect(secondStore.imageViewerOpenPlacement).toBe('new-window');
 		expect(secondStore.markdownViewerOpenPlacement).toBe('same-window');
-		expect(secondStore.hiddenBashCommandPatterns).toEqual([{ pattern: 'git *', mode: 'glob' }]);
-
+		expect(secondStore.themePreference).toEqual({
+			mode: 'fixed',
+			themeId: 'colorblind-dark',
+		});
 		firstStore.destroy();
 		secondStore.destroy();
+	});
+
+	it('restores defaults when the settings key is removed or local storage is cleared', () => {
+		const store = createLocalSettingsStore();
+		store.set('themePreference', { mode: 'fixed', themeId: 'classic-dark' });
+
+		localStorage.removeItem(LOCAL_STORAGE_KEYS.localSettings);
+		window.dispatchEvent(
+			new StorageEvent('storage', {
+				key: LOCAL_STORAGE_KEYS.localSettings,
+				newValue: null,
+				storageArea: localStorage,
+			}),
+		);
+		expect(store.themePreference).toEqual(DEFAULT_THEME_PREFERENCE);
+
+		store.set('themePreference', { mode: 'fixed', themeId: 'classic-dark' });
+		localStorage.clear();
+		window.dispatchEvent(
+			new StorageEvent('storage', { key: null, newValue: null, storageArea: localStorage }),
+		);
+		expect(store.themePreference).toEqual(DEFAULT_THEME_PREFERENCE);
+		store.destroy();
+	});
+
+	it('ignores unrelated and session-storage events, including session clear', () => {
+		const store = createLocalSettingsStore();
+		store.set('themePreference', { mode: 'fixed', themeId: 'classic-dark' });
+		const externalSnapshot = JSON.stringify({
+			themePreference: { mode: 'fixed', themeId: 'classic-light' },
+		});
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, externalSnapshot);
+
+		window.dispatchEvent(
+			new StorageEvent('storage', {
+				key: LOCAL_STORAGE_KEYS.localSettings,
+				newValue: externalSnapshot,
+				storageArea: sessionStorage,
+			}),
+		);
+		expect(store.themePreference).toEqual({ mode: 'fixed', themeId: 'classic-dark' });
+
+		window.dispatchEvent(
+			new StorageEvent('storage', { key: null, newValue: null, storageArea: sessionStorage }),
+		);
+		expect(store.themePreference).toEqual({ mode: 'fixed', themeId: 'classic-dark' });
+
+		window.dispatchEvent(
+			new StorageEvent('storage', {
+				key: 'unrelated',
+				newValue: externalSnapshot,
+				storageArea: localStorage,
+			}),
+		);
+		expect(store.themePreference).toEqual({ mode: 'fixed', themeId: 'classic-dark' });
+
+		window.dispatchEvent(
+			new StorageEvent('storage', {
+				key: LOCAL_STORAGE_KEYS.localSettings,
+				newValue: externalSnapshot,
+				storageArea: localStorage,
+			}),
+		);
+		expect(store.themePreference).toEqual({ mode: 'fixed', themeId: 'classic-light' });
+		store.destroy();
 	});
 
 	it('falls back to default for invalid nested project grouping setting', () => {

@@ -3,42 +3,23 @@
 	import Search from '@lucide/svelte/icons/search';
 	import MessageSquarePlus from '@lucide/svelte/icons/message-square-plus';
 	import Settings from '@lucide/svelte/icons/settings';
-	import FileCode from '@lucide/svelte/icons/file-code';
-	import Eye from '@lucide/svelte/icons/eye';
-	import {
-		getAppShell,
-		getGhCapability,
-		getLocalSettings,
-		getNotifications,
-		getTerminalRegistry,
-		getTransientLayers,
-		getWorkspaceCoordinator,
-	} from '$lib/context';
+	import { getWorkbenchCommands, getTransientLayers } from '$lib/context';
 	import { transientLayer } from '$lib/workspace/transient-layer-action.js';
 	import * as m from '$lib/paraglide/messages.js';
-	import { TERMINAL_SESSION_LIMIT } from '$shared/terminal';
+	import type {
+		WorkbenchCommand,
+		WorkbenchCommandCategory,
+	} from '$lib/workspace/workbench-commands.svelte.js';
+	const knownFilePrefix = 'file.open-known:';
+	const categoryLabels: Record<WorkbenchCommandCategory, () => string> = {
+		Chat: m.command_category_chat,
+		Navigation: m.command_category_navigation,
+		Workspace: m.command_category_workspace,
+		Editor: m.command_category_editor,
+		File: m.command_category_file,
+	};
 
-	interface CommandItem {
-		id: string;
-		label: string;
-		description?: string;
-		category: string;
-		action: () => void;
-	}
-
-	const categories = {
-		chat: m.command_category_chat(),
-		navigation: m.command_category_navigation(),
-		accessibility: m.command_category_accessibility(),
-		workspace: m.command_category_workspace(),
-	} as const;
-
-	const workspace = getWorkspaceCoordinator();
-	const terminals = getTerminalRegistry();
-	const appShell = getAppShell();
-	const localSettings = getLocalSettings();
-	const ghCapability = getGhCapability();
-	const notifications = getNotifications();
+	const commandRegistry = getWorkbenchCommands();
 	const transientLayers = getTransientLayers();
 	const uid = $props.id();
 	const listId = `${uid}-list`;
@@ -50,154 +31,29 @@
 	let inputRef = $state<HTMLInputElement | null>(null);
 	let paletteRef = $state<HTMLDivElement | null>(null);
 
-	function reportTerminalAction(operation: Promise<unknown>): void {
-		void operation.catch((error) => {
-			notifications.error(error instanceof Error ? error.message : m.terminal_create_failed());
-		});
-	}
-
-	function reportOpenError(error: unknown): void {
-		notifications.error(error instanceof Error ? error.message : m.workspace_open_failed());
-	}
-
-	let commands = $derived.by<CommandItem[]>(() => {
+	let commandContext = $derived(commandRegistry.context());
+	let commands = $derived.by<WorkbenchCommand[]>(() => {
+		if (!isOpen) return [];
 		return [
-			{
-				id: 'new-chat',
-				label: m.command_new_chat(),
-				description: m.command_new_chat_desc(),
-				category: categories.chat,
-				action: () => {
-					appShell.openNewChatDialog();
-				},
-			},
-			{
-				id: 'open-settings',
-				label: m.command_open_settings(),
-				description: m.command_open_settings_desc(),
-				category: categories.navigation,
-				action: () => appShell.openSettings(),
-			},
-			{
-				id: 'toggle-colorblind',
-				label: localSettings.colorblindMode
-					? m.command_colorblind_disable()
-					: m.command_colorblind_enable(),
-				description: localSettings.colorblindMode
-					? m.command_colorblind_disable_desc()
-					: m.command_colorblind_enable_desc(),
-				category: categories.accessibility,
-				action: () => localSettings.toggle('colorblindMode'),
-			},
-			{
-				id: 'workspace-chat',
-				label: m.command_switch_to_chat(),
-				description: m.command_open_panel({ panel: m.workspace_surface_chat() }),
-				category: categories.workspace,
-				action: () => void workspace.focusChat(),
-			},
-			{
-				id: 'workspace-files',
-				label: m.command_switch_to_files(),
-				description: m.command_open_panel({ panel: m.workspace_surface_files() }),
-				category: categories.workspace,
-				action: () =>
-					void (workspace.isMobile
-						? workspace.focusMobileSingleton('files')
-						: workspace.openSingletonInNewWindow('files').catch(reportOpenError)),
-			},
-			{
-				id: 'workspace-chat-map',
-				label: m.workspace_open_chat_map(),
-				description: m.command_open_panel({ panel: m.workspace_surface_chat_map() }),
-				category: categories.workspace,
-				action: () =>
-					void (workspace.isMobile
-						? workspace.focusMobileSingleton('chat-map')
-						: workspace.openSingletonInNewWindow('chat-map').catch(reportOpenError)),
-			},
-			{
-				id: 'workspace-terminal',
-				label: m.command_switch_to_terminal(),
-				description: m.command_open_panel({ panel: m.workspace_surface_terminal() }),
-				category: categories.workspace,
-				action: () => reportTerminalAction(workspace.focusMostRecentTerminalOrCreate()),
-			},
-			...(terminals.listStatus === 'ready' &&
-			terminals.orderedSessions.length < TERMINAL_SESSION_LIMIT
-				? [
-						{
-							id: 'workspace-new-terminal',
-							label: m.workspace_new_terminal(),
-							description: m.command_new_terminal_description(),
-							category: categories.workspace,
-							action: () =>
-								reportTerminalAction(
-									workspace.createTerminalInNewWindow(undefined, 'command-menu:new-terminal'),
-								),
-						},
-					]
-				: []),
-			{
-				id: 'workspace-git',
-				label: m.command_switch_to_git(),
-				description: m.command_open_panel({ panel: m.workspace_surface_git_workbench() }),
-				category: categories.workspace,
-				action: () =>
-					void (workspace.isMobile
-						? workspace.focusMobileSingleton('git')
-						: workspace.openSingletonInNewWindow('git').catch(reportOpenError)),
-			},
-			{
-				id: 'workspace-git-history',
-				label: m.workspace_surface_git_history(),
-				description: m.command_open_panel({ panel: m.workspace_surface_git_history() }),
-				category: categories.workspace,
-				action: () =>
-					void (workspace.isMobile
-						? workspace.focusMobileSingleton('git-history')
-						: workspace.openSingletonInNewWindow('git-history').catch(reportOpenError)),
-			},
-			{
-				id: 'workspace-git-compare',
-				label: m.workspace_surface_git_compare(),
-				description: m.command_open_panel({ panel: m.workspace_surface_git_compare() }),
-				category: categories.workspace,
-				action: () =>
-					void (workspace.isMobile
-						? workspace.focusMobileSingleton('git-compare')
-						: workspace.openSingletonInNewWindow('git-compare').catch(reportOpenError)),
-			},
-			...(ghCapability.available || !ghCapability.hasChecked
-				? [
-						{
-							id: 'workspace-pull-requests',
-							label: m.workspace_surface_pull_requests(),
-							description: m.command_open_panel({ panel: m.workspace_surface_pull_requests() }),
-							category: categories.workspace,
-							action: () =>
-								void (workspace.isMobile
-									? workspace.focusMobileSingleton('pull-requests')
-									: workspace.openSingletonInNewWindow('pull-requests').catch(reportOpenError)),
-						},
-					]
-				: []),
-			{
-				id: 'workspace-commit',
-				label: m.workspace_surface_commit(),
-				description: m.command_open_panel({ panel: m.workspace_surface_commit() }),
-				category: categories.workspace,
-				action: () =>
-					void (workspace.isMobile
-						? workspace.focusMobileSingleton('commit')
-						: workspace.openSingletonInNewWindow('commit').catch(reportOpenError)),
-			},
+			...commandRegistry.available(commandContext),
+			...commandRegistry.knownFileLocations.map<WorkbenchCommand>((location) => ({
+				id: `${knownFilePrefix}${location.key}`,
+				label: m.command_open_known_file_named({ path: location.displayPath }),
+				description: m.command_known_file_description(),
+				category: 'File',
+				isEnabled: () => true,
+				run: (context) => commandRegistry.openLocation(location, context),
+			})),
 		];
 	});
 
 	let fuse = $derived(
 		new Fuse(commands, {
-			keys: ['label', 'description', 'category'],
+			keys: [
+				'label',
+				'description',
+				{ name: 'category', getFn: (item) => categoryLabels[item.category]() },
+			],
 			threshold: 0.4,
 			includeScore: true,
 		}),
@@ -206,8 +62,12 @@
 	let filteredCommands = $derived(query.trim() ? fuse.search(query).map((r) => r.item) : commands);
 	let selectedCommand = $derived(filteredCommands[selectedIndex]);
 
+	function isEnabled(command: WorkbenchCommand): boolean {
+		return command.isEnabled(commandContext);
+	}
+
 	function optionIdFor(commandId: string): string {
-		return `${uid}-command-${commandId}`;
+		return `${uid}-command-${encodeURIComponent(commandId)}`;
 	}
 
 	function handleQueryInput(e: Event) {
@@ -236,12 +96,14 @@
 		else open();
 	}
 
-	function selectItem(item: CommandItem) {
-		item.action();
+	function selectItem(item: WorkbenchCommand) {
+		if (!isEnabled(item)) return;
+		void commandRegistry.invoke(item, commandContext);
 		close();
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
+		if (e.isComposing) return;
 		if (e.key === 'Tab') {
 			const focusable = Array.from(
 				paletteRef?.querySelectorAll<HTMLElement>(
@@ -274,16 +136,12 @@
 		close();
 	}
 
-	function getCategoryIcon(category: string) {
+	function getCategoryIcon(category: WorkbenchCommandCategory) {
 		switch (category) {
-			case categories.chat:
+			case 'Chat':
 				return MessageSquarePlus;
-			case categories.navigation:
+			case 'Navigation':
 				return Settings;
-			case categories.accessibility:
-				return Eye;
-			case 'Tabs':
-				return FileCode;
 			default:
 				return Search;
 		}
@@ -360,7 +218,9 @@
 							data-cmd-index={i}
 							role="option"
 							aria-selected={i === selectedIndex}
-							class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-colors {i ===
+							aria-disabled={!isEnabled(item)}
+							disabled={!isEnabled(item)}
+							class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 {i ===
 							selectedIndex
 								? 'bg-accent text-accent-foreground'
 								: 'text-foreground hover:bg-accent/50'}"
@@ -377,7 +237,7 @@
 								{/if}
 							</div>
 							<span class="text-[10px] text-muted-foreground uppercase flex-shrink-0">
-								{item.category}
+								{categoryLabels[item.category]()}
 							</span>
 						</button>
 					{/each}

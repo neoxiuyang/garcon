@@ -1,8 +1,14 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import { mergeProps } from 'bits-ui';
+	import { tabbable } from 'tabbable';
 	import { ContextMenu, ContextMenuTrigger } from '$lib/components/ui/context-menu';
-	import { getChatSessions, getNotifications, getWorkspaceCoordinator } from '$lib/context';
+	import {
+		getChatSessions,
+		getFileSessions,
+		getNotifications,
+		getWorkspaceCoordinator,
+	} from '$lib/context';
 	import type {
 		ActiveSurfaceKind,
 		WorkspaceWindowId,
@@ -11,9 +17,9 @@
 	import type { WorkspaceWindowDndController } from '$lib/workspace/window-dnd.svelte.js';
 	import { cn } from '$lib/utils/cn';
 	import {
+		DEFAULT_WINDOW_TAB_MINIMUM_LABELED_WIDTH,
 		resolveWindowTabCapacity,
 		resolveWindowTabPresentation,
-		WINDOW_TAB_INLINE_CLOSE_RESERVED_WIDTH,
 		type WindowTabLabelMode,
 		type WindowTabPresentation,
 	} from './workspace-window-tab-layout.js';
@@ -22,6 +28,11 @@
 	import type { WorkspaceWindowSurfaceMenuItems } from './workspace-window-menu-contract.js';
 	import WorkspaceSurfaceIcon from './WorkspaceSurfaceIcon.svelte';
 	import WorkspaceChatProcessingIndicator from './WorkspaceChatProcessingIndicator.svelte';
+	import type { WorkspaceWindowTabMeasure } from './workspace-window-add-layout.js';
+	import {
+		DEFAULT_WORKSPACE_WINDOW_TITLEBAR_METRICS,
+		type WorkspaceWindowTitlebarMetrics,
+	} from './workspace-window-chrome.js';
 	import X from '@lucide/svelte/icons/x';
 	import * as m from '$lib/paraglide/messages.js';
 
@@ -34,8 +45,10 @@
 		onFocus,
 		dnd,
 		isCurrent,
+		titlebarMetrics = DEFAULT_WORKSPACE_WINDOW_TITLEBAR_METRICS,
 		isChatProcessing = () => false,
 		onVisibleChange,
+		onMeasureChange,
 		surfaceMenuItems,
 	}: {
 		windowId: WorkspaceWindowId;
@@ -46,23 +59,43 @@
 		onFocus?: (surfaceId: string) => void;
 		dnd: WorkspaceWindowDndController;
 		isCurrent: boolean;
+		titlebarMetrics?: WorkspaceWindowTitlebarMetrics;
 		isChatProcessing?: (surfaceId: string) => boolean;
 		onVisibleChange?: (ids: readonly string[]) => void;
+		onMeasureChange?: (measure: WorkspaceWindowTabMeasure | null) => void;
 		surfaceMenuItems?: WorkspaceWindowSurfaceMenuItems;
 	} = $props();
 
 	const workspace = getWorkspaceCoordinator();
 	const sessions = getChatSessions();
+	const files = getFileSessions();
 	const notifications = getNotifications();
 	let tabViewport: HTMLDivElement | null = $state(null);
 	let measurementRail: HTMLDivElement | null = $state(null);
 	let tabPresentation = $state.raw<WindowTabPresentation | null>(null);
 	let closeFocusReturnTarget: HTMLElement | null = null;
+	let singleTabMenuOpen = $state(false);
+	let singleTabMenuShouldRestoreTabFocus = true;
 	const displayedSurfaceIds = $derived(tabPresentation?.visibleIds ?? tabs.order);
 	const labelMode = $derived(tabPresentation?.labelMode ?? 'full');
+	const singleTabMenuSurfaceId = $derived.by(() => {
+		const [surfaceId] = tabs.order;
+		return tabs.order.length === 1 && surfaceId && hasContextMenu(surfaceId) ? surfaceId : null;
+	});
+
+	$effect.pre(() => {
+		const menuSurfaceId = singleTabMenuSurfaceId;
+		if (!menuSurfaceId) singleTabMenuOpen = false;
+		const viewport = untrack(() => tabViewport);
+		const focusedElement = document.activeElement;
+		if (focusedElement instanceof HTMLElement && viewport?.contains(focusedElement)) {
+			void restoreTabStripFocus(focusedElement);
+		}
+	});
 
 	$effect(() => {
 		tabs.order.map((surfaceId) => `${surfaceId}:${labelFor(surfaceId)}`).join('|');
+		void titlebarMetrics.controlSizePx;
 		const viewport = tabViewport;
 		const rail = measurementRail;
 		if (!viewport || !rail || typeof ResizeObserver === 'undefined') return;
@@ -95,6 +128,9 @@
 	function tooltipFor(surfaceId: string): string {
 		const label = labelFor(surfaceId);
 		const surface = workspace.layout.surface(surfaceId);
+		if (surface?.type === 'file') {
+			return files.get(surface.fileSessionId)?.fullPath ?? label;
+		}
 		if (surface?.type !== 'chat' || !surface.chatId) return label;
 		const projectPath = sessions.byId[surface.chatId]?.projectPath;
 		if (!projectPath) return label;
@@ -126,8 +162,24 @@
 			const surfaceId = item.dataset.windowTabMeasureId;
 			if (surfaceId) widths.set(surfaceId, item.getBoundingClientRect().width);
 		}
+		const viewportWidth = tabViewport.clientWidth;
+		const measuredGap = Number.parseFloat(getComputedStyle(measurementRail).columnGap);
+		const tabGap = Number.isFinite(measuredGap) ? measuredGap : 2;
+		const hasCompleteMeasurements = tabs.order.every((surfaceId) => widths.has(surfaceId));
+		onMeasureChange?.(
+			hasCompleteMeasurements
+				? {
+							naturalWidth: tabs.order.reduce(
+							(sum, surfaceId, index) =>
+								sum + (widths.get(surfaceId) ?? 0) + (index > 0 ? tabGap : 0),
+							0,
+						),
+						viewportWidth,
+					}
+				: null,
+		);
 		const capacity = resolveWindowTabCapacity({
-			containerWidth: tabViewport.clientWidth,
+			containerWidth: viewportWidth,
 			actionsWidth: 0,
 			auxiliaryWidth: 0,
 			gap: 0,
@@ -136,14 +188,14 @@
 		tabPresentation = resolveWindowTabPresentation({
 			order: tabs.order,
 			activeId: tabs.activeId,
-			pinnedIds: [],
 			availableWidth: capacity.contentWidth,
 			widths,
-			gap: 2,
+			gap: tabGap,
+			iconWidth: titlebarMetrics.controlSizePx,
 			trailingReservedWidths: new Map(
 				tabs.order.flatMap((surfaceId) =>
 					supportsInlineClose(surfaceId)
-						? [[surfaceId, WINDOW_TAB_INLINE_CLOSE_RESERVED_WIDTH] as const]
+						? [[surfaceId, titlebarMetrics.inlineCloseReservedWidthPx] as const]
 						: [],
 				),
 			),
@@ -212,14 +264,32 @@
 		return 'bg-workspace-window-tab-selected-inactive text-foreground';
 	}
 
-	function tabFrameClass(mode: WindowTabLabelMode, reservesClose: boolean): string {
+	function tabFrameClass(mode: WindowTabLabelMode): string {
 		return cn(
-			'group/window-tab relative flex h-7 min-w-0 items-stretch',
+			'group/window-tab relative flex min-w-0 items-stretch',
 			mode === 'full' && 'w-max shrink-0',
 			mode === 'truncated' && 'flex-1',
-			mode === 'truncated' && (reservesClose ? 'min-w-[5.5rem]' : 'min-w-16'),
-			mode === 'icon-only' && 'w-7 shrink-0',
+			mode === 'icon-only' && 'shrink-0',
 		);
+	}
+
+	function iconOnlyWidth(mode: WindowTabLabelMode): string | undefined {
+		return mode === 'icon-only' ? `${titlebarMetrics.controlSizePx}px` : undefined;
+	}
+
+	function tabPaddingInlineStart(mode: WindowTabLabelMode): string {
+		return mode === 'icon-only' ? '0px' : '8px';
+	}
+
+	function tabPaddingInlineEnd(mode: WindowTabLabelMode, reservesClose: boolean): string {
+		if (mode === 'icon-only') return '0px';
+		return reservesClose ? `${titlebarMetrics.tabClosePaddingInlineEndPx}px` : '8px';
+	}
+
+	function tabMinimumWidth(mode: WindowTabLabelMode, reservesClose: boolean): string | undefined {
+		if (mode !== 'truncated') return undefined;
+		const closeWidth = reservesClose ? titlebarMetrics.inlineCloseReservedWidthPx : 0;
+		return `${DEFAULT_WINDOW_TAB_MINIMUM_LABELED_WIDTH + closeWidth}px`;
 	}
 
 	function rememberCloseFocusReturnTarget(target: EventTarget | null): void {
@@ -247,10 +317,7 @@
 			return;
 		}
 		if (!isCurrent) return;
-		const activeTab = Array.from(
-			tabViewport?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? [],
-		).find((button) => button.getAttribute('aria-selected') === 'true');
-		activeTab?.focus();
+		focusSelectedTab();
 	}
 
 	async function closeTab(surfaceId: string, trigger: HTMLButtonElement): Promise<void> {
@@ -263,6 +330,63 @@
 			await tick();
 			restoreFocusAfterClose(trigger, returnTarget);
 		}
+	}
+
+	function focusSelectedTab(): void {
+		tabViewport?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+	}
+
+	async function restoreTabStripFocus(previouslyFocused: HTMLElement): Promise<void> {
+		await tick();
+		if (previouslyFocused.isConnected || document.activeElement !== document.body) return;
+		focusSelectedTab();
+	}
+
+	function handleSingleTabMenuInteractOutside(event: PointerEvent): void {
+		if (
+			event.target instanceof Element &&
+			event.target.closest('[data-slot="context-menu-sub-content"]')
+		) {
+			return;
+		}
+		singleTabMenuShouldRestoreTabFocus = false;
+	}
+
+	function handleSingleTabMenuOpenChange(open: boolean): void {
+		if (open) singleTabMenuShouldRestoreTabFocus = true;
+	}
+
+	function restoreSingleTabMenuFocus(event: Event): void {
+		event.preventDefault();
+		if (!singleTabMenuShouldRestoreTabFocus) return;
+		// Queues behind the transient layer's Escape restoration so the selected tab wins.
+		queueMicrotask(() => {
+			const activeElement = document.activeElement;
+			if (activeElement instanceof Element && activeElement.closest('[data-slot="dialog-content"]')) {
+				return;
+			}
+			focusSelectedTab();
+		});
+	}
+
+	async function handleSingleTabMenuKeydown(event: KeyboardEvent): Promise<void> {
+		if (event.key !== 'Tab') return;
+		const selectedTab = tabViewport?.querySelector<HTMLButtonElement>(
+			'[role="tab"][aria-selected="true"]',
+		);
+		if (!selectedTab) return;
+		const tabStops = tabbable(document.body);
+		const selectedTabIndex = tabStops.indexOf(selectedTab);
+		if (selectedTabIndex < 0) return;
+		const targetIndex = selectedTabIndex + (event.shiftKey ? -1 : 1);
+		const focusTarget = tabStops[targetIndex];
+		if (!focusTarget) return;
+
+		event.preventDefault();
+		singleTabMenuShouldRestoreTabFocus = false;
+		singleTabMenuOpen = false;
+		await tick();
+		focusTarget.focus();
 	}
 </script>
 
@@ -299,12 +423,16 @@
 		tabindex={measurement ? -1 : tabs.activeId === surfaceId ? 0 : -1}
 		data-workspace-tab-label-mode={measurement ? undefined : renderedLabelMode}
 		class={cn(
-			'relative flex h-7 w-full min-w-0 items-center gap-1.5 whitespace-nowrap rounded-md text-xs',
+			'relative flex w-full min-w-0 items-center gap-1.5 whitespace-nowrap rounded-md text-xs',
 			'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-			renderedLabelMode !== 'icon-only' && (supportsInlineClose(surfaceId) ? 'pl-2 pr-8' : 'px-2'),
-			renderedLabelMode === 'icon-only' && 'w-7 shrink-0 justify-center px-0',
+			renderedLabelMode === 'icon-only' && 'shrink-0 justify-center',
 			tabTreatment(isSelected, showSelectedBackground),
 		)}
+		style:height={`${titlebarMetrics.controlSizePx}px`}
+		style:width={iconOnlyWidth(renderedLabelMode)}
+		style:font-size={`${titlebarMetrics.labelFontSizePx}px`}
+		style:padding-left={tabPaddingInlineStart(renderedLabelMode)}
+		style:padding-right={tabPaddingInlineEnd(renderedLabelMode, supportsInlineClose(surfaceId))}
 		title={tooltipFor(surfaceId)}
 		draggable={!measurement && canDrag(surfaceId) ? true : undefined}
 		ondragstart={!measurement ? (event) => handleTabDragStart(event, surfaceId) : undefined}
@@ -342,9 +470,12 @@
 			></span>
 		{/if}
 		{#if chatIsProcessing}
-			<WorkspaceChatProcessingIndicator statusId={processingStatusId} />
+			<WorkspaceChatProcessingIndicator
+				statusId={processingStatusId}
+				sizePx={titlebarMetrics.iconSizePx}
+			/>
 		{:else}
-			<WorkspaceSurfaceIcon kind={surfaceKind(surfaceId)} />
+			<WorkspaceSurfaceIcon kind={surfaceKind(surfaceId)} size={titlebarMetrics.iconSizePx} />
 		{/if}
 		<span
 			class={cn(
@@ -358,9 +489,11 @@
 				aria-hidden="true"
 				data-workspace-window-tab-close={surfaceId}
 				data-disabled={workspace.isSurfaceCloseBlocked(surfaceId) ? '' : undefined}
-				class="pointer-events-none absolute right-0.5 top-1/2 z-10 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-muted-foreground opacity-0 transition-[color,background-color,opacity] group-focus-within/window-tab:pointer-events-auto group-focus-within/window-tab:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-hover/window-tab:pointer-events-auto [@media(hover:hover)_and_(pointer:fine)]:group-hover/window-tab:opacity-100 hover:bg-accent hover:text-foreground data-[disabled]:cursor-not-allowed data-[disabled]:text-muted-foreground/40"
+				class="pointer-events-none absolute right-0.5 top-1/2 z-10 flex -translate-y-1/2 items-center justify-center rounded text-muted-foreground opacity-0 transition-[color,background-color,opacity] group-focus-within/window-tab:pointer-events-auto group-focus-within/window-tab:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-hover/window-tab:pointer-events-auto [@media(hover:hover)_and_(pointer:fine)]:group-hover/window-tab:opacity-100 hover:bg-accent hover:text-foreground data-[disabled]:cursor-not-allowed data-[disabled]:text-muted-foreground/40"
+				style:height={`${titlebarMetrics.compactControlSizePx}px`}
+				style:width={`${titlebarMetrics.compactControlSizePx}px`}
 			>
-				<X class="h-3.5 w-3.5" />
+				<X size={titlebarMetrics.iconSizePx} />
 			</span>
 		{/if}
 	</button>
@@ -370,10 +503,13 @@
 	{@const renderedLabelMode: WindowTabLabelMode = measurement ? 'full' : labelMode}
 	{@const showInlineClose = supportsInlineClose(surfaceId) && renderedLabelMode !== 'icon-only'}
 	<div
-		class={tabFrameClass(renderedLabelMode, showInlineClose)}
+		class={tabFrameClass(renderedLabelMode)}
+		style:height={`${titlebarMetrics.controlSizePx}px`}
+		style:width={iconOnlyWidth(renderedLabelMode)}
+		style:min-width={tabMinimumWidth(renderedLabelMode, showInlineClose)}
 		data-window-tab-measure-id={measurement ? surfaceId : undefined}
 	>
-		{#if measurement || !hasContextMenu(surfaceId)}
+		{#if measurement || singleTabMenuSurfaceId || !hasContextMenu(surfaceId)}
 			{@render tabButton(surfaceId, measurement, {})}
 		{:else}
 			<ContextMenu>
@@ -397,21 +533,49 @@
 	</div>
 {/snippet}
 
-<div
-	bind:this={tabViewport}
-	class="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden"
-	role="tablist"
-	tabindex="-1"
-	aria-label={m.workspace_window_views()}
-	data-workspace-window-tabs={windowId}
-	data-workspace-tab-label-mode={labelMode}
-	ondragover={(event) => dnd.handleTabListDragOver(windowId, event)}
-	ondrop={(event) => void commitTabDrop(null, event)}
->
-	{#each displayedSurfaceIds as surfaceId (surfaceId)}
-		{@render tab(surfaceId)}
-	{/each}
-</div>
+{#snippet tabList(triggerProps: Record<string, unknown>)}
+	<div
+		{...triggerProps}
+		bind:this={tabViewport}
+		class="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden"
+		role="tablist"
+		tabindex="-1"
+		aria-label={m.workspace_window_views()}
+		data-workspace-window-tabs={windowId}
+		data-workspace-tab-label-mode={labelMode}
+		ondragover={(event) => dnd.handleTabListDragOver(windowId, event)}
+		ondrop={(event) => void commitTabDrop(null, event)}
+	>
+		{#each displayedSurfaceIds as surfaceId (surfaceId)}
+			{@render tab(surfaceId)}
+		{/each}
+	</div>
+{/snippet}
+
+{#if singleTabMenuSurfaceId}
+	<ContextMenu bind:open={singleTabMenuOpen} onOpenChange={handleSingleTabMenuOpenChange}>
+		<ContextMenuTrigger>
+			{#snippet child({ props })}
+				{@render tabList({ ...props, disabled: undefined })}
+			{/snippet}
+		</ContextMenuTrigger>
+		<WorkspaceWindowTabMenu
+			menu={contextMenuPrimitives}
+			{windowId}
+			{tabs}
+			surfaceId={singleTabMenuSurfaceId}
+			{hiddenSurfaceIds}
+			{labelFor}
+			{onSelect}
+			{surfaceMenuItems}
+			onContextMenuCloseAutoFocus={restoreSingleTabMenuFocus}
+			onContextMenuInteractOutside={handleSingleTabMenuInteractOutside}
+			onContextMenuKeydownCapture={handleSingleTabMenuKeydown}
+		/>
+	</ContextMenu>
+{:else}
+	{@render tabList({})}
+{/if}
 
 <div
 	bind:this={measurementRail}

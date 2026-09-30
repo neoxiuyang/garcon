@@ -27,7 +27,7 @@
 	import { getAppTitle } from '$lib/context';
 	import ChevronRight from '@lucide/svelte/icons/chevron-right';
 	import Loader2 from '@lucide/svelte/icons/loader-2';
-	import MessageSquare from '@lucide/svelte/icons/message-square';
+	import GarconMark from '$lib/components/shared/GarconMark.svelte';
 	import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
 	import * as m from '$lib/paraglide/messages.js';
 
@@ -70,18 +70,6 @@
 			})
 			.filter((entry): entry is SharedMessageEntry => entry !== null);
 	}
-
-	onMount(() => {
-		const mql = window.matchMedia('(prefers-color-scheme: dark)');
-		document.documentElement.classList.toggle('dark', mql.matches);
-		document.documentElement.style.colorScheme = mql.matches ? 'dark' : 'light';
-		function onChange(e: MediaQueryListEvent) {
-			document.documentElement.classList.toggle('dark', e.matches);
-			document.documentElement.style.colorScheme = e.matches ? 'dark' : 'light';
-		}
-		mql.addEventListener('change', onChange);
-		return () => mql.removeEventListener('change', onChange);
-	});
 
 	async function loadSharedSnapshot(): Promise<void> {
 		if (!token) {
@@ -187,10 +175,10 @@
 		<div class="max-w-4xl mx-auto px-4 sm:px-6 py-3 flex items-center gap-3">
 			<a
 				href="/"
-				class="w-8 h-8 bg-primary rounded-lg flex items-center justify-center flex-shrink-0 hover:opacity-90 transition-opacity"
+				class="size-8 flex-shrink-0 transition-opacity hover:opacity-90"
 				title={m.sidebar_app_title()}
 			>
-				<MessageSquare class="w-4 h-4 text-primary-foreground" />
+				<GarconMark class="size-8" />
 			</a>
 			<div class="min-w-0 flex-1">
 				{#if title}
@@ -273,8 +261,10 @@
 				{/if}
 				{#each messages as entry (entry.index)}
 					{@const message = entry.message}
-					{@const userPresentation = message instanceof UserMessage ? message.presentation : undefined}
-					{@const customUserStyle = userPresentation?.style === 'custom' ? userPresentation.customStyle : null}
+					{@const userPresentation =
+						message instanceof UserMessage ? message.presentation : undefined}
+					{@const customUserStyle =
+						userPresentation?.style === 'custom' ? userPresentation.customStyle : null}
 					<svelte:boundary>
 						{#snippet failed(error)}
 							<MessageRenderFallback {error} />
@@ -308,6 +298,7 @@
 												<Markdown
 													source={message.content}
 													variant={userPresentation?.style ? 'presented' : 'user'}
+													chatReferencePolicy="explicit"
 												/>
 											</div>
 										</CollapsibleBody>
@@ -326,7 +317,11 @@
 								</div>
 							{:else if message instanceof AssistantMessage}
 								<div class="text-sm text-foreground">
-									<Markdown source={String(message.content || '')} variant="assistant" />
+									<Markdown
+										source={String(message.content || '')}
+										variant="assistant"
+										chatReferencePolicy="explicit"
+									/>
 								</div>
 							{:else if message instanceof ThinkingMessage}
 								<ChatEventCard variant="thinking" compact>
@@ -349,7 +344,11 @@
 										</button>
 										{#if thinkingStates[entry.index] ?? true}
 											<div class="mt-0.5 text-sm text-foreground/90">
-												<Markdown source={message.content} variant="thinking" />
+												<Markdown
+													source={message.content}
+													variant="thinking"
+													chatReferencePolicy="explicit"
+												/>
 											</div>
 										{/if}
 									{/snippet}

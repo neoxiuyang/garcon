@@ -75,10 +75,26 @@ function removeTransientMobileGitViews(
 	}));
 }
 
+export function sameFocusOwner(left: FocusOwner, right: FocusOwner): boolean {
+	if (left.kind !== right.kind) return false;
+	if (left.kind === 'chat-list') return true;
+	if (right.kind === 'chat-list') return false;
+	if (left.kind === 'surface' && right.kind === 'surface') {
+		return left.surfaceId === right.surfaceId;
+	}
+	return (
+		left.kind === 'window-chrome' &&
+		right.kind === 'window-chrome' &&
+		left.windowId === right.windowId &&
+		left.surfaceId === right.surfaceId
+	);
+}
+
 export class WorkspacePresentationController {
 	lastFocusedSurfaceId = $state('');
 	lastFocusedWindowId = $state<WorkspaceWindowId | null>(null);
-	focusOwner = $state<FocusOwner>({ kind: 'chat-list' });
+	#focusOwner = $state<FocusOwner>({ kind: 'chat-list' });
+	#focusOwnerRevision = $state(0);
 	composerAnchorSurfaceId = $state<ChatViewSurfaceId | null>(null);
 	#inFlightCommitCount = 0;
 	#presentationMode = $state<PresentationMode>('desktop');
@@ -281,11 +297,44 @@ export class WorkspacePresentationController {
 		this.#clearPointerInteraction();
 	}
 
+	cancelPendingWindowPointerInteraction(): void {
+		this.#clearPointerInteraction();
+	}
+
 	activateWindow(windowId: WorkspaceWindowId): void {
-		if (this.isMobile) return;
+		const activation = this.#beginWindowActivation(windowId);
+		if (!activation) return;
+		const { generation, surfaceId } = activation;
+
+		void tick().then(() => {
+			if (generation !== this.#focusIntentGeneration || this.currentWindowId !== windowId) return;
+			const currentWindow = windowNodeById(this.layout.snapshot.desktopRoot, windowId);
+			if (currentWindow?.tabs.activeId !== surfaceId) return;
+			this.focusPresentedSurface(surfaceId);
+		});
+	}
+
+	get focusOwner(): FocusOwner {
+		return this.#focusOwner;
+	}
+
+	set focusOwner(owner: FocusOwner) {
+		if (sameFocusOwner(this.#focusOwner, owner)) return;
+		this.#focusOwner = owner;
+		this.#focusOwnerRevision += 1;
+	}
+
+	get focusOwnerRevision(): number {
+		return this.#focusOwnerRevision;
+	}
+
+	#beginWindowActivation(
+		windowId: WorkspaceWindowId,
+	): { generation: number; surfaceId: string } | null {
+		if (this.isMobile) return null;
 		const snapshot = this.layout.snapshot;
 		const workspaceWindow = windowNodeById(snapshot.desktopRoot, windowId);
-		if (!workspaceWindow || !isDesktopWindowPresented(snapshot, windowId)) return;
+		if (!workspaceWindow || !isDesktopWindowPresented(snapshot, windowId)) return null;
 
 		this.deps.workspaceInteractionGate.cancelBeforeInertTransition();
 		const generation = this.#supersedeFocusIntent();
@@ -294,13 +343,7 @@ export class WorkspacePresentationController {
 		this.lastFocusedWindowId = windowId;
 		this.lastFocusedSurfaceId = surfaceId;
 		if (!this.#pointerInteraction) this.#adoptComposerAnchor(surfaceId);
-
-		void tick().then(() => {
-			if (generation !== this.#focusIntentGeneration || this.currentWindowId !== windowId) return;
-			const currentWindow = windowNodeById(this.layout.snapshot.desktopRoot, windowId);
-			if (currentWindow?.tabs.activeId !== surfaceId) return;
-			this.focusPresentedSurface(surfaceId);
-		});
+		return { generation, surfaceId };
 	}
 
 	async focusChat(): Promise<void> {
@@ -354,7 +397,10 @@ export class WorkspacePresentationController {
 		return this.#focusAdjacentTab(owner, 1, focusSurface);
 	}
 
-	cycleWindowFocus(owner: FocusOwner, focusSurface: (surfaceId: string) => void): void {
+	cycleWindowFocus(
+		owner: FocusOwner,
+		activateWindow: (windowId: WorkspaceWindowId) => boolean,
+	): void {
 		if (this.isMobile || this.layout.snapshot.fullscreenWindowId) return;
 		const windows = collectWindowNodes(this.layout.snapshot.desktopRoot);
 		if (windows.length < 2) return;
@@ -367,8 +413,13 @@ export class WorkspacePresentationController {
 		const currentIndex = windows.findIndex(
 			(workspaceWindow) => workspaceWindow.id === ownerWindowId,
 		);
-		const nextWindow = windows[(currentIndex + 1 + windows.length) % windows.length];
-		focusSurface(nextWindow.tabs.activeId);
+		const candidates =
+			currentIndex < 0
+				? windows
+				: [...windows.slice(currentIndex + 1), ...windows.slice(0, currentIndex)];
+		for (const candidate of candidates) {
+			if (activateWindow(candidate.id)) return;
+		}
 	}
 
 	async enterMobilePresentation(): Promise<void> {
@@ -404,7 +455,7 @@ export class WorkspacePresentationController {
 			throw error;
 		}
 		if (!current || responsiveGeneration !== this.#responsiveGeneration) return;
-		this.presentSurface(activeId);
+		this.#presentSurfaceAfterResponsiveHandoff(activeId);
 	}
 
 	async exitMobilePresentation(): Promise<void> {
@@ -439,7 +490,7 @@ export class WorkspacePresentationController {
 		}
 		await this.#reconcileTransientMobileGitViews(plannedTransientKinds, responsiveGeneration);
 		if (!current || responsiveGeneration !== this.#responsiveGeneration) return;
-		this.focusPresentedSurface(this.lastFocusedSurfaceId);
+		this.#focusPresentedSurfaceUnlessLayered(this.lastFocusedSurfaceId);
 	}
 
 	async focusMobileSingleton(kind: PortableSingletonKind): Promise<void> {
@@ -488,12 +539,35 @@ export class WorkspacePresentationController {
 	}
 
 	presentSurface(surfaceId: string): void {
-		this.#focusIntentGeneration += 1;
+		this.#presentSurface(surfaceId, () => this.focusPresentedSurface(surfaceId));
+	}
+
+	#presentSurfaceAfterResponsiveHandoff(surfaceId: string): void {
+		this.#presentSurface(surfaceId, () => this.#focusPresentedSurfaceUnlessLayered(surfaceId));
+	}
+
+	#presentSurface(surfaceId: string, focusPresented: () => void): void {
+		const generation = ++this.#focusIntentGeneration;
 		this.lastFocusedSurfaceId = surfaceId;
 		const windowId = this.windowOf(surfaceId);
 		if (windowId) this.lastFocusedWindowId = windowId;
 		if (this.isMobile) this.#mobilePresentation.noteActivation(surfaceId);
 		this.#adoptComposerAnchor(surfaceId);
+		void tick().then(() => {
+			if (generation !== this.#focusIntentGeneration || this.lastFocusedSurfaceId !== surfaceId) {
+				return;
+			}
+			focusPresented();
+		});
+	}
+
+	/**
+	 * Responsive handoffs are viewport-driven rather than user-driven and settle asynchronously, so
+	 * they must leave focus alone while a menu, popover, or dialog is on screen. Pulling focus into
+	 * the presented surface closes whichever layer the user is working in.
+	 */
+	#focusPresentedSurfaceUnlessLayered(surfaceId: string): void {
+		if (this.deps.transientLayers.hasVisibleLayer) return;
 		this.focusPresentedSurface(surfaceId);
 	}
 
@@ -699,6 +773,7 @@ export class WorkspacePresentationController {
 		}
 		const presentationTarget = resolveTarget?.() ?? null;
 		if (presentationTarget) {
+			presentationGeneration = this.#frames.supersedePendingTransition();
 			this.#adoptPublishedPresentationTarget(
 				this.layout.snapshot,
 				presentationTarget,
@@ -796,7 +871,7 @@ export class WorkspacePresentationController {
 		snapshot: WorkspaceLayoutSnapshot,
 		mode: PresentationMode = this.#presentationMode,
 	): boolean {
-		return [...visiblePresentationMap(snapshot, mode).values()].some(
+		return [...this.#visiblePresentations(snapshot, mode).values()].some(
 			(surfaceId) => snapshot.surfaces[surfaceId]?.type === 'chat',
 		);
 	}

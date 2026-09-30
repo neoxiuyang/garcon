@@ -40,13 +40,14 @@
 		selectionKey: string | null,
 		selectableLineKeys: string[],
 	): void {
-		if (interaction.kind !== 'workbench' || !selectionKey) return;
+		if (interaction.kind !== 'workbench' || !selectionKey || !row.actionTarget) return;
 		if (event.shiftKey && interaction.selectedLineKeys.size > 0) {
 			const last = Array.from(interaction.selectedLineKeys).at(-1);
-			if (last) interaction.onSelectLineRange(last, selectionKey, selectableLineKeys);
+			if (last)
+				interaction.onSelectLineRange(last, selectionKey, selectableLineKeys, row.actionTarget);
 			return;
 		}
-		interaction.onToggleLineSelection(selectionKey);
+		interaction.onToggleLineSelection(selectionKey, row.actionTarget);
 	}
 
 	function hasSelectedText(container: EventTarget | null): boolean {
@@ -203,7 +204,7 @@
 									event.stopPropagation();
 									startLineAction(row.actionTarget!, row.view.row.diffLineIndex);
 								}}
-								class="rounded p-0.5 text-muted-foreground/40 hover:bg-muted hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent"
+								class="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent"
 								title={lineActionTitle()}
 								aria-label={lineActionTitle()}
 							>
@@ -446,7 +447,7 @@
 									<button
 										type="button"
 										disabled={workbenchControls.operationPending}
-										class="absolute left-1 top-1/2 z-10 -translate-y-1/2 rounded p-0.5 text-muted-foreground/40 hover:bg-muted hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent"
+										class="absolute left-1 top-1/2 z-10 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-interactive-accent"
 										title={lineActionTitle()}
 										aria-label={lineActionTitle()}
 										onclick={() => startLineAction(row.actionTarget!, cellView.cell.diffLineIndex)}

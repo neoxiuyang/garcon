@@ -1,4 +1,5 @@
 import { describe, expect, it, mock } from 'bun:test';
+import { adoptOpenCodeCompactionPartRoute } from '../compaction-routing.js';
 import { OpenCodeOperationRoutes } from '../operation-routes.js';
 import {
   isOpenCodeCompactionContinuationPart,
@@ -119,6 +120,34 @@ function taskChildCreatedEvent(childSessionId, parentSessionId) {
 }
 
 describe('OpenCodeOperationRoutes', () => {
+  it('retires all routes and task descendants of only the released chat binding', () => {
+    const { routes } = createFixture();
+    const first = register(routes, { sessionId: 'session-1', chatId: 'chat-1', runId: 'run-1' });
+    const second = register(routes, { sessionId: 'session-1', chatId: 'chat-1', runId: 'run-2' });
+    const replacement = register(routes, { sessionId: 'session-2', chatId: 'chat-1', runId: 'run-3' });
+    const sibling = register(routes, { sessionId: 'session-3', chatId: 'chat-2', runId: 'run-4' });
+    routes.observe(first.route, promptEvent(first.turn, 'user-1', 'event-1'));
+    routes.bindTaskChildSession(first.route, taskPartEvent('child-1'));
+    routes.bindTaskDescendantSession(taskChildCreatedEvent('grandchild-1', 'child-1'));
+
+    routes.retireSession('wrong-chat', 'session-1');
+    expect(routes.isRegistered(first.route)).toBe(true);
+    routes.retireSession('chat-1', 'session-1');
+    routes.retireSession('chat-1', 'session-1');
+
+    for (const entry of [first, second]) {
+      expect(routes.isRegistered(entry.route)).toBe(false);
+      expect(entry.route.requestAbortController.signal.aborted).toBe(true);
+    }
+    expect(routes.resolveTaskChild('child-1')).toBeNull();
+    expect(routes.resolveTaskChild('grandchild-1')).toBeNull();
+    expect(routes.resolveNamed('session-1', assistantEvent('session-1', 'assistant-1', 'user-1', 'late'))).toBeNull();
+    for (const entry of [replacement, sibling]) {
+      expect(routes.isRegistered(entry.route)).toBe(true);
+      expect(entry.route.requestAbortController.signal.aborted).toBe(false);
+    }
+  });
+
   it('does not let a delayed prompt binding replace a newer source route', () => {
     const { routes } = createFixture();
     const first = register(routes, {
@@ -547,7 +576,7 @@ describe('OpenCodeOperationRoutes', () => {
     }))).toBe(true);
   });
 
-  it('adopts an automatic compaction control part and resolves the invisible summary chain', () => {
+  it('adopts an automatic compaction control part and resolves its internal summary chain', () => {
     const { logger, routes } = createFixture();
     const operation = register(routes, {
       sessionId: 'session-1',
@@ -557,10 +586,25 @@ describe('OpenCodeOperationRoutes', () => {
     routes.observe(operation.route, promptEvent(operation.turn, 'user-a', 'event-a'));
     operation.turn.providerMessageId = 'user-a';
 
-    expect(routes.adoptCompactionPart(operation.turn, compactionPartEvent())).toEqual({
-      kind: 'adopted',
-      route: operation.route,
-    });
+    expect(adoptOpenCodeCompactionPartRoute({
+      event: compactionPartEvent(),
+      logger,
+      operationRoutes: routes,
+      session: {
+        status: 'running',
+        chatId: 'chat-1',
+        permissionMode: 'default',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        lastActivityAt: 0,
+        providerWorkRequiresQuiescence: false,
+        activeSteeringDeliveries: 0,
+        deferredTerminal: null,
+        pendingSteeringRevertMessageId: null,
+        turn: operation.turn,
+      },
+      sessionId: 'session-1',
+    })).toBe(operation.route);
+    expect(operation.turn.automaticCompactionMessageIds).toContain('user-compaction');
     const summary = {
       id: 'event-summary',
       type: 'message.updated',
@@ -577,7 +621,7 @@ describe('OpenCodeOperationRoutes', () => {
       },
     };
     expect(routes.resolveNamed('session-1', summary)).toBe(operation.route);
-    expect(openCodeEventBelongsToTurn(operation.turn, summary)).toBe(false);
+    expect(openCodeEventBelongsToTurn(operation.turn, summary)).toBe(true);
     routes.observe(operation.route, summary);
 
     const summaryPart = {
@@ -600,9 +644,10 @@ describe('OpenCodeOperationRoutes', () => {
     };
     expect(routes.resolveNamed('session-1', summaryPart)).toBe(operation.route);
     expect(routes.resolveNamed('session-1', summaryDelta)).toBe(operation.route);
-    expect(openCodeEventBelongsToTurn(operation.turn, summaryPart)).toBe(false);
-    expect(openCodeEventBelongsToTurn(operation.turn, summaryDelta)).toBe(false);
-    expect(operation.turn.assistantMessageIds).not.toContain('assistant-summary');
+    expect(openCodeEventBelongsToTurn(operation.turn, summaryPart)).toBe(true);
+    expect(openCodeEventBelongsToTurn(operation.turn, summaryDelta)).toBe(true);
+    expect(operation.turn.automaticCompactionMessageIds).toContain('assistant-summary');
+    expect(operation.turn.assistantMessageIds).toContain('assistant-summary');
     expect(operation.turn.assistantTerminals).toHaveLength(0);
     expect(logger.warn).not.toHaveBeenCalled();
   });

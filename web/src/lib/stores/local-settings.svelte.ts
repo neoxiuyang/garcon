@@ -20,12 +20,23 @@ import {
 	DEFAULT_SNIPPET_TRIGGER,
 	normalizeSnippetTrigger,
 } from '$lib/chat/composer/snippet-trigger.js';
+import { CHAT_SEARCH_SORT_VALUES, type ChatSearchSort } from '$shared/chat-search';
 import {
-	normalizeHiddenBashCommandPatterns,
-	type HiddenBashCommandPattern,
-} from '$lib/chat/transcript/hidden-bash-commands.js';
+	DEFAULT_THEME_PREFERENCE,
+	parseThemePreference,
+	type ThemePreference,
+} from '$lib/theme/themes.js';
+import {
+	parseChatItemLayout as parseStoredChatItemLayout,
+	type ChatItemLayout,
+} from '$lib/layout/chat-item-layout.js';
+import {
+	CHAT_BOARD_MAX_COUNT,
+	isChatBoardColumnId,
+	isChatBoardId,
+	type ChatBoard,
+} from '$shared/chat-boards';
 
-export type ThemeMode = 'dark' | 'light' | 'system';
 export const COMPLETION_SOUND_MODE_VALUES = ['off', 'default', 'custom'] as const;
 export type CompletionSoundMode = (typeof COMPLETION_SOUND_MODE_VALUES)[number];
 export const COMPLETION_SOUND_VISIBILITY_VALUES = ['always', 'unfocused'] as const;
@@ -34,12 +45,15 @@ export const CHAT_MAX_WIDTH_VALUES = ['none', 'large', 'medium', 'small'] as con
 export type ChatMaxWidth = (typeof CHAT_MAX_WIDTH_VALUES)[number];
 export const SIDEBAR_SORT_MODE_VALUES = ['manual', 'recent'] as const;
 export type SidebarSortMode = (typeof SIDEBAR_SORT_MODE_VALUES)[number];
+export const WORKSPACE_WINDOW_TITLEBAR_HEIGHT_DELTA_MIN_PX = -2;
+export const WORKSPACE_WINDOW_TITLEBAR_HEIGHT_DELTA_MAX_PX = 6;
 
 export const SIDEBAR_CHAT_GROUPING_VALUES = [
 	'none',
 	'project',
 	'project-and-activity',
 	'activity',
+	'status',
 ] as const;
 export type SidebarChatGrouping = (typeof SIDEBAR_CHAT_GROUPING_VALUES)[number];
 
@@ -56,8 +70,6 @@ export const SIDEBAR_INACTIVITY_DURATION_VALUES = [
 ] as const;
 export type SidebarInactivityDuration = (typeof SIDEBAR_INACTIVITY_DURATION_VALUES)[number];
 
-export const SIDEBAR_CHAT_ITEM_LAYOUT_VALUES = ['default', 'compact', 'single-line'] as const;
-export type SidebarChatItemLayout = (typeof SIDEBAR_CHAT_ITEM_LAYOUT_VALUES)[number];
 export type FileOpenPlacementPreference = 'same-window' | 'new-window' | 'dialog';
 export const FILE_OPEN_PLACEMENT_VALUES = [
 	'same-window',
@@ -121,10 +133,10 @@ export const HIDEABLE_TOOL_TYPE_VALUES: readonly HideableToolType[] = HIDEABLE_T
 );
 
 export interface LocalSettingsSnapshot {
-	theme: ThemeMode;
-	colorblindMode: boolean;
+	themePreference: ThemePreference;
 	overlayBackdropEffects: boolean;
 	autoExpandTools: boolean;
+	combineToolUseMessages: boolean;
 	alwaysExpandCliMessages: boolean;
 	showThinking: boolean;
 	allowDirectChats: boolean;
@@ -135,6 +147,7 @@ export interface LocalSettingsSnapshot {
 	steerWithCtrlEnter: boolean;
 	snippetTrigger: string;
 	chatMaxWidth: ChatMaxWidth;
+	workspaceWindowTitlebarHeightDeltaPx: number;
 	chatListAutohide: boolean;
 	chatListDock: ChatListDock;
 	sidebarVisible: boolean;
@@ -142,9 +155,14 @@ export interface LocalSettingsSnapshot {
 	sidebarGrouping: SidebarChatGrouping;
 	sidebarInactivityDuration: SidebarInactivityDuration;
 	sidebarGroupNestedProjectPaths: boolean;
-	sidebarChatItemLayout: SidebarChatItemLayout;
+	sidebarChatItemLayout: ChatItemLayout;
+	selectedChatBoardId: string | null;
+	chatBoardItemLayout: ChatItemLayout | null;
+	chatBoardActiveColumnByBoardId: Record<string, string>;
 	sidebarSortMode: SidebarSortMode;
+	sidebarSearchResultSort: ChatSearchSort;
 	codeEditorWordWrap: boolean;
+	codeEditorVimMode: boolean;
 	codeEditorLineNumbers: boolean;
 	codeEditorFontSize: string;
 	gitDiffFontSize: string;
@@ -155,7 +173,6 @@ export interface LocalSettingsSnapshot {
 	markdownViewerOpenPlacement: FileOpenPlacementPreference;
 	language: string;
 	hiddenToolTypes: HideableToolType[];
-	hiddenBashCommandPatterns: HiddenBashCommandPattern[];
 	globalShortcuts: GlobalShortcutOverrides;
 	completionSoundMode: CompletionSoundMode;
 	completionSoundVolume: number;
@@ -164,9 +181,9 @@ export interface LocalSettingsSnapshot {
 }
 
 type BooleanLocalSettingKey =
-	| 'colorblindMode'
 	| 'overlayBackdropEffects'
 	| 'autoExpandTools'
+	| 'combineToolUseMessages'
 	| 'alwaysExpandCliMessages'
 	| 'showThinking'
 	| 'allowDirectChats'
@@ -179,13 +196,14 @@ type BooleanLocalSettingKey =
 	| 'sidebarVisible'
 	| 'sidebarGroupNestedProjectPaths'
 	| 'codeEditorWordWrap'
+	| 'codeEditorVimMode'
 	| 'codeEditorLineNumbers';
 
 const DEFAULTS: LocalSettingsSnapshot = {
-	theme: 'system',
-	colorblindMode: false,
+	themePreference: DEFAULT_THEME_PREFERENCE,
 	overlayBackdropEffects: true,
 	autoExpandTools: false,
+	combineToolUseMessages: true,
 	alwaysExpandCliMessages: false,
 	showThinking: true,
 	allowDirectChats: false,
@@ -196,6 +214,7 @@ const DEFAULTS: LocalSettingsSnapshot = {
 	steerWithCtrlEnter: true,
 	snippetTrigger: DEFAULT_SNIPPET_TRIGGER,
 	chatMaxWidth: 'none',
+	workspaceWindowTitlebarHeightDeltaPx: 0,
 	chatListAutohide: false,
 	chatListDock: DEFAULT_CHAT_LIST_DOCK,
 	sidebarVisible: true,
@@ -204,8 +223,13 @@ const DEFAULTS: LocalSettingsSnapshot = {
 	sidebarInactivityDuration: '3-days',
 	sidebarGroupNestedProjectPaths: false,
 	sidebarChatItemLayout: 'compact',
+	selectedChatBoardId: null,
+	chatBoardItemLayout: null,
+	chatBoardActiveColumnByBoardId: {},
 	sidebarSortMode: 'manual',
+	sidebarSearchResultSort: 'relevance',
 	codeEditorWordWrap: false,
+	codeEditorVimMode: false,
 	codeEditorLineNumbers: true,
 	codeEditorFontSize: '12',
 	gitDiffFontSize: '12',
@@ -216,7 +240,6 @@ const DEFAULTS: LocalSettingsSnapshot = {
 	markdownViewerOpenPlacement: 'same-window',
 	language: 'en',
 	hiddenToolTypes: [],
-	hiddenBashCommandPatterns: [],
 	globalShortcuts: {},
 	completionSoundMode: 'off',
 	completionSoundVolume: 0.7,
@@ -252,13 +275,6 @@ function parseCompletionSoundVisibility(value: unknown): CompletionSoundVisibili
 		: DEFAULTS.completionSoundVisibility;
 }
 
-function parseTheme(value: unknown): ThemeMode {
-	if (typeof value === 'string' && (value === 'dark' || value === 'light' || value === 'system')) {
-		return value;
-	}
-	return DEFAULTS.theme;
-}
-
 export function isChatMaxWidth(value: unknown): value is ChatMaxWidth {
 	return typeof value === 'string' && CHAT_MAX_WIDTH_VALUES.includes(value as ChatMaxWidth);
 }
@@ -272,10 +288,26 @@ function parseSidebarWidth(value: unknown): number {
 	return DEFAULTS.sidebarWidth;
 }
 
+function parseWorkspaceWindowTitlebarHeightDeltaPx(value: unknown): number {
+	if (typeof value !== 'number' || !Number.isFinite(value)) {
+		return DEFAULTS.workspaceWindowTitlebarHeightDeltaPx;
+	}
+	return Math.min(
+		WORKSPACE_WINDOW_TITLEBAR_HEIGHT_DELTA_MAX_PX,
+		Math.max(WORKSPACE_WINDOW_TITLEBAR_HEIGHT_DELTA_MIN_PX, Math.round(value)),
+	);
+}
+
 function parseSidebarSortMode(value: unknown): SidebarSortMode {
 	return typeof value === 'string' && SIDEBAR_SORT_MODE_VALUES.includes(value as SidebarSortMode)
 		? (value as SidebarSortMode)
 		: DEFAULTS.sidebarSortMode;
+}
+
+function parseSidebarSearchResultSort(value: unknown): ChatSearchSort {
+	return typeof value === 'string' && CHAT_SEARCH_SORT_VALUES.includes(value as ChatSearchSort)
+		? (value as ChatSearchSort)
+		: DEFAULTS.sidebarSearchResultSort;
 }
 
 function parseSidebarChatGrouping(value: unknown): SidebarChatGrouping {
@@ -296,11 +328,20 @@ function parseSidebarInactivityDuration(value: unknown): SidebarInactivityDurati
 	return isSidebarInactivityDuration(value) ? value : DEFAULTS.sidebarInactivityDuration;
 }
 
-function parseSidebarChatItemLayout(value: unknown): SidebarChatItemLayout {
-	return typeof value === 'string' &&
-		SIDEBAR_CHAT_ITEM_LAYOUT_VALUES.includes(value as SidebarChatItemLayout)
-		? (value as SidebarChatItemLayout)
-		: DEFAULTS.sidebarChatItemLayout;
+function parseSidebarChatItemLayout(value: unknown): ChatItemLayout {
+	return parseStoredChatItemLayout(value) ?? DEFAULTS.sidebarChatItemLayout;
+}
+
+function parseChatBoardActiveColumns(value: unknown): Record<string, string> {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+	return Object.fromEntries(
+		Object.entries(value)
+			.filter(
+				(entry): entry is [string, string] =>
+					isChatBoardId(entry[0]) && isChatBoardColumnId(entry[1]),
+			)
+			.slice(-CHAT_BOARD_MAX_COUNT),
+	);
 }
 
 export function isFileOpenPlacement(value: unknown): value is FileOpenPlacementPreference {
@@ -326,29 +367,18 @@ function normalizeHiddenToolTypes(value: unknown): HideableToolType[] {
 	);
 }
 
-function hiddenBashCommandPatternsEqual(
-	left: readonly HiddenBashCommandPattern[],
-	right: readonly HiddenBashCommandPattern[],
-): boolean {
-	return (
-		left === right ||
-		(left.length === right.length &&
-			left.every(
-				(pattern, index) =>
-					pattern.pattern === right[index].pattern && pattern.mode === right[index].mode,
-			))
-	);
-}
-
 function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 	return {
-		theme: parseTheme(parsed.theme),
-		colorblindMode: parseBoolean(parsed.colorblindMode, DEFAULTS.colorblindMode),
+		themePreference: parseThemePreference(parsed.themePreference),
 		overlayBackdropEffects: parseBoolean(
 			parsed.overlayBackdropEffects,
 			DEFAULTS.overlayBackdropEffects,
 		),
 		autoExpandTools: parseBoolean(parsed.autoExpandTools, DEFAULTS.autoExpandTools),
+		combineToolUseMessages: parseBoolean(
+			parsed.combineToolUseMessages,
+			DEFAULTS.combineToolUseMessages,
+		),
 		alwaysExpandCliMessages: parseBoolean(
 			parsed.alwaysExpandCliMessages,
 			DEFAULTS.alwaysExpandCliMessages,
@@ -362,21 +392,34 @@ function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 		steerWithCtrlEnter: parseBoolean(parsed.steerWithCtrlEnter, DEFAULTS.steerWithCtrlEnter),
 		snippetTrigger: normalizeSnippetTrigger(parsed.snippetTrigger),
 		chatMaxWidth: parseChatMaxWidth(parsed.chatMaxWidth),
+		workspaceWindowTitlebarHeightDeltaPx: parseWorkspaceWindowTitlebarHeightDeltaPx(
+			parsed.workspaceWindowTitlebarHeightDeltaPx,
+		),
 		chatListAutohide: parseBoolean(parsed.chatListAutohide, DEFAULTS.chatListAutohide),
 		chatListDock: normalizeChatListDock(parsed.chatListDock),
 		sidebarVisible: parseBoolean(parsed.sidebarVisible, DEFAULTS.sidebarVisible),
 		sidebarWidth: parseSidebarWidth(parsed.sidebarWidth),
 		sidebarGrouping: parseSidebarChatGrouping(parsed.sidebarGrouping),
-		sidebarInactivityDuration: parseSidebarInactivityDuration(
-			parsed.sidebarInactivityDuration,
-		),
+		sidebarInactivityDuration: parseSidebarInactivityDuration(parsed.sidebarInactivityDuration),
 		sidebarGroupNestedProjectPaths: parseBoolean(
 			parsed.sidebarGroupNestedProjectPaths,
 			DEFAULTS.sidebarGroupNestedProjectPaths,
 		),
 		sidebarChatItemLayout: parseSidebarChatItemLayout(parsed.sidebarChatItemLayout),
+		selectedChatBoardId: isChatBoardId(parsed.selectedChatBoardId)
+			? parsed.selectedChatBoardId
+			: null,
+		chatBoardItemLayout:
+			parsed.chatBoardItemLayout === null
+				? null
+				: parseStoredChatItemLayout(parsed.chatBoardItemLayout),
+		chatBoardActiveColumnByBoardId: parseChatBoardActiveColumns(
+			parsed.chatBoardActiveColumnByBoardId,
+		),
 		sidebarSortMode: parseSidebarSortMode(parsed.sidebarSortMode),
+		sidebarSearchResultSort: parseSidebarSearchResultSort(parsed.sidebarSearchResultSort),
 		codeEditorWordWrap: parseBoolean(parsed.codeEditorWordWrap, DEFAULTS.codeEditorWordWrap),
+		codeEditorVimMode: parseBoolean(parsed.codeEditorVimMode, DEFAULTS.codeEditorVimMode),
 		codeEditorLineNumbers: parseBoolean(
 			parsed.codeEditorLineNumbers,
 			DEFAULTS.codeEditorLineNumbers,
@@ -402,9 +445,6 @@ function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 		),
 		language: parseString(parsed.language, DEFAULTS.language),
 		hiddenToolTypes: normalizeHiddenToolTypes(parsed.hiddenToolTypes),
-		hiddenBashCommandPatterns: normalizeHiddenBashCommandPatterns(
-			parsed.hiddenBashCommandPatterns,
-		),
 		globalShortcuts: sanitizeGlobalShortcutOverrides(parsed.globalShortcuts),
 		completionSoundMode: parseCompletionSoundMode(parsed.completionSoundMode),
 		completionSoundVolume: parseCompletionSoundVolume(parsed.completionSoundVolume),
@@ -437,10 +477,10 @@ function persistLocalSettings(snapshot: LocalSettingsSnapshot): void {
 }
 
 export class LocalSettingsStore {
-	theme = $state<ThemeMode>(DEFAULTS.theme);
-	colorblindMode = $state(DEFAULTS.colorblindMode);
+	themePreference = $state<ThemePreference>(DEFAULTS.themePreference);
 	overlayBackdropEffects = $state(DEFAULTS.overlayBackdropEffects);
 	autoExpandTools = $state(DEFAULTS.autoExpandTools);
+	combineToolUseMessages = $state(DEFAULTS.combineToolUseMessages);
 	alwaysExpandCliMessages = $state(DEFAULTS.alwaysExpandCliMessages);
 	showThinking = $state(DEFAULTS.showThinking);
 	allowDirectChats = $state(DEFAULTS.allowDirectChats);
@@ -451,18 +491,22 @@ export class LocalSettingsStore {
 	steerWithCtrlEnter = $state(DEFAULTS.steerWithCtrlEnter);
 	snippetTrigger = $state(DEFAULTS.snippetTrigger);
 	chatMaxWidth = $state<ChatMaxWidth>(DEFAULTS.chatMaxWidth);
+	workspaceWindowTitlebarHeightDeltaPx = $state(DEFAULTS.workspaceWindowTitlebarHeightDeltaPx);
 	chatListAutohide = $state(DEFAULTS.chatListAutohide);
 	chatListDock = $state<ChatListDock>(DEFAULTS.chatListDock);
 	sidebarVisible = $state(DEFAULTS.sidebarVisible);
 	sidebarWidth = $state(DEFAULTS.sidebarWidth);
 	sidebarGrouping = $state<SidebarChatGrouping>(DEFAULTS.sidebarGrouping);
-	sidebarInactivityDuration = $state<SidebarInactivityDuration>(
-		DEFAULTS.sidebarInactivityDuration,
-	);
+	sidebarInactivityDuration = $state<SidebarInactivityDuration>(DEFAULTS.sidebarInactivityDuration);
 	sidebarGroupNestedProjectPaths = $state(DEFAULTS.sidebarGroupNestedProjectPaths);
-	sidebarChatItemLayout = $state<SidebarChatItemLayout>(DEFAULTS.sidebarChatItemLayout);
+	sidebarChatItemLayout = $state<ChatItemLayout>(DEFAULTS.sidebarChatItemLayout);
+	selectedChatBoardId = $state<string | null>(DEFAULTS.selectedChatBoardId);
+	chatBoardItemLayout = $state<ChatItemLayout | null>(DEFAULTS.chatBoardItemLayout);
+	chatBoardActiveColumnByBoardId = $state<Record<string, string>>({});
 	sidebarSortMode = $state<SidebarSortMode>(DEFAULTS.sidebarSortMode);
+	sidebarSearchResultSort = $state<ChatSearchSort>(DEFAULTS.sidebarSearchResultSort);
 	codeEditorWordWrap = $state(DEFAULTS.codeEditorWordWrap);
+	codeEditorVimMode = $state(DEFAULTS.codeEditorVimMode);
 	codeEditorLineNumbers = $state(DEFAULTS.codeEditorLineNumbers);
 	codeEditorFontSize = $state(DEFAULTS.codeEditorFontSize);
 	gitDiffFontSize = $state(DEFAULTS.gitDiffFontSize);
@@ -475,19 +519,15 @@ export class LocalSettingsStore {
 	);
 	language = $state(DEFAULTS.language);
 	hiddenToolTypes = $state<HideableToolType[]>(DEFAULTS.hiddenToolTypes);
-	hiddenBashCommandPatterns = $state<HiddenBashCommandPattern[]>(
-		DEFAULTS.hiddenBashCommandPatterns,
-	);
 	globalShortcuts = $state<GlobalShortcutOverrides>(DEFAULTS.globalShortcuts);
 	completionSoundMode = $state<CompletionSoundMode>(DEFAULTS.completionSoundMode);
 	completionSoundVolume = $state(DEFAULTS.completionSoundVolume);
-	completionSoundVisibility = $state<CompletionSoundVisibility>(
-		DEFAULTS.completionSoundVisibility,
-	);
+	completionSoundVisibility = $state<CompletionSoundVisibility>(DEFAULTS.completionSoundVisibility);
 	customCompletionSoundName = $state<string | null>(DEFAULTS.customCompletionSoundName);
 
 	#storageListener = (event: StorageEvent) => {
-		if (event.key !== LOCAL_STORAGE_KEYS.localSettings) return;
+		if (event.storageArea !== window.localStorage) return;
+		if (event.key !== null && event.key !== LOCAL_STORAGE_KEYS.localSettings) return;
 		this.#apply(readPersistedLocalSettings());
 	};
 
@@ -509,9 +549,6 @@ export class LocalSettingsStore {
 		const next = { ...this.snapshot(), [key]: value };
 		if (key === 'snippetTrigger') next.snippetTrigger = normalizeSnippetTrigger(value);
 		if (key === 'hiddenToolTypes') next.hiddenToolTypes = normalizeHiddenToolTypes(value);
-		if (key === 'hiddenBashCommandPatterns') {
-			next.hiddenBashCommandPatterns = normalizeHiddenBashCommandPatterns(value);
-		}
 		if (key === 'chatListDock') {
 			next.chatListDock = normalizeChatListDock(value);
 		}
@@ -520,6 +557,12 @@ export class LocalSettingsStore {
 		}
 		if (key === 'completionSoundVolume') {
 			next.completionSoundVolume = parseCompletionSoundVolume(value);
+		}
+		if (key === 'themePreference') {
+			next.themePreference = parseThemePreference(value);
+		}
+		if (key === 'workspaceWindowTitlebarHeightDeltaPx') {
+			next.workspaceWindowTitlebarHeightDeltaPx = parseWorkspaceWindowTitlebarHeightDeltaPx(value);
 		}
 		this.#apply(next);
 		persistLocalSettings(next);
@@ -541,25 +584,27 @@ export class LocalSettingsStore {
 		this.set('hiddenToolTypes', hiddenToolTypes);
 	}
 
-	addHiddenBashCommandPattern(pattern: HiddenBashCommandPattern): void {
-		this.set('hiddenBashCommandPatterns', [...this.hiddenBashCommandPatterns, pattern]);
-	}
-
-	removeHiddenBashCommandPattern(pattern: HiddenBashCommandPattern): void {
-		this.set(
-			'hiddenBashCommandPatterns',
-			this.hiddenBashCommandPatterns.filter(
-				(entry) => entry.pattern !== pattern.pattern || entry.mode !== pattern.mode,
+	pruneChatBoardActiveColumns(boards: readonly ChatBoard[]): void {
+		const columnsByBoardId = new Map(
+			boards.map((board) => [board.id, new Set(board.columns.map((column) => column.id))]),
+		);
+		const retained = Object.fromEntries(
+			Object.entries(this.chatBoardActiveColumnByBoardId).filter(([boardId, columnId]) =>
+				columnsByBoardId.get(boardId)?.has(columnId),
 			),
 		);
+		if (Object.keys(retained).length === Object.keys(this.chatBoardActiveColumnByBoardId).length) {
+			return;
+		}
+		this.set('chatBoardActiveColumnByBoardId', retained);
 	}
 
 	snapshot(): LocalSettingsSnapshot {
 		return {
-			theme: this.theme,
-			colorblindMode: this.colorblindMode,
+			themePreference: this.themePreference,
 			overlayBackdropEffects: this.overlayBackdropEffects,
 			autoExpandTools: this.autoExpandTools,
+			combineToolUseMessages: this.combineToolUseMessages,
 			alwaysExpandCliMessages: this.alwaysExpandCliMessages,
 			showThinking: this.showThinking,
 			allowDirectChats: this.allowDirectChats,
@@ -570,6 +615,7 @@ export class LocalSettingsStore {
 			steerWithCtrlEnter: this.steerWithCtrlEnter,
 			snippetTrigger: this.snippetTrigger,
 			chatMaxWidth: this.chatMaxWidth,
+			workspaceWindowTitlebarHeightDeltaPx: this.workspaceWindowTitlebarHeightDeltaPx,
 			chatListAutohide: this.chatListAutohide,
 			chatListDock: this.chatListDock,
 			sidebarVisible: this.sidebarVisible,
@@ -578,8 +624,13 @@ export class LocalSettingsStore {
 			sidebarInactivityDuration: this.sidebarInactivityDuration,
 			sidebarGroupNestedProjectPaths: this.sidebarGroupNestedProjectPaths,
 			sidebarChatItemLayout: this.sidebarChatItemLayout,
+			selectedChatBoardId: this.selectedChatBoardId,
+			chatBoardItemLayout: this.chatBoardItemLayout,
+			chatBoardActiveColumnByBoardId: { ...this.chatBoardActiveColumnByBoardId },
 			sidebarSortMode: this.sidebarSortMode,
+			sidebarSearchResultSort: this.sidebarSearchResultSort,
 			codeEditorWordWrap: this.codeEditorWordWrap,
+			codeEditorVimMode: this.codeEditorVimMode,
 			codeEditorLineNumbers: this.codeEditorLineNumbers,
 			codeEditorFontSize: this.codeEditorFontSize,
 			gitDiffFontSize: this.gitDiffFontSize,
@@ -590,7 +641,6 @@ export class LocalSettingsStore {
 			markdownViewerOpenPlacement: this.markdownViewerOpenPlacement,
 			language: this.language,
 			hiddenToolTypes: this.hiddenToolTypes,
-			hiddenBashCommandPatterns: this.hiddenBashCommandPatterns,
 			globalShortcuts: { ...this.globalShortcuts },
 			completionSoundMode: this.completionSoundMode,
 			completionSoundVolume: this.completionSoundVolume,
@@ -600,10 +650,10 @@ export class LocalSettingsStore {
 	}
 
 	#apply(snap: LocalSettingsSnapshot): void {
-		this.theme = snap.theme;
-		this.colorblindMode = snap.colorblindMode;
+		this.themePreference = snap.themePreference;
 		this.overlayBackdropEffects = snap.overlayBackdropEffects;
 		this.autoExpandTools = snap.autoExpandTools;
+		this.combineToolUseMessages = snap.combineToolUseMessages;
 		this.alwaysExpandCliMessages = snap.alwaysExpandCliMessages;
 		this.showThinking = snap.showThinking;
 		this.allowDirectChats = snap.allowDirectChats;
@@ -614,6 +664,7 @@ export class LocalSettingsStore {
 		this.steerWithCtrlEnter = snap.steerWithCtrlEnter;
 		this.snippetTrigger = snap.snippetTrigger;
 		this.chatMaxWidth = snap.chatMaxWidth;
+		this.workspaceWindowTitlebarHeightDeltaPx = snap.workspaceWindowTitlebarHeightDeltaPx;
 		this.chatListAutohide = snap.chatListAutohide;
 		this.chatListDock = snap.chatListDock;
 		this.sidebarVisible = snap.sidebarVisible;
@@ -622,8 +673,13 @@ export class LocalSettingsStore {
 		this.sidebarInactivityDuration = snap.sidebarInactivityDuration;
 		this.sidebarGroupNestedProjectPaths = snap.sidebarGroupNestedProjectPaths;
 		this.sidebarChatItemLayout = snap.sidebarChatItemLayout;
+		this.selectedChatBoardId = snap.selectedChatBoardId;
+		this.chatBoardItemLayout = snap.chatBoardItemLayout;
+		this.chatBoardActiveColumnByBoardId = { ...snap.chatBoardActiveColumnByBoardId };
 		this.sidebarSortMode = snap.sidebarSortMode;
+		this.sidebarSearchResultSort = snap.sidebarSearchResultSort;
 		this.codeEditorWordWrap = snap.codeEditorWordWrap;
+		this.codeEditorVimMode = snap.codeEditorVimMode;
 		this.codeEditorLineNumbers = snap.codeEditorLineNumbers;
 		this.codeEditorFontSize = snap.codeEditorFontSize;
 		this.gitDiffFontSize = snap.gitDiffFontSize;
@@ -634,14 +690,6 @@ export class LocalSettingsStore {
 		this.markdownViewerOpenPlacement = snap.markdownViewerOpenPlacement;
 		this.language = snap.language;
 		this.hiddenToolTypes = snap.hiddenToolTypes;
-		if (
-			!hiddenBashCommandPatternsEqual(
-				this.hiddenBashCommandPatterns,
-				snap.hiddenBashCommandPatterns,
-			)
-		) {
-			this.hiddenBashCommandPatterns = snap.hiddenBashCommandPatterns;
-		}
 		this.globalShortcuts = { ...snap.globalShortcuts };
 		this.completionSoundMode = snap.completionSoundMode;
 		this.completionSoundVolume = snap.completionSoundVolume;

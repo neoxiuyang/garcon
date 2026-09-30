@@ -1,6 +1,9 @@
 <script lang="ts">
+	import { setExecutorsTestContext } from '$lib/executors/__tests__/executors-test-context';
+	setExecutorsTestContext();
 	import PermissionRequestRow from '../PermissionRequestRow.svelte';
-	import { setAppShell, setChatSessions, setFileSessions } from '$lib/context';
+	import { setNotifications, setAppShell, setChatSessions, setFileSessions } from '$lib/context';
+	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
 	import { ConversationFeedItemState } from '../ConversationFeedItemState.svelte.js';
 	import { buildConversationVirtualFeedModel } from '../conversation-feed-virtual-items.js';
 	import type { PermissionDecisionPayload } from '$shared/chat-command-contracts';
@@ -17,6 +20,7 @@
 
 	let { onDecision }: Props = $props();
 	setCanonicalWorkspaceLayout();
+	setNotifications(createNotificationsStore());
 
 	const timestamp = '2026-08-15T00:00:00.000Z';
 	const itemState = new ConversationFeedItemState();
@@ -25,8 +29,11 @@
 		permissionRequest('occurrence-two', 'Second'),
 	];
 	const model = buildConversationVirtualFeedModel({
+		combineToolUseMessages: false,
+		expandedToolMemberIds: new Set(),
+		protectedVirtualKeys: [],
 		showRefreshError: false,
-		showEarlierBoundary: false,
+		earlierBoundary: 'hidden',
 		showLaterBoundary: false,
 		reserveComposerTraySpace: false,
 		transcriptViewId: 'view-1',
@@ -39,6 +46,9 @@
 	setChatSessions({
 		get selectedChat() {
 			return { id: 'chat-1', projectPath: '/workspace/project' };
+		},
+		get byId() {
+			return {};
 		},
 	} as never);
 	setFileSessions({

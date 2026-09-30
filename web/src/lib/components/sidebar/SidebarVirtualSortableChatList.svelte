@@ -30,7 +30,7 @@
 	import {
 		SidebarChatReorderState,
 		type SidebarChatReorderRequest,
-	} from './sidebar-chat-reorder-state.svelte';
+	} from './sidebar-chat-reorder-state.svelte.ts';
 	import {
 		getSidebarChatDragData,
 		getSidebarChatDropTargetData,
@@ -44,6 +44,7 @@
 	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
 	import type { ChatSessionRecord } from '$lib/types/chat-session';
 	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
+	import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy.js';
 	import { SidebarVirtualChatListController } from './SidebarVirtualChatListController.svelte.js';
 	import { SidebarWorkspaceChatDragBridge } from './sidebar-workspace-chat-drag-bridge.js';
 
@@ -67,13 +68,14 @@
 		onStartRenameChat: (chat: ChatSessionRecord) => void;
 		onTogglePinned: (chatId: string) => void;
 		onToggleArchive: (chatId: string) => void;
+		isArchiveMutationPending?: (chatId: string) => boolean;
 		onShowDetails: (chat: ChatSessionRecord) => void;
 		onForkChat: (sourceChatId: string) => void;
 		onShareChat: (chat: ChatSessionRecord) => void;
 		onTagClick?: (tag: string) => void;
 		onManageTags?: (chat: ChatSessionRecord) => void;
 		onOpenInNewWindow?: (chatId: string, edge?: WorkspaceWindowEdge) => void;
-		newWindowBlocked?: boolean;
+		newWindowEdges: WorkspaceSplitAdmissions;
 		onToggleProjectCollapsed?: (projectKey: string) => void;
 		onEnterMultiSelect?: (chatId: string) => void;
 		onMultiSelectToggle?: (chatId: string, shiftKey: boolean) => void;
@@ -100,13 +102,14 @@
 		onStartRenameChat,
 		onTogglePinned,
 		onToggleArchive,
+		isArchiveMutationPending = () => false,
 		onShowDetails,
 		onForkChat,
 		onShareChat,
 		onTagClick,
 		onManageTags,
 		onOpenInNewWindow,
-		newWindowBlocked = false,
+		newWindowEdges,
 		onToggleProjectCollapsed,
 		onEnterMultiSelect,
 		onMultiSelectToggle,
@@ -931,13 +934,14 @@
 							{onStartRenameChat}
 							{onTogglePinned}
 							{onToggleArchive}
+							isArchiveMutationPending={isArchiveMutationPending(row.chat.id)}
 							{onShowDetails}
 							{onForkChat}
 							{onShareChat}
 							{onTagClick}
 							{onManageTags}
 							{onOpenInNewWindow}
-							{newWindowBlocked}
+							{newWindowEdges}
 							{onEnterMultiSelect}
 							{onMultiSelectToggle}
 							onMoveToTop={getMoveToTop(row)}

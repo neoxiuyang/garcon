@@ -20,6 +20,8 @@
 
 	const lazySettings = () => import('../settings/Settings.svelte');
 	const lazyScheduledPrompts = () => import('../settings/ScheduledPromptsDialog.svelte');
+	const lazyPreambles = () => import('../preambles/PreamblesDialog.svelte');
+	const lazyChatPreambleSelection = () => import('../preambles/ChatPreambleSelectionDialog.svelte');
 	const lazySnippets = () => import('../snippets/SnippetsDialog.svelte');
 	const lazyOnboardingWizard = () => import('../onboarding/OnboardingWizard.svelte');
 	import {
@@ -28,33 +30,40 @@
 		getAppShell,
 		getWs,
 		getLocalSettings,
+		getRemoteSettings,
 		getMinuteClock,
 		getNotifications,
 		getSidebarSearch,
 		getSidebarProjectCollapse,
-		getGhCapability,
 		getWorkspaceCoordinator,
+		getSingletonSurfaces,
 		getTransientLayers,
 		setChatDrafts,
 	} from '$lib/context';
 	import * as m from '$lib/paraglide/messages.js';
 	import { WsConnectionNotificationPresenter } from '$lib/ws/connection-notifications';
 	import { restoreChatIdForBareRoute, selectedChatIdFromRoute } from './app-shell-route';
+	import { selectedTicketFromUrl } from '$lib/tickets/catalog/ticket-deep-link.js';
 	import { resolveAdjacentChatId, shouldSynchronizeFocusedChat } from './app-shell-chat-navigation';
 	import NewChatDialog from '../chat/NewChatDialog.svelte';
-	import FileDialogHost from '../files/FileDialogHost.svelte';
 	import FileDirtyUnloadGuard from '../files/FileDirtyUnloadGuard.svelte';
 	import WorkspaceCloseGuard from '$lib/components/workspace/WorkspaceCloseGuard.svelte';
 	import { computeMobileViewportMetrics } from './mobile-viewport';
 	import { ChatActionController } from '$lib/components/chat/chat-action-controller.svelte';
 	import { ChatActionDialogsState } from '$lib/components/chat/chat-action-dialogs-state.svelte';
 	import ChatActionDialogs from '$lib/components/chat/ChatActionDialogs.svelte';
+	import HandoffForkDialog from '$lib/components/chat/HandoffForkDialog.svelte';
 	import ChatProjectPathDialog from '$lib/components/chat/ChatProjectPathDialog.svelte';
 	import ShareChatDialog from '$lib/components/chat/ShareChatDialog.svelte';
 	import SidebarTagDialog from '$lib/components/sidebar/SidebarTagDialog.svelte';
+	import SidebarSearchDialogs from '$lib/components/sidebar/SidebarSearchDialogs.svelte';
+	import type {
+		SearchResultNavigationPort,
+		SearchResultSelection,
+	} from '$lib/sidebar/search/search-result-navigation-controller.js';
 	import { buildSidebarDisplayChatIds } from '$lib/components/sidebar/sidebar-row-model';
 	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
-	import { windowNodeById } from '$lib/workspace/window-tree.js';
+	import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy.js';
 	import { ChatDraftStore } from '$lib/chat/composer/chat-draft-store.svelte.js';
 	import { AppShellChatNavigationController } from './app-shell-chat-navigation-controller.svelte.js';
 	import { ChatListAutohideState } from './chat-list-autohide-state.svelte.js';
@@ -66,11 +75,14 @@
 	const appShell = getAppShell();
 	const ws = getWs();
 	const localSettings = getLocalSettings();
+	const remoteSettings = getRemoteSettings();
 	const notifications = getNotifications();
+	const singletonSurfaces = getSingletonSurfaces();
+	const routeTicketId = $derived(selectedTicketFromUrl(page.url));
+	let handledTicketLink: string | null = null;
 	const sidebarSearch = getSidebarSearch();
 	const projectCollapse = getSidebarProjectCollapse();
 	const minuteClock = getMinuteClock();
-	const ghCapability = getGhCapability();
 	const workspace = getWorkspaceCoordinator();
 	const transientLayers = getTransientLayers();
 	const hoverCapability = new MediaQuery(HOVER_CAPABLE_MEDIA_QUERY);
@@ -80,6 +92,20 @@
 		notifications,
 	});
 	const chatActionDialogs = new ChatActionDialogsState();
+	const displayedSidebarChatIds = $derived.by(() =>
+		buildSidebarDisplayChatIds({
+			displayedChats: sidebarSearch.filteredChats,
+			grouping: localSettings.sidebarGrouping,
+			currentTime: minuteClock.currentTime,
+			inactivityDuration: localSettings.sidebarInactivityDuration,
+			sortMode: localSettings.sidebarSortMode,
+			pinnedInsertPosition: remoteSettings.snapshot?.ui?.pinnedInsertPosition ?? 'top',
+			isChatOptimisticallyArchived: (chatId) => sessions.isChatOptimisticallyArchived(chatId),
+			optimisticArchiveOrder: sessions.orderedChats,
+			groupNestedProjectPaths: localSettings.sidebarGroupNestedProjectPaths,
+			collapsedProjectKeys: projectCollapse.collapsedProjectKeys,
+		}),
+	);
 	let mobileSidebarFocusReturnTarget: HTMLElement | null = null;
 	const mobileSidebarLayer = transientLayerAttachment({
 		registry: transientLayers,
@@ -96,19 +122,31 @@
 		get chats() {
 			return sessions.orderedChats;
 		},
+		get displayedChatIds() {
+			return displayedSidebarChatIds;
+		},
 		get selectedChatId() {
 			return sessions.selectedChatId;
 		},
+		projectPathRevision: (chatId) => sessions.projectPathRevision(chatId),
 		onQuietRefresh: quietRefresh,
+		isArchiveMutationPending: (chatId) => sessions.isArchiveMutationPending(chatId),
+		startArchivingChats: (chatIds) => sessions.startArchivingChats(chatIds),
+		startUnarchivingChats: (chatIds) => sessions.startUnarchivingChats(chatIds),
 		onSelectChat: handleChatSelect,
 		onNewChat: handleNewChat,
 		onDeleteChat: handleChatDelete,
 		onRenameChat: handleChatRenamed,
 		onProjectPathUpdated: handleChatProjectPathUpdated,
 		onUpsertServerChat: (entry) => sessions.upsertServerChat(entry),
+		replaceChatTags: (input) => sessions.replaceChatTags(input),
 		onReloadChat: handleReloadChat,
 		notifyError(message) {
 			notifications.error(message);
+		},
+		showProgress(key, message) {
+			notifications.info(message, { key, timeoutMs: null });
+			return () => notifications.dismissKey(key);
 		},
 		requestComposerFocus() {
 			appShell.requestComposerFocus();
@@ -119,12 +157,21 @@
 	});
 
 	let isMobile = $derived(workspace.isMobile);
+	let viewportWidth = $state<number>();
+	const mobileBreakpointMatches = $derived(
+		viewportWidth === undefined ? undefined : viewportWidth <= 768,
+	);
 	let mobileAppHeight = $state<number | null>(null);
 	let mobileViewportBaselineHeight = $state<number | null>(null);
 	let mobileKeyboardVisible = $state(false);
 	let reloadSelectedChatFn = $state<((chatId: string) => Promise<void>) | null>(null);
+	let searchResultNavigation: SearchResultNavigationPort | null = null;
+	let searchSelectionVersion = 0;
 	const workspaceFullscreen = $derived(
 		!isMobile && workspace.layout.snapshot.fullscreenWindowId !== null,
+	);
+	const newWindowEdges = $derived<WorkspaceSplitAdmissions>(
+		workspace.resolveSplitAdmissions(workspace.currentWindowId),
 	);
 	const hideLeftSidebar = $derived(workspaceFullscreen);
 	const chatListAutohideActive = $derived(
@@ -145,8 +192,6 @@
 		if (surface?.type === 'terminal' || surface?.type === 'terminal-launcher') return 'terminal';
 		if (surface?.type === 'chat') return 'chat';
 		if (surface?.type === 'singleton') {
-			if (surface.kind === 'pull-requests') return 'pull-requests';
-			if (surface.kind === 'chat-map') return 'chat-map';
 			if (surface.kind === 'git' || surface.kind === 'files') {
 				return surface.kind;
 			}
@@ -157,6 +202,11 @@
 		mobileActiveDescriptor?.type === 'file' ||
 			(mobileActiveDescriptor?.type === 'singleton' &&
 				(mobileActiveDescriptor.kind === 'commit' ||
+					mobileActiveDescriptor.kind === 'chat-map' ||
+					mobileActiveDescriptor.kind === 'chat-canvas' ||
+					mobileActiveDescriptor.kind === 'pull-requests' ||
+					mobileActiveDescriptor.kind === 'chat-board' ||
+					mobileActiveDescriptor.kind === 'tickets' ||
 					mobileActiveDescriptor.kind === 'git-history' ||
 					mobileActiveDescriptor.kind === 'git-compare')),
 	);
@@ -169,17 +219,6 @@
 			: 16,
 	);
 	const sidebarMounted = $derived(!isMobile || appShell.sidebarOpen);
-	const displayedSidebarChatIds = $derived.by(() =>
-		buildSidebarDisplayChatIds({
-			displayedChats: sidebarSearch.filteredChats,
-			grouping: localSettings.sidebarGrouping,
-			currentTime: minuteClock.currentTime,
-			inactivityDuration: localSettings.sidebarInactivityDuration,
-			sortMode: localSettings.sidebarSortMode,
-			groupNestedProjectPaths: localSettings.sidebarGroupNestedProjectPaths,
-			collapsedProjectKeys: projectCollapse.collapsedProjectKeys,
-		}),
-	);
 	const chatNavigation = new AppShellChatNavigationController({
 		get routeChatId() {
 			return page.params.id as string | undefined;
@@ -192,6 +231,9 @@
 		},
 		get currentWindowId() {
 			return workspace.currentWindowId;
+		},
+		get focusedChatId() {
+			return workspace.focusedChatId;
 		},
 		hasChat: (chatId) => sessions.hasChat(chatId),
 		showChatInCurrentWindow: (chatId) => workspace.showChatInCurrentWindow(chatId),
@@ -211,6 +253,31 @@
 	});
 
 	$effect(() => {
+		const id = routeTicketId;
+		if (!id) {
+			handledTicketLink = null;
+			return;
+		}
+		if (id === handledTicketLink) return;
+		handledTicketLink = id;
+		let canceled = false;
+		untrack(() => {
+			void workspace
+				.openSingletonAsTab('tickets', workspace.currentWindowId)
+				.then(() => {
+					if (!canceled) singletonSurfaces.tickets().select(id);
+				})
+				.catch((error) =>
+					notifications.error(error instanceof Error ? error.message : m.workspace_open_failed()),
+				);
+		});
+		return () => {
+			canceled = true;
+		};
+	});
+
+	$effect(() => {
+		if (routeTicketId) return;
 		const chatId = page.params.id as string | undefined;
 		const selectedChatId = selectedChatIdFromRoute(page.url.pathname, chatId);
 		if (selectedChatId === undefined) return;
@@ -218,6 +285,7 @@
 	});
 
 	$effect(() => {
+		if (routeTicketId) return;
 		const lastSelectedChatId = sessions.lastSelectedChatId;
 		const target = restoreChatIdForBareRoute({
 			pathname: page.url.pathname,
@@ -233,12 +301,7 @@
 
 	$effect(() => {
 		const currentWindowId = workspace.currentWindowId;
-		const currentSnapshot = workspace.layout.snapshot;
-		const resolvedActiveId = isMobile
-			? currentSnapshot.mobileActiveSurfaceId
-			: windowNodeById(currentSnapshot.desktopRoot, currentWindowId)?.tabs.activeId;
-		const surface = resolvedActiveId ? currentSnapshot.surfaces[resolvedActiveId] : null;
-		const chatId = surface?.type === 'chat' ? surface.chatId : null;
+		const chatId = workspace.focusedChatId;
 		if (
 			!chatId ||
 			!shouldSynchronizeFocusedChat({
@@ -263,33 +326,37 @@
 	});
 
 	$effect(() => {
-		if (typeof window === 'undefined') return;
-		const mql = window.matchMedia('(max-width: 768px)');
+		const matches = mobileBreakpointMatches;
+		if (matches === undefined) return;
+		let cancelled = false;
+		let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-		function applyBreakpoint(matches: boolean): void {
-			if (matches) void workspace.enterMobilePresentation();
-			else {
-				void workspace.exitMobilePresentation();
-				appShell.setSidebarOpen(false);
-			}
+		function transitionBreakpoint(matches: boolean): Promise<void> {
+			if (matches) return workspace.enterMobilePresentation();
+			const transition = workspace.exitMobilePresentation();
+			appShell.setSidebarOpen(false);
+			return transition;
 		}
 
-		applyBreakpoint(mql.matches);
+		void untrack(() => transitionBreakpoint(matches)).catch(() => {
+			if (cancelled) return;
+			retryTimer = setTimeout(() => {
+				retryTimer = null;
+				if (cancelled) return;
+				void untrack(() => transitionBreakpoint(matches)).catch(() => undefined);
+			}, 0);
+		});
 
-		function onChange(e: MediaQueryListEvent) {
-			applyBreakpoint(e.matches);
-		}
-
-		function onResize(): void {
-			applyBreakpoint(mql.matches);
-		}
-
-		mql.addEventListener('change', onChange);
-		window.addEventListener('resize', onResize);
 		return () => {
-			mql.removeEventListener('change', onChange);
-			window.removeEventListener('resize', onResize);
+			cancelled = true;
+			if (retryTimer) clearTimeout(retryTimer);
 		};
+	});
+
+	// A mobile drawer remount must reopen on the chat list, not on the
+	// search dialog cluster that outlived the previous drawer instance.
+	$effect(() => {
+		if (isMobile && !appShell.sidebarOpen) sidebarSearch.resetDialogs();
 	});
 
 	// Tracks virtual keyboard height via visualViewport for mobile layout.
@@ -355,7 +422,39 @@
 	});
 
 	function handleChatSelect(chatId: string): void {
+		cancelSearchResultNavigation();
 		void chatNavigation.showChatInCurrentWindow(chatId, { navigate: true });
+	}
+
+	function cancelSearchResultNavigation(): void {
+		searchSelectionVersion++;
+		searchResultNavigation?.cancel();
+	}
+
+	function handleRegisterSearchNavigation(port: SearchResultNavigationPort): () => void {
+		searchResultNavigation = port;
+		return () => {
+			port.cancel();
+			if (searchResultNavigation === port) {
+				searchSelectionVersion++;
+				searchResultNavigation = null;
+			}
+		};
+	}
+
+	async function handleSearchResultSelect(selection: SearchResultSelection): Promise<void> {
+		cancelSearchResultNavigation();
+		const version = searchSelectionVersion;
+		const port = searchResultNavigation;
+		if (isMobile) closeMobileSidebar();
+		// Completes dialog and drawer focus restoration before navigation owns focus.
+		await tick();
+		if (version !== searchSelectionVersion || port !== searchResultNavigation) return;
+		if (!port) {
+			notifications.error(m.sidebar_search_target_failed());
+			return;
+		}
+		await port.open(selection);
 	}
 
 	function handleOpenChatInNewWindow(chatId: string, edge?: WorkspaceWindowEdge): void {
@@ -419,7 +518,7 @@
 
 	async function handleReloadChat(chatId: string): Promise<void> {
 		if (!reloadSelectedChatFn) {
-			throw new Error(m.sidebar_chats_reload_failed());
+			throw new Error(m.sidebar_chats_reload_view_unavailable());
 		}
 		await reloadSelectedChatFn(chatId);
 		await quietRefresh();
@@ -472,11 +571,8 @@
 		closeMobileSidebar();
 	}
 
-	function handleChatProjectPathUpdated(
-		chatId: string,
-		patch: { projectPath: string; effectiveProjectKey: string },
-	): void {
-		sessions.patchChat(chatId, patch);
+	function handleChatProjectPathUpdated(chatId: string, patch: { projectPath: string }): void {
+		sessions.patchChat(chatId, { projectPath: patch.projectPath });
 	}
 
 	function requestDeleteChat(chat: ChatSessionRecord): void {
@@ -504,8 +600,12 @@
 		chatActionDialogs.requestTags(chat, m.sidebar_chats_new_chat());
 	}
 
-	async function confirmChatTags(chatId: string, tags: string[]): Promise<void> {
-		await chatActionController.updateTags(chatId, tags);
+	async function confirmChatTags(
+		chatId: string,
+		baseTags: readonly string[],
+		tags: string[],
+	): Promise<void> {
+		await chatActionController.updateTags(chatId, baseTags, tags);
 		chatActionDialogs.closeTagDialog();
 	}
 
@@ -515,6 +615,9 @@
 		requestDetails: requestDetailsChat,
 		requestShare: requestShareChat,
 		requestProjectPath: requestProjectPathChat,
+		configurePreambles(chat: ChatSessionRecord, transcriptViewId: string): void {
+			appShell.openChatPreambleSelection(chat.id, transcriptViewId);
+		},
 		fork(chat: ChatSessionRecord): void {
 			void chatActionController.forkChat(chat.id);
 		},
@@ -604,6 +707,10 @@
 		onRequestRenameChat={requestRenameChat}
 		onTogglePinned={(id) => chatActionController.togglePinned(id)}
 		onToggleArchive={(id) => chatActionController.toggleArchive(id)}
+		isArchiveMutationPending={(id) => sessions.isArchiveMutationPending(id)}
+		isChatOptimisticallyArchived={(id) => sessions.isChatOptimisticallyArchived(id)}
+		startArchivingChats={(chatIds) => sessions.startArchivingChats(chatIds)}
+		startUnarchivingChats={(chatIds) => sessions.startUnarchivingChats(chatIds)}
 		onShowDetails={requestDetailsChat}
 		onForkChat={(id) => chatActionController.forkChat(id)}
 		onShareChat={requestShareChat}
@@ -612,8 +719,10 @@
 		chatListAutohideAvailable={hoverCapability.current}
 		onChatListAutohideChange={handleChatListAutohideChange}
 		onShowScheduledPrompts={() => appShell.openScheduledPrompts()}
+		onShowPreambles={() => appShell.openPreambles()}
+		onShowSnippets={() => appShell.openSnippets()}
 		onShowSettings={() => appShell.openSettings()}
-		newWindowBlocked={!workspace.canOpenNewWindow}
+		{newWindowEdges}
 	/>
 {/snippet}
 
@@ -686,6 +795,8 @@
 	</div>
 {/snippet}
 
+<svelte:window bind:innerWidth={viewportWidth} />
+
 <div
 	class="flex w-screen overflow-hidden bg-background text-foreground"
 	class:mobile-shell={isMobile}
@@ -731,13 +842,13 @@
 				<WorkspaceRoot
 					{isMobile}
 					onRegisterReload={handleRegisterReload}
+					onRegisterSearchNavigation={handleRegisterSearchNavigation}
 					chatActions={workspaceChatActions}
 				/>
 			</div>
 			{#if isMobile && !mobileKeyboardVisible && !mobileTransientSurface}
 				<BottomTabBar
 					activeItem={mobileActiveTab}
-					pullRequestsAvailable={ghCapability.available}
 					onTabChange={handleMobileTabChange}
 					onMenuClick={toggleMobileSidebar}
 				/>
@@ -745,6 +856,8 @@
 		</div>
 	</div>
 </div>
+
+<SidebarSearchDialogs chats={sessions.orderedChats} onSelectResult={handleSearchResultSelect} />
 
 <ChatActionDialogs
 	chatDeleteConfirmation={chatActionDialogs.chatDeleteConfirmation}
@@ -761,19 +874,32 @@
 	onCloseDetails={() => chatActionDialogs.closeDetails()}
 />
 
+<HandoffForkDialog
+	open={chatActionController.handoffForkConfirmation.isOpen}
+	onCancel={() => chatActionController.handoffForkConfirmation.cancel()}
+	onConfirm={() => chatActionController.handoffForkConfirmation.confirm()}
+/>
+
 <ChatProjectPathDialog
 	projectPathDialog={chatActionDialogs.chatProjectPathDialog}
 	projectBasePath={appShell.projectBasePath}
 	{isMobile}
 	onClose={() => chatActionDialogs.closeProjectPathDialog()}
-	onConfirm={(chatId, projectPath) => chatActionController.updateProjectPath(chatId, projectPath)}
+	onConfirm={(target, projectPath) => chatActionController.updateProjectPath(target, projectPath)}
 />
 
 <SidebarTagDialog
 	tagDialog={chatActionDialogs.tagDialog}
 	allKnownTags={sidebarSearch.allKnownTags}
+	currentTags={chatActionDialogs.tagDialog
+		? sessions.byId[chatActionDialogs.tagDialog.chatId]?.tags
+		: undefined}
+	reconciliationKind={chatActionDialogs.tagDialog
+		? sessions.tagReconciliationKind(chatActionDialogs.tagDialog.chatId)
+		: null}
 	onClose={() => chatActionDialogs.closeTagDialog()}
 	onSave={confirmChatTags}
+	onRetryReconciliation={(chatId) => sessions.retryTagReconciliation(chatId)}
 />
 
 <ShareChatDialog
@@ -782,7 +908,6 @@
 />
 
 <NewChatDialog />
-<FileDialogHost />
 <FileDirtyUnloadGuard />
 <WorkspaceCloseGuard />
 <NotificationHost {notifications} desktopInlineStartPx={notificationDesktopInlineStartPx} />
@@ -796,6 +921,18 @@
 {#if appShell.showScheduledPrompts}
 	{#await lazyScheduledPrompts() then { default: ScheduledPromptsDialog }}
 		<ScheduledPromptsDialog />
+	{/await}
+{/if}
+
+{#if appShell.showPreambles}
+	{#await lazyPreambles() then { default: PreamblesDialog }}
+		<PreamblesDialog />
+	{/await}
+{/if}
+
+{#if appShell.chatPreambleSelectionTarget}
+	{#await lazyChatPreambleSelection() then { default: ChatPreambleSelectionDialog }}
+		<ChatPreambleSelectionDialog />
 	{/await}
 {/if}
 

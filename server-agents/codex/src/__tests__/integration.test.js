@@ -24,6 +24,40 @@ function createHost(root = '/tmp/garcon-codex-integration-test') {
 }
 
 describe('CodexAgentIntegration', () => {
+  it('keeps an empty whole-fork source unmaterialized without accepting invalid history', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'garcon-codex-empty-fork-'));
+    const nativePath = join(root, 'rollout.jsonl');
+    const integration = new CodexAgentIntegration(createHost(root));
+    const source = nativeChat(integration, nativePath);
+    const request = {
+      chatId: 'target-chat', projectPath: root, model: 'gpt-6-sol',
+      permissionMode: 'default', thinkingMode: 'none', settings: source.settings,
+      endpoint: null, signal: new AbortController().signal, source, providerMeta: null,
+    };
+    try {
+      await writeFile(nativePath, '');
+      await expect(integration.forking.fork(request)).resolves.toEqual({ kind: 'unmaterialized' });
+      await expect(integration.forking.fork({
+        ...request, providerMeta: { entryId: 'item-1' },
+      })).rejects.toMatchObject({ code: 'TRANSCRIPT_UNAVAILABLE' });
+      await expect(importedRows(integration.nativeHistoryImport, source)).rejects.toMatchObject({
+        code: 'TRANSCRIPT_UNAVAILABLE',
+      });
+      for (const content of ['invalid json\n', '{', ' \n', `${JSON.stringify({
+        type: 'session_meta', timestamp: '2026-08-16T00:00:00.000Z',
+        payload: { id: 'other-thread', history_mode: 'legacy' },
+      })}\n`]) {
+        await writeFile(nativePath, content);
+        await expect(integration.forking.fork(request)).rejects.toMatchObject({
+          code: 'TRANSCRIPT_UNAVAILABLE',
+        });
+      }
+    } finally {
+      await integration.lifecycle.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('composes the provider facets without reading environment during construction', () => {
     const host = createHost();
     const integration = new CodexAgentIntegration(host);
@@ -32,7 +66,7 @@ describe('CodexAgentIntegration', () => {
     expect(CodexAgentIntegration.apiVersion).toBe(5);
     expect(integration.descriptor.id).toBe('codex');
     expect(integration.steering?.steer).toBeDefined();
-    expect(integration.goals?.submitControl).toBeDefined();
+    expect(integration).not.toHaveProperty('goals');
     expect(integration.compaction?.compact).toBeDefined();
     expect(integration).not.toHaveProperty('permissionDecisions');
     expect(integration.projectPathUpdates).toBeNull();
@@ -46,6 +80,17 @@ describe('CodexAgentIntegration', () => {
     expect(integration.endpoints).toBeDefined();
     expect(integration.singleQuery).toBeDefined();
     expect(host.environment.get).not.toHaveBeenCalled();
+  });
+
+  it('defaults new and generated Codex work to GPT-6 Sol', async () => {
+    const integration = new CodexAgentIntegration(createHost());
+    const snapshot = await integration.catalog.snapshot({
+      strict: false,
+      signal: new AbortController().signal,
+    });
+
+    expect(snapshot.defaultModel).toBe('gpt-6-sol');
+    expect(snapshot.generation).toEqual({ priority: 30, model: 'gpt-6-sol' });
   });
 
   it('preserves version 1 settings and native-session migration envelopes', async () => {
@@ -74,6 +119,54 @@ describe('CodexAgentIntegration', () => {
         modelEndpointId: 'endpoint-1',
       },
     });
+  });
+
+  it('reports a stalled authentication probe as a retryable single-query timeout', async () => {
+    const originalSpawn = Bun.spawn;
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalCli = process.env.GARCON_CODEX_CLI;
+    let finish;
+    const exited = new Promise((resolve) => {
+      finish = resolve;
+    });
+    let integration;
+
+    try {
+      process.env.GARCON_CODEX_CLI = '/synthetic/codex';
+      Bun.spawn = mock(() => ({
+        stdout: null,
+        stderr: null,
+        exited,
+        killed: false,
+        kill: () => finish(1),
+      }));
+      globalThis.setTimeout = (callback, delay, ...args) => originalSetTimeout(
+        callback,
+        delay === 10_000 ? 0 : delay,
+        ...args,
+      );
+      integration = new CodexAgentIntegration(createHost());
+
+      await expect(integration.singleQuery.run({
+        projectPath: '/tmp',
+        model: 'gpt-6-sol',
+        prompt: 'test',
+        thinkingMode: 'ultra',
+        endpoint: null,
+        settings: integration.settings.defaults(),
+        signal: new AbortController().signal,
+      })).rejects.toMatchObject({
+        code: 'TIMEOUT',
+        message: 'Codex authentication check timed out after 10000ms.',
+        retryable: true,
+      });
+    } finally {
+      await integration?.lifecycle.stop();
+      Bun.spawn = originalSpawn;
+      globalThis.setTimeout = originalSetTimeout;
+      if (originalCli === undefined) delete process.env.GARCON_CODEX_CLI;
+      else process.env.GARCON_CODEX_CLI = originalCli;
+    }
   });
 
   it('[TLV5-ADOPT.08-CODEX-NATIVE-UNIT-01] rejects incomplete selected records and recognized content payloads before retry', async () => {

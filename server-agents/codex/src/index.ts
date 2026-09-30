@@ -19,14 +19,22 @@ import { createScopedAgentLogger } from '@garcon/server-agent-common/logging/sco
 import { createVersion1RecordMigration } from '@garcon/server-agent-common/migration/version-1-record-migration';
 import { createPathNativeSessionCodec } from '@garcon/server-agent-common/native-session/path-native-session';
 import { createVersionedSettings } from '@garcon/server-agent-common/settings/versioned-settings';
-import { singleQueryRuntimeOptions } from '@garcon/server-agent-common/shared/single-query-control';
+import {
+  singleQueryRuntimeOptions,
+  withSingleQueryControl,
+  withSingleQueryDirectory,
+} from '@garcon/server-agent-common/shared/single-query-control';
 import { createAgentProducerAdapter } from '@garcon/server-agent-common/execution/producer-adapter';
+import { createAgentSteering } from '@garcon/server-agent-common/execution/control-adapters';
 import {
   createHistoryImport,
   createNativeHistoryImport,
 } from '@garcon/server-agent-common/native-session/native-history-import';
 import { createCodexConfig, type CodexConfig } from './config.js';
-import { getCodexAuthStatus } from './agents/codex/codex-auth.js';
+import {
+  createCodexAuthStatusResolver,
+  resolveCodexExecAuthStatus,
+} from './agents/codex/codex-auth.js';
 import { CodexExecution } from './agents/codex/execution.js';
 import { createCodexForkTranscriptRewriter } from './agents/codex/fork-transcript.js';
 import {
@@ -39,6 +47,7 @@ import { createCodexNativeEvidence } from './agents/codex/transcript.js';
 import {
   buildCodexAppServerEndpointRuntime,
   buildCodexHostEnvironment,
+  buildCodexHostProviderConfig,
 } from './agents/codex/app-server/endpoint-runtime.js';
 import { CodexAppServerClient } from './agents/codex/app-server/client.js';
 import { CodexAppServerRuntime } from './agents/codex/app-server/runtime.js';
@@ -58,6 +67,7 @@ const CODEX_DESCRIPTOR = {
   supportedEndpointProtocols: ['openai-compatible'],
   configuration: [
     { key: 'OPENAI_API_KEY', source: 'environment', description: 'OpenAI API key.' },
+    { key: 'CODEX_API_KEY', source: 'environment', description: 'Codex exec API key.' },
     { key: 'OPENAI_BASE_URL', source: 'environment', description: 'OpenAI API base URL.' },
     { key: 'CODEX_HOME', source: 'environment', description: 'Codex state directory.' },
     { key: 'npm_package_version', source: 'environment', description: 'Garcon package version.' },
@@ -65,6 +75,7 @@ const CODEX_DESCRIPTOR = {
 } as const;
 
 export default class CodexAgentIntegration implements AgentIntegration {
+  readonly configurationValidation = null;
   static readonly integrationId = 'codex';
   static readonly apiVersion = 5 as const;
   readonly descriptor = CODEX_DESCRIPTOR;
@@ -72,6 +83,8 @@ export default class CodexAgentIntegration implements AgentIntegration {
     fileMimeTypes: CHAT_FILE_ATTACHMENT_MIME_TYPES,
   } as const;
   readonly execution;
+  readonly producers;
+  readonly permissions;
   readonly legacyHistoryImport;
   readonly nativeHistoryImport;
   readonly nativeActivity;
@@ -87,12 +100,12 @@ export default class CodexAgentIntegration implements AgentIntegration {
   readonly compaction: NonNullable<AgentIntegration['compaction']>;
   readonly forking;
   readonly steering: NonNullable<AgentIntegration['steering']>;
-  readonly goals: NonNullable<AgentIntegration['goals']>;
   readonly endpoints: NonNullable<AgentIntegration['endpoints']>;
   readonly singleQuery: NonNullable<AgentIntegration['singleQuery']>;
 
   constructor(host: AgentHost) {
     const config = createCodexConfig(host.environment);
+    const authStatus = createCodexAuthStatusResolver(config);
     const logger = createScopedAgentLogger(host.logger, 'codex');
     const nativeSessions = createPathNativeSessionCodec('codex');
     const createClient = (options: ConstructorParameters<typeof CodexAppServerClient>[0] = {}) => (
@@ -126,7 +139,13 @@ export default class CodexAgentIntegration implements AgentIntegration {
       defaults: {},
       descriptors: [],
     });
-    const execution = new CodexExecution(host, runtime, nativeSessions, config);
+    const execution = new CodexExecution(
+      host,
+      runtime,
+      nativeSessions,
+      config,
+      authStatus.current,
+    );
     this.sessionConfiguration = {
       apply: (agentSessionId, configuration, previousConfiguration) => (
         execution.applySessionConfiguration(agentSessionId, configuration, previousConfiguration)
@@ -134,33 +153,28 @@ export default class CodexAgentIntegration implements AgentIntegration {
     };
     const nativeEvidence = createCodexNativeEvidence(runtime, nativeSessions, logger);
     this.nativeSessions = nativeEvidence;
-    const producer = createAgentProducerAdapter(execution, logger);
+    const producer = createAgentProducerAdapter(execution, host);
     this.execution = producer.execution;
+    this.producers = producer.producers;
+    this.permissions = producer.permissions;
     this.legacyHistoryImport = createHistoryImport({ load: nativeEvidence.loadLegacy });
     this.nativeHistoryImport = createNativeHistoryImport(nativeEvidence);
     this.nativeActivity = createCodexNativeActivityProbe(nativeSessions);
     // Codex compacts natively through its app-server; the execution object owns
     // the call, the facet advertises that it exists.
     this.compaction = {
-      compact: async (request) => (
+      compact: async (request, options) => (
         await producer.runExisting(
           request,
           (runtimeRequest, publish) => execution.compact(runtimeRequest, publish),
+          options,
         )
       ).handle,
     };
-    this.steering = {
-      captureTarget: (request) => runtime.captureSteerTarget(request.agentSessionId),
+    this.steering = createAgentSteering(producer, {
+      captureTarget: (agentSessionId) => runtime.captureSteerTarget(agentSessionId),
       steer: (request) => runtime.steer(request),
-    };
-    this.goals = {
-      submitControl: async (request) => (
-        await producer.runExisting(
-          request,
-          (runtimeRequest, publish) => execution.submitGoalControl(runtimeRequest, publish),
-        )
-      ).value,
-    };
+    });
     this.catalog = createModelCatalog({
       logger: host.logger,
       defaultModel: CODEX_MODELS.DEFAULT,
@@ -172,7 +186,7 @@ export default class CodexAgentIntegration implements AgentIntegration {
     this.auth = {
       async status(signal) {
         signal.throwIfAborted();
-        const status = await getCodexAuthStatus(config);
+        const status = await authStatus.refresh(signal);
         return {
           authenticated: status.authenticated,
           canReauth: true,
@@ -180,8 +194,15 @@ export default class CodexAgentIntegration implements AgentIntegration {
           source: status.authenticated ? 'cli' : 'none',
         };
       },
-      launchLogin: () => login.launch(),
-      loginStatus: (expectedSessionId) => login.status(expectedSessionId),
+      launchLogin: () => {
+        authStatus.invalidate();
+        return login.launch();
+      },
+      loginStatus: async (expectedSessionId) => {
+        const status = login.status(expectedSessionId);
+        authStatus.invalidate();
+        return status;
+      },
     };
     this.commands = {
       discover: (projectPath, signal) => {
@@ -201,20 +222,14 @@ export default class CodexAgentIntegration implements AgentIntegration {
         runtime,
         nativeSessions,
         config,
+        authStatus.current,
       ),
     });
     this.forking = createCodexForking({
       journal: journalForking,
+      resolveNativeSession: nativeEvidence.resolveNativeSession,
       resolveProfile: async (request) => {
-        let reference = request.source.nativeSession;
-        let source = nativeSessions.decode(reference);
-        if (!source.path) {
-          reference = await nativeEvidence.resolveNativeSession({
-            chat: request.source,
-            signal: request.signal,
-          });
-          source = nativeSessions.decode(reference);
-        }
+        const source = nativeSessions.decode(request.source.nativeSession);
         if (!source.path) {
           if (!request.point) return null;
           throw transcriptUnavailableForFork();
@@ -235,6 +250,7 @@ export default class CodexAgentIntegration implements AgentIntegration {
         runtime,
         nativeSessions,
         config,
+        authStatus.current,
       ),
       forkPaginatedPoint: (request, lastTurnId) => forkCodexNativeSession(
         request,
@@ -242,6 +258,7 @@ export default class CodexAgentIntegration implements AgentIntegration {
         runtime,
         nativeSessions,
         config,
+        authStatus.current,
         lastTurnId,
       ),
     });
@@ -265,25 +282,33 @@ export default class CodexAgentIntegration implements AgentIntegration {
     };
     this.singleQuery = {
       async run(request) {
-        const resolved = await resolveAgentEndpoint(host, request.endpoint, request.signal);
-        const endpointRuntime = resolved
-          ? buildCodexAppServerEndpointRuntime(resolved)
-          : null;
-        if (resolved && !endpointRuntime) {
-          throw new AgentIntegrationError(
-            'INVALID_ENDPOINT',
-            'Codex requires an OpenAI-compatible endpoint',
-            false,
-          );
-        }
+        const runtimeOptions = singleQueryRuntimeOptions(request);
         try {
-          return await runSingleQuery(request.prompt, {
-            projectPath: request.projectPath,
-            model: request.model,
-            ...singleQueryRuntimeOptions(request),
-            permissionMode: 'default',
-            envOverrides: buildCodexHostEnvironment(config),
-            codexConfig: endpointRuntime?.codexConfig,
+          return await withSingleQueryControl(runtimeOptions, async (signal) => {
+            const resolved = await resolveAgentEndpoint(host, request.endpoint, signal);
+            const endpointRuntime = resolved
+              ? buildCodexAppServerEndpointRuntime(resolved)
+              : null;
+            if (resolved && !endpointRuntime) {
+              throw new AgentIntegrationError(
+                'INVALID_ENDPOINT',
+                'Codex requires an OpenAI-compatible endpoint',
+                false,
+              );
+            }
+            return withSingleQueryDirectory(signal, async (directory) => runSingleQuery(request.prompt, {
+              model: request.model,
+              ...runtimeOptions,
+              projectPath: directory,
+              timeoutMs: undefined,
+              signal,
+              permissionMode: 'default',
+              envOverrides: buildCodexHostEnvironment(config),
+              codexConfig: endpointRuntime?.codexConfig
+                ?? buildCodexHostProviderConfig(
+                  await resolveCodexExecAuthStatus(config, authStatus.current, signal),
+                ),
+            }));
           });
         } catch (error) {
           throw classifyCodexError(error);
@@ -307,10 +332,11 @@ async function forkCodexNativeSession(
   runtime: CodexAppServerRuntime,
   nativeSessions: ReturnType<typeof createPathNativeSessionCodec>,
   config: CodexConfig,
+  resolveAuthStatus: ReturnType<typeof createCodexAuthStatusResolver>['current'],
   lastTurnId?: string,
 ) {
   const source = nativeSessions.decode(request.source.nativeSession);
-  const endpoint = await resolveAgentEndpoint(host, request.endpoint, request.admission.signal);
+  const endpoint = await resolveAgentEndpoint(host, request.endpoint, request.signal);
   const endpointRuntime = endpoint ? buildCodexAppServerEndpointRuntime(endpoint) : null;
   if (endpoint && !endpointRuntime) {
     throw new AgentIntegrationError(
@@ -330,7 +356,8 @@ async function forkCodexNativeSession(
         nativePath: source.path,
       },
       envOverrides: buildCodexHostEnvironment(config),
-      codexConfig: endpointRuntime?.codexConfig,
+      codexConfig: endpointRuntime?.codexConfig
+        ?? buildCodexHostProviderConfig(await resolveAuthStatus(request.signal)),
       lastTurnId: lastTurnId ?? null,
     });
   } catch (error) {

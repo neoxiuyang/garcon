@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import SubagentManagementControl from '../SubagentManagementControl.svelte';
 import type { SubagentManagementModel } from '$lib/chat/transcript/subagent-management.js';
@@ -52,6 +52,18 @@ describe('SubagentManagementControl', () => {
 		expect(screen.queryByText('Main chat')).toBeNull();
 	});
 
+	it('applies titlebar sizing without changing the popover surface', () => {
+		render(SubagentManagementControl, {
+			model: makeModel(),
+			sizing: { controlHeightPx: 38, iconSizePx: 17, fontSizePx: 16 },
+		});
+
+		const trigger = screen.getByRole('button', { name: /Agents/ });
+		expect(trigger.style.height).toBe('38px');
+		expect(trigger.style.fontSize).toBe('16px');
+		expect(trigger.querySelector('svg')?.getAttribute('style')).toContain('height: 17px');
+	});
+
 	it('reveals root and subagent entries when opened', async () => {
 		render(SubagentManagementControl, { model: makeModel() });
 
@@ -71,7 +83,7 @@ describe('SubagentManagementControl', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: /review-auth/ }));
 
 		expect(onJumpToTool).toHaveBeenCalledWith('tool-input-tool-subagent-1');
-		expect(screen.queryByText('Main chat')).toBeNull();
+		await waitFor(() => expect(screen.queryByText('Main chat')).toBeNull());
 	});
 
 	it('renders nothing without subagents', () => {

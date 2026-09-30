@@ -1,10 +1,19 @@
 import type {
   ChatSearchIndexStatus,
+  ChatSearchFailedChat,
+  ChatSearchPage,
   ChatSearchQueryV1,
   ChatSearchResult,
+  ChatSearchResultMode,
   TranscriptSearchAllowedChat,
 } from '@garcon/common/chat-search';
 import {
+  CHAT_SEARCH_MAX_OFFSET,
+  CHAT_SEARCH_MAX_FAILED_CHAT_DETAILS,
+  CHAT_SEARCH_MAX_PAGE_SIZE,
+  CHAT_SEARCH_MAX_PREFIX_SIZE,
+  CHAT_SEARCH_MAX_SNIPPET_CODE_POINTS,
+  CHAT_SEARCH_MAX_SNIPPETS_PER_CHAT,
   CHAT_SEARCH_MAX_TERMS,
   CHAT_SEARCH_MAX_WORDS,
   CHAT_SEARCH_MIN_PREFIX_CHARS,
@@ -20,6 +29,8 @@ import {
 export const MAX_ROWS_PER_FRAME = 250;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const MAX_ALLOWLIST_PER_FRAME = 2_000;
+
+export type TranscriptSearchOrder = 'relevance' | 'allowlist';
 
 interface RequestBase {
   readonly requestId: number;
@@ -91,7 +102,11 @@ export type ReaderRequest =
   | (RequestBase & {
       readonly type: 'search-start';
       readonly query: ChatSearchQueryV1;
+      readonly order: TranscriptSearchOrder;
+      readonly mode: ChatSearchResultMode;
+      readonly offset: number;
       readonly limit: number;
+      readonly snippetLimit: number;
     })
   | (RequestBase & {
       readonly type: 'search-allowlist-chunk';
@@ -105,7 +120,10 @@ export type ReaderEvent =
   | (RequestBase & { readonly type: 'opened' | 'closed' })
   | (RequestBase & {
       readonly type: 'search-result';
+      readonly mode: ChatSearchResultMode;
+      readonly snippetLimit: number;
       readonly results: readonly ChatSearchResult[];
+      readonly page: ChatSearchPage;
       readonly index: ChatSearchIndexStatus;
     })
   | (RequestBase & { readonly type: 'error'; readonly code: string; readonly retryable: boolean });
@@ -271,19 +289,56 @@ function searchQuery(value: unknown): boolean {
 
 function indexStatus(value: unknown): value is ChatSearchIndexStatus {
   const candidate = record(value);
-  return Boolean(candidate)
-    && Object.keys(candidate!).length === 6
-    && [
+  if (!candidate
+    || Object.keys(candidate).length !== 8
+    || ![
       'indexedChatCount',
       'pendingChatCount',
       'failedChatCount',
       'unindexedChatCount',
       'unsupportedChatCount',
-    ].every((key) => Object.hasOwn(candidate!, key) && nonNegativeInteger(candidate![key]))
-    && typeof candidate!.resultsTruncated === 'boolean';
+    ].every((key) => Object.hasOwn(candidate, key) && nonNegativeInteger(candidate[key]))
+    || typeof candidate.resultsTruncated !== 'boolean'
+    || !Array.isArray(candidate.failedChats)
+    || candidate.failedChats.length > CHAT_SEARCH_MAX_FAILED_CHAT_DETAILS
+    || !nonNegativeInteger(candidate.failedChatsOmittedCount)) return false;
+  const failures = candidate.failedChats as unknown[];
+  return failures.every(failedChat)
+    && new Set(failures.map((valueFailure) => (valueFailure as ChatSearchFailedChat).chatId)).size
+      === failures.length
+    && failures.length + Number(candidate.failedChatsOmittedCount)
+      === Number(candidate.failedChatCount);
 }
 
-function searchResult(value: unknown): value is ChatSearchResult {
+function failedChat(value: unknown): value is ChatSearchFailedChat {
+  const candidate = record(value);
+  return Boolean(candidate)
+    && Object.keys(candidate!).length === 7
+    && [
+      'chatId',
+      'transcriptViewId',
+      'stage',
+      'errorCode',
+      'indexedThroughOrdinal',
+      'targetThroughOrdinal',
+      'recovery',
+    ].every((key) => Object.hasOwn(candidate!, key))
+    && typeof candidate!.chatId === 'string'
+    && /^\d{16}$/u.test(candidate!.chatId)
+    && (candidate!.transcriptViewId === null || boundedIdentifier(candidate!.transcriptViewId))
+    && ['adoption', 'ledger', 'indexing'].includes(String(candidate!.stage))
+    && failureCode(candidate!.errorCode)
+    && (candidate!.indexedThroughOrdinal === null
+      || nonNegativeInteger(candidate!.indexedThroughOrdinal))
+    && (candidate!.targetThroughOrdinal === null
+      || nonNegativeInteger(candidate!.targetThroughOrdinal))
+    && !(typeof candidate!.indexedThroughOrdinal === 'number'
+      && typeof candidate!.targetThroughOrdinal === 'number'
+      && candidate!.indexedThroughOrdinal > candidate!.targetThroughOrdinal)
+    && ['source-required', 'index-retry', 'unknown'].includes(String(candidate!.recovery));
+}
+
+function searchResult(value: unknown, snippetLimit: number): value is ChatSearchResult {
   const candidate = record(value);
   if (!candidate
       || Object.keys(candidate).length !== 5
@@ -295,7 +350,7 @@ function searchResult(value: unknown): value is ChatSearchResult {
       || !Number.isFinite(candidate.score)
       || !nonNegativeInteger(candidate.matchedMessageCount)
       || !Array.isArray(candidate.snippets)
-      || candidate.snippets.length > 3) return false;
+      || candidate.snippets.length > snippetLimit) return false;
   return candidate.snippets.every((valueSnippet) => {
     const snippet = record(valueSnippet);
     return Boolean(snippet)
@@ -303,9 +358,38 @@ function searchResult(value: unknown): value is ChatSearchResult {
       && ['ordinal', 'role', 'timestamp', 'text'].every((key) => Object.hasOwn(snippet!, key))
       && positiveInteger(snippet!.ordinal)
       && ['user', 'assistant', 'tool', 'system'].includes(String(snippet!.role))
-      && (snippet!.timestamp === null || typeof snippet!.timestamp === 'string')
-      && typeof snippet!.text === 'string';
+      && (snippet!.timestamp === null || (typeof snippet!.timestamp === 'string'
+        && Buffer.byteLength(snippet!.timestamp, 'utf8') <= SEARCH_TIMESTAMP_MAX_BYTES))
+      && typeof snippet!.text === 'string'
+      && [...snippet!.text].length <= CHAT_SEARCH_MAX_SNIPPET_CODE_POINTS;
   });
+}
+
+function searchPage(value: unknown, mode: ChatSearchResultMode): value is ChatSearchPage {
+  const candidate = record(value);
+  const maximumLimit = mode === 'prefix' ? CHAT_SEARCH_MAX_PREFIX_SIZE : CHAT_SEARCH_MAX_PAGE_SIZE;
+  if (!candidate
+      || Object.keys(candidate).length !== 5
+      || !['offset', 'limit', 'total', 'hasMore', 'nextOffset']
+        .every((key) => Object.hasOwn(candidate, key))
+      || !nonNegativeInteger(candidate.offset)
+      || Number(candidate.offset) > CHAT_SEARCH_MAX_OFFSET
+      || !positiveInteger(candidate.limit)
+      || Number(candidate.limit) > maximumLimit
+      || !nonNegativeInteger(candidate.total)
+      || typeof candidate.hasMore !== 'boolean'
+      || (candidate.nextOffset !== null && !positiveInteger(candidate.nextOffset))) {
+    return false;
+  }
+  if (mode === 'prefix' && Number(candidate.offset) !== 0) return false;
+  if (candidate.hasMore !== (candidate.nextOffset !== null)) return false;
+  if (candidate.nextOffset !== null) {
+    return Number(candidate.nextOffset) > Number(candidate.offset)
+      && Number(candidate.nextOffset) <= CHAT_SEARCH_MAX_OFFSET
+      && Number(candidate.nextOffset) <= Number(candidate.offset) + Number(candidate.limit)
+      && Number(candidate.nextOffset) <= Number(candidate.total);
+  }
+  return true;
 }
 
 export function workerRequestIdentity(
@@ -418,11 +502,20 @@ export function isReaderRequest(value: unknown): value is ReaderRequest {
         && typeof candidate.dbPath === 'string'
         && candidate.dbPath.length > 0;
     case 'search-start':
-      return exactKeys(candidate, 'query', 'limit')
+      return exactKeys(candidate, 'query', 'order', 'mode', 'offset', 'limit', 'snippetLimit')
         && searchQuery(candidate.query)
-        && Number.isSafeInteger(candidate.limit)
-        && Number(candidate.limit) >= 1
-        && Number(candidate.limit) <= 100;
+        && (candidate.order === 'relevance' || candidate.order === 'allowlist')
+        && (candidate.mode === 'page' || candidate.mode === 'prefix')
+        && nonNegativeInteger(candidate.offset)
+        && Number(candidate.offset) <= CHAT_SEARCH_MAX_OFFSET
+        && positiveInteger(candidate.limit)
+        && Number(candidate.limit) <= (candidate.mode === 'prefix'
+          ? CHAT_SEARCH_MAX_PREFIX_SIZE
+          : CHAT_SEARCH_MAX_PAGE_SIZE)
+        && positiveInteger(candidate.snippetLimit)
+        && Number(candidate.snippetLimit) <= CHAT_SEARCH_MAX_SNIPPETS_PER_CHAT
+        && (candidate.mode !== 'prefix'
+          || (Number(candidate.offset) === 0 && Number(candidate.snippetLimit) === 1));
     case 'search-allowlist-chunk':
       return exactKeys(candidate, 'chunkIndex', 'allowedChats', 'done')
         && nonNegativeInteger(candidate.chunkIndex)
@@ -449,11 +542,31 @@ export function isReaderEvent(value: unknown): value is ReaderEvent {
         && failureCode(candidate.code)
         && typeof candidate.retryable === 'boolean';
     case 'search-result':
-      return exactKeys(candidate, 'results', 'index')
+      if (!(exactKeys(candidate, 'mode', 'snippetLimit', 'results', 'page', 'index')
+        && (candidate.mode === 'page' || candidate.mode === 'prefix')
+        && positiveInteger(candidate.snippetLimit)
+        && Number(candidate.snippetLimit) <= CHAT_SEARCH_MAX_SNIPPETS_PER_CHAT
+        && (candidate.mode !== 'prefix' || Number(candidate.snippetLimit) === 1)
         && Array.isArray(candidate.results)
-        && candidate.results.length <= 100
-        && candidate.results.every(searchResult)
-        && indexStatus(candidate.index);
+        && candidate.results.length <= (candidate.mode === 'prefix'
+          ? CHAT_SEARCH_MAX_PREFIX_SIZE
+          : CHAT_SEARCH_MAX_PAGE_SIZE)
+        && candidate.results.every((result) => searchResult(
+          result,
+          Number(candidate.snippetLimit),
+        ))
+        && searchPage(candidate.page, candidate.mode)
+        && candidate.results.length <= candidate.page.limit
+        && indexStatus(candidate.index)
+        && jsonBytesWithin(candidate, MAX_FRAME_BYTES))) return false;
+      if (candidate.page.hasMore) {
+        return candidate.page.nextOffset === candidate.page.offset + candidate.results.length
+          && candidate.page.nextOffset < candidate.page.total;
+      }
+      return candidate.page.nextOffset === null
+        && (candidate.page.offset >= candidate.page.total
+          ? candidate.results.length === 0
+          : candidate.page.offset + candidate.results.length >= candidate.page.total);
     default:
       return false;
   }

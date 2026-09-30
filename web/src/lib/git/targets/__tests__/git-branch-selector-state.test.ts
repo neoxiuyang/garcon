@@ -28,12 +28,15 @@ function expectRefRequest(
 	query: string,
 	sort: { key: 'name' | 'updated'; direction: 'asc' | 'desc' },
 ): void {
-	expect(getGitRefs).toHaveBeenLastCalledWith(projectPath, {
-		query,
-		limit: 200,
-		sort,
-		signal: expect.any(AbortSignal),
-	});
+	expect(getGitRefs).toHaveBeenLastCalledWith(
+		expect.objectContaining({ executorId: 'local', projectPath }),
+		{
+			query,
+			limit: 200,
+			sort,
+			signal: expect.any(AbortSignal),
+		},
+	);
 }
 
 function requestSignal(index: number): AbortSignal {
@@ -164,6 +167,15 @@ describe('GitBranchSelectorState', () => {
 
 		expect(branchSelector.showBranchDropdown).toBe(true);
 		expectRefRequest('/project', '', UPDATED_DESC);
+	});
+
+	it('refuses branch results for a project the shared selector no longer owns', async () => {
+		branchSelector.setProject('/workspace/current', 'main', '/real/current');
+
+		await branchSelector.openBranchDropdown('/workspace/obsolete', '/real/obsolete');
+
+		expect(branchSelector.showBranchDropdown).toBe(false);
+		expect(getGitRefs).not.toHaveBeenCalled();
 	});
 
 	it('keeps generic ref loads on Name ascending without changing branch sort', async () => {
@@ -326,9 +338,13 @@ describe('GitBranchSelectorState', () => {
 		);
 
 		expect(ok).toBe(true);
-		expect(gitCheckoutRef).toHaveBeenCalledWith('/project', 'refs/heads/feature', 'local-branch');
+		expect(gitCheckoutRef).toHaveBeenCalledWith(
+			expect.objectContaining({ executorId: 'local', projectPath: '/project' }),
+			'refs/heads/feature',
+			'local-branch',
+		);
 		expectRefRequest('/project', '', UPDATED_DESC);
-		expect(onMutation).toHaveBeenCalledWith('/project', 'switch', '/project');
+		expect(onMutation).toHaveBeenCalledWith('local', '/project', 'switch', '/project');
 		expect(branchSelector.currentBranch).toBe('feature');
 		expect(branchSelector.showBranchDropdown).toBe(false);
 	});
@@ -385,7 +401,7 @@ describe('GitBranchSelectorState', () => {
 
 		expect(ok).toBe(true);
 		expect(gitCheckoutRef).toHaveBeenCalledWith(
-			'/project',
+			expect.objectContaining({ executorId: 'local', projectPath: '/project' }),
 			'refs/remotes/origin/main',
 			'remote-branch',
 		);
@@ -416,11 +432,15 @@ describe('GitBranchSelectorState', () => {
 		const ok = await branchSelector.createBranch();
 
 		expect(ok).toBe(true);
-		expect(gitCreateBranch).toHaveBeenCalledWith('/project', 'feature/new-ui', {
-			baseRef: 'refs/remotes/origin/main',
-		});
+		expect(gitCreateBranch).toHaveBeenCalledWith(
+			expect.objectContaining({ executorId: 'local', projectPath: '/project' }),
+			'feature/new-ui',
+			{
+				baseRef: 'refs/remotes/origin/main',
+			},
+		);
 		expectRefRequest('/project', '', UPDATED_DESC);
-		expect(onMutation).toHaveBeenCalledWith('/project', 'create', '/project');
+		expect(onMutation).toHaveBeenCalledWith('local', '/project', 'create', '/project');
 		expect(branchSelector.currentBranch).toBe('feature/new-ui');
 		expect(branchSelector.showNewBranchModal).toBe(false);
 		expect(branchSelector.newBranchName).toBe('');
@@ -435,6 +455,7 @@ describe('GitBranchSelectorState', () => {
 		const runMutation = vi.fn(
 			async (
 				_surfaceId: string,
+				_executorId: string,
 				_projectPath: string,
 				_effectiveProjectKey: string,
 				execute: () => Promise<{ success: boolean; error?: string }>,
@@ -455,17 +476,25 @@ describe('GitBranchSelectorState', () => {
 		resolveCreate({ success: true });
 		await expect(pendingCreate).resolves.toBe(true);
 
-		expect(getGitRefs).toHaveBeenCalledWith('/project/worktrees/feature', {
-			query: 'origin',
-			limit: 200,
-			sort: NAME_ASC,
-			signal: expect.any(AbortSignal),
-		});
-		expect(gitCreateBranch).toHaveBeenCalledWith('/project/worktrees/feature', 'captured-target', {
-			baseRef: undefined,
-		});
+		expect(getGitRefs).toHaveBeenCalledWith(
+			expect.objectContaining({ executorId: 'local', projectPath: '/project/worktrees/feature' }),
+			{
+				query: 'origin',
+				limit: 200,
+				sort: NAME_ASC,
+				signal: expect.any(AbortSignal),
+			},
+		);
+		expect(gitCreateBranch).toHaveBeenCalledWith(
+			expect.objectContaining({ executorId: 'local', projectPath: '/project/worktrees/feature' }),
+			'captured-target',
+			{
+				baseRef: undefined,
+			},
+		);
 		expect(runMutation).toHaveBeenCalledWith(
 			'singleton:git',
+			'local',
 			'/project/worktrees/feature',
 			'/canonical/project',
 			expect.any(Function),
@@ -496,18 +525,22 @@ describe('GitBranchSelectorState', () => {
 		await expect(pending).resolves.toBe(true);
 		expect(branchSelector.currentProjectPath).toBe('/worktree-b');
 		expect(branchSelector.currentBranch).toBe('develop');
-		expect(getGitRefs).not.toHaveBeenCalledWith('/worktree-a', {
-			query: '',
-			limit: 200,
-			sort: NAME_ASC,
-			signal: expect.any(AbortSignal),
-		});
+		expect(getGitRefs).not.toHaveBeenCalledWith(
+			expect.objectContaining({ executorId: 'local', projectPath: '/worktree-a' }),
+			{
+				query: '',
+				limit: 200,
+				sort: NAME_ASC,
+				signal: expect.any(AbortSignal),
+			},
+		);
 	});
 
 	it('uses the invoking effective key after another surface retargets shared branch state', async () => {
 		const runMutation = vi.fn(
 			async (
 				_surfaceId: string,
+				_executorId: string,
 				_projectPath: string,
 				_effectiveProjectKey: string,
 				execute: () => Promise<{ success: boolean; error?: string }>,
@@ -527,6 +560,7 @@ describe('GitBranchSelectorState', () => {
 
 		expect(runMutation).toHaveBeenCalledWith(
 			'chat-view:window-main',
+			'local',
 			'/project-a',
 			'/canonical/a',
 			expect.any(Function),

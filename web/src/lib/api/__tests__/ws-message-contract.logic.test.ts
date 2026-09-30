@@ -9,6 +9,7 @@ import {
 	ChatProjectPathUpdatedMessage,
 	ChatReadUpdatedV1Message,
 	ChatReloadedMessage,
+	ChatReloadProgressMessage,
 	ChatSessionCreatedMessage,
 	ChatSessionDeletedWsMessage,
 	ChatSessionStoppedMessage,
@@ -25,6 +26,7 @@ import {
 	parseServerWsMessage,
 } from '$shared/ws-events';
 import {
+	ChatReloadCancelRequest,
 	ChatReloadRequest,
 	ChatSubscribeRequest,
 	ReconnectStateQueryRequest,
@@ -71,7 +73,7 @@ function makeSettingsSnapshot(
 		version: 2,
 		features: {
 			transcriptSearch: { enabled: false },
-			agentCommands: { enabled: true, chatIdDiscovery: true, sendMessage: true },
+			agentCommands: { enabled: true, chatIdDiscovery: true, sendMessage: true, startAgent: true, resumeAgent: true, schedule: true, tickets: true },
 		},
 		ui: {},
 		uiEffective: {},
@@ -324,6 +326,24 @@ describe('parseServerWsMessage', () => {
 		expect((msg as ChatReloadedMessage).nextBeforeOrdinal).toBe(51);
 	});
 
+	it('parses correlated chat-reload-progress frames', () => {
+		const msg = parseServerWsMessage({
+			type: 'chat-reload-progress',
+			clientRequestId: 'req-reload',
+			chatId: 'c-1',
+			phase: 'saving',
+			rows: 60_000,
+		});
+
+		expect(msg).toEqual(new ChatReloadProgressMessage('req-reload', 'c-1', 'saving', 60_000));
+		expect(parseServerWsMessage({
+			type: 'chat-reload-progress',
+			clientRequestId: 'req-reload',
+			chatId: 'c-1',
+			phase: 'saving',
+		})).toBeNull();
+	});
+
 	it.each([
 		['non-boolean hasMore', { hasMore: 'false' }],
 		['oldest ordinal that does not match the first message', { pageOldestOrdinal: 0 }],
@@ -447,6 +467,9 @@ describe('parseServerWsMessage', () => {
 			parseServerWsMessage({ type: 'chat-processing-updated', chatId: 'c-1', phase: 'stopping' }),
 		).toEqual(new ChatProcessingUpdatedMessage('c-1', 'stopping'));
 		expect(
+			parseServerWsMessage({ type: 'chat-processing-updated', chatId: 'c-1', phase: 'reconnecting' }),
+		).toEqual(new ChatProcessingUpdatedMessage('c-1', 'reconnecting'));
+		expect(
 			parseServerWsMessage({ type: 'chat-processing-updated', chatId: 'c-1', phase: null }),
 		).toEqual(new ChatProcessingUpdatedMessage('c-1', null));
 		expect(
@@ -472,7 +495,6 @@ describe('parseServerWsMessage', () => {
 			projectPath: '/workspace/worktree',
 			effectiveProjectKey: '/workspace/worktree',
 			previousProjectPath: '/workspace/repo',
-			previousEffectiveProjectKey: '/workspace/repo',
 		});
 		expect(projectPathUpdated).toBeInstanceOf(ChatProjectPathUpdatedMessage);
 		expect((projectPathUpdated as ChatProjectPathUpdatedMessage).projectPath).toBe(
@@ -500,7 +522,10 @@ describe('parseServerWsMessage', () => {
 			}),
 		).toBeNull();
 		const settingsSnapshot = makeSettingsSnapshot({
-			ui: { appIdentity: { title: 'Garcon - Work' } },
+			ui: {
+				appIdentity: { title: 'Garcon - Work' },
+				hiddenBashCommandPatterns: [{ pattern: 'git *', mode: 'glob' }],
+			},
 		});
 		const settingsChanged = parseServerWsMessage({
 			type: 'settings-changed',
@@ -516,6 +541,28 @@ describe('parseServerWsMessage', () => {
 			enabled: true,
 			chatIdDiscovery: true,
 			sendMessage: true,
+			startAgent: true,
+			resumeAgent: true,
+			schedule: true,
+			tickets: true,
+		});
+		expect(
+			(settingsChanged as SettingsChangedMessage).settings.ui.hiddenBashCommandPatterns,
+		).toEqual([{ pattern: 'git *', mode: 'glob' }]);
+
+		const malformedBashPatterns = parseServerWsMessage({
+			type: 'settings-changed',
+			settings: {
+				...settingsSnapshot,
+				ui: {
+					appIdentity: { title: 'Garcon - Work' },
+					hiddenBashCommandPatterns: [{ pattern: '([unclosed', mode: 'regex' }],
+				},
+			},
+		});
+		expect(malformedBashPatterns).toBeInstanceOf(SettingsChangedMessage);
+		expect((malformedBashPatterns as SettingsChangedMessage).settings.ui).toEqual({
+			appIdentity: { title: 'Garcon - Work' },
 		});
 		expect(
 			parseServerWsMessage({
@@ -836,6 +883,14 @@ describe('parseClientWsMessage', () => {
 				chatId: 'c-1',
 			}),
 		).toBeInstanceOf(ChatReloadRequest);
+
+		expect(
+			parseClientWsMessage({
+				type: 'chat-reload-cancel',
+				chatId: 'c-1',
+				reloadRequestId: 'req-reload',
+			}),
+		).toEqual(new ChatReloadCancelRequest('c-1', 'req-reload'));
 
 		const ping = parseClientWsMessage({
 			type: 'ws-ping',

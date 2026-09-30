@@ -1,16 +1,18 @@
 import type {
 	SidebarChatGrouping,
-	SidebarChatItemLayout,
 	SidebarInactivityDuration,
 	SidebarSortMode,
 } from '$lib/stores/local-settings.svelte';
+import type { ChatItemLayout } from '$lib/layout/chat-item-layout.js';
+import type { PinnedInsertPosition } from '$shared/settings';
 
 export interface SidebarDisplayOptions {
 	grouping: SidebarChatGrouping;
 	inactivityDuration: SidebarInactivityDuration;
 	groupNestedProjectPaths: boolean;
-	chatItemLayout: SidebarChatItemLayout;
+	chatItemLayout: ChatItemLayout;
 	sortMode: SidebarSortMode;
+	pinnedInsertPosition: PinnedInsertPosition;
 }
 
 export const DEFAULT_SIDEBAR_DISPLAY_OPTIONS: SidebarDisplayOptions = {
@@ -19,6 +21,7 @@ export const DEFAULT_SIDEBAR_DISPLAY_OPTIONS: SidebarDisplayOptions = {
 	groupNestedProjectPaths: false,
 	chatItemLayout: 'compact',
 	sortMode: 'manual',
+	pinnedInsertPosition: 'top',
 };
 
 export function sidebarGroupingUsesProjects(grouping: SidebarChatGrouping): boolean {

@@ -1,7 +1,11 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NewChatFormState } from '../new-chat-form-state.svelte';
 import * as chatsApi from '$lib/api/chats';
+import * as preamblesApi from '$lib/api/chat-preambles';
 import * as gitApi from '$lib/api/git';
+import { browseDirectory } from '$lib/api/files';
+import { ExecutorsStore } from '$lib/executors/executors-store.svelte';
+import { localExecutor, remoteExecutor } from '$lib/executors/__tests__/fixtures';
 import type { GitWorktreeItem } from '$lib/api/git';
 import type { ModelOption } from '$lib/agents/model-catalog-store.svelte';
 import type { SessionAgentId } from '$lib/types/app';
@@ -18,6 +22,10 @@ vi.mock('$lib/api/files', () => ({
 
 vi.mock('$lib/api/chats', () => ({
 	validateStart: vi.fn(),
+}));
+
+vi.mock('$lib/api/chat-preambles', () => ({
+	preambleSelectionPreview: vi.fn(),
 }));
 
 vi.mock('$lib/api/git', () => ({
@@ -38,7 +46,15 @@ function makeSnapshot(overrides: SnapshotOverrides = {}): RemoteSettingsSnapshot
 		version: 1,
 		features: {
 			transcriptSearch: { enabled: false },
-			agentCommands: { enabled: true, chatIdDiscovery: true, sendMessage: true },
+			agentCommands: {
+				enabled: true,
+				chatIdDiscovery: true,
+				sendMessage: true,
+				startAgent: true,
+				resumeAgent: true,
+				schedule: true,
+				tickets: true,
+			},
 		},
 		ui: {},
 		uiEffective: {},
@@ -158,6 +174,12 @@ function modelsForAgent(agentId: string): ModelOption[] {
 }
 
 const mockModelCatalog = {
+	forExecutor() {
+		return this;
+	},
+	isValidated: true,
+	isRefreshing: false,
+	error: null as string | null,
 	agentMetadata: {
 		claude: { label: 'Claude' },
 		codex: { label: 'Codex' },
@@ -196,11 +218,14 @@ const mockModelCatalog = {
 	),
 	getModels: vi.fn(modelsForAgent),
 	getModelForSelection: vi.fn((agentId: string, model: string, endpointId?: string | null) =>
-		findModelForSelection(mockModelCatalog.getModels(agentId), model, endpointId)),
+		findModelForSelection(mockModelCatalog.getModels(agentId), model, endpointId),
+	),
 	selectionFor: vi.fn((agentId: string, model: string, endpointId?: string | null) =>
-		resolveModelSelection(mockModelCatalog.getModels(agentId), model, endpointId)),
+		resolveModelSelection(mockModelCatalog.getModels(agentId), model, endpointId),
+	),
 	selectionValueFor: vi.fn((agentId: string, model: string, endpointId?: string | null) =>
-		modelValueForSelection(mockModelCatalog.getModels(agentId), model, endpointId)),
+		modelValueForSelection(mockModelCatalog.getModels(agentId), model, endpointId),
+	),
 	refreshIfStale: vi.fn().mockResolvedValue(undefined),
 };
 
@@ -208,9 +233,13 @@ describe('NewChatFormState', () => {
 	let formState: NewChatFormState;
 	let mockRemoteSettings: ReturnType<typeof makeMockRemoteSettings>;
 	let selectableAgentIds: SessionAgentId[];
+	let executors: ExecutorsStore;
 
 	beforeEach(() => {
 		vi.useFakeTimers();
+		mockModelCatalog.isValidated = true;
+		mockModelCatalog.isRefreshing = false;
+		mockModelCatalog.error = null;
 		vi.mocked(gitApi.getGitWorktrees).mockReset();
 		vi.mocked(gitApi.gitCreateWorktree).mockReset();
 		mockModelCatalog.getSelectableAgents.mockImplementation(() => [
@@ -235,7 +264,10 @@ describe('NewChatFormState', () => {
 			'direct-openai-compatible',
 		];
 		mockRemoteSettings = makeMockRemoteSettings();
+		executors = new ExecutorsStore(async () => [localExecutor]);
+		executors.applySnapshot([localExecutor, remoteExecutor]);
 		formState = new NewChatFormState({
+			executors,
 			modelCatalog: mockModelCatalog as any,
 			remoteSettings: mockRemoteSettings as any,
 			get selectableAgentIds() {
@@ -264,6 +296,229 @@ describe('NewChatFormState', () => {
 		expect(formState.agentId).toBe('claude');
 		expect(formState.validationStatus).toBe('idle');
 		expect(formState.canSubmit).toBe(false);
+	});
+
+	it('preserves compatible models, prompt and attachments while adopting destination path preferences', async () => {
+		mockRemoteSettings.snapshot = makeSnapshot({ paths: { byExecutor: {
+			[remoteExecutor.id]: { defaultPath: '/worker/default', recentPaths: ['/worker/recent'], pinnedPaths: ['/worker/pin'] },
+		} } });
+		mockModelCatalog.getModels.mockImplementation((agentId) => agentId === 'claude'
+			? [{ value: 'default', label: 'Default' }, { value: 'kept', label: 'Kept' }] : modelsForAgent(agentId));
+		formState.selectModel('kept');
+		formState.firstMessage = 'Synthetic preserved prompt';
+		const image = new File(['synthetic'], 'synthetic.png', { type: 'image/png' });
+		formState.attachedImages = [image];
+		formState.selectExecutor(remoteExecutor.id);
+		expect(formState.projectPath).toBe('/worker/default');
+		expect(formState.pinnedProjectPaths).toEqual(['/worker/pin']);
+		expect(formState.modelValue).toBe('kept');
+		expect(formState.firstMessage).toBe('Synthetic preserved prompt');
+		expect(formState.attachedImages).toEqual([image]);
+		await Promise.resolve();
+		expect(formState.modelValue).toBe('kept');
+		formState.dispose();
+	});
+
+	it('retains the compatible model through an intermediate uncached host', async () => {
+		mockModelCatalog.getModels.mockImplementation(() => formState.executorId === 'local'
+			? [{ value: 'opus', label: 'Default' }, { value: 'kept', label: 'Kept' }] : []);
+		formState.selectModel('kept');
+		mockModelCatalog.isValidated = false;
+		const remoteRefresh = deferred<void>();
+		mockModelCatalog.refreshIfStale.mockReturnValueOnce(remoteRefresh.promise);
+		formState.selectExecutor(remoteExecutor.id);
+		expect(formState.resolvedModelSelection).toBeNull();
+		mockModelCatalog.isValidated = true;
+		formState.selectExecutor('local');
+		expect(formState.modelValue).toBe('kept');
+		remoteRefresh.resolve();
+		await remoteRefresh.promise;
+		expect(formState.modelValue).toBe('kept');
+		formState.dispose();
+	});
+
+	it('explicit restoration supersedes a pending executor-change model after failed discovery', async () => {
+		mockModelCatalog.getModels.mockReturnValue([
+			{ value: 'opus', label: 'Default' },
+			{ value: 'endpoint:saved', rawModel: 'saved', label: 'Saved', endpointId: 'endpoint', apiProviderId: 'provider', protocol: 'anthropic-messages' },
+		]);
+		mockModelCatalog.isValidated = false;
+		mockModelCatalog.error = 'Discovery failed';
+		formState.selectExecutor(remoteExecutor.id);
+		const saved = { model: 'saved', modelEndpointId: 'endpoint', apiProviderId: 'provider', modelProtocol: 'anthropic-messages' as const };
+		formState.restoreSelection('claude', saved);
+		await Promise.resolve();
+		expect(formState.modelSelectionTarget).toEqual(saved);
+		mockModelCatalog.isValidated = true;
+		mockModelCatalog.error = null;
+		formState.validateAllModelsAgainstLive();
+		expect(formState.modelSelectionTarget).toEqual(saved);
+		expect(formState.modelValue).toBe('endpoint:saved');
+		formState.dispose();
+	});
+
+	it('updates a selected remote base without resetting the draft and ignores old validation', async () => {
+		executors.applySnapshot([localExecutor, remoteExecutor]);
+		formState.selectExecutor(remoteExecutor.id);
+		formState.projectPath = '/worker/typed';
+		formState.firstMessage = 'Synthetic preserved prompt';
+		const previous = formState.pathContextKey;
+		const old = deferred<Awaited<ReturnType<typeof chatsApi.validateStart>>>();
+		vi.mocked(chatsApi.validateStart)
+			.mockReturnValueOnce(old.promise)
+			.mockResolvedValueOnce({ valid: false, errorCode: 'outside_base_dir' });
+		formState.validatePath();
+		vi.advanceTimersByTime(300);
+		executors.applySnapshot([
+			localExecutor,
+			{ ...remoteExecutor, instanceId: 'replacement', projectBasePath: '/narrow' },
+		]);
+		expect(formState.pathContextKey).not.toBe(previous);
+		expect(formState.projectBasePath).toBe('/narrow');
+		expect(formState.projectPath).toBe('/worker/typed');
+		expect(formState.firstMessage).toBe('Synthetic preserved prompt');
+		old.resolve({ valid: true });
+		await Promise.resolve();
+		expect(formState.validationStatus).not.toBe('valid');
+		formState.validatePath();
+		await vi.advanceTimersByTimeAsync(300);
+		expect(formState.validationStatus).toBe('invalid');
+		formState.dispose();
+	});
+
+	it('uses remote project preferences without invoking local browse or worktree IO', async () => {
+		const executorId = '22222222-2222-4222-8222-222222222222';
+		mockRemoteSettings.snapshot = makeSnapshot({
+			paths: {
+				byExecutor: {
+					[executorId]: { defaultPath: '/remote', pinnedPaths: ['/remote'], recentPaths: [] },
+				},
+			},
+		});
+		vi.mocked(browseDirectory).mockClear();
+		formState.firstMessage = 'Keep this draft';
+		formState.showBrowser = true;
+		formState.selectExecutor(executorId);
+		expect(formState.projectPath).toBe('/remote');
+		expect(formState.pinnedProjectPaths).toEqual(['/remote']);
+		expect(formState.firstMessage).toBe('Keep this draft');
+		formState.handlePathFocus();
+		await formState.handleTabCompletion();
+		formState.openWorktreeModal();
+		await formState.loadWorktrees();
+		expect(formState.showBrowser).toBe(false);
+		expect(formState.worktreeModalOpen).toBe(false);
+		expect(browseDirectory).not.toHaveBeenCalled();
+		expect(gitApi.getGitWorktrees).not.toHaveBeenCalled();
+		formState.dispose();
+	});
+
+	it('discards Local path validation after switching executors with the same path text', async () => {
+		const executorId = '22222222-2222-4222-8222-222222222222';
+		const oldResponse = deferred<Awaited<ReturnType<typeof chatsApi.validateStart>>>();
+		vi.mocked(chatsApi.validateStart)
+			.mockReturnValueOnce(oldResponse.promise)
+			.mockResolvedValueOnce({ valid: false, errorCode: 'path_not_found' });
+		mockRemoteSettings.snapshot = makeSnapshot({
+			paths: {
+				byExecutor: {
+					[executorId]: { defaultPath: '/same', pinnedPaths: [], recentPaths: [] },
+				},
+			},
+		});
+		formState.projectPath = '/same';
+		formState.validatePath();
+		vi.advanceTimersByTime(300);
+		formState.selectExecutor(executorId);
+		oldResponse.resolve({ valid: true, isGitRepo: true });
+		await Promise.resolve();
+		expect(formState.validationStatus).toBe('checking');
+		await vi.advanceTimersByTimeAsync(300);
+		expect(chatsApi.validateStart).toHaveBeenLastCalledWith('/same', { executorId });
+		expect(formState.validationStatus).toBe('invalid');
+		expect(formState.gitRepoStatus).toBe('non-git');
+		formState.dispose();
+	});
+
+	it('browses remote files and fences same-path tab completion across executors', async () => {
+		const executorId = remoteExecutor.id;
+		executors.applySnapshot([
+			localExecutor,
+			{
+				...remoteExecutor,
+				projectBasePath: '/same',
+				machineServices: { files: true, git: false, gh: false, terminals: false },
+			},
+		]);
+		const local = deferred<Awaited<ReturnType<typeof browseDirectory>>>();
+		vi.mocked(browseDirectory)
+			.mockReset()
+			.mockReturnValueOnce(local.promise)
+			.mockResolvedValueOnce([{ name: 'remote', path: '/same/remote', type: 'directory' }]);
+		formState.projectPath = '/same/';
+		const pending = formState.handleTabCompletion();
+		formState.selectExecutor(executorId);
+		formState.projectPath = '/same/';
+		formState.handlePathFocus();
+		expect(formState.showBrowser).toBe(true);
+		local.resolve([{ name: 'local', path: '/same/local', type: 'directory' }]);
+		await pending;
+		expect(formState.projectPath).toBe('/same/');
+		await formState.handleTabCompletion();
+		expect(browseDirectory).toHaveBeenLastCalledWith('/same', undefined, executorId);
+		expect(formState.projectPath).toBe('/same/remote/');
+		formState.openWorktreeModal();
+		await formState.loadWorktrees();
+		expect(formState.worktreeModalOpen).toBe(false);
+		expect(gitApi.getGitWorktrees).not.toHaveBeenCalled();
+		formState.dispose();
+	});
+
+	it('routes worktrees to the draft executor and rejects publication from a replaced instance', async () => {
+		const remote = {
+			...remoteExecutor,
+			machineServices: { ...remoteExecutor.machineServices, git: true },
+		};
+		executors.applySnapshot([localExecutor, remote]);
+		formState.selectExecutor(remote.id);
+		formState.projectPath = '/worker/project';
+		const listing = deferred<{ worktrees: GitWorktreeItem[] }>();
+		vi.mocked(gitApi.getGitWorktrees).mockReturnValueOnce(listing.promise);
+		const loading = formState.loadWorktrees();
+		expect(gitApi.getGitWorktrees).toHaveBeenLastCalledWith(
+			{ executorId: remote.id, projectPath: '/worker/project' },
+			expect.any(Object),
+		);
+		executors.applySnapshot([localExecutor, { ...remote, instanceId: 'replacement' }]);
+		listing.resolve({
+			worktrees: [
+				{
+					name: 'old',
+					path: '/worker/old',
+					branch: 'old',
+					isCurrent: false,
+					isMain: false,
+					isPathMissing: false,
+					lastModifiedAt: null,
+				},
+			],
+		});
+		await loading;
+		expect(formState.worktreeItems).toEqual([]);
+
+		const creation = deferred<Awaited<ReturnType<typeof gitApi.gitCreateWorktree>>>();
+		vi.mocked(gitApi.gitCreateWorktree).mockReturnValueOnce(creation.promise);
+		const creating = formState.createWorktree('/worker/feature', 'feature');
+		formState.selectExecutor('local');
+		formState.projectPath = '/local/draft';
+		creation.resolve({ success: true, worktreePath: '/worker/feature' });
+		await expect(creating).resolves.toBe(false);
+		expect(gitApi.gitCreateWorktree).toHaveBeenLastCalledWith(
+			{ executorId: remote.id, projectPath: '/worker/project' },
+			'/worker/feature',
+			{ branch: 'feature', baseRef: undefined },
+		);
+		expect(formState.projectPath).toBe('/local/draft');
 	});
 
 	it('ignores a worktree load superseded after the modal closes', async () => {
@@ -793,6 +1048,39 @@ describe('NewChatFormState', () => {
 		expect(formState.modelSelectionError).toBeNull();
 	});
 
+	it.each(['local', '22222222-2222-4222-8222-222222222222'])(
+		'blocks cached models on %s until catalog revalidation succeeds',
+		async (executorId) => {
+			await formState.loadSettingsAndModels();
+			formState.selectExecutor(executorId);
+			formState.projectPath = '/valid/path';
+			formState.validationStatus = 'valid';
+			formState.firstMessage = 'Synthetic initial prompt';
+			expect(formState.canSubmit).toBe(true);
+			expect(formState.buildConfig()).not.toBeNull();
+
+			mockModelCatalog.isValidated = false;
+			mockModelCatalog.isRefreshing = true;
+			expect(formState.resolvedModelSelection).not.toBeNull();
+			expect(formState.modelSelectionPending).toBe(true);
+			expect(formState.canSubmit).toBe(false);
+			expect(formState.buildConfig()).toBeNull();
+
+			mockModelCatalog.isRefreshing = false;
+			mockModelCatalog.error = 'Failed to fetch model catalog: 503';
+			expect(formState.modelSelectionPending).toBe(false);
+			expect(formState.modelSelectionError).toBe(mockModelCatalog.error);
+			expect(formState.canSubmit).toBe(false);
+			expect(formState.buildConfig()).toBeNull();
+			expect(formState.firstMessage).toBe('Synthetic initial prompt');
+
+			mockModelCatalog.isValidated = true;
+			mockModelCatalog.error = null;
+			expect(formState.canSubmit).toBe(true);
+			expect(formState.buildConfig()?.firstMessage).toBe('Synthetic initial prompt');
+		},
+	);
+
 	it('applies eligible startup recents after background catalog discovery', async () => {
 		const refresh = deferred<void>();
 		selectableAgentIds = [];
@@ -1149,7 +1437,7 @@ describe('NewChatFormState', () => {
 		vi.advanceTimersByTime(500);
 		await vi.runAllTimersAsync();
 
-		expect(chatsApi.validateStart).toHaveBeenCalledWith('/fake/path');
+		expect(chatsApi.validateStart).toHaveBeenCalledWith('/fake/path', { executorId: 'local' });
 		expect(formState.validationStatus).toBe('valid');
 	});
 
@@ -1281,5 +1569,238 @@ describe('NewChatFormState', () => {
 		} finally {
 			warnSpy.mockRestore();
 		}
+	});
+});
+
+describe('NewChatFormState preamble selection', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.mocked(chatsApi.validateStart).mockReset();
+		vi.mocked(chatsApi.validateStart).mockResolvedValue({ valid: true, isGitRepo: false });
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockReset();
+	});
+
+	afterEach(() => vi.useRealTimers());
+
+	const ID_A = '3502b645-222b-49d2-ac39-1c91f9fb1174';
+	const ID_B = '80becfa6-c9c7-4b31-9190-fd23c0bedf9c';
+
+	function previewResponse(ids: readonly string[], eligible: readonly string[] = ids) {
+		return {
+			success: true as const,
+			canonicalProjectPath: '/canonical/repo',
+			orderedPreambleIds: [...ids],
+			projection: {
+				catalogRevision: 2,
+				eligiblePreambles: eligible.map((id) => ({ id, title: `Title ${id}` })),
+				unavailable: [],
+			},
+		};
+	}
+
+	function createPreambleFormState(selectableAgentIds: readonly string[] = ['claude']) {
+		return new NewChatFormState({
+			modelCatalog: mockModelCatalog as any,
+			remoteSettings: makeMockRemoteSettings() as any,
+			get selectableAgentIds() {
+				return selectableAgentIds;
+			},
+		});
+	}
+
+	it('clears the preview immediately when the path becomes empty or invalid', async () => {
+		const formState = createPreambleFormState();
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+		formState.preambles.preview = previewResponse([ID_A]).projection;
+
+		formState.projectPath = '  ';
+		formState.validatePath();
+		expect(formState.preambles.preview).toBeNull();
+		expect(formState.preambles.previewCount).toBe(0);
+
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+		formState.preambles.preview = previewResponse([ID_A]).projection;
+		formState.validationStatus = 'invalid';
+		formState.validatePath();
+		expect(formState.preambles.preview).toBeNull();
+	});
+
+	it('adopts a preview only when path and choice still match, ignoring reordered responses', async () => {
+		const preview = vi
+			.fn()
+			.mockImplementationOnce(async () => {
+				await new Promise((resolve) => setTimeout(resolve, 40));
+				return previewResponse([ID_A]);
+			})
+			.mockImplementationOnce(async () => previewResponse([ID_A, ID_B]));
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockImplementation(preview);
+		const formState = createPreambleFormState();
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+
+		const first = formState.validatePath();
+		// A path change supersedes the in-flight request before it lands.
+		await vi.advanceTimersByTimeAsync(310);
+		formState.projectPath = '/other';
+		const second = formState.validatePath();
+		await vi.advanceTimersByTimeAsync(500);
+		void first;
+		void second;
+
+		// Only the response for the current path was adopted.
+		expect(formState.preambles.preview?.eligiblePreambles.map((entry) => entry.id)).toEqual([
+			ID_A,
+			ID_B,
+		]);
+		expect(formState.preambles.canonicalProjectPath).toBe('/canonical/repo');
+		expect(formState.preambles.previewCount).toBe(2);
+	});
+
+	it('drops an explicit-choice preview response that raced a reset to defaults', async () => {
+		const preview = vi.fn(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			return previewResponse([ID_A]);
+		});
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockImplementation(preview);
+		const formState = createPreambleFormState();
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+		formState.preambles.setExplicit([ID_A]);
+		await vi.advanceTimersByTimeAsync(320);
+		formState.preambles.resetToDefaults();
+		await vi.advanceTimersByTimeAsync(200);
+		// The stale explicit response is discarded; the defaults preview wins.
+		expect(formState.preambles.choice.mode).toBe('defaults');
+		expect(formState.preambles.orderedIds).toBeUndefined();
+	});
+
+	it('omits orderedPreambleIds in defaults mode and sends explicit lists exactly', () => {
+		const formState = createPreambleFormState();
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+		formState.settingsLoaded = true;
+		formState.firstMessage = 'hello';
+		formState.validationStatus = 'valid';
+		expect(formState.buildConfig()?.orderedPreambleIds).toBeUndefined();
+
+		formState.preambles.setExplicit([ID_B, ID_A]);
+		expect(formState.buildConfig()?.orderedPreambleIds).toEqual([ID_B, ID_A]);
+	});
+
+	it('refreshes untouched defaults for agent and tag changes without refetching explicit IDs', async () => {
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockImplementation(async (request) => {
+			const ids =
+				request.orderedPreambleIds ??
+				(request.agentId === 'codex' || request.tags.includes('backend') ? [ID_B] : [ID_A]);
+			return previewResponse(ids);
+		});
+		const formState = createPreambleFormState(['claude', 'codex']);
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+
+		await formState.preambles.refreshPreview();
+		expect(formState.preambles.preview?.eligiblePreambles.map((entry) => entry.id)).toEqual([ID_A]);
+		formState.selectAgent('codex');
+		expect(formState.preambles.preview).toBeNull();
+		expect(formState.preambles.previewLoading).toBe(true);
+		await vi.waitFor(() => {
+			expect(formState.preambles.preview?.eligiblePreambles.map((entry) => entry.id)).toEqual([
+				ID_B,
+			]);
+		});
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenLastCalledWith({
+			projectPath: '/repo',
+			agentId: 'codex',
+			executorId: 'local',
+			tags: [],
+		});
+
+		formState.preambles.setExplicit([ID_B, ID_A]);
+		await vi.waitFor(() => {
+			expect(formState.preambles.preview?.eligiblePreambles.map((entry) => entry.id)).toEqual([
+				ID_B,
+				ID_A,
+			]);
+		});
+		const explicitPreviewCalls = vi.mocked(preamblesApi.preambleSelectionPreview).mock.calls.length;
+		formState.selectAgent('claude');
+		expect(formState.addTag('Backend')).toBe(true);
+		await Promise.resolve();
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenCalledTimes(explicitPreviewCalls);
+		expect(formState.preambles.choice).toEqual({
+			mode: 'explicit',
+			orderedPreambleIds: [ID_B, ID_A],
+		});
+		expect(formState.preambles.preview?.eligiblePreambles.map((entry) => entry.id)).toEqual([
+			ID_B,
+			ID_A,
+		]);
+	});
+
+	it('ignores a preview response from an older agent and tag context', async () => {
+		const first = deferred<ReturnType<typeof previewResponse>>();
+		vi.mocked(preamblesApi.preambleSelectionPreview)
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(previewResponse([ID_B]));
+		const formState = createPreambleFormState(['claude', 'codex']);
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+
+		const initial = formState.preambles.refreshPreview();
+		formState.selectAgent('codex');
+		await vi.waitFor(() => {
+			expect(formState.preambles.preview?.eligiblePreambles.map((entry) => entry.id)).toEqual([
+				ID_B,
+			]);
+		});
+		first.resolve(previewResponse([ID_A]));
+		await initial;
+
+		expect(formState.preambles.preview?.eligiblePreambles.map((entry) => entry.id)).toEqual([ID_B]);
+	});
+
+	it('loads automatic defaults for a picker draft without changing the explicit choice', async () => {
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockResolvedValue(previewResponse([ID_A]));
+		const formState = createPreambleFormState();
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+		formState.preambles.setExplicit([ID_B]);
+
+		const automaticPreview = await formState.preambles.loadAutomaticPreview();
+
+		expect(automaticPreview.orderedPreambleIds).toEqual([ID_A]);
+		expect(formState.preambles.choice).toEqual({
+			mode: 'explicit',
+			orderedPreambleIds: [ID_B],
+		});
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenLastCalledWith({
+			projectPath: '/repo',
+			agentId: 'claude',
+			executorId: 'local',
+			tags: [],
+		});
+	});
+
+	it('restores automatic defaults when the form reopens with the same valid path', async () => {
+		vi.mocked(preamblesApi.preambleSelectionPreview).mockResolvedValue(previewResponse([ID_A]));
+		const formState = createPreambleFormState();
+		formState.projectPath = '/repo';
+		formState.validationStatus = 'valid';
+
+		await formState.preambles.refreshPreview();
+		expect(formState.preambles.previewCount).toBe(1);
+
+		formState.reseed('next message');
+		expect(formState.preambles.choice).toEqual({ mode: 'defaults' });
+		expect(formState.preambles.previewLoading).toBe(true);
+		await vi.waitFor(() => expect(formState.preambles.previewCount).toBe(1));
+		expect(preamblesApi.preambleSelectionPreview).toHaveBeenLastCalledWith({
+			projectPath: '/repo',
+			agentId: 'claude',
+			executorId: 'local',
+			tags: [],
+		});
 	});
 });

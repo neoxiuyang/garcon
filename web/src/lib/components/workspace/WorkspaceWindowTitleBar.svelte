@@ -12,6 +12,8 @@
 	import WorkspaceWindowAddMenu from './WorkspaceWindowAddMenu.svelte';
 	import WorkspaceWindowMenu from './WorkspaceWindowMenu.svelte';
 	import WorkspaceWindowTabStrip from './WorkspaceWindowTabStrip.svelte';
+	import type { WorkspaceWindowTabMeasure } from './workspace-window-add-layout.js';
+	import type { WorkspaceWindowTitlebarMetrics } from './workspace-window-chrome.js';
 	import type { WorkspaceWindowSurfaceMenuItems } from './workspace-window-menu-contract.js';
 	import { cn } from '$lib/utils/cn';
 	import * as m from '$lib/paraglide/messages.js';
@@ -21,6 +23,7 @@
 		labelFor,
 		dnd,
 		isCurrent,
+		titlebarMetrics,
 		auxiliaryActions,
 		surfaceMenuItems,
 	}: {
@@ -28,6 +31,7 @@
 		labelFor: (surfaceId: string) => string;
 		dnd: WorkspaceWindowDndController;
 		isCurrent: boolean;
+		titlebarMetrics: WorkspaceWindowTitlebarMetrics;
 		auxiliaryActions?: Snippet;
 		surfaceMenuItems?: WorkspaceWindowSurfaceMenuItems;
 	} = $props();
@@ -36,6 +40,7 @@
 	const sessions = getChatSessions();
 	const notifications = getNotifications();
 	let visibleSurfaceIds = $state.raw<readonly string[]>([]);
+	let tabMeasure = $state.raw<WorkspaceWindowTabMeasure | null>(null);
 	const snapshot = $derived(workspace.layout.snapshot);
 	const fullscreen = $derived(snapshot.fullscreenWindowId === workspaceWindow.id);
 	const showActiveTreatment = $derived(isCurrent && !fullscreen);
@@ -95,9 +100,10 @@
 	tabindex="-1"
 	data-workspace-window-titlebar={workspaceWindow.id}
 	class={cn(
-		'relative z-50 flex h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-workspace-window-titlebar px-1.5 transition-colors',
+		'relative z-50 flex shrink-0 items-center gap-1 border-b border-border/60 bg-workspace-window-titlebar px-1.5 transition-colors',
 		showActiveTreatment && 'bg-workspace-window-titlebar-active',
 	)}
+	style:height={`${titlebarMetrics.heightPx}px`}
 	onfocusin={noteFocus}
 	onpointerdown={handleChromePointerDown}
 >
@@ -111,43 +117,59 @@
 			onFocus={(surfaceId) => workspace.noteWindowChromeFocus(workspaceWindow.id, surfaceId)}
 			{dnd}
 			{isCurrent}
+			{titlebarMetrics}
 			isChatProcessing={isSurfaceChatProcessing}
 			onVisibleChange={(ids) => (visibleSurfaceIds = ids)}
+			onMeasureChange={(measure) => (tabMeasure = measure)}
 			{surfaceMenuItems}
 		/>
 	</div>
 	<div class="flex min-w-0 shrink-0 items-center gap-0.5">
 		<div class="flex min-w-0 shrink empty:hidden">{@render auxiliaryActions?.()}</div>
-		<WorkspaceWindowAddMenu windowId={workspaceWindow.id} tabs={workspaceWindow.tabs} />
+		<WorkspaceWindowAddMenu
+			windowId={workspaceWindow.id}
+			tabs={workspaceWindow.tabs}
+			measure={tabMeasure}
+			{titlebarMetrics}
+		/>
 		<WorkspaceWindowMenu
 			windowId={workspaceWindow.id}
 			tabs={workspaceWindow.tabs}
 			{hiddenSurfaceIds}
 			{labelFor}
 			onSelect={(surfaceId) => void workspace.focusSurface(surfaceId)}
+			{titlebarMetrics}
 			{surfaceMenuItems}
 		/>
 		<button
 			type="button"
-			class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+			class="flex items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+			style:height={`${titlebarMetrics.controlSizePx}px`}
+			style:width={`${titlebarMetrics.controlSizePx}px`}
 			aria-label={fullscreen ? m.workspace_exit_fullscreen() : m.workspace_fullscreen()}
 			title={fullscreen ? m.workspace_exit_fullscreen() : m.workspace_fullscreen()}
 			data-workspace-window-fullscreen={workspaceWindow.id}
 			onclick={toggleFullscreen}
 		>
-			{#if fullscreen}<Minimize2 class="h-3.5 w-3.5" />{:else}<Maximize2 class="h-3.5 w-3.5" />{/if}
+			{#if fullscreen}
+				<Minimize2 size={titlebarMetrics.iconSizePx} />
+			{:else}
+				<Maximize2 size={titlebarMetrics.iconSizePx} />
+			{/if}
 		</button>
 		{#if workspace.windowCount > 1}
 			<button
 				type="button"
-				class="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+				class="flex items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+				style:height={`${titlebarMetrics.controlSizePx}px`}
+				style:width={`${titlebarMetrics.controlSizePx}px`}
 				aria-label={m.workspace_close_window()}
 				title={closeTitle}
 				disabled={closeDisabled}
 				data-workspace-window-close={workspaceWindow.id}
 				onclick={closeWindow}
 			>
-				<X class="h-3.5 w-3.5" />
+				<X size={titlebarMetrics.iconSizePx} />
 			</button>
 		{/if}
 	</div>
