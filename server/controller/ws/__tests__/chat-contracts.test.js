@@ -6,7 +6,8 @@ mock.module('../utils.js', () => ({
 
 import { ChatHandler } from '../chat.js';
 import { sendWebSocketJson } from '../utils.js';
-import { ChatRunningError, TranscriptHistoryUnavailableError } from '../../chats/errors.js';
+import { TranscriptHistoryUnavailableError } from '../../chats/errors.js';
+import { DomainError } from '../../../common/domain-error.js';
 import { StaleTranscriptViewError } from '../../ledger/errors.js';
 
 const chatViewMessage = {
@@ -402,14 +403,31 @@ describe('chat WebSocket handler', () => {
     expect(typeof lastSentPayload().serverTime).toBe('string');
   });
 
-  it('sends ws-fault for missing chatId', async () => {
-    await chatHandler.message(ws, {
-      type: 'chat-subscribe',
-      clientRequestId: 'req-missing-chat',
+  for (const type of ['chat-subscribe', 'chat-reload']) {
+    for (const chatId of [undefined, null, '', 123]) {
+      for (const cursor of [{}, { transcriptViewId: 'view-1', afterOrdinal: 0 }]) {
+        it(`correlates ${type} with invalid chatId ${chatId} and cursor ${JSON.stringify(cursor)}`, async () => {
+          await chatHandler.message(ws, {
+            type, chatId, clientRequestId: 'req-missing-chat', ...cursor,
+          });
+          expect(lastSentPayload()).toMatchObject({
+            type: 'client-request-error', clientRequestId: 'req-missing-chat',
+            requestType: type, code: 'MISSING_CHAT_ID', retryable: false,
+          });
+          expect(mockChatViews.readReplay).not.toHaveBeenCalled();
+        });
+      }
+    }
+    it(`retains a global fault for uncorrelatable ${type}`, async () => {
+      await chatHandler.message(ws, { type });
+      expect(lastSentPayload()).toMatchObject({ type: 'ws-fault' });
     });
+  }
 
+  it('does not use a reload cancellation target as request correlation', async () => {
+    await chatHandler.message(ws, { type: 'chat-reload-cancel', reloadRequestId: 'req-reload' });
     expect(lastSentPayload()).toMatchObject({ type: 'ws-fault' });
-    expect(lastSentPayload().error).toContain('Missing chatId');
+    expect(lastSentPayload().clientRequestId).toBeUndefined();
   });
 
   it('answers a malformed correlated subscribe instead of replaying or staying silent', async () => {
@@ -789,7 +807,7 @@ describe('chat WebSocket handler', () => {
 
   it('returns retryable CHAT_RUNNING for running-chat reload failures', async () => {
     mockTranscriptReload.mockRejectedValueOnce(
-      new ChatRunningError('123'),
+      new DomainError('CHAT_RUNNING', 'Cannot reload running chat: 123', 409, true),
     );
 
     await chatHandler.message(ws, {

@@ -1,15 +1,16 @@
 <script lang="ts">
-	import ComposerBottomBar from '$lib/components/chat/ComposerBottomBar.svelte';
-	import AgentSettingsControls from '$lib/components/chat/AgentSettingsControls.svelte';
+	import ComposerBottomBar from '$lib/components/chat/composer/ComposerBottomBar.svelte';
+	import AgentSettingsControls from '$lib/components/chat/composer/AgentSettingsControls.svelte';
 	import ChatTagEditor from '$lib/components/chat/ChatTagEditor.svelte';
 	import ChatTagToggleButton from '$lib/components/chat/ChatTagToggleButton.svelte';
-	import ProjectPathField from '$lib/components/chat/ProjectPathField.svelte';
-	import ProjectPinnedPathList from '$lib/components/chat/ProjectPinnedPathList.svelte';
+	import ProjectPathField from '$lib/components/project-paths/ProjectPathField.svelte';
+	import ProjectPinnedPathList from '$lib/components/project-paths/ProjectPinnedPathList.svelte';
 	import GitWorktreePickerModal from '$lib/components/git/GitWorktreePickerModal.svelte';
 	import ComposerModelSelector from '$lib/components/model-selector/ComposerModelSelector.svelte';
 	import ExecutorSelector from '$lib/components/shared/ExecutorSelector.svelte';
 	import NewChatPreambleControls from '$lib/components/preambles/NewChatPreambleControls.svelte';
 	import ScheduledPromptField from './ScheduledPromptField.svelte';
+	import type { PromptTemplateVariables } from './prompt-template-variables';
 	import type { NewChatFormState } from '$lib/chat/new-chat/new-chat-form-state.svelte.js';
 	import {
 		buildPermissionOptions,
@@ -21,7 +22,8 @@
 		ModelSelectorMode,
 	} from '$lib/components/model-selector/model-selector-types';
 	import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
-	import type { SessionAgentId } from '$lib/types/app';
+	import type { SessionAgentId } from '$lib/chat/sessions/chat-session-types';
+	import type { ScheduledSnippetExpansionContext } from '$shared/snippets';
 	import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 	import * as m from '$lib/paraglide/messages.js';
 	import { getAppShell, getExecutors } from '$lib/context';
@@ -32,11 +34,17 @@
 		remoteSettings: RemoteSettingsStore;
 		getSelectableAgentIds: (executorId: string) => readonly SessionAgentId[];
 		prompt: string;
+		promptVariables: PromptTemplateVariables;
+		conversationInput: boolean;
 		promptError: string | null;
 		knownTags: string[];
 		isMobile: boolean;
 		onPromptChange: (value: string) => void;
 		onPromptKeydown: (event: KeyboardEvent) => void;
+		snippetContext?: ScheduledSnippetExpansionContext | null;
+		snippetContextKey?: string;
+		snippetTrigger?: string;
+		onSnippetPendingChange?: (pending: boolean) => void;
 	}
 
 	let {
@@ -45,11 +53,17 @@
 		remoteSettings,
 		getSelectableAgentIds,
 		prompt,
+		promptVariables,
+		conversationInput,
 		promptError,
 		knownTags,
 		isMobile,
 		onPromptChange,
 		onPromptKeydown,
+		snippetContext,
+		snippetContextKey,
+		snippetTrigger,
+		onSnippetPendingChange,
 	}: Props = $props();
 	let textarea: HTMLTextAreaElement | null = $state(null);
 	const appShell = getAppShell();
@@ -120,7 +134,7 @@
 			validationError={startup.validationError}
 			pin={{
 				isPinned: startup.isPinnedPath,
-				disabled: !startup.trimmedPath || startup.isUpdatingPinnedPath,
+				disabled: !startup.nonblankPath || startup.isUpdatingPinnedPath,
 				loading: startup.isUpdatingPinnedPath,
 				onToggle: () => startup.togglePinnedPath(),
 			}}
@@ -128,7 +142,7 @@
 				open: startup.filesAvailable && startup.showBrowser && !startup.isUpdatingPinnedPath,
 				executorId: startup.executorId,
 				executorContextKey: startup.pathContextKey,
-				currentPath: startup.trimmedPath || startup.browseStartPath || startup.projectBasePath,
+				currentPath: startup.nonblankPath || startup.browseStartPath || startup.projectBasePath,
 				basePath: startup.projectBasePath,
 				isMobile,
 				onSelect: (path) => {
@@ -194,14 +208,15 @@
 				{/if}
 			</div>
 		{:else if startup.modelSelectionPending}
-			<p role="status" class="text-sm text-muted-foreground">Loading models...</p>
+			<p role="status" class="text-sm text-muted-foreground">{m.chat_composer_loading_models()}</p>
 		{/if}
 	</div>
 
+	{#if conversationInput}
 	<div class="space-y-1.5" data-slot="scheduled-new-chat-preambles">
 		<NewChatPreambleControls
 			selection={startup.preambles}
-			trimmedPath={startup.trimmedPath}
+			nonblankPath={startup.nonblankPath}
 			validationStatus={startup.validationStatus}
 			pickerDescription={m.scheduled_prompts_preamble_selection_description()}
 			summaryReadyLabel={m.scheduled_prompts_preamble_preview_label()}
@@ -215,14 +230,20 @@
 		</p>
 	</div>
 
+	{/if}
 	<ScheduledPromptField
 		bind:ref={textarea}
 		{prompt}
 		{promptError}
-		targetType="new-chat"
+		variables={promptVariables}
 		surface="composer"
 		{onPromptChange}
 		{onPromptKeydown}
+		{snippetContext}
+		{snippetContextKey}
+		{snippetTrigger}
+		{onSnippetPendingChange}
+		onEditSnippets={(returnFocus) => appShell.openSnippetsOverScheduledPrompts(returnFocus)}
 	>
 		{#snippet controls()}
 			<div data-slot="scheduled-new-chat-composer-controls">

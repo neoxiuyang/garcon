@@ -20,6 +20,7 @@ export type ChatCompletionsBlock =
       readonly id: string;
       readonly name: string;
       readonly input: Record<string, unknown>;
+      readonly rawArguments?: string;
       readonly usage?: ChatCompletionsUsage;
     };
 
@@ -49,6 +50,8 @@ export interface HeldChatCompletionsTurn {
 
 export interface RecordedChatCompletionsRequest {
   readonly id: number;
+  readonly sessionIdHeader: string | null;
+  readonly parentSessionIdHeader: string | null;
   readonly body: Record<string, unknown>;
   readonly userTexts: readonly string[];
   readonly lastUserText: string;
@@ -68,9 +71,11 @@ export function chatCompletionsToolUse(
   id: string,
   name: string,
   input: Record<string, unknown>,
-  options: ChatCompletionsBlockOptions = {},
+  options: ChatCompletionsBlockOptions & { readonly rawArguments?: string } = {},
 ): ChatCompletionsBlock {
-  return { kind: 'tool_use', id, name, input, ...(options.usage ? { usage: options.usage } : {}) };
+  return { kind: 'tool_use', id, name, input,
+    ...(options.rawArguments === undefined ? {} : { rawArguments: options.rawArguments }),
+    ...(options.usage ? { usage: options.usage } : {}) };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -188,7 +193,7 @@ function turnChunks(
     chunks.push(chunk(model, request.id, {
       index: 0,
       delta: {
-        tool_calls: [{ index: toolIndex, function: { arguments: JSON.stringify(block.input) } }],
+        tool_calls: [{ index: toolIndex, function: { arguments: block.rawArguments ?? JSON.stringify(block.input) } }],
       },
       finish_reason: null,
     }));
@@ -394,6 +399,8 @@ export class FakeChatCompletionsModel {
     const recordedUserTexts = userTexts(record);
     const recorded: RecordedChatCompletionsRequest = {
       id: ++this.#requestId,
+      sessionIdHeader: request.headers.get('x-opencode-session-id'),
+      parentSessionIdHeader: request.headers.get('x-opencode-parent-session-id'),
       body: record,
       userTexts: recordedUserTexts,
       lastUserText: recordedUserTexts.at(-1) ?? '',

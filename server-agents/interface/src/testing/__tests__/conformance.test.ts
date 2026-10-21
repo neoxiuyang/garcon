@@ -21,6 +21,8 @@ const integration = {
     configuration: [],
   },
   attachments: null,
+  literalExecution: null,
+  readiness: null,
   execution: {
     start: async () => createAgentResourceRef(scope, 'execution'),
     resume: async () => createAgentResourceRef(scope, 'execution'),
@@ -109,6 +111,8 @@ describe('validateAgentIntegration', () => {
 
   test('requires every nullable capability to declare its state', () => {
     const nullableFacets = [
+      'literalExecution',
+      'readiness',
       'attachments',
       'auth',
       'commands',
@@ -137,6 +141,8 @@ describe('validateAgentIntegration', () => {
 
   test('rejects malformed required and advertised facet shapes', () => {
     const invalidFacets = [
+      ['literalExecution', false],
+      ['readiness', {}],
       ['execution', { ...integration.execution, runningSessions: undefined }],
       ['catalog', {}],
       ['settings', { ...integration.settings, applyPatch: undefined }],
@@ -144,6 +150,9 @@ describe('validateAgentIntegration', () => {
       ['migration', { ...integration.migration, translateLegacySettings: undefined }],
       ['migration', { ...integration.migration, translateLegacyModel: undefined }],
       ['attachments', { fileMimeTypes: ['image/png', 7] }],
+      ['attachments', { fileMimeTypes: 'all', inlineTextMaxBytes: null }],
+      ['attachments', { fileMimeTypes: [], inlineTextMaxBytes: -1 }],
+      ['attachments', { fileMimeTypes: [] }],
       ['auth', { status: undefined }],
       ['auth', { status: async () => ({}), launchLogin: false }],
       ['commands', {}],
@@ -177,6 +186,18 @@ describe('validateAgentIntegration', () => {
       integrationClass: { integrationId: 'other', apiVersion: 5 },
       integration: missingLegacyHistoryImport as AgentIntegration,
     })).toThrow('missing required legacyHistoryImport capability state');
+  });
+
+  test.each([
+    { literalExecution: { selectionLabel: '', inputFormatByModel: {} } },
+    { singleQuery: { async run() { return ''; } } },
+    { compaction: { async compact() { return createAgentResourceRef(scope, 'execution'); } } },
+    { steering: { async captureTarget() { return null; }, async steer() { return { kind: 'accepted' as const }; } } },
+  ])('rejects incompatible literal execution capabilities: %j', patch => {
+    expect(() => validateAgentIntegration({
+      integrationClass: { integrationId: 'other', apiVersion: 5 },
+      integration: { ...integration, literalExecution: { selectionLabel: 'Runtime', inputFormatByModel: {} }, ...patch },
+    })).toThrow('invalid literal execution contract');
   });
 });
 

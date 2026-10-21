@@ -13,6 +13,7 @@ import type {
   AgentProducerNotification,
   AgentResourceRef,
   AgentResourceScope,
+  AgentSessionConfiguration,
   ExecutorInfo,
   ExecutionRuntimeApi,
   ExecutionProjectService,
@@ -31,9 +32,10 @@ type Call<Q, R> = { readonly request: Q; readonly result: R };
 // frames. Bump it with any change to what either side sends or accepts. Builds
 // of one release share a package version, so without the bump a mismatched
 // pair passes the handshake and fails mid-session instead.
-export const EXECUTOR_PROTOCOL_REVISION = 2;
+export const EXECUTOR_PROTOCOL_REVISION = 34;
 
 export const NULLABLE_AGENT_FACETS = [
+  'readiness',
   'auth', 'commands', 'compaction', 'forking', 'steering', 'endpoints', 'singleQuery',
   'legacyHistoryImport', 'nativeHistoryImport', 'nativeActivity', 'nativeSessions',
   'configurationValidation', 'sessionConfiguration', 'projectPathUpdates',
@@ -49,6 +51,7 @@ export interface IntegrationManifest {
   readonly attachments: AgentIntegration['attachments'];
   readonly capabilities: Readonly<Record<typeof NULLABLE_AGENT_FACETS[number], boolean>>;
   readonly authMethods: { readonly launchLogin: boolean; readonly completeLogin: boolean; readonly loginStatus: boolean };
+  readonly literalExecution: AgentIntegration['literalExecution'];
   readonly singleQueryRunsToolsWithoutPermission: boolean;
 }
 
@@ -83,6 +86,7 @@ export interface ExecutorRpcMethods extends FileRpcMethods, TerminalRpcMethods, 
   'migration.translateLegacyNativeSession': Call<WithoutSignal<Request<'migration', 'translateLegacyNativeSession'>>, Result<'migration', 'translateLegacyNativeSession'>>;
   'migration.translateLegacySettings': Call<WithoutSignal<Request<'migration', 'translateLegacySettings'>>, Result<'migration', 'translateLegacySettings'>>;
   'auth.status': Call<null, Result<'auth', 'status'>>;
+  'readiness.status': Call<null, Result<'readiness', 'status'>>;
   'auth.launchLogin': Call<null, Awaited<ReturnType<NonNullable<Facet<'auth'>['launchLogin']>>>>;
   'auth.completeLogin': Call<{ readonly sessionId: string; readonly code: string }, Awaited<ReturnType<NonNullable<Facet<'auth'>['completeLogin']>>>>;
   'auth.loginStatus': Call<{ readonly expectedSessionId?: string }, Awaited<ReturnType<NonNullable<Facet<'auth'>['loginStatus']>>>>;
@@ -103,7 +107,9 @@ export interface ExecutorRpcMethods extends FileRpcMethods, TerminalRpcMethods, 
   'nativeSessions.describeSource': Call<WithoutSignal<AgentHistoryImportRequest>, Result<'nativeSessions', 'describeSource'>>;
   'nativeSessions.release': Call<WithoutSignal<Request<'nativeSessions', 'release'>>, void>;
   'configurationValidation.validate': Call<Request<'configurationValidation', 'validate'>, void>;
-  'sessionConfiguration.apply': Call<{ readonly args: Parameters<Facet<'sessionConfiguration'>['apply']> }, void>;
+  'sessionConfiguration.apply': Call<{
+    readonly args: readonly [agentSessionId: string, configuration: AgentSessionConfiguration, previousConfiguration: AgentSessionConfiguration];
+  }, void>;
   'projectPathUpdates.prepare': Call<Request<'projectPathUpdates', 'prepare'>, Result<'projectPathUpdates', 'prepare'>>;
   'projectPathUpdates.commit': Call<Request<'projectPathUpdates', 'commit'>, void>;
   'projectPathUpdates.rollback': Call<Request<'projectPathUpdates', 'rollback'>, void>;
@@ -136,8 +142,10 @@ export type RpcContinuity = 'session' | 'launch' | 'journaled';
 type ClassifiedMethod = Exclude<keyof ExecutorRpcMethods, keyof FileRpcMethods | keyof GitRpcMethods>;
 
 // History readers, terminal attachments, producer bindings, forks, path
-// preparations, and CLI calls belong to one session. Compensation for a fork or
-// preparation is issued on its session and is then journaled like other calls.
+// preparations, and CLI calls belong to one session. Cleanup of a resource that
+// outlives its session is journaled: compensation for a fork or preparation, and
+// closing a producer binding, which a worker keeps suspended for a replacement
+// session of the same instance.
 const CONTINUITY: Readonly<Record<ClassifiedMethod, RpcContinuity>> = {
   'executor.describe': 'session',
   'apiProviders.discoverModels': 'journaled',
@@ -145,7 +153,7 @@ const CONTINUITY: Readonly<Record<ClassifiedMethod, RpcContinuity>> = {
   'projects.ticketProjectDefault': 'journaled',
   'projects.resolveFileMentions': 'journaled',
   'producers.bind': 'session',
-  'producers.close': 'session',
+  'producers.close': 'journaled',
   'producers.cancelLaunch': 'journaled',
   'producers.resume': 'session',
   'permissions.respond': 'journaled',
@@ -162,6 +170,7 @@ const CONTINUITY: Readonly<Record<ClassifiedMethod, RpcContinuity>> = {
   'migration.translateLegacyNativeSession': 'journaled',
   'migration.translateLegacySettings': 'journaled',
   'auth.status': 'journaled',
+  'readiness.status': 'journaled',
   'auth.launchLogin': 'journaled',
   'auth.completeLogin': 'journaled',
   'auth.loginStatus': 'journaled',

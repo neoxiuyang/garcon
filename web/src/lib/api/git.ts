@@ -182,6 +182,7 @@ export type GitConflictContent = Wire.GitConflictContent;
 export type GitConflictDetails = Wire.GitConflictDetails;
 
 export type GitStashEntry = Wire.GitStashEntry;
+export type GitStashTarget = Pick<GitStashEntry, 'ref' | 'hash'>;
 
 export type GitFileHistoryEntry = Wire.GitFileHistoryEntry;
 
@@ -236,12 +237,6 @@ export async function gitInitialCommit(target: GitProjectTarget): Promise<Succes
 	});
 }
 
-export async function getBranches(
-	target: GitProjectTarget,
-): Promise<{ branches?: string[]; error?: string }> {
-	return gitApiGet(target, `/api/v1/git/branches?${projectParam(target)}`);
-}
-
 export type GetGitRefsOptions = ApiFetchOptions & {
 	query?: string;
 	limit?: number;
@@ -273,13 +268,6 @@ export async function gitCheckoutRef(
 		ref,
 		refKind,
 	});
-}
-
-export async function gitCheckout(
-	target: GitProjectTarget,
-	branch: string,
-): Promise<SuccessResponse> {
-	return gitCheckoutRef(target, branch);
 }
 
 export async function gitCreateBranch(
@@ -583,34 +571,29 @@ export async function gitCreateStash(
 	});
 }
 
+function stashFields(target: GitProjectTarget, stash: GitStashTarget) {
+	return { ...gitProjectFields(target), stashRef: stash.ref, expectedHash: stash.hash };
+}
+
 export async function gitApplyStash(
 	target: GitProjectTarget,
-	stashRef: string,
+	stash: GitStashTarget,
 ): Promise<SuccessResponse> {
-	return gitApiMutation<SuccessResponse>(target, '/api/v1/git/stash/apply', {
-		...gitProjectFields(target),
-		stashRef,
-	});
+	return gitApiMutation<SuccessResponse>(target, '/api/v1/git/stash/apply', stashFields(target, stash));
 }
 
 export async function gitPopStash(
 	target: GitProjectTarget,
-	stashRef: string,
+	stash: GitStashTarget,
 ): Promise<SuccessResponse> {
-	return gitApiMutation<SuccessResponse>(target, '/api/v1/git/stash/pop', {
-		...gitProjectFields(target),
-		stashRef,
-	});
+	return gitApiMutation<SuccessResponse>(target, '/api/v1/git/stash/pop', stashFields(target, stash));
 }
 
 export async function gitDropStash(
 	target: GitProjectTarget,
-	stashRef: string,
+	stash: GitStashTarget,
 ): Promise<SuccessResponse> {
-	return gitApiMutation<SuccessResponse>(target, '/api/v1/git/stash/drop', {
-		...gitProjectFields(target),
-		stashRef,
-	});
+	return gitApiMutation<SuccessResponse>(target, '/api/v1/git/stash/drop', stashFields(target, stash));
 }
 
 export async function getGitFileHistory(
@@ -719,18 +702,6 @@ export async function gitCreateWorktree(
 		...gitProjectFields(target),
 		worktreePath,
 		...options,
-	});
-}
-
-export async function gitRemoveWorktree(
-	target: GitProjectTarget,
-	worktreePath: string,
-	force = false,
-): Promise<SuccessResponse> {
-	return gitApiMutation<SuccessResponse>(target, '/api/v1/git/worktrees/remove', {
-		...gitProjectFields(target),
-		worktreePath,
-		force,
 	});
 }
 

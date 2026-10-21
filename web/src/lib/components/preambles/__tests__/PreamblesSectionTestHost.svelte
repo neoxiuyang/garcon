@@ -28,6 +28,9 @@
 
 	function agentMetadata(id: string, label: string): AgentMetadata {
 		return {
+			executionPolicy: 'conversation',
+			selectionLabel: 'Model',
+			inputFormatByModel: {},
 			id,
 			label,
 			supportsCompact: false,

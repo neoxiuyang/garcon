@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { hasLeadingSlashCommand } from '../../../common/scheduled-prompts.js';
 import type {
   QueueEntryCommandResponse,
   QueueEntryCreateCommandRequest,
@@ -13,7 +14,7 @@ import {
   hasPendingTurnInput,
   toClientChatExecutionControlState,
 } from '../chat-execution/control-state.ts';
-import type { CommandLedgerRecord } from './command-ledger.js';
+import type { CommandLedgerRecord, LedgerAcceptInput } from './command-ledger.js';
 import {
   CommandSupport,
   CommandValidationError,
@@ -32,16 +33,15 @@ export class QueueCommands {
 
   async submitQueueEntryCreate(input: QueueEntryCreateCommandRequest): Promise<QueueEntryCommandResponse> {
     this.support.requireChat(input.chatId);
-    this.support.assertContent(input.content);
-    return this.support.withChatMutationLock(input.chatId, async () => {
+    this.support.assertContent(input.content, input.images);
+    return this.support.withChatMutationLock(input.chatId, async (deadline) => {
       await this.support.assertCurrentTranscriptView(input.chatId, input.transcriptViewId);
-      return this.submitQueueEntryCreateLocked(input);
+      return this.submitQueueEntryCreateLocked(input, deadline);
     });
   }
 
   async submitQueueEntryReplace(input: QueueEntryReplaceCommandRequest): Promise<QueueEntryCommandResponse> {
     this.support.requireChat(input.chatId);
-    this.support.assertContent(input.content);
     const entryId = this.support.requireQueueEntryId(input.entryId);
     if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 1) {
       throw new CommandValidationError('VALIDATION_FAILED', 'expectedRevision must be a positive integer');
@@ -222,12 +222,16 @@ export class QueueCommands {
 
   async submitScheduledExistingChat(input: ScheduledExistingChatInput): Promise<ScheduledExistingChatOutcome> {
     const chatId = input.chatId.trim();
-    const command = input.command.trim();
-    this.support.assertContent(command);
-    return this.support.withChatMutationLock(chatId, async () => {
+    this.support.assertContent(input.command);
+    return this.support.withChatMutationLock(chatId, async (deadline) => {
       const session = this.deps.chats.getChat(chatId);
       if (!session) {
         throw new CommandValidationError('SESSION_NOT_FOUND', 'Session not found', 404);
+      }
+      const policy = this.deps.agents.executionPolicy(session.agentId, session.executorId);
+      const command = policy === 'conversation' ? input.command.trim() : input.command;
+      if (policy === 'conversation' && hasLeadingSlashCommand(command)) {
+        throw new CommandValidationError('VALIDATION_FAILED', 'Scheduled prompts cannot start with a slash command');
       }
       const transcriptViewId = input.transcriptViewId
         ?? await this.deps.agents.currentTranscriptViewId(chatId);
@@ -246,7 +250,7 @@ export class QueueCommands {
           clientRequestId: input.clientRequestId,
           clientMessageId: input.clientMessageId,
           transcriptViewId,
-        });
+        }, deadline);
         return { type: 'queued', chatId, entryId: result.entryId };
       }
       await this.support.submitHttpRun({
@@ -256,7 +260,7 @@ export class QueueCommands {
         clientRequestId: input.clientRequestId,
         clientMessageId: input.clientMessageId,
         options: {},
-      });
+      }, deadline);
       return { type: 'sent', chatId };
     });
   }
@@ -268,10 +272,11 @@ export class QueueCommands {
 
   private async submitQueueEntryCreateLocked(
     input: QueueEntryCreateCommandRequest,
+    deadline: number,
   ): Promise<QueueEntryCommandResponse> {
     const content = input.content;
     const preparedEntryId = crypto.randomUUID();
-    const ledger = await this.deps.ledger.accept({
+    const acceptance: LedgerAcceptInput = {
       commandType: 'queue-entry-create',
       chatId: input.chatId,
       clientRequestId: this.support.requireClientRequestId(input.clientRequestId),
@@ -281,9 +286,18 @@ export class QueueCommands {
         clientMessageId: input.clientMessageId,
         excludedResendOrdinals: input.excludedResendOrdinals,
         content,
+        images: input.images,
+        expectedModel: input.expectedModel,
+        expectedAgentId: input.expectedAgentId,
+        expectedAgentOwnershipEpoch: input.expectedAgentOwnershipEpoch,
       },
       entryId: preparedEntryId,
-    });
+    };
+    const observed = await this.deps.ledger.observe(acceptance);
+    if (!observed || (observed.kind === 'duplicate' && observed.record.status === 'accepted')) {
+      this.assertQueueSelection(input);
+    }
+    const ledger = observed ?? await this.deps.ledger.accept(acceptance);
     this.support.throwOnConflict(ledger, 'clientRequestId was reused with different payload');
     const recoveringAcceptedCommand = ledger.kind === 'duplicate' && ledger.record.status === 'accepted';
     if (ledger.kind === 'duplicate' && !recoveringAcceptedCommand) {
@@ -304,10 +318,12 @@ export class QueueCommands {
         entryId: ledger.record.entryId ?? preparedEntryId,
       },
       content,
+      images: input.images ?? [],
       clientMessageId: input.clientMessageId,
       transcriptViewId: input.transcriptViewId,
       excludedResendOrdinals: input.excludedResendOrdinals,
       settlement: this.support.settlement,
+      admissionDeadline: deadline,
     });
     return {
       ...commandResultFromRecord(
@@ -336,6 +352,21 @@ export class QueueCommands {
       chatId: input.chatId,
       control: toClientChatExecutionControlState(queue),
     };
+  }
+
+  private assertQueueSelection(input: QueueEntryCreateCommandRequest): void {
+    const chat = this.deps.chats.getChat(input.chatId);
+    if (!chat) throw new CommandValidationError('SESSION_NOT_FOUND', 'Session not found', 404);
+    if (input.expectedAgentOwnershipEpoch !== undefined && input.expectedAgentOwnershipEpoch !== chat.agentOwnershipEpoch) {
+      throw new CommandValidationError('STALE_CHAT_OWNERSHIP', 'Chat ownership changed before the message was queued.', 409);
+    }
+    if (input.expectedAgentId !== undefined && input.expectedAgentId !== chat.agentId) {
+      throw new CommandValidationError('EXPECTED_AGENT_MISMATCH', 'Chat agent changed before the message was queued.', 409);
+    }
+    if (input.expectedModel !== undefined && input.expectedModel !== chat.model
+      && this.deps.agents.executionPolicy(chat.agentId, chat.executorId) === 'literal') {
+      throw new CommandValidationError('VALIDATION_FAILED', 'Execution mode changed before the message was queued.', 409);
+    }
   }
 
   private async throwRecordedQueueMutationFailure(record: CommandLedgerRecord): Promise<void> {

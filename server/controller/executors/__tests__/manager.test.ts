@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { ExecutorManager } from '../manager.js';
 import { WebSocketLink, EXECUTOR_NOISE_CONTEXT } from '../../../remote/transport/websocket-link.js';
 import { ExecutorRpc, type GuardRpcReply } from '../../../remote/transport/rpc.js';
+import type { ExecutorRpcConnection } from '../../../remote/transport/rpc-connection.js';
+import { servePairedRuntime } from '../../../remote/__tests__/runtime-adapter.js';
 import { serveExecutionRuntime } from '../../../remote/server/executor-rpc-server.js';
 import { ProducerRelay } from '../../../remote/server/producer-relay.js';
 import { integrationFixture } from '../../../remote/__tests__/integration-fixture.js';
@@ -15,21 +17,60 @@ import { createServerSocketHandlers, type WsConnectionData } from '../../ws/serv
 import { PrimarySocketDelivery } from '../../ws/primary-delivery.js';
 import { WebSocketAdmissionController } from '../../../common/websocket-capacity.js';
 import { ControllerCliDispatcher, type CliDispatchAccess } from '../cli-dispatcher.js';
+import { connectWithOwnRole, connectWithWrongKey, sendMalformedRecord } from '../../../remote/__tests__/failing-peers.js';
+import { tcpLinkProxy } from '../../../remote/__tests__/tcp-link-proxy.js';
+import type { Logger } from '../../../common/log.js';
+import { withFailingDirectorySync } from '../../../common/__tests__/atomic-write-failure.js';
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-async function fixture() {
+async function fixture(logger?: Logger) {
   const temporary = join(homedir(), 'tmp');
   await mkdir(temporary, { recursive: true });
   const root = await mkdtemp(join(temporary, 'executor-manager-'));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const manager = await ExecutorManager.create({
     id: 'local', workspaceDir: root, projectBasePath: root, integrations: [], resolveCredential: async () => null,
-  });
+  }, logger);
   cleanups.push(() => manager.dispose());
   return { root, manager };
 }
+
+test.each(['executor-connects', 'controller-connects'] as const)(
+  'uncertain grants retire authority and prevent reconnection (%s)', async direction => {
+    const { root, manager } = await fixture();
+    let configured = direction === 'executor-connects'
+      ? await manager.create({ direction, label: 'Worker', noTls: true }) : null;
+    const secret = configured?.secret ?? Buffer.alloc(32, 9).toString('base64url');
+    const link = new WebSocketLink({ role: 'worker', secret, noTls: true });
+    cleanups.push(() => link.dispose());
+    const connected = Promise.withResolvers<ExecutorRpc>();
+    link.onSession(transport => {
+      const serving = servePairedRuntime(link, transport, integrationFixture(root, transport.executorId).executor, new ProducerRelay());
+      const rpc = serving.connection.primary;
+      cleanups.push(() => serving.dispose());
+      connected.resolve(rpc);
+    });
+    if (configured) link.dial(sharedListener(manager).url(configured.id));
+    else configured = await manager.create({ direction, label: 'Worker', noTls: true, connectionUrl: executorConnectionUrl(link.listen(), secret) });
+    const rpc = await connected.promise;
+    await waitReady(manager, configured.id);
+    manager.setCliDispatcher(new ControllerCliDispatcher({ serverInstanceId: 'controller', workspaceName: null, routes: {}, isShuttingDown: () => false }));
+    await expect(rpc.call('', 'controllerCli.describe', null)).rejects.toMatchObject({ code: 'CLI_ACCESS_DENIED' });
+    const id = configured.id;
+    await expect(withFailingDirectorySync(root, () => manager.update(id, { allowControllerCli: true, allowExecutorManagement: true })))
+      .rejects.toMatchObject({ renamed: true });
+    expect(manager.list().find(value => value.id === id)).toMatchObject({
+      availability: 'offline', enabled: false, allowControllerCli: false, allowExecutorManagement: false,
+      lastError: { code: 'EXECUTOR_UNAVAILABLE' },
+    });
+    expect(manager.inboundLink(id)).toBeNull();
+    expect(() => manager.requireExecutor(id)).toThrow('Executor is unavailable');
+    await expect(rpc.call('', 'controllerCli.describe', null)).rejects.toThrow();
+    expect(manager.isReady('local')).toBe(true);
+  },
+);
 
 test('grant-only updates do not require idle or replace the connector', async () => {
   const { manager } = await fixture();
@@ -40,7 +81,31 @@ test('grant-only updates do not require idle or replace the connector', async ()
   await manager.update(executor.id, { allowControllerCli: true });
   expect(manager.inboundLink(executor.id)).toBe(original);
   expect(manager.list().find((value) => value.id === executor.id)?.allowControllerCli).toBe(true);
+  await manager.update(executor.id, { allowExecutorManagement: true });
+  expect(manager.inboundLink(executor.id)).toBe(original);
+  expect(manager.list().find((value) => value.id === executor.id)?.allowExecutorManagement).toBe(true);
   expect(assertIdle).not.toHaveBeenCalled();
+});
+
+test('management admission is checked after waiting for a preceding configuration mutation', async () => {
+  const { manager } = await fixture();
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const original = manager.config.create.bind(manager.config);
+  const held = spyOn(manager.config, 'create').mockImplementationOnce(async (request) => {
+    entered.resolve(); await gate.promise; return original(request);
+  });
+  const first = manager.create({ label: 'First', direction: 'executor-connects' });
+  await entered.promise;
+  let allowed = true;
+  const pending = manager.create({ label: 'Denied', direction: 'executor-connects' }, { assertCurrent: () => {
+    if (!allowed) throw new DomainError('CLI_ACCESS_DENIED', 'Revoked', 403);
+  } });
+  const outcome = pending.catch((error: unknown) => error);
+  allowed = false;
+  gate.resolve();
+  try { await first; expect(await outcome).toMatchObject({ code: 'CLI_ACCESS_DENIED' }); expect(manager.config.list().map((entry) => entry.label)).toEqual(['First']); }
+  finally { gate.resolve(); held.mockRestore(); }
 });
 
 function waitReady(manager: ExecutorManager, id: string): Promise<void> {
@@ -52,13 +117,21 @@ function waitReady(manager: ExecutorManager, id: string): Promise<void> {
   });
 }
 
+function waitBulkReady(manager: ExecutorManager, id: string): Promise<void> {
+  const ready = () => manager.list().find(executor => executor.id === id)?.bulk?.availability === 'ready';
+  if (ready()) return Promise.resolve();
+  return new Promise(resolve => {
+    const off = manager.onChanged(() => { if (ready()) { off(); resolve(); } });
+  });
+}
+
 function worker(secret: string, projectPath: string, configure: (fixture: ReturnType<typeof integrationFixture>) => void = () => {}) {
-  const link = new WebSocketLink({ role: 'worker', secret, allowInsecureDevelopment: true, redialDelaysMs: [20] });
+  const link = new WebSocketLink({ role: 'worker', secret, noTls: true, redialDelaysMs: [20] });
   cleanups.push(() => link.dispose());
   link.onSession((transport) => {
     const provider = integrationFixture(projectPath, transport.executorId);
     configure(provider);
-    const serving = serveExecutionRuntime(provider.executor, new ExecutorRpc(transport), new ProducerRelay());
+    const serving = servePairedRuntime(link, transport, provider.executor, new ProducerRelay());
     cleanups.push(() => serving.dispose());
   });
   return link;
@@ -68,17 +141,17 @@ test('reverse CLI dispatch checks initialization, executor grant, revocation lea
   const { manager, root } = await fixture();
   const config = await manager.create({ label: 'CLI worker', direction: 'executor-connects' });
   const { url } = sharedListener(manager);
-  const link = new WebSocketLink({ role: 'worker', secret: config.secret, allowInsecureDevelopment: true });
+  const link = new WebSocketLink({ role: 'worker', secret: config.secret, noTls: true });
   cleanups.push(() => link.dispose());
-  const connected = Promise.withResolvers<ExecutorRpc>();
+  const connected = Promise.withResolvers<ExecutorRpcConnection>();
   link.onSession((transport) => {
-    const rpc = new ExecutorRpc(transport);
-    const serving = serveExecutionRuntime(integrationFixture(root, transport.executorId).executor, rpc, new ProducerRelay());
+    const serving = servePairedRuntime(link, transport, integrationFixture(root, transport.executorId).executor, new ProducerRelay());
     cleanups.push(() => serving.dispose());
-    connected.resolve(rpc);
+    connected.resolve(serving.connection);
   });
   link.dial(url(config.id));
-  const rpc = await connected.promise;
+  const connection = await connected.promise;
+  const rpc = connection.primary;
   await waitReady(manager, config.id);
   await expect(rpc.call('', 'controllerCli.describe', null)).rejects.toMatchObject({ code: 'CLI_ACCESS_DENIED' });
   await manager.update(config.id, { allowControllerCli: true });
@@ -92,9 +165,10 @@ test('reverse CLI dispatch checks initialization, executor grant, revocation lea
     } } } }));
   const request = { expectedServerInstanceId: 'controller', http: { operation: 'POST /api/v1/chats/run' as const, query: [], body: {} } };
   try {
+    const bulk = await connection.bulk.wait();
     expect(await rpc.call('', 'controllerCli.describe', null)).toMatchObject({ defaultExecutorId: config.id });
-    await expect(rpc.call('forged-provider', 'controllerCli.request', request)).rejects.toMatchObject({ code: 'CLI_ACCESS_DENIED' });
-    const pending = rpc.call('', 'controllerCli.request', request);
+    await expect(bulk.call('forged-provider', 'controllerCli.request', request)).rejects.toMatchObject({ code: 'CLI_ACCESS_DENIED' });
+    const pending = bulk.call('', 'controllerCli.request', request);
     const result = Promise.allSettled([pending]);
     await entered.promise;
     await manager.update(config.id, { allowControllerCli: false });
@@ -113,17 +187,17 @@ test.each(['context', 'read', 'mutation'] as const)('quiescence after handler se
   const { manager, root } = await fixture();
   const config = await manager.create({ label: 'CLI worker', direction: 'executor-connects', allowControllerCli: true });
   const { url } = sharedListener(manager);
-  const link = new WebSocketLink({ role: 'worker', secret: config.secret, allowInsecureDevelopment: true });
+  const link = new WebSocketLink({ role: 'worker', secret: config.secret, noTls: true });
   cleanups.push(() => link.dispose());
-  const connected = Promise.withResolvers<ExecutorRpc>();
+  const connected = Promise.withResolvers<ExecutorRpcConnection>();
   link.onSession((transport) => {
-    const rpc = new ExecutorRpc(transport);
-    const serving = serveExecutionRuntime(integrationFixture(root, transport.executorId).executor, rpc, new ProducerRelay());
+    const serving = servePairedRuntime(link, transport, integrationFixture(root, transport.executorId).executor, new ProducerRelay());
     cleanups.push(() => serving.dispose());
-    connected.resolve(rpc);
+    connected.resolve(serving.connection);
   });
   link.dial(url(config.id));
-  const rpc = await connected.promise;
+  const connection = await connected.promise;
+  const rpc = operation === 'context' ? connection.primary : await connection.bulk.wait();
   await waitReady(manager, config.id);
   class QuiescingDispatcher extends ControllerCliDispatcher {
     override describe(access: CliDispatchAccess, guardReply: GuardRpcReply) {
@@ -226,6 +300,8 @@ test('connector replacement retains provider checks but accepts a new project ba
   incompatible.dial(url(config.id));
   await rejected.promise;
   off();
+  // Setup closes the session after reporting why, and the closure keeps that report.
+  expect(manager.list().find((item) => item.id === config.id)?.lastError?.message).not.toContain('Executor connection lost');
   expect(manager.list().find((item) => item.id === config.id)).toMatchObject({
     projectBasePath: root, instanceId: accepted.instanceId, availability: 'offline',
     lastError: { message: expect.stringContaining('provider inventory changed') },
@@ -269,14 +345,14 @@ test('a reconnecting executor holds calls instead of reporting itself unavailabl
   const { manager, root } = await fixture();
   const config = await manager.create({ label: 'Reconnecting', direction: 'executor-connects' });
   const { url } = sharedListener(manager);
-  const link = new WebSocketLink({ role: 'worker', secret: config.secret, allowInsecureDevelopment: true, redialDelaysMs: [20] });
+  const link = new WebSocketLink({ role: 'worker', secret: config.secret, noTls: true, redialDelaysMs: [20] });
   cleanups.push(() => link.dispose());
   const relay = new ProducerRelay();
   let provider: ReturnType<typeof integrationFixture> | null = null;
   link.onSession((transport) => {
     // One worker process keeps its instance across sessions.
     provider ??= integrationFixture(root, transport.executorId);
-    const serving = serveExecutionRuntime(provider.executor, new ExecutorRpc(transport), relay);
+    const serving = servePairedRuntime(link, transport, provider.executor, relay);
     cleanups.push(() => serving.dispose());
   });
   link.dial(url(config.id));
@@ -365,7 +441,7 @@ test('key rotation closes established and pending old-key sockets without affect
   expect(noise.size).toBe(2);
   const replacementSecret = Buffer.alloc(32, 19).toString('base64url');
   await manager.update(executor.id, { connection: {
-    direction: 'executor-connects', connectionUrl: executorConnectionUrl(url(executor.id), replacementSecret), allowInsecureDevelopment: true,
+    direction: 'executor-connects', connectionUrl: executorConnectionUrl(url(executor.id), replacementSecret), noTls: true,
   } });
   await pending.closed;
   await original.dispose();
@@ -382,6 +458,241 @@ test('key rotation closes established and pending old-key sockets without affect
   await replaced;
   expect(manager.requireIntegration({ executorId: executor.id, agentId: 'test' }).producers.scope).not.toEqual(scope);
   expect(noise.size).toBe(1);
+});
+
+test('logs failed executor connections at powers of two per kind but shows every one', async () => {
+  const warnings: unknown[][] = [];
+  const { manager, root } = await fixture({ debug() {}, info() {}, warn: (...args) => { warnings.push(args); }, error() {} });
+  const config = await manager.create({ label: 'Probed', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  const failures = () => warnings.filter(([message]) => message === 'Executor link failed').map(([, fields]) => fields);
+  const wrongKey = 'Executor encrypted connection failed (AUTHENTICATION_FAILED)';
+  const malformed = 'Executor encrypted connection failed (PROTOCOL_ERROR)';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await connectWithWrongKey(url(config.id));
+    await sendMalformedRecord(url(config.id));
+  }
+  await connectWithWrongKey(url(config.id));
+
+  const logged = (message: string, count: number) => ({ executorId: config.id, message, count });
+  expect(failures()).toEqual([logged(wrongKey, 1), logged(malformed, 1), logged(wrongKey, 2), logged(malformed, 2)]);
+  // The third wrong key was not logged, but it is the latest failure.
+  expect(manager.list().find((item) => item.id === config.id)?.lastError).toEqual({ code: 'EXECUTOR_UNAVAILABLE', message: wrongKey });
+
+  const ready = waitReady(manager, config.id);
+  worker(config.secret, root).dial(url(config.id));
+  await ready;
+  await connectWithWrongKey(url(config.id));
+  expect(failures().slice(4)).toEqual([logged(wrongKey, 1)]);
+});
+
+test('logs each closed executor session with its cause and reason', async () => {
+  const closures: unknown[] = [];
+  const closed = Promise.withResolvers<void>();
+  const { manager, root } = await fixture({
+    debug() {}, info() {}, error() {},
+    warn: (message, fields) => {
+      if (message !== 'Executor link closed') return;
+      closures.push(fields);
+      closed.resolve();
+    },
+  });
+  const config = await manager.create({ label: 'Retiring', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  const ready = waitReady(manager, config.id);
+  worker(config.secret, root).dial(url(config.id));
+  await ready;
+  manager.inboundLink(config.id)!.current!.close(new Error('Synthetic session retirement'));
+  await closed.promise;
+
+  expect(closures).toMatchObject([{ executorId: config.id, lane: 'primary', sessionId: expect.any(String),
+    primarySessionId: expect.any(String), cause: 'session-retired', count: 1, reason: 'Synthetic session retirement' }]);
+  expect(closures[0]).toMatchObject({ queues: { total: { bytes: expect.any(Number), oldestAgeMs: expect.any(Number) } },
+    calls: { outgoing: { total: expect.any(Number) }, incoming: { total: expect.any(Number) } }, bulkPhase: expect.any(String) });
+});
+
+test('logs failed connections alongside a ready executor without showing them as its error', async () => {
+  const warnings: unknown[][] = [];
+  const { manager, root } = await fixture({ debug() {}, info() {}, warn: (...args) => { warnings.push(args); }, error() {} });
+  const config = await manager.create({ label: 'Connected', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  const ready = waitReady(manager, config.id);
+  worker(config.secret, root).dial(url(config.id));
+  await ready;
+  await waitBulkReady(manager, config.id);
+  let changes = 0;
+  manager.onChanged(() => { changes++; });
+  await connectWithWrongKey(url(config.id));
+  await sendMalformedRecord(url(config.id));
+
+  expect(warnings.filter(([message]) => message === 'Executor link failed')).toHaveLength(2);
+  expect(manager.list().find((item) => item.id === config.id)).toMatchObject({ availability: 'ready', lastError: null });
+  expect(changes).toBe(0);
+});
+
+test('bulk loss publishes a separate snapshot without changing executor availability', async () => {
+  const { manager, root } = await fixture();
+  const config = await manager.create({ label: 'Paired', direction: 'executor-connects' });
+  expect(manager.list()[0]?.bulk).toBeNull();
+  expect(manager.list()[1]?.bulk).toEqual({ availability: 'offline', lastError: null });
+  worker(config.secret, root).dial(sharedListener(manager).url(config.id));
+  await waitReady(manager, config.id);
+  await waitBulkReady(manager, config.id);
+  const availability = mock(() => {});
+  const changed = mock(() => {});
+  manager.onAvailabilityChanged(availability);
+  manager.onChanged(changed);
+  manager.inboundLink(config.id)!.bulk!.close(new Error('Synthetic bulk loss'));
+  expect(manager.isReady(config.id)).toBe(true);
+  expect(manager.list()[1]).toMatchObject({ availability: 'ready', lastError: null,
+    bulk: { availability: 'reconnecting', lastError: { code: 'EXECUTOR_BULK_UNAVAILABLE', message: 'Synthetic bulk loss' } } });
+  expect(availability).not.toHaveBeenCalled();
+  expect(changed).toHaveBeenCalledTimes(1);
+  await manager.update(config.id, { enabled: false });
+  expect(manager.list()[1]?.bulk).toEqual({ availability: 'offline', lastError: null });
+});
+
+test('keeps a connection failure off an executor whose disruptive update fails to persist', async () => {
+  const { manager, root } = await fixture();
+  const config = await manager.create({ label: 'Retained', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  const ready = waitReady(manager, config.id);
+  worker(config.secret, root).dial(url(config.id));
+  await ready;
+  // Admitted before the update stops the link from accepting sockets.
+  const pending = await pendingSocket(url(config.id));
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const write = spyOn(manager.config, 'update').mockImplementation(async (id, _request, assertUpdateAllowed) => {
+    const previous = manager.config.require(id);
+    assertUpdateAllowed?.(previous, { ...previous, enabled: false });
+    entered.resolve();
+    await release.promise;
+    throw new Error('Synthetic write failure');
+  });
+  try {
+    const mutation = manager.update(config.id, { enabled: false }).catch((error: unknown) => error);
+    await entered.promise;
+    pending.socket.send(new Uint8Array(8));
+    await pending.closed;
+    release.resolve();
+    expect(await mutation).toBeInstanceOf(Error);
+
+    expect(manager.list().find((item) => item.id === config.id)).toMatchObject({ availability: 'ready', lastError: null });
+  } finally {
+    release.resolve();
+    write.mockRestore();
+  }
+});
+
+test('shows a link failure with its reason', async () => {
+  const { manager } = await fixture();
+  const config = await manager.create({ label: 'Mistaken', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  await connectWithOwnRole(url(config.id), config.secret);
+
+  expect(manager.list().find((item) => item.id === config.id)?.lastError).toEqual({
+    code: 'EXECUTOR_UNAVAILABLE', message: 'Executor authentication failed: Executor handshake mismatch',
+  });
+});
+
+test('shows why a ready executor lost its own session', async () => {
+  const { manager, root } = await fixture();
+  const config = await manager.create({ label: 'Tunneled', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  const path = await tcpLinkProxy(new URL(url(config.id)));
+  cleanups.push(() => path.close());
+  const ready = waitReady(manager, config.id);
+  worker(config.secret, root).dial(path.url);
+  await ready;
+  const reconnecting = new Promise<void>((resolve) => {
+    const off = manager.onAvailabilityChanged((executorId, value) => {
+      if (executorId === config.id && value === 'reconnecting') { off(); resolve(); }
+    });
+  });
+  // A tunnel drop: no WebSocket close and no encrypted close record, and no redial gets through.
+  path.refuseConnections();
+  path.disconnect();
+  await reconnecting;
+
+  expect(manager.list().find((item) => item.id === config.id)).toMatchObject({
+    availability: 'reconnecting',
+    lastError: { code: 'EXECUTOR_UNAVAILABLE', message: 'Executor connection lost: Encrypted connection failed (TRANSPORT_CLOSED)' },
+  });
+});
+
+test('unidentified handshake failures preserve the primary reconnect error', async () => {
+  const { manager, root } = await fixture();
+  const config = await manager.create({ label: 'Reconnecting', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  const remote = worker(config.secret, root);
+  remote.dial(url(config.id));
+  await waitReady(manager, config.id);
+  await waitBulkReady(manager, config.id);
+  remote.quiesce();
+  manager.inboundLink(config.id)!.current!.close(new Error('Synthetic primary loss'));
+  const before = manager.list().find(item => item.id === config.id)!;
+  expect(before).toMatchObject({ availability: 'reconnecting', lastError: {
+    code: 'EXECUTOR_UNAVAILABLE', message: 'Executor connection lost: Synthetic primary loss',
+  } });
+
+  await connectWithWrongKey(url(config.id));
+  await sendMalformedRecord(url(config.id));
+
+  expect(manager.list().find(item => item.id === config.id)).toMatchObject({
+    availability: 'reconnecting', lastError: before.lastError,
+  });
+});
+
+test('publishes an executor error only when it changes', async () => {
+  const { manager } = await fixture();
+  const config = await manager.create({ label: 'Probed', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  let changes = 0;
+  manager.onChanged(() => { changes++; });
+  await connectWithWrongKey(url(config.id));
+  // Past the notice interval, a repeat of the same failure would publish at once.
+  await Bun.sleep(1_100);
+  await connectWithWrongKey(url(config.id));
+
+  expect(changes).toBe(1);
+  expect(manager.list().find((item) => item.id === config.id)?.lastError).toEqual({
+    code: 'EXECUTOR_UNAVAILABLE', message: 'Executor encrypted connection failed (AUTHENTICATION_FAILED)',
+  });
+});
+
+test('publishes alternating link failures at most once a second, each time with the latest', async () => {
+  const { manager } = await fixture();
+  const config = await manager.create({ label: 'Probed', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  const published: { readonly at: number; readonly message: string | undefined }[] = [];
+  const lastError = () => manager.list().find((item) => item.id === config.id)?.lastError;
+  manager.onChanged(() => { published.push({ at: performance.now(), message: lastError()?.message }); });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await connectWithWrongKey(url(config.id));
+    await sendMalformedRecord(url(config.id));
+  }
+  const malformed = 'Executor encrypted connection failed (PROTOCOL_ERROR)';
+  const deadline = performance.now() + 4_000;
+  while (published.at(-1)?.message !== malformed && performance.now() < deadline) await Bun.sleep(20);
+
+  expect(published.at(-1)).toEqual({ at: expect.any(Number), message: malformed });
+  for (let index = 1; index < published.length; index++) {
+    expect(published[index]!.at - published[index - 1]!.at).toBeGreaterThanOrEqual(990);
+  }
+  expect(published.length).toBeLessThan(6);
+});
+
+test('admits a worker while sockets that never finish their handshakes fill its executor slots', async () => {
+  const { manager, root } = await fixture();
+  const config = await manager.create({ label: 'Crowded', direction: 'executor-connects' });
+  const { url } = sharedListener(manager);
+  for (let index = 0; index < 4; index++) await pendingSocket(url(config.id));
+  const ready = waitReady(manager, config.id);
+  worker(config.secret, root).dial(url(config.id));
+
+  // The silent sockets would otherwise hold the slots until their five-second handshake deadline.
+  await Promise.race([ready, Bun.sleep(2_000).then(() => { throw new Error('The worker was not admitted'); })]);
 });
 
 test('the aggregate Noise connection limit covers authenticated peers across executors', async () => {
@@ -412,7 +723,7 @@ test('outbound executor initializes independently and mutation guards retain con
   const secret = Buffer.alloc(32, 5).toString('base64url');
   const remote = worker(secret, root);
   const connectionUrl = executorConnectionUrl(remote.listen(), secret);
-  const configured = await manager.create({ direction: 'controller-connects', label: 'Outbound', connectionUrl, allowInsecureDevelopment: true });
+  const configured = await manager.create({ direction: 'controller-connects', label: 'Outbound', connectionUrl, noTls: true });
   await waitReady(manager, configured.id);
   expect((await manager.inspectProject(root, configured.id)).kind).toBe('available');
   manager.setGuards({
@@ -433,7 +744,7 @@ test('retained connections publish ready after a disruptive update fails to pers
   const remote = worker(secret, root);
   const configured = await manager.create({
     direction: 'controller-connects', label: 'Retained',
-    connectionUrl: executorConnectionUrl(remote.listen(), secret), allowInsecureDevelopment: true,
+    connectionUrl: executorConnectionUrl(remote.listen(), secret), noTls: true,
   });
   await waitReady(manager, configured.id);
   const integration = manager.requireIntegration({ executorId: configured.id, agentId: 'test' });
@@ -484,7 +795,7 @@ test('advertised URL and unchanged connector edits stay available while busy', a
     const connection = {
       direction: 'executor-connects' as const,
       connectionUrl: executorConnectionUrl(`wss://controller.example/executor/${config.id}`, config.secret),
-      allowInsecureDevelopment: false,
+      noTls: false,
     };
     await manager.update(config.id, { connection });
     await manager.update(config.id, { connection, enabled: true });
@@ -495,7 +806,7 @@ test('advertised URL and unchanged connector edits stay available while busy', a
       kind: 'executor-connects', advertisedUrl: `wss://controller.example/executor/${config.id}`,
     });
     expect(assertIdle).not.toHaveBeenCalled();
-    await expect(manager.update(config.id, { connection: { ...connection, allowInsecureDevelopment: true } }))
+    await expect(manager.update(config.id, { connection: { ...connection, noTls: true } }))
       .rejects.toMatchObject({ code: 'EXECUTOR_IN_USE' });
     expect(manager.isReady(config.id)).toBe(true);
   } finally { write.mockRestore(); }

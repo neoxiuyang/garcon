@@ -7,8 +7,10 @@ import {
   normalizeScheduledPrompt,
   type ScheduledPrompt,
 } from '../../../common/scheduled-prompts.js';
+import { scheduledPromptLabel } from '../../../common/garcon-schedule.js';
 import { hasNodeErrorCode } from '../../common/errors.js';
-import { syncDirectory, writeJsonFileAtomic } from '../../common/json-file-store.js';
+import { AtomicJsonWriteError, syncDirectory, writeJsonFileAtomic } from '../../common/json-file-store.js';
+import { parseStoredJson } from '../../common/stored-json.js';
 import { effectiveExecutorId } from '../../../common/executors.js';
 import type { RetainExecutorReferences } from '../executors/reference-writes.js';
 import { ApiProviderDurableReferences, type RetainProviderReferences } from '../api-providers/reference-writes.js';
@@ -44,6 +46,8 @@ export interface OccurrenceClaim {
 
 export interface ReconciliationEvent {
   scheduledPromptId: string;
+  // Captured here because a missed prompt may be removed by the same reconciliation.
+  promptLabel: string;
   message: string;
 }
 
@@ -174,7 +178,7 @@ function normalizeFile(value: unknown): NormalizedScheduledPromptsFile {
 async function readFile(filePath: string): Promise<LoadedScheduledPromptsFile> {
   try {
     const sourceBytes = await fs.readFile(filePath);
-    return { ...normalizeFile(JSON.parse(sourceBytes.toString('utf8'))), sourceBytes };
+    return { ...normalizeFile(parseStoredJson(sourceBytes.toString('utf8'), path.basename(filePath))), sourceBytes };
   } catch (error) {
     if (hasNodeErrorCode(error, 'ENOENT')) {
       return {
@@ -266,6 +270,7 @@ export class ScheduledPromptStore {
   readonly #filePath: string;
   readonly #lock = new KeyedPromiseLock();
   #file: ScheduledPromptsFile = emptyFile();
+  #durabilityUnknown = false;
 
   readonly #providerReferences: ApiProviderDurableReferences;
 
@@ -302,6 +307,7 @@ export class ScheduledPromptStore {
       );
     }
     this.#file = loaded.file;
+    this.#durabilityUnknown = false;
   }
 
   get revision(): number {
@@ -394,7 +400,7 @@ export class ScheduledPromptStore {
     return this.#mutateInternal<OccurrenceClaim | null>((draft) => {
       const index = draft.prompts.findIndex((entry) => entry.id === id);
       const scheduledPrompt = draft.prompts[index];
-      if (!scheduledPrompt || scheduledPrompt.schedule.nextRunAt !== expectedRunAt) return false;
+      if (!scheduledPrompt || scheduledPrompt.enabled === false || scheduledPrompt.schedule.nextRunAt !== expectedRunAt) return false;
       const claimed = clonePrompt(scheduledPrompt);
       if (scheduledPrompt.schedule.type === 'once') {
         draft.prompts.splice(index, 1);
@@ -425,13 +431,14 @@ export class ScheduledPromptStore {
         const events: ReconciliationEvent[] = [];
         const nextScheduledPrompts: ScheduledPrompt[] = [];
         for (const scheduledPrompt of draft.prompts) {
-          if (!missed(scheduledPrompt.schedule.nextRunAt)) {
+          if (scheduledPrompt.enabled === false || !missed(scheduledPrompt.schedule.nextRunAt)) {
             nextScheduledPrompts.push(scheduledPrompt);
             continue;
           }
           if (scheduledPrompt.schedule.type === 'once') {
             events.push({
               scheduledPromptId: scheduledPrompt.id,
+              promptLabel: scheduledPromptLabel(scheduledPrompt.prompt),
               message: `Removed missed one-off prompt scheduled for ${scheduledPrompt.schedule.nextRunAt}.`,
             });
             continue;
@@ -446,6 +453,7 @@ export class ScheduledPromptStore {
           if (scheduledPrompt.schedule.endAt && nextRunAt > scheduledPrompt.schedule.endAt) {
             events.push({
               scheduledPromptId: scheduledPrompt.id,
+              promptLabel: scheduledPromptLabel(scheduledPrompt.prompt),
               message: `Removed recurring prompt after skipping ${missedCount} missed occurrence${missedCount === 1 ? '' : 's'}.`,
             });
             continue;
@@ -455,6 +463,7 @@ export class ScheduledPromptStore {
           nextScheduledPrompts.push(scheduledPrompt);
           events.push({
             scheduledPromptId: scheduledPrompt.id,
+            promptLabel: scheduledPromptLabel(scheduledPrompt.prompt),
             message: `Skipped ${missedCount} missed occurrence${missedCount === 1 ? '' : 's'}; next run is ${nextRunAt}.`,
           });
         }
@@ -468,6 +477,7 @@ export class ScheduledPromptStore {
 
   async #mutate<T>(expectedRevision: number, change: (draft: ScheduledPromptsFile) => T): Promise<T> {
     return this.#lock.runExclusive('scheduled-prompts', async () => {
+      this.#assertWritable();
       if (expectedRevision !== this.#file.revision) {
         throw new ScheduledPromptDomainError(
           'SCHEDULED_PROMPT_REVISION_CONFLICT',
@@ -491,6 +501,7 @@ export class ScheduledPromptStore {
     inheritedProviders: readonly (string | null | undefined)[] = [],
   ): Promise<T> {
     return this.#lock.runExclusive('scheduled-prompts', async () => {
+      this.#assertWritable();
       const draft = structuredClone(this.#file);
       const result = change(draft);
       if (result === false) return structuredClone(unchanged);
@@ -516,7 +527,22 @@ export class ScheduledPromptStore {
   }
 
   async #write(file: ScheduledPromptsFile): Promise<void> {
-    await writeJsonFileAtomic(this.#filePath, file, { mode: 0o600 });
+    try {
+      await writeJsonFileAtomic(this.#filePath, file, { mode: 0o600 });
+    } catch (error) {
+      if (error instanceof AtomicJsonWriteError && error.renamed) this.#durabilityUnknown = true;
+      throw error;
+    }
+  }
+
+  #assertWritable(): void {
+    if (this.#durabilityUnknown) {
+      throw new ScheduledPromptDomainError(
+        'SCHEDULED_PROMPT_STORAGE_UNAVAILABLE',
+        'Scheduled prompt durability is unknown. Restart the controller before changing or dispatching schedules.',
+        503,
+      );
+    }
   }
 
   #notFound(): ScheduledPromptDomainError {

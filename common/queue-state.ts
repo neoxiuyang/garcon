@@ -1,6 +1,19 @@
+// A turn entry waits to start the next turn. A steer entry is guidance for the active turn,
+// delivered once the turn can take it; with no turn running it starts the next turn.
+export type QueueEntryKind = 'turn' | 'steer';
+
+// Attachment payloads stay on the server; queue state only describes them so
+// every control update stays small enough to broadcast.
+export interface QueueEntryAttachment {
+  name: string;
+  mimeType: string;
+}
+
 export interface QueueEntry {
   id: string;
   content: string;
+  kind: QueueEntryKind;
+  attachments: QueueEntryAttachment[];
   revision: number;
   createdAt: string;
   updatedAt: string;
@@ -15,6 +28,7 @@ export interface RecentlyDispatchedQueueEntry {
 export type QueuePause =
   | { id: string; kind: 'manual'; pausedAt: string }
   | { id: string; kind: 'queued-turn-failed'; entryId: string; pausedAt: string }
+  | { id: string; kind: 'turn-failed'; turnId: string; pausedAt: string }
   | { id: string; kind: 'completion-uncertain'; entryId: string; pausedAt: string }
   | { id: string; kind: 'unknown'; entryId?: string; pausedAt: string | null };
 
@@ -43,21 +57,36 @@ export function emptyChatQueueState(): ChatQueueState {
   };
 }
 
+function parseQueueEntryAttachment(value: unknown): QueueEntryAttachment | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const item = value as Record<string, unknown>;
+  if (typeof item.name !== 'string' || typeof item.mimeType !== 'string' || !item.mimeType) {
+    return null;
+  }
+  return { name: item.name, mimeType: item.mimeType };
+}
+
 function parseQueueEntry(value: unknown): QueueEntry | null {
   if (!value || typeof value !== 'object') return null;
   const item = value as Record<string, unknown>;
   const id = typeof item.id === 'string' ? item.id.trim() : '';
   const content = typeof item.content === 'string' ? item.content : null;
+  const kind = item.kind === 'turn' || item.kind === 'steer' ? item.kind : null;
   const createdAt = typeof item.createdAt === 'string' ? item.createdAt : '';
   const revision = typeof item.revision === 'number' && Number.isSafeInteger(item.revision) && item.revision > 0
     ? item.revision
     : null;
   const updatedAt = typeof item.updatedAt === 'string' ? item.updatedAt : '';
-  if (!id || content === null || !createdAt || revision === null || !updatedAt) return null;
+  if (!id || content === null || kind === null || !createdAt || revision === null || !updatedAt) return null;
+  if (!Array.isArray(item.attachments)) return null;
+  const attachments = item.attachments.map(parseQueueEntryAttachment);
+  if (attachments.some((attachment) => attachment === null)) return null;
 
   return {
     id,
     content,
+    kind,
+    attachments: attachments as QueueEntryAttachment[],
     revision,
     createdAt,
     updatedAt,
@@ -79,10 +108,6 @@ function parseRecentlyDispatched(value: unknown): RecentlyDispatchedQueueEntry |
     : null;
 }
 
-export function normalizeChatQueueState(value: unknown): ChatQueueState {
-  return parseChatQueueState(value) ?? emptyChatQueueState();
-}
-
 function isIsoTimestamp(value: unknown): value is string {
   if (typeof value !== 'string' || !value.endsWith('Z')) return false;
   const parsed = Date.parse(value);
@@ -102,6 +127,8 @@ export function parseQueuePause(value: unknown): QueuePause | null | undefined {
   }
   if (!isIsoTimestamp(raw.pausedAt)) return undefined;
   if (raw.kind === 'manual') return { id, kind: 'manual', pausedAt: raw.pausedAt };
+  if (raw.kind === 'turn-failed') return typeof raw.turnId === 'string' && raw.turnId
+    ? { id, kind: 'turn-failed', turnId: raw.turnId, pausedAt: raw.pausedAt } : undefined;
   if (
     raw.kind === 'queued-turn-failed' ||
     raw.kind === 'completion-uncertain'

@@ -1,7 +1,9 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { AgentCallError } from '@garcon/server-agent-interface';
 import { AcceptedInputHandler } from '../accepted-input-handler.ts';
-import { DomainError, ProjectUnavailableError, SteerDeliveryError } from '../../../common/domain-error.js';
+import { DomainError, ProjectUnavailableError } from '../../../common/domain-error.js';
+import { SteerDeliveryError } from '../steering-errors.js';
+import { reconnectTimedOut } from '../../../common/executor-disconnect.js';
 import { QueueEntrySteerError } from '../queue-steer-error.js';
 
 function command(overrides = {}) {
@@ -84,19 +86,21 @@ function scaffold(overrides = {}) {
         status: 'steering',
       },
       control: control({
-        entries: [{ id: 'entry-1', content: 'queued guidance', revision: 2, status: 'steering' }],
+        entries: [{ id: 'entry-1', content: 'queued guidance', images: [], revision: 2, status: 'steering' }],
       }),
     })),
     releaseSteer: mock(async () => control({
-      entries: [{ id: 'entry-1', content: 'queued guidance', revision: 2, status: 'queued' }],
+      entries: [{ id: 'entry-1', content: 'queued guidance', images: [], revision: 2, status: 'queued' }],
     })),
+    createSteer: mock(async () => ({ entryId: 'steer-1', control: control(), duplicate: false })),
+    markSteer: mock(async () => control()),
     consumeSteer: mock(async () => control({ recentlyDispatched: [{
       entryId: 'entry-1',
       revision: 2,
       dispatchedAt: '2026-08-02T00:00:01.000Z',
     }] })),
     requeueAndPause: mock(async () => control({
-      entries: [{ id: 'entry-1', content: 'queued guidance', revision: 2, status: 'queued' }],
+      entries: [{ id: 'entry-1', content: 'queued guidance', images: [], revision: 2, status: 'queued' }],
       pause: { kind: 'completion-uncertain', entryId: 'entry-1' },
     })),
     read: mock(async () => control()),
@@ -122,6 +126,8 @@ function scaffold(overrides = {}) {
       reserveSteer: m.reserveSteer,
       releaseSteer: m.releaseSteer,
       consumeSteer: m.consumeSteer,
+      createSteer: m.createSteer,
+      markSteer: m.markSteer,
       requeueAndPause: m.requeueAndPause,
       read: m.read,
     },
@@ -166,6 +172,71 @@ describe('AcceptedInputHandler', () => {
 
     expect(events).toEqual(['created', 'settled', 'drain']);
     expect(m.create).toHaveBeenCalled();
+  });
+
+  test('queues a steer under its submission identity before requesting dispatch', async () => {
+    const events = [];
+    const settle = settlement({
+      settleQueueMutation: mock(async () => { events.push('settled'); }),
+    });
+    const { handler, m } = scaffold({
+      createSteer: mock(async () => {
+        events.push('created');
+        return { entryId: 'steer-1', control: control(), duplicate: false };
+      }),
+      requestDrain: mock(() => { events.push('drain'); }),
+    });
+
+    await handler.enqueueSteer({
+      command: { ...command(), entryId: 'steer-1' },
+      content: 'guidance',
+      clientMessageId: 'message-steer',
+      transcriptViewId: 'view-1',
+      settlement: settle,
+    });
+
+    expect(events).toEqual(['created', 'settled', 'drain']);
+    expect(m.createSteer).toHaveBeenCalledWith(
+      'chat-1',
+      'guidance',
+      { key: command().key, entryId: 'steer-1' },
+      { clientMessageId: 'message-steer', transcriptViewId: 'view-1' },
+    );
+  });
+
+  test('records a queued steer that could not be created as a failed steer', async () => {
+    const settle = settlement();
+    const failure = new Error('control store unavailable');
+    const { handler } = scaffold({ createSteer: mock(async () => { throw failure; }) });
+
+    await expect(handler.enqueueSteer({
+      command: { ...command(), entryId: 'steer-1' },
+      content: 'guidance',
+      clientMessageId: 'message-steer',
+      transcriptViewId: 'view-1',
+      settlement: settle,
+    })).rejects.toBe(failure);
+    expect(settle.settleSteerFailure).toHaveBeenCalledWith(expect.anything(), failure);
+  });
+
+  test('keeps a queued message as a steer and settles it', async () => {
+    const settle = settlement();
+    const { handler, m } = scaffold();
+
+    await handler.markQueueEntrySteer({
+      command: { ...command(), entryId: 'entry-1' },
+      expectedRevision: 2,
+      expectedReorderRevision: 4,
+      settlement: settle,
+    });
+
+    expect(m.markSteer).toHaveBeenCalledWith('chat-1', {
+      entryId: 'entry-1',
+      expectedRevision: 2,
+      expectedReorderRevision: 4,
+    });
+    expect(settle.settleQueueMutation).toHaveBeenCalledWith(expect.anything(), 'entry-1');
+    expect(m.requestDrain).toHaveBeenCalled();
   });
 
   test('settles a queue move with every concurrency precondition', async () => {
@@ -256,6 +327,61 @@ describe('AcceptedInputHandler', () => {
     expect(prepare).not.toHaveBeenCalled();
     expect(m.assertProjectAvailable).not.toHaveBeenCalled();
     expect(m.admitInput).not.toHaveBeenCalled();
+  });
+
+  describe('admission deadline after a preparation', () => {
+    // The operation asked for its chat lock at 1 s, so its deadline is 21 s.
+    async function admissionDeadlineAfter({ startsAt, lasts, operation = 'fork-run', admissionDeadline = 21_000 }) {
+      let now = startsAt;
+      const clock = spyOn(performance, 'now').mockImplementation(() => now);
+      try {
+        const { handler, m } = scaffold();
+        await handler.schedule({
+          command: command(),
+          content: 'prepared work',
+          options: { clientRequestId: 'request-1', clientMessageId: 'message-1', turnId: 'turn-1' },
+          settlement: settlement(),
+          admissionDeadline,
+          preparation: { operation, prepare: mock(async () => { now += lasts; }), compensate: mock(async () => undefined) },
+        });
+        return m.assertProjectAvailable.mock.calls[0][1];
+      } finally {
+        clock.mockRestore();
+      }
+    }
+
+    test('does not count a slow preparation, such as a native fork, against the deadline', async () => {
+      // 2 s of the budget were left when a 60 s fork began.
+      expect(await admissionDeadlineAfter({ startsAt: 19_000, lasts: 60_000 })).toBe(81_000);
+    });
+
+    test('leaves the deadline in place after a quick preparation of any kind', async () => {
+      for (const operation of ['chat-start', 'fork-run', 'agent-handoff']) {
+        expect(await admissionDeadlineAfter({ operation, startsAt: 19_000, lasts: 5 })).toBe(21_005);
+      }
+    });
+
+    test('ends a budget spent before the preparation began at once', async () => {
+      expect(await admissionDeadlineAfter({ startsAt: 30_000, lasts: 1_000 })).toBe(31_000);
+    });
+
+    test('keeps background admission without a deadline', async () => {
+      expect(await admissionDeadlineAfter({ startsAt: 1_000, lasts: 1_000, admissionDeadline: null })).toBeNull();
+    });
+  });
+
+  test('checks admission within the given deadline without a preparation', async () => {
+    const { handler, m } = scaffold();
+
+    await handler.schedule({
+      command: command(),
+      content: 'new work',
+      options: { clientRequestId: 'request-1', clientMessageId: 'message-1', turnId: 'turn-1' },
+      settlement: settlement(),
+      admissionDeadline: 21_000,
+    });
+
+    expect(m.assertProjectAvailable).toHaveBeenCalledWith('chat-1', 21_000);
   });
 
   test('compensates preparation when the project is unavailable before transcript admission', async () => {
@@ -434,6 +560,8 @@ describe('AcceptedInputHandler', () => {
   test.each([
     ['ordinary failure', new Error('provider failed'), ['compensated', 'settled', 'released']],
     ['setup failure', new AgentCallError('not-dispatched', 'setup reply lost'), ['compensated', 'settled', 'released']],
+    // A start holding its chat's lock stops waiting for a reconnecting executor.
+    ['missed dispatch deadline', reconnectTimedOut(), ['compensated', 'settled', 'released']],
     ['uncertain launch', new AgentCallError('unknown', 'execution reply lost'), ['settled', 'released']],
   ])('finishes initial-input settlement before release after %s', async (_name, providerError, expected) => {
     const events = [];
@@ -562,7 +690,7 @@ describe('AcceptedInputHandler', () => {
     const deliveryError = new SteerDeliveryError(new Error('provider unavailable'), 'not-sent');
     const settle = settlement();
     const released = control({
-      entries: [{ id: 'entry-1', content: 'queued guidance', revision: 2, status: 'queued' }],
+      entries: [{ id: 'entry-1', content: 'queued guidance', images: [], revision: 2, status: 'queued' }],
     });
     const { handler, m } = scaffold({
       steer: mock(async () => { throw deliveryError; }),
@@ -614,7 +742,7 @@ describe('AcceptedInputHandler', () => {
   test('pauses the source when accepted steering cannot be consumed', async () => {
     const consumeError = new Error('consume failed');
     const paused = control({
-      entries: [{ id: 'entry-1', content: 'queued guidance', revision: 2, status: 'queued' }],
+      entries: [{ id: 'entry-1', content: 'queued guidance', images: [], revision: 2, status: 'queued' }],
       pause: { kind: 'completion-uncertain', entryId: 'entry-1' },
     });
     const settle = settlement();

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { AgentFinalResponse } from '@garcon/server-agent-interface';
 import type { ChatStopOutcome } from '../../../common/chat-types.js';
 import type { SteerDeliveryOutcome } from '../../../common/chat-command-contracts.ts';
+import type { NativeForkCleanup } from '../agents/session-types.js';
 
 export type CommandLedgerStatus =
   | 'accepted'
@@ -14,6 +15,7 @@ export type CommandLedgerStatus =
 export interface ForkPreparationState {
   phase: 'creating' | 'created';
   sourceChatId: string;
+  nativeCleanup?: NativeForkCleanup | null;
 }
 
 export type CommandTurnResult =
@@ -191,7 +193,7 @@ export class CommandLedger {
   #resultBytes = 0;
   #nextTerminalRetentionOrdinal = 0;
 
-  constructor(_workspaceDir?: string, options: CommandLedgerOptions = {}) {
+  constructor(options: CommandLedgerOptions = {}) {
     this.#steerIdentityLimit = options.steerIdentityLimit ?? STEER_IDENTITY_LIMIT;
     if (!Number.isSafeInteger(this.#steerIdentityLimit) || this.#steerIdentityLimit < 1) {
       throw new Error('steerIdentityLimit must be a positive safe integer');
@@ -489,15 +491,6 @@ export class CommandLedger {
     this.#notifyTerminalWaiters(next);
     this.#trimRecords();
     return cloneRecord(next);
-  }
-
-  async updateCommand(
-    commandType: string,
-    chatId: string,
-    clientRequestId: string,
-    patch: Partial<Omit<CommandLedgerRecord, 'key'>>,
-  ): Promise<CommandLedgerRecord | null> {
-    return this.update(commandLedgerKey(commandType, chatId, clientRequestId), patch);
   }
 
   async updateUnlessStatus(

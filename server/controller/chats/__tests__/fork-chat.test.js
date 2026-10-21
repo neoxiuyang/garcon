@@ -1,11 +1,13 @@
 import { describe, expect, it, mock } from 'bun:test';
 import { UserMessage, AssistantMessage, ErrorMessage } from '../../../../common/chat-types.js';
-import { forkChatFileCopy } from '../fork-chat.js';
+import { createForkedChat } from '../fork-chat.js';
 import { transcriptViewId } from '../../ledger/contracts.js';
 import { createPreamblePrefix } from '../../../../common/preamble-prefix.js';
 
 const envelope = (ownerId, values = {}) => ({ ownerId, schemaVersion: 1, values });
 const PREAMBLE_ID = '3502b645-222b-49d2-ac39-1c91f9fb1174';
+const forkScope = { executorId: 'local', instanceId: 'origin-instance', integrationId: 'test' };
+const materialized = (session) => ({ kind: 'materialized', session, cleanup: { scope: forkScope, session } });
 
 function deferred() {
   let resolve;
@@ -97,13 +99,10 @@ function makeDeps(overrides = {}) {
       ledger.deleteChat(chatId);
     }),
   };
-  const forkAgentSession = overrides.forkAgentSession ?? mock(async () => ({
-    kind: 'materialized',
-    session: {
+  const forkAgentSession = overrides.forkAgentSession ?? mock(async () => materialized({
       agentSessionId: 'target-native',
       nativeSession: { ownerId: 'test', schemaVersion: 1, value: { id: 'target-native' } },
       nativeSeedReceipt: null,
-    },
   }));
   return {
     signal: new AbortController().signal,
@@ -120,7 +119,7 @@ function makeDeps(overrides = {}) {
   };
 }
 
-describe('forkChatFileCopy', () => {
+describe('createForkedChat', () => {
   it('[TLV5-FORK.05-CORE-UNIT-01] builds the frozen target ledger before registering the chat', async () => {
     const deps = makeDeps({ source: sourceSession({ agentSessionId: null, nativeSession: null }) });
     const order = [];
@@ -134,7 +133,7 @@ describe('forkChatFileCopy', () => {
       return true;
     });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -173,7 +172,7 @@ describe('forkChatFileCopy', () => {
       flushEntered.resolve();
       await releaseFlush.promise;
     });
-    const outcome = forkChatFileCopy({
+    const outcome = createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -198,7 +197,7 @@ describe('forkChatFileCopy', () => {
   it('copies only rows through the selected ordinal', async () => {
     const deps = makeDeps({ source: sourceSession({ agentSessionId: null, nativeSession: null }) });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -228,7 +227,7 @@ describe('forkChatFileCopy', () => {
       },
     });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -243,7 +242,7 @@ describe('forkChatFileCopy', () => {
   it('resolves a core-authored row to the provider row before it', async () => {
     const deps = makeDeps();
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -273,7 +272,7 @@ describe('forkChatFileCopy', () => {
       ],
     });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -298,7 +297,7 @@ describe('forkChatFileCopy', () => {
   it('materializes a native session while retaining the ledger prefix', async () => {
     const deps = makeDeps();
 
-    const result = await forkChatFileCopy({
+    const result = await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -325,19 +324,16 @@ describe('forkChatFileCopy', () => {
     const forkAgentSession = mock(async ({ signal }) => {
       expect(signal).toBe(controller.signal);
       controller.abort(reason);
-      return {
-        kind: 'materialized',
-        session: {
+      return materialized({
           agentSessionId: 'cancelled-native',
           nativeSession: { ownerId: 'test', schemaVersion: 1, value: { id: 'cancelled-native' } },
           nativeSeedReceipt: null,
-        },
-      };
+      });
     });
     const discardForkedAgentSession = mock(async () => undefined);
     const deps = makeDeps({ forkAgentSession, discardForkedAgentSession });
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -345,9 +341,9 @@ describe('forkChatFileCopy', () => {
       signal: controller.signal,
     })).rejects.toBe(reason);
 
-    expect(discardForkedAgentSession).toHaveBeenCalledWith('test', expect.objectContaining({
-      agentSessionId: 'cancelled-native',
-    }));
+    expect(discardForkedAgentSession).toHaveBeenCalledWith({
+      scope: forkScope, session: expect.objectContaining({ agentSessionId: 'cancelled-native' }),
+    });
     expect(deps.ledger.seedChat).not.toHaveBeenCalled();
     expect(deps.registry.addChat).not.toHaveBeenCalled();
   });
@@ -362,7 +358,7 @@ describe('forkChatFileCopy', () => {
       }),
     });
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -384,7 +380,7 @@ describe('forkChatFileCopy', () => {
       }),
     });
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -401,7 +397,7 @@ describe('forkChatFileCopy', () => {
     const streamed = { ...providerRow(3, 'streaming'), providerMeta: null };
     const deps = makeDeps({ rows: [userRow(1, 'first'), providerRow(2, 'answer'), streamed] });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -422,7 +418,7 @@ describe('forkChatFileCopy', () => {
       forkAgentSession: mock(async () => ({ kind: 'unmaterialized' })),
     });
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -443,7 +439,7 @@ describe('forkChatFileCopy', () => {
       forkAgentSession: mock(async () => ({ kind: 'unmaterialized' })),
     });
 
-    const result = await forkChatFileCopy({
+    const result = await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -474,7 +470,7 @@ describe('forkChatFileCopy', () => {
       }),
     });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -490,9 +486,7 @@ describe('forkChatFileCopy', () => {
       forkAgentSession: mock(async () => {
         attempt += 1;
         if (attempt === 1) return { kind: 'unmaterialized' };
-        return {
-          kind: 'materialized',
-          session: {
+        return materialized({
             agentSessionId: 'target-native-after-retry',
             nativeSession: {
               ownerId: 'test',
@@ -500,8 +494,7 @@ describe('forkChatFileCopy', () => {
               value: { id: 'target-native-after-retry' },
             },
             nativeSeedReceipt: null,
-          },
-        };
+        });
       }),
     });
     const request = {
@@ -512,14 +505,14 @@ describe('forkChatFileCopy', () => {
       ...deps,
     };
 
-    await expect(forkChatFileCopy(request)).rejects.toMatchObject({
+    await expect(createForkedChat(request)).rejects.toMatchObject({
       code: 'TRANSCRIPT_NOT_YET_PERSISTED',
       status: 409,
       retryable: true,
     });
     expect(deps.registry.addChat).not.toHaveBeenCalled();
 
-    const result = await forkChatFileCopy(request);
+    const result = await createForkedChat(request);
 
     expect(result.agentSessionId).toBe('target-native-after-retry');
     expect(deps.forkAgentSession).toHaveBeenCalledTimes(2);
@@ -534,7 +527,7 @@ describe('forkChatFileCopy', () => {
     ];
     const deps = makeDeps({ readForkedNativeHistory: mock(async () => imported) });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -544,7 +537,7 @@ describe('forkChatFileCopy', () => {
 
     expect(deps.readForkedNativeHistory).toHaveBeenCalledWith(expect.objectContaining({
       targetChatId: 'target-chat',
-      fork: expect.objectContaining({ agentSessionId: 'target-native' }),
+      fork: { scope: forkScope, session: expect.objectContaining({ agentSessionId: 'target-native' }) },
       signal: deps.signal,
     }));
     // Rows below the source content start are earlier-agent history no provider ever held,
@@ -579,7 +572,7 @@ describe('forkChatFileCopy', () => {
     const readForkedNativeHistory = mock(async () => []);
     const deps = makeDeps({ rows: [notice, input], readForkedNativeHistory });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -627,7 +620,7 @@ describe('forkChatFileCopy', () => {
           : { source: sourceSession({ agentSessionId: null, nativeSession: null }) }),
       });
 
-      await expect(forkChatFileCopy({
+      await expect(createForkedChat({
         sourceSession: deps.sessions.get('source-chat'),
         sourceChatId: 'source-chat',
         targetChatId: 'target-chat',
@@ -657,7 +650,7 @@ describe('forkChatFileCopy', () => {
       },
     });
 
-    await forkChatFileCopy({
+    await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -678,7 +671,7 @@ describe('forkChatFileCopy', () => {
       readForkedNativeHistory: mock(async () => { throw new Error('history unreadable'); }),
     });
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -704,7 +697,7 @@ describe('forkChatFileCopy', () => {
       }),
     });
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -721,7 +714,7 @@ describe('forkChatFileCopy', () => {
   it('rejects a point beyond the ledger watermark before creating artifacts', async () => {
     const deps = makeDeps();
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -737,7 +730,7 @@ describe('forkChatFileCopy', () => {
     const deps = makeDeps();
     deps.registry.addChat.mockReturnValue(false);
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -751,7 +744,7 @@ describe('forkChatFileCopy', () => {
   it('rolls back registry, ledger, presentation, and native artifacts once', async () => {
     const deps = makeDeps();
     const sourceBefore = structuredClone(deps.sessions.get('source-chat'));
-    const result = await forkChatFileCopy({
+    const result = await createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',
@@ -778,7 +771,7 @@ describe('forkChatFileCopy', () => {
       throw new Error('registry flush failed');
     });
 
-    await expect(forkChatFileCopy({
+    await expect(createForkedChat({
       sourceSession: deps.sessions.get('source-chat'),
       sourceChatId: 'source-chat',
       targetChatId: 'target-chat',

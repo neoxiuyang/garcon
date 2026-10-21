@@ -7,7 +7,7 @@ import { ExecutorEditor } from '../executor-editor.svelte.ts';
 
 const connection = {
 	connectionUrl: `wss://example.test/executor/${remoteExecutor.id}#secret=synthetic`,
-	allowInsecureDevelopment: false,
+	noTls: false,
 	allowUnverifiedTls: false,
 } satisfies ExecutorConnection;
 
@@ -26,6 +26,18 @@ function fixture() {
 }
 
 describe('ExecutorEditor', () => {
+	it('saves the management grant independently and clears it on close', async () => {
+		const { editor, transport } = fixture();
+		await editor.edit(remoteExecutor);
+		expect(editor.allowExecutorManagement).toBe(false);
+		editor.allowExecutorManagement = true;
+		await editor.save();
+		expect(transport.updateExecutor).toHaveBeenLastCalledWith(remoteExecutor.id, { label: remoteExecutor.label, allowExecutorManagement: true });
+		await editor.save();
+		expect(transport.updateExecutor).toHaveBeenLastCalledWith(remoteExecutor.id, { label: remoteExecutor.label });
+		editor.clear();
+		expect(editor.allowExecutorManagement).toBe(false);
+	});
 	it('changes the CLI grant without rewriting enable or connection state', async () => {
 		const { editor, transport } = fixture();
 		await editor.edit(remoteExecutor);
@@ -54,11 +66,11 @@ describe('ExecutorEditor', () => {
 
 	it('creates an inbound executor and keeps its connection URL only in editor state', async () => {
 		const { editor, executors, transport } = fixture();
-		editor.label = ' Build Machine ';
+		editor.label = ' Build Executor ';
 		expect(await editor.save()).toBe(true);
 		expect(transport.createExecutor).toHaveBeenCalledWith({
-			label: 'Build Machine', direction: 'executor-connects', allowInsecureDevelopment: false, allowUnverifiedTls: false,
-			allowControllerCli: false,
+			label: 'Build Executor', direction: 'executor-connects', noTls: false, allowUnverifiedTls: false,
+			allowControllerCli: false, allowExecutorManagement: false,
 		});
 		expect(editor.id).toBe(remoteExecutor.id);
 		expect(editor.connectionUrl).toBe(connection.connectionUrl);
@@ -72,11 +84,11 @@ describe('ExecutorEditor', () => {
 		editor.label = 'Worker';
 		editor.direction = 'controller-connects';
 		editor.connectionUrl = 'ws://worker.test:1234/executor#secret=synthetic';
-		editor.allowInsecureDevelopment = true;
+		editor.noTls = true;
 		await editor.save();
 		expect(transport.createExecutor).toHaveBeenCalledWith({
-			label: 'Worker', direction: 'controller-connects', allowInsecureDevelopment: true, allowUnverifiedTls: false,
-			allowControllerCli: false,
+			label: 'Worker', direction: 'controller-connects', noTls: true, allowUnverifiedTls: false,
+			allowControllerCli: false, allowExecutorManagement: false,
 			connectionUrl: 'ws://worker.test:1234/executor#secret=synthetic',
 		});
 	});
@@ -93,11 +105,22 @@ describe('ExecutorEditor', () => {
 		await editor.save();
 		expect(transport.updateExecutor).toHaveBeenLastCalledWith(remoteExecutor.id, {
 			label: 'Renamed',
-			connection: { direction: 'executor-connects', connectionUrl: editor.connectionUrl, allowInsecureDevelopment: false, allowUnverifiedTls: false },
+			connection: { direction: 'executor-connects', connectionUrl: editor.connectionUrl, noTls: false, allowUnverifiedTls: false },
 		});
 		editor.enabled = false;
 		await editor.save();
 		expect(transport.updateExecutor).toHaveBeenLastCalledWith(remoteExecutor.id, { label: 'Renamed', enabled: false });
+	});
+
+	it('omits an unchanged URL from policy-only edits, preserving inherited public addresses', async () => {
+		const { editor, transport } = fixture();
+		await editor.edit(remoteExecutor);
+		editor.noTls = true;
+		expect(await editor.save()).toBe(true);
+		expect(transport.updateExecutor).toHaveBeenLastCalledWith(remoteExecutor.id, {
+			label: remoteExecutor.label,
+			connection: { direction: 'executor-connects', noTls: true, allowUnverifiedTls: false },
+		});
 	});
 
 	it('persists certificate opt-out only for outbound connections and clears it with the editor', async () => {
@@ -108,7 +131,7 @@ describe('ExecutorEditor', () => {
 		await editor.save();
 		expect(transport.updateExecutor).toHaveBeenLastCalledWith(remoteExecutor.id, {
 			label: remoteExecutor.label,
-			connection: { direction: 'controller-connects', connectionUrl: editor.connectionUrl, allowInsecureDevelopment: false, allowUnverifiedTls: true },
+			connection: { direction: 'controller-connects', noTls: false, allowUnverifiedTls: true },
 		});
 		editor.direction = 'executor-connects';
 		await editor.save();

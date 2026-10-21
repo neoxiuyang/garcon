@@ -7,12 +7,14 @@ import {
   type ThinkingMode,
 } from './chat-modes.js';
 import { parseAgentSettingsById, type AgentSettingsEnvelope } from './agent-integration.js';
-import { CHAT_ID_LENGTH } from './chat-id.js';
 import { normalizePreambleSelectionChoice, type PreambleSelectionChoice } from './preambles.js';
 import { normalizeTags } from './tags.js';
+import { CHAT_TITLE_MAX_BYTES, isChatTitleWithinLimit } from './chat-title-contracts.js';
 import {
   CHAT_ID_TEMPLATE_TOKEN,
-  CHAT_ID_TEMPLATE_VARIABLE,
+  RUNTIME_TEMPLATE_VARIABLES,
+  TEMPLATE_VALIDATION_VALUES,
+  type RuntimeTemplateValues,
   TemplateExpansionTooLongError,
   expandTemplate,
 } from './template-tokens.js';
@@ -21,7 +23,9 @@ export const SCHEDULED_PROMPT_INTERVAL_MINUTES_MIN = 1;
 export const SCHEDULED_PROMPT_INTERVAL_MINUTES_MAX = 3650 * 24 * 60;
 export const SCHEDULED_PROMPT_MAX_LENGTH = 32_000;
 export const SCHEDULED_PROMPT_RUN_LOG_LIMIT = 200;
+export const SCHEDULED_PROMPT_LABEL_MAX_LENGTH = 200;
 export const SCHEDULED_PROMPT_MAX_COUNT = 500;
+export const SCHEDULED_PROMPT_NAME_MAX_CODE_POINTS = 120;
 
 export type ScheduleForChatFirstRun =
   | { readonly type: 'after'; readonly minutes: number }
@@ -37,9 +41,6 @@ export interface ScheduleForChatRequest {
   readonly prompt: string;
 }
 export const SCHEDULED_PROMPT_CHAT_ID_TOKEN = CHAT_ID_TEMPLATE_TOKEN;
-
-const SCHEDULED_PROMPT_TEMPLATE_VARIABLES = [CHAT_ID_TEMPLATE_VARIABLE] as const;
-const SCHEDULED_PROMPT_CHAT_ID_LENGTH_SAMPLE = '1'.repeat(CHAT_ID_LENGTH);
 
 export type ScheduledPromptBusyBehavior = 'queue' | 'skip';
 
@@ -59,6 +60,7 @@ export type ScheduledPromptSchedule = OneOffScheduledPromptSchedule | RecurringS
 
 export interface NewChatScheduledPromptTarget {
   type: 'new-chat';
+  chatTitleTemplate?: string;
   executorId?: string | null;
   agentId: string;
   projectPath: string;
@@ -83,6 +85,8 @@ export type ScheduledPromptTarget = NewChatScheduledPromptTarget | ExistingChatS
 
 export interface ScheduledPrompt {
   id: string;
+  enabled: boolean;
+  name?: string;
   schedule: ScheduledPromptSchedule;
   target: ScheduledPromptTarget;
   prompt: string;
@@ -90,10 +94,35 @@ export interface ScheduledPrompt {
   updatedAt: string;
 }
 
+export const SCHEDULED_PROMPT_RUN_OUTCOMES = [
+  'created-chat',
+  'sent',
+  'queued',
+  'skipped-busy',
+  'missed',
+  'failed',
+] as const;
+
+export type ScheduledPromptRunOutcome = (typeof SCHEDULED_PROMPT_RUN_OUTCOMES)[number];
+
+export interface ScheduledPromptRunLogEntry {
+  at: string;
+  // Null for scheduler-wide events that no single prompt owns.
+  scheduledPromptId: string | null;
+  // The prompt's label when the run was claimed or reconciled, kept so the entry still
+  // names its prompt after that prompt is edited or removed. Null exactly when
+  // `scheduledPromptId` is; empty only for a schedule action without a body.
+  promptLabel: string | null;
+  outcome: ScheduledPromptRunOutcome;
+  // The chat that received or was created by the run, when one exists.
+  chatId: string | null;
+  message: string;
+}
+
 export interface ScheduledPromptsSnapshot {
   revision: number;
   prompts: ScheduledPrompt[];
-  runLog: string[];
+  runLog: ScheduledPromptRunLogEntry[];
 }
 
 export interface OneOffScheduleInput {
@@ -111,6 +140,7 @@ export interface RecurringScheduleInput {
 export type ScheduledPromptScheduleInput = OneOffScheduleInput | RecurringScheduleInput;
 
 export interface ScheduledPromptDefinitionInput {
+  name?: string;
   schedule: ScheduledPromptScheduleInput;
   target: ScheduledPromptTarget;
   prompt: string;
@@ -123,6 +153,12 @@ export interface CreateScheduledPromptRequest {
 
 export interface UpdateScheduledPromptRequest extends CreateScheduledPromptRequest {
   id: string;
+}
+
+export interface SetScheduledPromptEnabledRequest {
+  expectedRevision: number;
+  id: string;
+  enabled: boolean;
 }
 
 export interface RemoveScheduledPromptRequest {
@@ -170,24 +206,65 @@ export function hasLeadingSlashCommand(value: string): boolean {
   return LEADING_SLASH_COMMAND.test(value);
 }
 
-export function renderScheduledPrompt(prompt: string, chatId: string): string {
+export function renderScheduledPrompt(prompt: string, values: RuntimeTemplateValues): string {
   return expandTemplate(
     prompt,
-    SCHEDULED_PROMPT_TEMPLATE_VARIABLES,
-    { chat_id: chatId },
+    RUNTIME_TEMPLATE_VARIABLES,
+    values,
     SCHEDULED_PROMPT_MAX_LENGTH,
   );
 }
 
 export function scheduledPromptFitsRenderedLimit(
   prompt: string,
-  chatId = SCHEDULED_PROMPT_CHAT_ID_LENGTH_SAMPLE,
+  chatId = TEMPLATE_VALIDATION_VALUES.chat_id,
 ): boolean {
   try {
-    renderScheduledPrompt(prompt, chatId);
+    renderScheduledPrompt(prompt, { ...TEMPLATE_VALIDATION_VALUES, chat_id: chatId });
     return true;
   } catch (error) {
     if (error instanceof TemplateExpansionTooLongError) return false;
+    throw error;
+  }
+}
+
+const SINGLE_LINE_CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+
+export function normalizeScheduledPromptName(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') return null;
+  const name = value.trim();
+  if (!name) return undefined;
+  if (!name.isWellFormed() || SINGLE_LINE_CONTROL.test(name)) return null;
+  if ([...name].length > SCHEDULED_PROMPT_NAME_MAX_CODE_POINTS) return null;
+  return name;
+}
+
+export function normalizeScheduledChatTitle(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const title = value.trim();
+  if (!title || !title.isWellFormed() || SINGLE_LINE_CONTROL.test(title)) return null;
+  if (!isChatTitleWithinLimit(title)) return null;
+  return title;
+}
+
+export function renderScheduledChatTitle(template: string, values: RuntimeTemplateValues): string {
+  const expanded = expandTemplate(
+    template, RUNTIME_TEMPLATE_VARIABLES, values, CHAT_TITLE_MAX_BYTES,
+  );
+  const title = normalizeScheduledChatTitle(expanded);
+  if (title === null) throw new TypeError('Invalid scheduled chat title after variable expansion');
+  return title;
+}
+
+export function normalizeScheduledChatTitleTemplate(value: unknown): string | null {
+  const template = normalizeScheduledChatTitle(value);
+  if (template === null) return null;
+  try {
+    renderScheduledChatTitle(template, TEMPLATE_VALIDATION_VALUES);
+    return template;
+  } catch (error) {
+    if (error instanceof TemplateExpansionTooLongError || error instanceof TypeError) return null;
     throw error;
   }
 }
@@ -219,6 +296,10 @@ function requiredString(value: unknown): string | null {
   return normalized || null;
 }
 
+function promptSource(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
 function nullableString(value: unknown): string | null | undefined {
   if (value === null) return null;
   return typeof value === 'string' ? value.trim() || null : undefined;
@@ -231,9 +312,11 @@ function normalizeApiProtocol(value: unknown): ApiProtocol | null | undefined {
 }
 
 function normalizeNewChatTarget(raw: Record<string, unknown>): NewChatScheduledPromptTarget | null {
+  const chatTitleTemplate = raw.chatTitleTemplate === undefined
+    ? undefined : normalizeScheduledChatTitleTemplate(raw.chatTitleTemplate);
   const executorId = parseExecutorId(raw.executorId);
   const agentId = requiredString(raw.agentId);
-  const projectPath = requiredString(raw.projectPath);
+  const projectPath = typeof raw.projectPath === 'string' && raw.projectPath.trim() ? raw.projectPath : null;
   const model = requiredString(raw.model);
   const apiProviderId = nullableString(raw.apiProviderId);
   const modelEndpointId = nullableString(raw.modelEndpointId);
@@ -248,6 +331,7 @@ function normalizeNewChatTarget(raw: Record<string, unknown>): NewChatScheduledP
   }
   const preambleChoice = normalizePreambleSelectionChoice(raw.preambleChoice);
   if (
+    chatTitleTemplate === null ||
     !executorId ||
     !agentId ||
     !projectPath ||
@@ -265,6 +349,7 @@ function normalizeNewChatTarget(raw: Record<string, unknown>): NewChatScheduledP
 
   return {
     type: 'new-chat',
+    ...(chatTitleTemplate === undefined ? {} : { chatTitleTemplate }),
     ...(executorId !== LOCAL_EXECUTOR_ID ? { executorId } : {}),
     agentId,
     projectPath,
@@ -298,7 +383,7 @@ export function normalizeScheduledPromptTarget(value: unknown): ScheduledPromptT
   if (!raw) return null;
   if (raw.type === 'new-chat') return normalizeNewChatTarget(raw);
   if (raw.type !== 'existing-chat') return null;
-  if ('preambleChoice' in raw) return null;
+  if ('preambleChoice' in raw || 'chatTitleTemplate' in raw) return null;
   const chatId = requiredString(raw.chatId);
   if (!chatId || (raw.busyBehavior !== 'queue' && raw.busyBehavior !== 'skip')) return null;
   return { type: 'existing-chat', chatId, busyBehavior: raw.busyBehavior };
@@ -324,14 +409,16 @@ export function normalizeScheduledPrompt(value: unknown): ScheduledPrompt | null
   const raw = asRecord(value);
   if (!raw) return null;
   const id = requiredString(raw.id);
-  const prompt = requiredString(raw.prompt);
+  const name = normalizeScheduledPromptName(raw.name);
+  const prompt = promptSource(raw.prompt);
   const schedule = normalizeScheduledPromptSchedule(raw.schedule);
   const target = normalizeScheduledPromptTarget(raw.target);
   if (
+    name === null ||
+    (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') ||
     !id ||
     !prompt ||
     prompt.length > SCHEDULED_PROMPT_MAX_LENGTH ||
-    hasLeadingSlashCommand(prompt) ||
     !schedule ||
     !target ||
     typeof raw.createdAt !== 'string' ||
@@ -342,6 +429,8 @@ export function normalizeScheduledPrompt(value: unknown): ScheduledPrompt | null
     return null;
   return {
     id,
+    enabled: raw.enabled !== false,
+    ...(name === undefined ? {} : { name }),
     schedule,
     target,
     prompt,
@@ -352,19 +441,19 @@ export function normalizeScheduledPrompt(value: unknown): ScheduledPrompt | null
 
 export function normalizeScheduledPromptDefinitionInput(value: unknown): ScheduledPromptDefinitionInput | null {
   const raw = asRecord(value);
+  const name = normalizeScheduledPromptName(raw?.name);
   const schedule = asRecord(raw?.schedule);
   const target = normalizeScheduledPromptTarget(raw?.target);
-  const prompt = requiredString(raw?.prompt);
+  const prompt = promptSource(raw?.prompt);
   if (
+    name === null ||
     !raw ||
     !schedule ||
     'intervalHours' in schedule ||
     'intervalDays' in schedule ||
     !target ||
     !prompt ||
-    prompt.length > SCHEDULED_PROMPT_MAX_LENGTH ||
-    !scheduledPromptFitsRenderedLimit(prompt) ||
-    hasLeadingSlashCommand(prompt)
+    prompt.length > SCHEDULED_PROMPT_MAX_LENGTH
   )
     return null;
 
@@ -385,7 +474,9 @@ export function normalizeScheduledPromptDefinitionInput(value: unknown): Schedul
       endAtUtc: schedule.endAtUtc as string | null,
     };
   }
-  return normalizedSchedule ? { schedule: normalizedSchedule, target, prompt } : null;
+  return normalizedSchedule
+    ? { schedule: normalizedSchedule, target, prompt, ...(name === undefined ? {} : { name }) }
+    : null;
 }
 
 export function normalizeScheduledPromptsSnapshot(value: unknown): ScheduledPromptsSnapshot | null {
@@ -397,7 +488,32 @@ export function normalizeScheduledPromptsSnapshot(value: unknown): ScheduledProm
     .filter((scheduledPrompt): scheduledPrompt is ScheduledPrompt => Boolean(scheduledPrompt));
   if (prompts.length !== raw.prompts.length) return null;
   const runLog = Array.isArray(raw.runLog)
-    ? raw.runLog.filter((entry): entry is string => typeof entry === 'string').slice(-SCHEDULED_PROMPT_RUN_LOG_LIMIT)
+    ? raw.runLog
+        .map(normalizeScheduledPromptRunLogEntry)
+        .filter((entry): entry is ScheduledPromptRunLogEntry => entry !== null)
+        .slice(-SCHEDULED_PROMPT_RUN_LOG_LIMIT)
     : [];
   return { revision: raw.revision as number, prompts, runLog };
+}
+
+// A label accompanies exactly the entries that a prompt owns.
+function isRunLogPromptLabel(value: unknown, scheduledPromptId: string | null): value is string | null {
+  if (scheduledPromptId === null) return value === null;
+  return typeof value === 'string' && value.length <= SCHEDULED_PROMPT_LABEL_MAX_LENGTH;
+}
+
+function isScheduledPromptRunOutcome(value: unknown): value is ScheduledPromptRunOutcome {
+  return typeof value === 'string' && (SCHEDULED_PROMPT_RUN_OUTCOMES as readonly string[]).includes(value);
+}
+
+export function normalizeScheduledPromptRunLogEntry(value: unknown): ScheduledPromptRunLogEntry | null {
+  const raw = asRecord(value);
+  if (!raw || typeof raw.at !== 'string' || Number.isNaN(Date.parse(raw.at))) return null;
+  if (!isScheduledPromptRunOutcome(raw.outcome) || typeof raw.message !== 'string') return null;
+  const scheduledPromptId = nullableString(raw.scheduledPromptId);
+  const chatId = nullableString(raw.chatId);
+  if (scheduledPromptId === undefined || chatId === undefined) return null;
+  const promptLabel = raw.promptLabel;
+  if (!isRunLogPromptLabel(promptLabel, scheduledPromptId)) return null;
+  return { at: raw.at, scheduledPromptId, promptLabel, outcome: raw.outcome, chatId, message: raw.message };
 }

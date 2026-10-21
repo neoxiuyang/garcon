@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import SidebarContent from './SidebarContent.svelte';
-	import SidebarSearchDock from './SidebarSearchDock.svelte';
+	import SidebarSearchDock from './search/SidebarSearchDock.svelte';
 	import SidebarSelectionBar from './SidebarSelectionBar.svelte';
 	import {
 		getAppShell,
@@ -12,9 +12,10 @@
 		getSidebarProjectCollapse,
 		getSidebarSearch,
 		getRemoteSettings,
+		getExecutors,
 	} from '$lib/context';
 	import type { ChatArchiveMutation } from '$lib/chat/sessions/chat-sessions-contract';
-	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types';
 	import type {
 		PersistedChatOrderGroup,
 		RelativeChatOrderPlacement,
@@ -25,7 +26,12 @@
 	import { SidebarBulkDeleteState } from './sidebar-bulk-delete-state.svelte';
 	import { SidebarChatSelectionState } from '$lib/components/sidebar/sidebar-chat-selection-state.svelte.js';
 	import { addTagToQuery } from '$shared/chat-filter-query';
-	import { buildSidebarDisplayChatIds, buildSidebarProjectKeys } from './sidebar-row-model';
+	import {
+		buildSidebarDisplayChatIds,
+		buildSidebarExecutorCollapseKeys,
+		buildSidebarProjectKeys,
+		shouldGroupSidebarByExecutor,
+	} from './sidebar-row-model';
 	import {
 		SIDEBAR_SECTION_COLLAPSE_KEYS,
 		sidebarSectionProjectKey,
@@ -122,6 +128,7 @@
 	const projectCollapse = getSidebarProjectCollapse();
 	const sidebarSearch = getSidebarSearch();
 	const remoteSettings = getRemoteSettings();
+	const executors = getExecutors();
 	const controller = new SidebarController({
 		get onQuietRefresh() {
 			return onQuietRefresh;
@@ -150,9 +157,12 @@
 		inactivityDuration: localSettings.sidebarInactivityDuration,
 		groupNestedProjectPaths: localSettings.sidebarGroupNestedProjectPaths,
 		chatItemLayout: localSettings.sidebarChatItemLayout,
+		showProjectPath: localSettings.sidebarShowProjectPath,
 		sortMode: localSettings.sidebarSortMode,
 		pinnedInsertPosition: remoteSettings.snapshot?.ui?.pinnedInsertPosition ?? 'top',
 	});
+	let executorOrder = $derived(executors.executors.map((executor) => executor.id));
+	let groupByExecutor = $derived(shouldGroupSidebarByExecutor({ allChats: chats, executorOrder }));
 	let visibleUnreadChatIds = $derived.by(() =>
 		sidebarSearch.filteredChats
 			.filter((chat) => chat.isUnread && Boolean(chat.lastActivityAt))
@@ -166,6 +176,8 @@
 			inactivityDuration: displayOptions.inactivityDuration,
 			sortMode: displayOptions.sortMode,
 			pinnedInsertPosition: displayOptions.pinnedInsertPosition,
+			executorOrder,
+			groupByExecutor,
 			isChatOptimisticallyArchived,
 			optimisticArchiveOrder: chats,
 			groupNestedProjectPaths: displayOptions.groupNestedProjectPaths,
@@ -181,6 +193,7 @@
 		projectKeys.push(
 			...projectKeys.map((projectKey) => sidebarSectionProjectKey('inactive', projectKey)),
 		);
+		projectKeys.push(...buildSidebarExecutorCollapseKeys({ displayedChats: chats }));
 		// Cross-project sections collapse through the same store; their keys stay in
 		// the pruning allowlist regardless of mode so section collapse
 		// preferences survive grouping-mode switches, like project keys do.
@@ -420,7 +433,7 @@
 	}
 </script>
 
-<!-- The container delegates bubbled Escape handling for the sidebar subtree. Follow-up: CLEANUP_ROUND_TWO.md#a11y-suppression-register. -->
+<!-- The container delegates bubbled Escape handling for multi-select. Covered by __tests__/sidebar-multi-select.test.ts. -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
 	data-slot="sidebar"
@@ -437,6 +450,7 @@
 			chatGrouping={displayOptions.grouping}
 			groupNestedProjectPaths={displayOptions.groupNestedProjectPaths}
 			chatItemLayout={displayOptions.chatItemLayout}
+			showProjectPath={displayOptions.showProjectPath}
 			sortMode={displayOptions.sortMode}
 			chatListAutohide={localSettings.chatListAutohide}
 			{chatListAutohideAvailable}
@@ -452,6 +466,7 @@
 			onSetChatGrouping={handleSetChatGrouping}
 			onToggleGroupNestedProjectPaths={handleToggleGroupNestedProjectPaths}
 			onSetChatItemLayout={handleSetChatItemLayout}
+			onToggleShowProjectPath={() => localSettings.toggle('sidebarShowProjectPath')}
 			onSetSortMode={handleSetSortMode}
 			onToggleChatListAutohide={handleToggleChatListAutohide}
 			onSetDockOnRight={handleSetDockOnRight}

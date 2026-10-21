@@ -7,11 +7,12 @@ import { createLocalFilesRoutes as createFilesRoutes } from './files-fixture.js'
 import createExecutorFilesRoutes from '../files.js';
 import { resetServerConfigForTests } from '../../config.js';
 import { resolveRealWithinBase } from '../../../common/path-boundary.ts';
-import { MAX_ATTACHMENT_UPLOAD_BODY_BYTES } from '../../attachments/validation.ts';
+import { descriptorPathsDirectory } from '../../../runtime/files/directory-creation.ts';
 import {
   FILE_REVISION_HEADER,
   MAX_FILE_VIEW_BYTES,
   isFileRevision,
+  parseDirectoryEntry,
   parseFileTreeResponse,
   parseReadTextResponse,
   parseSaveTextResponse,
@@ -1012,119 +1013,138 @@ describe('files route', () => {
     );
   });
 
-  it('uploads images without requiring chat or project context', async () => {
-    const routes = createFilesRoutes({
-      getChat: () => {
-        throw new Error('upload should not resolve chats');
-      },
-    });
-    const formData = new FormData();
-    formData.append(
-      'images',
-      new File(['image-bytes'], 'sample.png', { type: 'image/png' }),
-    );
-    const url = new URL('http://localhost/api/v1/files/upload-images');
-    const response = await routes['/api/v1/files/upload-images'].POST(
-      new Request(url, { method: 'POST', body: formData }),
+  // Creating needs a system that names open descriptors by path. Validation
+  // runs before any descriptor is used, so an injected location covers it elsewhere.
+  const creates = descriptorPathsDirectory() === null ? it.skip : it;
+  const validatingRoutes = () => createFilesRoutes(
+    { getChat: () => null },
+    { descriptorPaths: descriptorPathsDirectory() ?? '/garcon-injected-descriptor-paths' },
+  );
+
+  function createDirectory(routes, parentPath, body, query = '') {
+    const url = new URL(`http://localhost/api/v1/files/directories?path=${encodeURIComponent(parentPath)}${query}`);
+    return routes['/api/v1/files/directories'].POST(
+      new Request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
       url,
     );
-    const body = await response.json();
+  }
 
-    expect(response.status).toBe(200);
-    expect(body.images).toHaveLength(1);
-    expect(body.images[0]).toMatchObject({
-      name: 'sample.png',
-      mimeType: 'image/png',
-      size: 'image-bytes'.length,
+  creates('creates one directory inside an existing parent and lists it', async () => {
+    const routes = createFilesRoutes({ getChat: () => null });
+    const parent = path.join(projectPath, 'src');
+    const response = await createDirectory(routes, parent, { name: 'new project' });
+
+    expect(response.status).toBe(201);
+    expect(parseDirectoryEntry(await response.json())).toEqual({
+      name: 'new project', path: path.join(parent, 'new project'), type: 'directory',
     });
-    expect(body.images[0].data).toStartWith('data:image/png;base64,');
+    expect((await fs.stat(path.join(parent, 'new project'))).isDirectory()).toBe(true);
+    const browseUrl = new URL(`http://localhost/api/v1/files/browse?path=${encodeURIComponent(parent)}`);
+    const browsed = await routes['/api/v1/files/browse'].GET(new Request(browseUrl), browseUrl);
+    expect(await browsed.json()).toEqual([{ name: 'new project', path: path.join(parent, 'new project'), type: 'directory' }]);
   });
 
-  it('uploads markdown and PDF attachments', async () => {
+  it('tells a browsed path that names no directory apart from other failures', async () => {
     const routes = createFilesRoutes({ getChat: () => null });
-    const formData = new FormData();
-    formData.append(
-      'attachments',
-      new File(['# Notes'], 'notes.md', { type: '' }),
-    );
-    formData.append(
-      'attachments',
-      new File(['%PDF-1.7'], 'brief.pdf', { type: 'application/pdf' }),
-    );
-    const url = new URL('http://localhost/api/v1/files/upload-attachments');
-    const response = await routes['/api/v1/files/upload-attachments'].POST(
-      new Request(url, { method: 'POST', body: formData }),
-      url,
-    );
-    const body = await response.json();
-
-    expect(response.status).toBe(200);
-    expect(body.attachments).toHaveLength(2);
-    expect(body.attachments[0]).toMatchObject({
-      name: 'notes.md',
-      mimeType: 'text/markdown',
-      size: '# Notes'.length,
-    });
-    expect(body.attachments[1]).toMatchObject({
-      name: 'brief.pdf',
-      mimeType: 'application/pdf',
-      size: '%PDF-1.7'.length,
-    });
-    expect(body.images).toEqual(body.attachments);
+    const cases = [
+      [path.join(projectPath, 'missing'), 404, 'FILE_NOT_FOUND'],
+      [path.join(projectPath, 'missing', 'deeper'), 404, 'FILE_NOT_FOUND'],
+      [path.join(projectPath, 'src/main.ts'), 400, 'FILE_DIRECTORY_REQUIRED'],
+      [outsidePath, 403, 'FILE_OUTSIDE_ROOT'],
+    ];
+    for (const [target, status, errorCode] of cases) {
+      const url = new URL(`http://localhost/api/v1/files/browse?path=${encodeURIComponent(target)}`);
+      const response = await routes['/api/v1/files/browse'].GET(new Request(url), url);
+      expect(response.status).toBe(status);
+      expect((await response.json()).errorCode).toBe(errorCode);
+    }
   });
 
-  it('uploads video attachments with their browser MIME type', async () => {
+  creates('reports an existing name without replacing it', async () => {
     const routes = createFilesRoutes({ getChat: () => null });
-    const formData = new FormData();
-    formData.append(
-      'attachments',
-      new File(['video-bytes'], 'clip.mp4', { type: 'video/mp4' }),
-    );
-    const url = new URL('http://localhost/api/v1/files/upload-attachments');
-    const response = await routes['/api/v1/files/upload-attachments'].POST(
-      new Request(url, { method: 'POST', body: formData }),
-      url,
-    );
-    const body = await response.json();
-
-    expect(response.status).toBe(200);
-    expect(body.attachments).toHaveLength(1);
-    expect(body.attachments[0]).toMatchObject({
-      name: 'clip.mp4',
-      mimeType: 'video/mp4',
-      size: 'video-bytes'.length,
-    });
-    expect(body.attachments[0].data).toStartWith('data:video/mp4;base64,');
+    for (const name of ['src', 'file.txt', 'dangling']) {
+      await fs.writeFile(path.join(projectPath, 'file.txt'), 'kept');
+      await fs.symlink(path.join(projectPath, 'missing'), path.join(projectPath, 'dangling')).catch(() => undefined);
+      const response = await createDirectory(routes, projectPath, { name });
+      expect(response.status).toBe(409);
+      expect((await response.json()).errorCode).toBe('FILE_ALREADY_EXISTS');
+    }
+    expect(await fs.readFile(path.join(projectPath, 'file.txt'), 'utf8')).toBe('kept');
+    expect(await fs.readFile(path.join(projectPath, 'src/main.ts'), 'utf8')).toBe('hello\n');
+    await expect(fs.stat(path.join(projectPath, 'missing'))).rejects.toThrow();
   });
 
-  it('rejects oversized streamed attachment bodies without Content-Length', async () => {
+  it('rejects names that address anything but one new child', async () => {
+    const routes = validatingRoutes();
+    const names = ['', '.', '..', 'a/b', 'a\\b', '../escape', 'line\nbreak', 'nul\0byte', 'x'.repeat(256), 42, null];
+    for (const name of names) {
+      const response = await createDirectory(routes, projectPath, { name });
+      expect(response.status).toBe(400);
+      expect((await response.json()).errorCode).toBe('VALIDATION_FAILED');
+    }
+    expect(await fs.readdir(projectPath)).toEqual(['src']);
+    await expect(fs.stat(path.join(path.dirname(projectPath), 'escape'))).rejects.toThrow();
+  });
+
+  it('requires an existing parent directory inside the configured base', async () => {
+    const routes = validatingRoutes();
+    await fs.symlink(outsidePath, path.join(projectPath, 'outside-dir'), 'dir');
+    const cases = [
+      [outsidePath, 403, 'FILE_OUTSIDE_ROOT'],
+      [path.join(projectPath, 'outside-dir'), 403, 'FILE_OUTSIDE_ROOT'],
+      [path.join(projectPath, 'missing'), 404, 'FILE_NOT_FOUND'],
+      [path.join(projectPath, 'missing', 'deeper'), 404, 'FILE_NOT_FOUND'],
+      [path.join(projectPath, 'src/main.ts'), 400, 'FILE_DIRECTORY_REQUIRED'],
+    ];
+    for (const [parent, status, errorCode] of cases) {
+      const response = await createDirectory(routes, parent, { name: 'child' });
+      expect(response.status).toBe(status);
+      expect((await response.json()).errorCode).toBe(errorCode);
+    }
+    expect(await fs.readdir(outsidePath)).toEqual([]);
+    await expect(fs.stat(path.join(projectPath, 'missing'))).rejects.toThrow();
+  });
+
+  it('takes the directory target only from the URL', async () => {
+    const routes = validatingRoutes();
+    for (const body of [{ name: 'child', path: outsidePath }, { name: 'child', parentPath: outsidePath }, { name: 'child', executorId: 'local' }]) {
+      const response = await createDirectory(routes, projectPath, body);
+      expect(response.status).toBe(400);
+      expect((await response.json()).errorCode).toBe('VALIDATION_FAILED');
+    }
+    const missingParent = new URL('http://localhost/api/v1/files/directories');
+    const response = await routes['/api/v1/files/directories'].POST(
+      new Request(missingParent, { method: 'POST', body: JSON.stringify({ name: 'child' }) }), missingParent,
+    );
+    expect(response.status).toBe(400);
+    expect(await fs.readdir(projectPath)).toEqual(['src']);
+    expect(await fs.readdir(outsidePath)).toEqual([]);
+  });
+
+  it('reports creation as unsupported where it cannot be made safe, without touching the filesystem', async () => {
+    const mkdir = spyOn(fs, 'mkdir');
+    try {
+      for (const descriptorPaths of [null, path.join(outsidePath, 'no-descriptor-paths')]) {
+        const routes = createFilesRoutes({ getChat: () => null }, { descriptorPaths });
+        const response = await createDirectory(routes, projectPath, { name: 'child' });
+        expect(response.status).toBe(501);
+        expect((await response.json()).errorCode).toBe('OPERATION_UNSUPPORTED');
+      }
+      expect(mkdir).not.toHaveBeenCalled();
+    } finally { mkdir.mockRestore(); }
+    expect(await fs.readdir(projectPath)).toEqual(['src']);
+  });
+
+  creates('maps a denied creation without reporting success', async () => {
     const routes = createFilesRoutes({ getChat: () => null });
-    const chunk = new Uint8Array(1024 * 1024);
-    let bytesSent = 0;
-    const body = new ReadableStream({
-      pull(controller) {
-        if (bytesSent > MAX_ATTACHMENT_UPLOAD_BODY_BYTES) {
-          controller.close();
-          return;
-        }
-        controller.enqueue(chunk);
-        bytesSent += chunk.byteLength;
-      },
-    });
-    const url = new URL('http://localhost/api/v1/files/upload-attachments');
-    const request = new Request(url, {
-      method: 'POST',
-      headers: { 'content-type': 'multipart/form-data; boundary=test' },
-      body,
-      duplex: 'half',
-    });
-
-    expect(request.headers.has('content-length')).toBe(false);
-    const response = await routes['/api/v1/files/upload-attachments'].POST(request, url);
-
-    expect(response.status).toBe(413);
-    expect(await response.json()).toEqual({
-      error: 'Upload too large. Maximum request size is 30MB.',
-    });
+    const mkdir = spyOn(fs, 'mkdir').mockRejectedValueOnce(Object.assign(new Error('denied'), { code: 'EACCES' }));
+    try {
+      const response = await createDirectory(routes, projectPath, { name: 'child' });
+      expect(response.status).toBe(403);
+      expect((await response.json()).errorCode).toBe('FILE_PERMISSION_DENIED');
+      expect(mkdir).toHaveBeenCalledOnce();
+      expect(path.basename(mkdir.mock.calls[0][0])).toBe('child');
+    } finally { mkdir.mockRestore(); }
+    await expect(fs.stat(path.join(projectPath, 'child'))).rejects.toThrow();
   });
 });

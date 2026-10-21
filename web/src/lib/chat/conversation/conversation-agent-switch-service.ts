@@ -1,5 +1,4 @@
-import type { ChatSessionRecord, ChatStartupConfig } from '$lib/types/chat-session';
-import type { SessionAgentId } from '$lib/types/app';
+import type { ChatSessionRecord, ChatStartupConfig, SessionAgentId } from '$lib/chat/sessions/chat-session-types';
 import type { PermissionMode, ThinkingMode } from '$lib/types/chat';
 import type { AgentSettingsEnvelope } from '$shared/agent-integration';
 import type { ApiProtocol } from '$shared/api-providers';
@@ -37,6 +36,7 @@ interface AgentSwitchState extends ResolvedModelSelection {
 }
 
 interface AgentSwitchModelCatalog {
+	getAgent(agentId: string): { executionPolicy: 'conversation' | 'literal' } | null;
 	selectionFor(
 		agentId: SessionAgentId,
 		model: string,
@@ -165,6 +165,9 @@ export class ConversationAgentSwitchService {
 			return;
 		}
 		if (!ownershipEpoch) throw new Error('The chat has no ownership epoch');
+		if (this.deps.modelCatalogForExecutor(executorId).getAgent(agentId)?.executionPolicy === 'literal') {
+			throw new Error('Literal execution agents cannot receive handoffs. Start a new chat instead.');
+		}
 		const { projectPath: destinationProjectPath, ...target } = selection;
 		await this.deps.commitHandoff(chatId, {
 			target: {

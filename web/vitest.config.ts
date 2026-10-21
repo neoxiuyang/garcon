@@ -13,7 +13,7 @@ const IMPORT_AUDIT_ENABLED = process.env.VITEST_IMPORT_AUDIT === '1';
 const TESTS_RUN_ON_BUN = 'bun' in process.versions;
 
 export default defineConfig({
-	plugins: [svelte()],
+	plugins: [svelte({ configFile: false, compilerOptions: { runes: true } })],
 	optimizeDeps: {
 		include: TEST_OPTIMIZED_DEPENDENCIES,
 	},

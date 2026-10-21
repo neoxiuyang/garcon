@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import { AgentCallError, type AgentSteerRejectionReason } from '@garcon/server-agent-interface';
 import type { AgentSteerOptions } from '../agents/session-types.ts';
-import { DomainError, SteerDeliveryError } from '../../common/domain-error.ts';
+import { DomainError } from '../../common/domain-error.ts';
+import { SteerDeliveryError, steerTurnChangedError } from './steering-errors.js';
 import type { ExecutionOwnership } from './execution-ownership.ts';
 import type {
   AcceptedSteerOutcome,
@@ -25,28 +26,28 @@ interface SteerInputDeliveryOptions {
 export class SteerInputDelivery {
   constructor(private readonly options: SteerInputDeliveryOptions) {}
 
-  async captureTarget(chatId: string): Promise<CapturedSteerTarget | null> {
-    const captured = this.#captureAttempt(chatId);
+  async captureTarget(chatId: string, deadline: number | null): Promise<CapturedSteerTarget | null> {
+    const captured = this.#captureAttempt(chatId, deadline);
     if (!captured) return null;
     return Object.freeze({
       ...captured,
-      providerTarget: await this.options.turnRunner.captureSteerTarget(chatId),
+      providerTarget: await this.options.turnRunner.captureSteerTarget(chatId, captured.deadline),
     });
   }
 
-  async captureControlTarget(chatId: string): Promise<CapturedSteerTarget | null> {
-    const captured = this.#captureAttempt(chatId);
+  async captureControlTarget(chatId: string, deadline: number | null): Promise<CapturedSteerTarget | null> {
+    const captured = this.#captureAttempt(chatId, deadline);
     if (!captured) return null;
     let providerTarget: CapturedSteerTarget['providerTarget'] = null;
     try {
-      providerTarget = await this.options.turnRunner.captureSteerTarget(chatId);
+      providerTarget = await this.options.turnRunner.captureSteerTarget(chatId, captured.deadline);
     } catch {
       // Capture cannot deliver input; fallback still waits for this exact attempt.
     }
     return Object.freeze({ ...captured, providerTarget });
   }
 
-  #captureAttempt(chatId: string): Omit<CapturedSteerTarget, 'providerTarget'> | null {
+  #captureAttempt(chatId: string, deadline: number | null): Omit<CapturedSteerTarget, 'providerTarget'> | null {
     const attempt = this.options.ownership.attempt(chatId);
     const identity = attempt?.identity();
     if (!attempt || attempt.isSettled || !identity?.turnId) return null;
@@ -54,6 +55,7 @@ export class SteerInputDelivery {
     return Object.freeze({
       attempt,
       identity: Object.freeze({ ...identity, turnId: identity.turnId }),
+      deadline,
     });
   }
 
@@ -69,6 +71,9 @@ export class SteerInputDelivery {
     let inserted = false;
     try {
       this.#assertTarget(chatId, target);
+      // The provider refuses a turn it cannot steer yet. Refusing first keeps a
+      // steer that was never delivered out of the transcript.
+      if (!target.providerTarget) throw steerTurnNotReadyError();
       inserted = await this.options.admitInput(chatId, content, {
         clientRequestId: options.clientRequestId,
         clientMessageId: options.clientMessageId,
@@ -115,6 +120,7 @@ export class SteerInputDelivery {
           this.#assertTarget(chatId, target);
           deliveryPrepared = true;
         },
+        target.deadline,
       );
       if (result.kind === 'accepted') {
         if (!deliveryPrepared) {
@@ -148,14 +154,18 @@ export class SteerInputDelivery {
       || currentIdentity?.turnId !== target.identity.turnId
       || currentIdentity?.clientRequestId !== target.identity.clientRequestId
     ) {
-      throw new DomainError(
-        'STEER_TURN_CHANGED',
-        'The active turn changed before steering could be applied',
-        409,
-      );
+      throw steerTurnChangedError();
     }
   }
 
+}
+
+function steerTurnNotReadyError(): DomainError {
+  return new DomainError(
+    'STEER_TURN_UNAVAILABLE',
+    'The active turn cannot take steering input yet',
+    409,
+  );
 }
 
 function steerRejectionError(reason: AgentSteerRejectionReason): DomainError {
@@ -163,11 +173,7 @@ function steerRejectionError(reason: AgentSteerRejectionReason): DomainError {
     case 'no-active-turn':
       return new DomainError('STEER_TURN_UNAVAILABLE', 'There is no active turn to steer', 409);
     case 'turn-changed':
-      return new DomainError(
-        'STEER_TURN_CHANGED',
-        'The active turn changed before steering could be applied',
-        409,
-      );
+      return steerTurnChangedError();
     case 'turn-not-steerable':
       return new DomainError(
         'STEER_TURN_NOT_STEERABLE',

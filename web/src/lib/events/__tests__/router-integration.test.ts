@@ -6,7 +6,7 @@ import type { WsConnection } from '$lib/ws/connection.svelte';
 import type { DrainHandle } from '$lib/ws/drain';
 import type { LocalNoticeType } from '$lib/chat/transcript/local-notice.js';
 import { ConversationUiState } from '$lib/chat/conversation/conversation-ui-state.svelte.js';
-import type { ChatSessionRecord } from '$lib/types/chat-session';
+import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types';
 import { StartupCoordinator } from '$lib/chat/conversation/startup-coordinator.js';
 import { getChatSnapshot } from '$lib/api/chats.js';
 import type { ChatSnapshotResponse } from '$shared/chat-snapshot';
@@ -26,6 +26,8 @@ function executionControl(serverInstanceId: string, version: number, content: st
 				{
 					id: `entry-${serverInstanceId}`,
 					content,
+					kind: 'turn' as const,
+					attachments: [],
 					revision: 1,
 					createdAt: TS,
 					updatedAt: TS,
@@ -209,11 +211,15 @@ describe('event router integration', () => {
 		vi.mocked(getChatSnapshot).mockReset();
 	});
 
-	it.each(['archive-toggled', 'execution-settings-updated'])(
-		'routes %s globally through normalize + filter + handler', (reason) => {
+	it.each([
+		['archive-toggled', 'chat-b'],
+		['execution-settings-updated', 'chat-b'],
+		['metadata-repaired', null],
+	])(
+		'routes %s globally through normalize + filter + handler', (reason, chatId) => {
 		const stores = createStores();
 		renderRouterWithRawMessages(
-			[{ type: 'chat-list-refresh-requested', reason, chatId: 'chat-b' }],
+			[{ type: 'chat-list-refresh-requested', reason, chatId }],
 			stores,
 		);
 

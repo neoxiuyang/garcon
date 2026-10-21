@@ -7,7 +7,7 @@ import {
 	removeLocalStorageItem,
 	setLocalStorageItem,
 } from '$lib/utils/local-persistence';
-import type { SessionAgentId } from '$lib/types/app';
+import type { SessionAgentId } from '$lib/chat/sessions/chat-session-types';
 import type { ModelCatalogResponse } from '$shared/model-catalog';
 import type { ResolvedModelSelection } from '$shared/start-selection';
 import {
@@ -19,7 +19,11 @@ import {
 	type AgentSettingsEnvelope,
 } from '$shared/agent-integration';
 import { createEmptyAgentSettings } from '$shared/agent-settings';
-import { isAgentId } from '$shared/agents';
+import {
+	ANY_FILE_ATTACHMENT_MIME_TYPE,
+	type FileAttachmentMimeTypes,
+} from '$shared/attachments';
+import { hasAgentExecutionMetadata, isAgentId, type AgentCatalogEntry } from '$shared/agents';
 import {
 	isPermissionMode,
 	isThinkingMode,
@@ -47,7 +51,7 @@ export interface ModelOption {
 	protocol?: ApiProtocol;
 }
 
-export interface AgentMetadata {
+export interface AgentMetadata extends Pick<AgentCatalogEntry, 'executionPolicy' | 'selectionLabel' | 'inputFormatByModel'> {
 	id: string;
 	label: string;
 	description?: string;
@@ -58,7 +62,7 @@ export interface AgentMetadata {
 	supportsUpdateProjectPath: boolean;
 	supportsSteering: boolean;
 	supportsImages: boolean;
-	fileAttachmentMimeTypes: string[];
+	fileAttachmentMimeTypes: FileAttachmentMimeTypes;
 	acceptsApiProviderEndpoints: boolean;
 	supportedProtocols: ApiProtocol[];
 	authLoginSupported: boolean;
@@ -110,7 +114,8 @@ function normalizeProtocols(value: unknown): ApiProtocol[] {
 	);
 }
 
-function normalizeMimeTypes(value: unknown): string[] {
+function normalizeFileAttachmentMimeTypes(value: unknown): FileAttachmentMimeTypes {
+	if (value === ANY_FILE_ATTACHMENT_MIME_TYPE) return ANY_FILE_ATTACHMENT_MIME_TYPE;
 	if (!Array.isArray(value)) return [];
 	return value.filter((mimeType): mimeType is string => typeof mimeType === 'string');
 }
@@ -331,12 +336,16 @@ function parseCatalogResponse(data: unknown): {
 	const agentMetadata: AgentMetadataMap = {};
 
 	for (const entry of inner.agents as Array<Record<string, unknown>>) {
-		if (typeof entry.id !== 'string') continue;
+		if (!entry || typeof entry.id !== 'string') continue;
 
 		const id = entry.id;
 		if (!isAgentId(id)) continue;
+		if (!hasAgentExecutionMetadata(entry)) return null;
 		agentMetadata[id] = {
 			id,
+			executionPolicy: entry.executionPolicy,
+			selectionLabel: entry.selectionLabel,
+			inputFormatByModel: entry.inputFormatByModel,
 			label: typeof entry.label === 'string' ? entry.label : id,
 			description: typeof entry.description === 'string' ? entry.description : undefined,
 			supportsCompact: Boolean(entry.supportsCompact),
@@ -346,7 +355,7 @@ function parseCatalogResponse(data: unknown): {
 			supportsUpdateProjectPath: Boolean(entry.supportsUpdateProjectPath),
 			supportsSteering: Boolean(entry.supportsSteering),
 			supportsImages: Boolean(entry.supportsImages),
-			fileAttachmentMimeTypes: normalizeMimeTypes(entry.fileAttachmentMimeTypes),
+			fileAttachmentMimeTypes: normalizeFileAttachmentMimeTypes(entry.fileAttachmentMimeTypes),
 			acceptsApiProviderEndpoints: Boolean(entry.acceptsApiProviderEndpoints),
 			supportedProtocols: normalizeProtocols(entry.supportedProtocols),
 			authLoginSupported: Boolean(entry.authLoginSupported),
@@ -383,15 +392,15 @@ function emptySnapshot(): ModelCatalogSnapshot {
 }
 
 function normalizeSnapshot(parsed: Record<string, unknown>): ModelCatalogSnapshot {
+	if (parsed.schemaVersion !== 2) return emptySnapshot();
+	if (!parsed.agentMetadata || typeof parsed.agentMetadata !== 'object'
+		|| Array.isArray(parsed.agentMetadata)
+		|| !Object.values(parsed.agentMetadata).every(hasAgentExecutionMetadata)) return emptySnapshot();
 	const agentModels =
 		typeof parsed.agentModels === 'object' && parsed.agentModels !== null
 			? (parsed.agentModels as AgentModels)
 			: {};
-	const agentMetadata = normalizeAgentMetadataMap(
-		typeof parsed.agentMetadata === 'object' && parsed.agentMetadata !== null
-			? (parsed.agentMetadata as AgentMetadataMap)
-			: {},
-	);
+	const agentMetadata = normalizeAgentMetadataMap(parsed.agentMetadata as AgentMetadataMap);
 	const apiProviderCatalog = normalizeApiProviders(parsed.apiProviderCatalog);
 	const lastFetchedAt = typeof parsed.lastFetchedAt === 'number' ? parsed.lastFetchedAt : null;
 	const lastValidatedAt =
@@ -448,8 +457,12 @@ function invalidateIncompleteSnapshot(snapshot: ModelCatalogSnapshot): ModelCata
 }
 
 function persist(executorId: string, snapshot: ModelCatalogSnapshot): void {
-	if (executorId === 'local') setLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalog, JSON.stringify(snapshot));
-	else setLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalogExecutors, JSON.stringify({ ...readExecutorSnapshots(), [executorId]: snapshot }));
+	const persisted = { ...snapshot, schemaVersion: 2 };
+	if (executorId === 'local') setLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalog, JSON.stringify(persisted));
+	else {
+		const snapshots = Object.fromEntries(Object.entries(readExecutorSnapshots()).map(([id, value]) => [id, { ...value, schemaVersion: 2 }]));
+		setLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalogExecutors, JSON.stringify({ ...snapshots, [executorId]: persisted }));
+	}
 }
 
 interface CatalogApplyResult {
@@ -521,7 +534,8 @@ export class ModelCatalogStore {
 			}
 			this.#executorAvailability.set(executor.id, availability);
 		}
-		setLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalogExecutors, JSON.stringify(persisted));
+		const snapshots = Object.fromEntries(Object.entries(persisted).map(([id, value]) => [id, { ...value, schemaVersion: 2 }]));
+		setLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalogExecutors, JSON.stringify(snapshots));
 	}
 
 	invalidate(): void {
@@ -542,12 +556,8 @@ export class ModelCatalogStore {
 		removeLocalStorageItem(LOCAL_STORAGE_KEYS.modelCatalogExecutors);
 	}
 
-	getAgents(): SessionAgentId[] {
-		return Object.keys(this.agentMetadata).filter(isAgentId) as SessionAgentId[];
-	}
-
 	getSelectableAgents(): SessionAgentId[] {
-		return this.getAgents();
+		return Object.keys(this.agentMetadata).filter(isAgentId) as SessionAgentId[];
 	}
 
 	getAgentMetadataList(): AgentMetadata[] {
@@ -586,13 +596,6 @@ export class ModelCatalogStore {
 
 	getThinkingModes(agentId: SessionAgentId): readonly ThinkingMode[] {
 		return this.agentMetadata[agentId]?.supportedThinkingModes ?? [];
-	}
-
-	getModel(agentId: SessionAgentId, model: string): ModelOption | null {
-		return (
-			this.getModels(agentId).find((entry) => entry.value === model || entry.rawModel === model) ??
-			null
-		);
 	}
 
 	// Catalog values identify explicit endpoint choices. Raw persisted names
@@ -667,7 +670,7 @@ export class ModelCatalogStore {
 		return this.agentMetadata[agentId]?.supportsImages ?? false;
 	}
 
-	fileAttachmentMimeTypes(agentId: SessionAgentId): readonly string[] {
+	fileAttachmentMimeTypes(agentId: SessionAgentId): FileAttachmentMimeTypes {
 		if (!isAgentId(agentId)) return [];
 		return this.agentMetadata[agentId]?.fileAttachmentMimeTypes ?? [];
 	}

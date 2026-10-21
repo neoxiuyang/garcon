@@ -29,6 +29,8 @@ import type {
   QueueEntryReplaceCommandRequest,
   QueueEntrySteerCommandRequest,
   QueueEntrySteerCommandResponse,
+  QueuedQueueEntrySteerCommandResponse,
+  QueuedSteerCommandResponse,
   QueueMutationResponse,
   SteerCommandRequest,
   SteerCommandResponse,
@@ -208,12 +210,16 @@ export interface GarconTestClientOptions {
   authToken?: string | null;
   createWebSocket?: (url: string, protocols: string[]) => GarconWebSocket;
   redactSensitiveDiagnostics?: boolean;
+  requestTimeoutMs?: number;
 }
 
 export type CommittedUserInputMessage = ChatMessagesMessage;
 
 const WEB_SOCKET_OPEN = 1;
 const WEB_SOCKET_CLOSED = 3;
+// Fails a hung request before the lanes' 30 s test timeout, which would otherwise end the test
+// without naming the request or writing fixture diagnostics.
+const REQUEST_TIMEOUT_MS = 20_000;
 const SAFE_DIAGNOSTIC_STRING_KEYS = new Set([
   'agentid',
   'code',
@@ -324,6 +330,7 @@ export class GarconTestClient {
   readonly #authToken: string | null;
   readonly #createWebSocket: (url: string, protocols: string[]) => GarconWebSocket;
   readonly #redactSensitiveDiagnostics: boolean;
+  readonly #requestTimeoutMs: number;
   readonly #exchanges: HttpExchange[] = [];
   readonly #eventRecords: EventRecord[] = [];
   readonly #waiters = new Set<EventWaiter>();
@@ -337,6 +344,7 @@ export class GarconTestClient {
     this.#authToken = options.authToken ?? null;
     this.#createWebSocket = options.createWebSocket ?? ((url, protocols) => new WebSocket(url, protocols));
     this.#redactSensitiveDiagnostics = options.redactSensitiveDiagnostics === true;
+    this.#requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   }
 
   static async connect(baseUrl: string, options: GarconTestClientOptions = {}): Promise<GarconTestClient> {
@@ -350,11 +358,17 @@ export class GarconTestClient {
   }
 
   fetch(path: string, init: RequestInit = {}): Promise<Response> {
-    const url = new URL(path, this.#baseUrl);
-    if (url.origin !== this.#baseUrl) throw new Error('Fixture requests must stay on the controller origin');
+    if (!path.startsWith('/') || path.startsWith('//')) throw new Error('Fixture requests require an app-relative path');
+    const url = new URL(this.#baseUrl + path);
+    if (url.origin !== new URL(this.#baseUrl).origin) throw new Error('Fixture requests must stay on the controller origin');
     const headers = new Headers(init.headers);
     if (this.#authToken && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${this.#authToken}`);
-    return fetch(url, { ...init, headers });
+    const timeout = AbortSignal.timeout(this.#requestTimeoutMs);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    return fetch(url, { ...init, headers, signal }).catch((error: unknown) => {
+      if (!timeout.aborted || init.signal?.aborted) throw error;
+      throw new Error(`${init.method ?? 'GET'} ${url.pathname} did not respond within ${this.#requestTimeoutMs} ms`, { cause: error });
+    });
   }
 
   markEvents(): number {
@@ -481,7 +495,10 @@ export class GarconTestClient {
     };
   }
 
-  async createAnthropicProvider(providerBaseUrl: string): Promise<ConfiguredTestProvider> {
+  async createAnthropicProvider(
+    providerBaseUrl: string,
+    { supportsImages = true }: { supportsImages?: boolean } = {},
+  ): Promise<ConfiguredTestProvider> {
     const model = 'integration-anthropic-echo';
     const created = await this.post<ApiProviderCatalogEntry>(`/api/v1/api-providers?executorId=${encodeURIComponent(this.executorId)}`, {
       templateId: 'custom',
@@ -492,7 +509,7 @@ export class GarconTestClient {
         apiKey: INTEGRATION_ANTHROPIC_API_KEY,
         defaultModel: model,
         models: [{ value: model, label: 'Integration Anthropic Echo' }],
-        supportsImages: true,
+        supportsImages,
         modelDiscovery: 'anthropic-models',
       },
     });
@@ -813,8 +830,8 @@ export class GarconTestClient {
 
   async steer(
     request: Omit<SteerCommandRequest, 'transcriptViewId'> & { transcriptViewId?: string },
-  ): Promise<SteerCommandResponse> {
-    return this.post<SteerCommandResponse>('/api/v1/chats/steer', {
+  ): Promise<SteerCommandResponse | QueuedSteerCommandResponse> {
+    return this.post<SteerCommandResponse | QueuedSteerCommandResponse>('/api/v1/chats/steer', {
       ...request,
       transcriptViewId: request.transcriptViewId ?? await this.#currentTranscriptViewId(request.chatId),
     });
@@ -823,9 +840,9 @@ export class GarconTestClient {
   async steerQueued(
     request: Omit<QueueEntrySteerCommandRequest, 'transcriptViewId'>
       & { transcriptViewId?: string; clientMessageId?: string },
-  ): Promise<QueueEntrySteerCommandResponse> {
+  ): Promise<QueueEntrySteerCommandResponse | QueuedQueueEntrySteerCommandResponse> {
     const { clientMessageId: _legacyClientMessageId, ...command } = request;
-    return this.post<QueueEntrySteerCommandResponse>('/api/v1/chats/queue/entries/steer', {
+    return this.post<QueueEntrySteerCommandResponse | QueuedQueueEntrySteerCommandResponse>('/api/v1/chats/queue/entries/steer', {
       ...command,
       transcriptViewId: request.transcriptViewId ?? await this.#currentTranscriptViewId(request.chatId),
     });

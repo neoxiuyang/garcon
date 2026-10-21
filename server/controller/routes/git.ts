@@ -1,6 +1,6 @@
-import { createGitRouteService, type GitRouteService, type GitServiceResolver } from './git-executor-service.js';
+import { createGitRouteService, type GitServiceResolver } from './git-executor-service.js';
 import { createGitGenerationRoute } from './git-generation.js';
-import { gitJsonBody, gitQuery } from './git-request-fields.js';
+import { gitJsonBody, gitQuery, validContextLines, validPositiveLimit } from './git-request-fields.js';
 import { isGitDocumentRef } from '../../../common/git-request-validation.js';
 import { GIT_OPERATION_TIMEOUT_MS } from '../../../common/git-execution.js';
 import {
@@ -19,7 +19,7 @@ import { isGitRefKind, parseGitRefSort } from '../../../common/git-refs.js';
 import { jsonError, jsonErrorFromUnknown } from '../../common/http-error.js';
 import { asJsonBody, type JsonBody } from './route-helpers.js';
 import { createGitComparisonRoutes } from './git-comparisons.js';
-import { measureGitRoutePhase, traceGitJsonResponse } from './git-route-response.js';
+import { gitJson, measureGitRoutePhase, traceGitJsonResponse } from './git-route-response.js';
 
 type GitMode = 'working' | 'staged';
 type StageMode = 'stage' | 'unstage';
@@ -76,35 +76,10 @@ function validSelection(value: unknown): StageSelectionInput | null {
   return { lineIndices: value.lineIndices };
 }
 
-function validContextLines(value: unknown): number | null {
-  const context = typeof value === 'number' ? value : Number(value ?? 5);
-  if (!Number.isInteger(context) || context < 0 || context > GIT_DIFF_LIMITS.maxContextLines) {
-    return null;
-  }
-  return context;
-}
-
-function validPositiveLimit(value: unknown, fallback: number, max: number): number | null {
-  const limit = value === null || value === undefined ? fallback : Number(value);
-  if (!Number.isInteger(limit) || limit <= 0 || limit > max) return null;
-  return limit;
-}
-
 function validNonNegativeInteger(value: unknown, fallback: number, max: number): number | null {
   const next = value === null || value === undefined ? fallback : Number(value);
   if (!Number.isInteger(next) || next < 0 || next > max) return null;
   return next;
-}
-
-type GitRouteResult = Response | unknown;
-
-async function gitJson(git: GitRouteService, action: () => Promise<GitRouteResult> | GitRouteResult): Promise<Response> {
-  try {
-    const result = await action();
-    return result instanceof Response ? result : Response.json(result);
-  } catch (error) {
-    return git.toHttpError(error);
-  }
 }
 
 function requiredQueryStrings(url: URL, names: string[], message: string): Record<string, string> | Response {
@@ -483,7 +458,6 @@ export default function createGitRoutes(agents: AgentRegistryServiceContract, se
         return gitRouteError('selection.lineIndices must be an array of non-negative integers.', 400);
       }
 
-
       if (!isGitDocumentRef(input.document) || typeof input.bodyFingerprint !== 'string' || typeof input.patchDigest !== 'string') {
         return gitRouteError('A current review document and patch identity are required.', 400);
       }
@@ -518,7 +492,6 @@ export default function createGitRoutes(agents: AgentRegistryServiceContract, se
       if (!isNonNegativeInteger(hunkIndex)) {
         return gitRouteError('hunkIndex must be a non-negative integer.', 400);
       }
-
 
       if (!isGitDocumentRef(input.document) || typeof input.bodyFingerprint !== 'string' || typeof input.patchDigest !== 'string') {
         return gitRouteError('A current review document and patch identity are required.', 400);
@@ -712,41 +685,28 @@ export default function createGitRoutes(agents: AgentRegistryServiceContract, se
     );
   }
 
-  async function postApplyStash(body: JsonBody, request: Request): Promise<Response> {
-    const input = asJsonBody(body);
-    const project = nonEmptyString(input.project);
-    const stashRef = nonEmptyString(input.stashRef);
-    if (!project || !stashRef) {
-      return gitRouteError('Missing required parameters: project and stashRef.', 400);
-    }
-    return gitJson(git, () =>
-      git.applyStash({ executorId: asJsonBody(body).executorId,
+  function stashAction(method: 'applyStash' | 'popStash' | 'dropStash') {
+    return async (body: JsonBody, request: Request): Promise<Response> => {
+      const input = asJsonBody(body);
+      const project = nonEmptyString(input.project);
+      const stashRef = nonEmptyString(input.stashRef);
+      const expectedHash = nonEmptyString(input.expectedHash);
+      if (!project || !stashRef || !expectedHash) {
+        return gitRouteError('Missing required parameters: project, stashRef, and expectedHash.', 400);
+      }
+      return gitJson(git, () => git[method]({
+        executorId: input.executorId,
         projectPath: project,
         stashRef,
+        expectedHash,
         signal: request.signal,
-      }),
-    );
+      }));
+    };
   }
 
-  async function postPopStash(body: JsonBody, request: Request): Promise<Response> {
-    const input = asJsonBody(body);
-    const project = nonEmptyString(input.project);
-    const stashRef = nonEmptyString(input.stashRef);
-    if (!project || !stashRef) {
-      return gitRouteError('Missing required parameters: project and stashRef.', 400);
-    }
-    return gitJson(git, () => git.popStash({ executorId: asJsonBody(body).executorId, projectPath: project, stashRef, signal: request.signal }));
-  }
-
-  async function postDropStash(body: JsonBody, request: Request): Promise<Response> {
-    const input = asJsonBody(body);
-    const project = nonEmptyString(input.project);
-    const stashRef = nonEmptyString(input.stashRef);
-    if (!project || !stashRef) {
-      return gitRouteError('Missing required parameters: project and stashRef.', 400);
-    }
-    return gitJson(git, () => git.dropStash({ executorId: asJsonBody(body).executorId, projectPath: project, stashRef, signal: request.signal }));
-  }
+  const postApplyStash = stashAction('applyStash');
+  const postPopStash = stashAction('popStash');
+  const postDropStash = stashAction('dropStash');
 
   async function getFileHistory(request: Request, url: URL): Promise<Response> {
     const input = requiredQueryStrings(url, ['project', 'file'], 'Missing required parameters: project and file.');

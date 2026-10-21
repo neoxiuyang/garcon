@@ -67,7 +67,12 @@ export type {
 	PermissionCancelledMessage,
 	ChatMessage,
 } from '$shared/chat-types';
-export type { ChatQueueState, QueueEntry, QueuePause } from '$shared/queue-state';
+export type {
+	ChatQueueState,
+	QueueEntry,
+	QueueEntryAttachment,
+	QueuePause,
+} from '$shared/queue-state';
 export type {
 	ChatExecutionControlState,
 } from '$shared/chat-execution-control';
@@ -80,6 +85,7 @@ export type PendingViewChat = {
 export interface PendingPermissionRequest {
 	permissionOccurrenceId: string;
 	requestedTool: import('$shared/chat-types').ToolUseChatMessage;
+	reason?: string;
 	chatId?: string | null;
 	receivedAt?: Date;
 	control?: import('$shared/chat-transient-feed').ChatTransientControlAction;

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { ComposerAvailabilityNoticePresentation } from '$lib/chat/composer/composer-availability.js';
 	import { onDestroy } from 'svelte';
 	import ChatEmptyState from '$lib/components/chat/ChatEmptyState.svelte';
 	import ChatLoadingState from '$lib/components/chat/ChatLoadingState.svelte';
@@ -41,13 +42,12 @@
 		labelFor,
 		panelActions,
 		composerInsetPx,
-		composerNoticeShown,
+		composerNotice,
 		subagentToolbar,
 		titlebarMetrics,
 		surfaceMenuItems,
 		frameBridge,
 		surfaceStyle,
-		onSendToChat,
 		onAppendToChatDraft,
 	}: {
 		workspaceWindow: WorkspaceWindowNode;
@@ -60,13 +60,12 @@
 		labelFor: (surfaceId: string) => string;
 		panelActions: ConversationPanelActions | null;
 		composerInsetPx: number;
-		composerNoticeShown: boolean;
+		composerNotice: ComposerAvailabilityNoticePresentation | null;
 		subagentToolbar: SubagentToolbarState;
 		titlebarMetrics: WorkspaceWindowTitlebarMetrics;
 		surfaceMenuItems?: WorkspaceWindowSurfaceMenuItems;
 		frameBridge(surfaceId: string): SurfaceFrameBridge;
 		surfaceStyle: string;
-		onSendToChat(message: string): Promise<boolean>;
 		onAppendToChatDraft: ChatDraftAppend;
 	} = $props();
 
@@ -332,7 +331,7 @@
 							isVisible={isVisible && chatIsActive}
 							actions={panelActions}
 							composerInsetPx={activeChatOwnsComposer ? composerInsetPx : 0}
-							composerNoticeShown={activeChatOwnsComposer && composerNoticeShown}
+							composerNotice={activeChatOwnsComposer ? composerNotice : null}
 						/>
 					{/key}
 				{:else if isVisible && chatIsActive && (activeChatPresentation === 'loading' || (activeChat && !activePanel))}
@@ -353,7 +352,6 @@
 						presentation={item.presentation}
 						visible={item.visible}
 						style={surfaceStyle}
-						{onSendToChat}
 						{onAppendToChatDraft}
 						frameBridge={frameBridge(surface.id)}
 					/>

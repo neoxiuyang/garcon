@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto';
 import { AgentCallError, AgentIntegrationError } from '@garcon/server-agent-interface';
 
 import { ChatCommandService } from '../chat-command-service.ts';
+import { INTERACTIVE_EXECUTOR_WAIT_MS, SENT_READ_GRACE_MS } from '../../../common/interactive-deadline.ts';
 import { inspectProjectDirectory } from '../../__tests__/project-inspector.ts';
 import { projectAgentTurnReceipt } from '../agent-turn-receipt-projector.ts';
 import { CommandLedger, LEDGER_RECORD_LIMIT, commandLedgerKey } from '../command-ledger.ts';
@@ -20,11 +21,8 @@ import { TranscriptLedgerStore } from '../../ledger/store.ts';
 import { TranscriptLedgerService } from '../../ledger/service.ts';
 import { TranscriptAdoptionService } from '../../ledger/adoption.ts';
 import { frozenConversationDrafts } from '../../ledger/projection.ts';
-import {
-  SteerDeliveryError,
-  DomainError,
-  ProjectUnavailableError,
-} from '../../../common/domain-error.js';
+import { DomainError, ProjectUnavailableError } from '../../../common/domain-error.js';
+import { SteerDeliveryError } from '../../chat-execution/steering-errors.js';
 import {
   QueueEntryMutationError,
   ChatExecutionCoordinator,
@@ -35,6 +33,7 @@ import { KeyedPromiseLock } from '../../../common/keyed-lock.js';
 import { AtomicJsonWriteError } from '../../../common/json-file-store.js';
 import { AgentStartController } from '../../chats/agent-start-controller.js';
 import { AgentResumeController } from '../../chats/agent-resume-controller.js';
+import { createForkedChat as createForkedChatTransaction } from '../../chats/fork-chat.js';
 import { CommandSupport, CommandValidationError } from '../command-support.js';
 import { parseGarconCommandResult } from '../../../../common/garcon-command-results.js';
 import {
@@ -94,10 +93,12 @@ function directReservation(chatId) {
   };
 }
 
-function queueEntry(id, content = 'queued', status = 'queued', revision = 1) {
+function queueEntry(id, content = 'queued', status = 'queued', revision = 1, images = [], kind = 'turn') {
   return {
     id,
     content,
+    kind,
+    images,
     status,
     revision,
     createdAt: '2026-02-27T00:00:00.000Z',
@@ -444,6 +445,20 @@ function makeService(overrides = {}) {
       };
     }),
     recoverQueueEntrySteer: mock((chatId) => queue.readChatExecutionControl(chatId)),
+    enqueueAcceptedSteer: mock(async (input) => {
+      await input.settlement.settleQueueMutation(input.command, input.command.entryId);
+      return {
+        entryId: input.command.entryId,
+        control: storedQueue([queueEntry(input.command.entryId, input.content, 'queued', 1, [], 'steer')]),
+        duplicate: false,
+      };
+    }),
+    markAcceptedQueueEntrySteer: mock(async (input) => {
+      await input.settlement.settleQueueMutation(input.command, input.command.entryId);
+      return storedQueue([
+        queueEntry(input.command.entryId, 'queued guidance', 'queued', input.expectedRevision, [], 'steer'),
+      ], { reorderRevision: input.expectedReorderRevision });
+    }),
     admitUserInput: mock(() => Promise.resolve(undefined)),
     reserveTranscriptSnapshot: mock((chatId) => {
       const source = sessions.get(chatId);
@@ -534,19 +549,21 @@ function makeService(overrides = {}) {
     getChatMetadata: mock(() => null),
   };
   const agents = {
+    executionPolicy: mock(() => 'conversation'),
     currentTranscriptViewId: mock(() => Promise.resolve('view-1')),
     hasAgent: mock(() => true),
     assertExecutorReady: mock(() => undefined),
     supportsImages: mock(() => true),
-    supportsFileAttachmentMimeType: mock(
-      (_agentId, mimeType) => mimeType === 'video/mp4',
+    fileAttachmentAdmission: mock(
+      (_agentId, { mimeType }) => ({ kind: mimeType === 'video/mp4' ? 'accepted' : 'unsupported-type' }),
     ),
-    modelSupportsImages: mock(() => Promise.resolve(true)),
+    modelSupportsImages: mock(() => true),
     startSession: mock(() => Promise.resolve(undefined)),
     resolvePermission: mock(() => undefined),
     supportsFork: mock(() => true),
     supportsForkAtMessage: mock(() => true),
     supportsForkWhileRunning: mock(() => false),
+    steeringSupport: mock(() => 'supported'),
     supportsUpdateProjectPath: mock(() => true),
     requiresNativePathForProjectPathUpdate: mock((agentId) => agentId === 'pi'),
     isAgentSessionRunning: mock(() => false),
@@ -567,11 +584,12 @@ function makeService(overrides = {}) {
     runSingleQuery: mock(() => Promise.resolve('')),
     ...overrides.agents,
   };
-  const forkChatFileCopy = overrides.forkChatFileCopy ?? mock(() => Promise.resolve({
+  const createForkedChat = overrides.createForkedChat ?? mock(() => Promise.resolve({
     sourceChatId: SOURCE_CHAT_ID,
     chatId: TARGET_CHAT_ID,
     agentId: 'claude',
     agentSessionId: 'agent-2',
+    nativeCleanup: null,
     rollback: mock(() => Promise.resolve(undefined)),
   }));
   const carryOver = {
@@ -658,7 +676,7 @@ function makeService(overrides = {}) {
     }),
   };
   const handoffs = { ...defaultHandoffs, ...overrides.handoffs };
-  const ledger = overrides.ledger ?? new CommandLedger(workspaceDir);
+  const ledger = overrides.ledger ?? new CommandLedger();
   const transcripts = overrides.transcripts ?? {
     subscribe: mock(() => () => undefined),
     appendNotice: mock(() => undefined),
@@ -713,7 +731,7 @@ function makeService(overrides = {}) {
     fileMentions,
     inspectProject: overrides.inspectProject ?? inspectProjectDirectory,
     chatListProjector,
-    forkChatFileCopy,
+    createForkedChat,
     transcripts,
     ownership,
     handoffs,
@@ -735,7 +753,7 @@ function makeService(overrides = {}) {
     settings,
     agents,
     fileMentions,
-    forkChatFileCopy,
+    createForkedChat,
     ledger,
     sessions,
     chatListProjector,
@@ -765,7 +783,6 @@ function makeRealQueue(
   controlRepository = new InMemoryChatExecutionControlRepository('server-instance-test'),
 ) {
   return new ChatExecutionCoordinator(
-    workspaceDir,
     {
       runAgentTurn: mock(async () => undefined),
       captureSteerTarget: mock(() => null),
@@ -779,6 +796,7 @@ function makeRealQueue(
     controlRepository,
     {
       projectAdmission,
+      attachmentAdmission: { assertSupported: () => undefined },
       isControlInputViewCurrent: () => true,
     },
   );
@@ -871,6 +889,90 @@ describe('ChatCommandService', () => {
       permissionMode: 'default', thinkingMode: 'none',
       clientRequestId: 'agent-start', clientMessageId: 'agent-start-message', ...overrides };
   }
+
+  function scheduledStartInput(overrides = {}) {
+    return { chatId: SCHEDULED_CHAT_ID, agentId: 'claude', model: 'opus',
+      agentSettingsById: { claude: agentSettings() }, tags: [],
+      projectPath: projectBaseDir, command: 'Synthetic scheduled prompt.',
+      permissionMode: 'default', thinkingMode: 'none',
+      clientRequestId: 'scheduled-start', clientMessageId: 'scheduled-message', ...overrides };
+  }
+
+  it('persists a scheduled title before dispatch, skips generation, and fingerprints it on replay', async () => {
+    const f = makeService();
+    const names = new Map();
+    f.settings.setSessionName.mockImplementation(async (id, title) => { names.set(id, title); });
+    f.settings.getChatName.mockImplementation(id => names.get(id) ?? null);
+    const title = 'Synthetic scheduled title '.repeat(8).trim();
+    f.agents.startSession.mockImplementation(async id => { expect(names.get(id)).toBe(title); });
+    const input = scheduledStartInput({ title: `  ${title}  ` });
+    const first = await f.service.submitScheduledStart(input);
+    expect(f.settings.setSessionName).toHaveBeenCalledWith(SCHEDULED_CHAT_ID, title);
+    expect(f.settings.getUiSettings).not.toHaveBeenCalled();
+    names.set(SCHEDULED_CHAT_ID, 'Manual rename');
+    expect(await f.service.submitScheduledStart({ ...input, title })).toMatchObject({ status: 'duplicate', turnId: first.turnId });
+    expect(names.get(SCHEDULED_CHAT_ID)).toBe('Manual rename');
+    expect(f.settings.setSessionName).toHaveBeenCalledTimes(1);
+    await expect(f.service.submitScheduledStart({ ...input, title: 'Different' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(f.agents.startSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('compensates a scheduled title when startup fails before dispatch', async () => {
+    const f = makeService();
+    f.settings.ensureInNormal.mockRejectedValue(new Error('Synthetic preparation failure'));
+    await expect(f.service.submitScheduledStart(scheduledStartInput({ title: 'Synthetic title' }))).rejects.toThrow();
+    expect(f.settings.setSessionName).toHaveBeenCalledWith(SCHEDULED_CHAT_ID, 'Synthetic title');
+    expect(f.settings.removeSessionName).toHaveBeenCalledWith(SCHEDULED_CHAT_ID);
+    expect(f.agents.startSession).not.toHaveBeenCalled();
+  });
+
+  it.each(['', 'two\nlines', 'a'.repeat(4097)])('rejects invalid scheduled start titles: %s', async title => {
+    const f = makeService();
+    await expect(f.service.submitScheduledStart(scheduledStartInput({ title }))).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect(f.agents.startSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps the automatic-title path for scheduled starts with no custom title', async () => {
+    const f = makeService();
+    await f.service.submitScheduledStart(scheduledStartInput());
+    expect(f.settings.setSessionName).not.toHaveBeenCalled();
+    expect(f.settings.getUiSettings).toHaveBeenCalled();
+  });
+
+  it.each(['interactive', 'cli'])('ignores an internal title on %s starts', async origin => {
+    const f = makeService();
+    await f.service.submitStart({ ...agentStartInput('view-1'), origin, title: 'Not accepted' });
+    expect(f.settings.setSessionName).not.toHaveBeenCalled();
+  });
+
+  it.each(['agent-command', 'interactive'])('replays untitled literal starts by requested intent: %s', async (origin) => {
+    const f = makeService();
+    f.agents.executionPolicy.mockReturnValue('literal');
+    const input = { ...agentStartInput('view-1'), command: `${'x'.repeat(99)}\u{1f600}`, origin };
+    if (origin === 'agent-command') {
+      const first = await f.service.submitAgentCommandStartLocked(input, new AbortController().signal);
+      first.start();
+      const replay = await f.service.submitAgentCommandStartLocked(input, new AbortController().signal);
+      expect(replay).toMatchObject({ status: 'duplicate', turnId: first.turnId });
+    } else {
+      const first = await f.service.submitStart(input);
+      expect(await f.service.submitStart(input)).toMatchObject({ status: 'duplicate', turnId: first.turnId });
+    }
+    expect(f.settings.setSessionName).not.toHaveBeenCalled();
+    expect(f.agents.startSession).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['conversation', 'literal'])('normalizes %s starts without requiring policy for exact retries', async (policy) => {
+    const f = makeService();
+    f.agents.executionPolicy.mockReturnValue(policy);
+    const input = { ...agentStartInput('view-1'), origin: 'interactive', command: '  synthetic input\n ' };
+    const first = await f.service.submitStart(input);
+    expect(f.agents.startSession).toHaveBeenCalledWith(TARGET_CHAT_ID,
+      policy === 'literal' ? input.command : input.command.trim(), expect.anything());
+    f.agents.executionPolicy.mockImplementation(() => { throw new Error('Executor inventory unavailable'); });
+    expect(await f.service.submitStart(input)).toMatchObject({ status: 'duplicate', turnId: first.turnId });
+    expect(f.agents.startSession).toHaveBeenCalledTimes(1);
+  });
 
   it.each([false, true])('reports title-write failure by compensation durability, not title rename: uncertain=%s', async (uncertain) => {
     const projection = makeInputProjection();
@@ -1230,6 +1332,9 @@ describe('ChatCommandService', () => {
       }), new AbortController().signal);
       admitted.start();
       await f.queue.waitForDispatches();
+      // It dispatches after the requesting chat's lock is released, so it keeps
+      // waiting for a reconnecting executor within its own deadlines.
+      expect(providerOptions.dispatchDeadline).toBeUndefined();
       const phases = () => transcripts.currentRows(TARGET_CHAT_ID)
         .filter((row) => row.kind === 'notice' && row.detail.type === 'agent-start-progress')
         .map((row) => row.detail.phase);
@@ -1512,7 +1617,7 @@ describe('ChatCommandService', () => {
         code: 'VALIDATION_FAILED', status: 422, retryable: false,
       });
     }
-    expect(agents.validateConfiguration).toHaveBeenCalledWith(input);
+    expect(agents.validateConfiguration).toHaveBeenCalledWith(input, expect.objectContaining({ timeoutMs: expect.any(Number) }));
     expect(chats.addChat).not.toHaveBeenCalled();
     expect(agents.startSession).not.toHaveBeenCalled();
     expect(await readLedgerRecord(ledger, 'chat-start', input.clientRequestId, TARGET_CHAT_ID)).toBeNull();
@@ -1547,7 +1652,7 @@ describe('ChatCommandService', () => {
 
   it('rejects videos when the selected agent does not advertise their MIME type', async () => {
     const unsupported = makeService({
-      agents: { supportsFileAttachmentMimeType: mock(() => false) },
+      agents: { fileAttachmentAdmission: mock(() => ({ kind: 'unsupported-type' })) },
     });
     await expect(
       unsupported.service.submitStart({
@@ -1591,7 +1696,7 @@ describe('ChatCommandService', () => {
   });
 
   it('rejects handoff attachments unsupported by the target before preparation', async () => {
-    const modelSupportsImages = mock(async () => false);
+    const modelSupportsImages = mock(() => false);
     const { service, agents, handoffPreparations } = makeService({
       agents: {
         modelSupportsImages,
@@ -1621,7 +1726,7 @@ describe('ChatCommandService', () => {
 
   it('rejects unsupported fork-run attachments before creating the fork', async () => {
     const unsupported = makeService({
-      agents: { supportsFileAttachmentMimeType: mock(() => false) },
+      agents: { fileAttachmentAdmission: mock(() => ({ kind: 'unsupported-type' })) },
     });
 
     await expect(unsupported.service.submitForkRun({
@@ -1633,12 +1738,12 @@ describe('ChatCommandService', () => {
       clientMessageId: 'msg-fork-video-unsupported',
     })).rejects.toMatchObject({ code: 'UNSUPPORTED_AGENT', status: 422 });
 
-    expect(unsupported.forkChatFileCopy).not.toHaveBeenCalled();
+    expect(unsupported.createForkedChat).not.toHaveBeenCalled();
     expect(unsupported.queue.runReservedTurn).not.toHaveBeenCalled();
   });
 
   it('rejects an unsupported fork-run thinking override before persistence', async () => {
-    const { service, forkChatFileCopy, ledger } = makeService({
+    const { service, createForkedChat, ledger } = makeService({
       session: {
         agentId: 'amp',
         model: 'medium',
@@ -1659,7 +1764,7 @@ describe('ChatCommandService', () => {
       clientMessageId: 'msg-fork-unsupported-thinking',
     })).rejects.toMatchObject({ code: 'VALIDATION_FAILED', status: 422 });
 
-    expect(forkChatFileCopy).not.toHaveBeenCalled();
+    expect(createForkedChat).not.toHaveBeenCalled();
     expect(await readLedgerRecord(
       ledger,
       'fork-run',
@@ -1669,7 +1774,7 @@ describe('ChatCommandService', () => {
   });
 
   it('canonicalizes inherited fork thinking mode without changing routing', async () => {
-    const { service, forkChatFileCopy } = makeService({
+    const { service, createForkedChat } = makeService({
       session: {
         agentId: 'amp',
         model: 'medium',
@@ -1686,7 +1791,7 @@ describe('ChatCommandService', () => {
 
     await service.forkChat({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID });
 
-    expect(forkChatFileCopy).toHaveBeenCalledWith(expect.objectContaining({
+    expect(createForkedChat).toHaveBeenCalledWith(expect.objectContaining({
       sourceSession: expect.objectContaining({
         agentId: 'amp',
         model: 'medium',
@@ -2055,6 +2160,82 @@ describe('ChatCommandService', () => {
     expect(chats.getChat(TARGET_CHAT_ID)).toBeNull();
   });
 
+  // A new chat start holds its chat lock through dispatch, so its executor checks,
+  // project admission, and the dispatch share one interactive deadline. A launch
+  // already sent is not cut off at it.
+  it('bounds a new chat start, dispatch included, by one interactive deadline', async () => {
+    let now = 1_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const inspectProject = mock(async (projectPath) => {
+        now += 5_000;
+        return { kind: 'available', effectiveProjectKey: projectPath };
+      });
+      const { service, agents, queue } = makeService({ inspectProject });
+      await service.submitStart({
+        origin: 'interactive',
+        chatId: TARGET_CHAT_ID,
+        agentId: 'claude',
+        projectPath: projectBaseDir,
+        command: 'start within the deadline',
+        model: 'opus',
+        agentSettings: agentSettings(),
+        clientRequestId: 'req-start-deadline',
+        clientMessageId: 'msg-start-deadline',
+      });
+
+      const deadline = 1_000 + INTERACTIVE_EXECUTOR_WAIT_MS;
+      const read = { signal: undefined, dispatchDeadline: deadline, timeoutMs: INTERACTIVE_EXECUTOR_WAIT_MS + SENT_READ_GRACE_MS };
+      expect(agents.validateConfiguration.mock.calls[0][1]).toEqual(read);
+      expect(inspectProject.mock.calls[0][2]).toEqual(read);
+      expect(queue.runInitialInput.mock.calls[0][0].admissionDeadline).toBe(deadline);
+      expect(agents.startSession.mock.calls[0][2].dispatchDeadline).toBe(deadline);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  // A Stop queued behind several operations is then not held for a budget each.
+  it('hands an operation queued behind the chat lock the deadline it arrived with', async () => {
+    let now = 1_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const startGate = deferred();
+      const startEntered = deferred();
+      const startSession = mock(async () => {
+        startEntered.resolve();
+        await startGate.promise;
+      });
+      const { service, queue } = makeService({ agents: { startSession } });
+      const starting = service.submitStart({
+        origin: 'interactive',
+        chatId: TARGET_CHAT_ID,
+        agentId: 'claude',
+        projectPath: projectBaseDir,
+        command: 'start before the queued entry',
+        model: 'opus',
+        agentSettings: agentSettings(),
+        clientRequestId: 'req-start-before-queue',
+        clientMessageId: 'msg-start-before-queue',
+      });
+      await startEntered.promise;
+      now = 10_000;
+      const queuing = service.submitQueueEntryCreate({
+        chatId: TARGET_CHAT_ID,
+        content: 'queued behind the start',
+        clientRequestId: 'req-queue-behind-start',
+      });
+      now = 50_000;
+      startGate.resolve();
+      await starting;
+      await queuing;
+
+      expect(queue.enqueueAccepted.mock.calls[0][0].admissionDeadline).toBe(10_000 + INTERACTIVE_EXECUTOR_WAIT_MS);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('keeps a compensated pre-schedule start failure reopenable', async () => {
     let attempts = 0;
     const { service, queue, settings, agents } = makeService();
@@ -2080,6 +2261,24 @@ describe('ChatCommandService', () => {
     expect(settings.ensureInNormal).toHaveBeenCalledTimes(2);
     expect(agents.startSession).toHaveBeenCalledTimes(1);
     expect(queue.runInitialInput).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['', ' '])('distinguishes exact start project paths in admission and replay: %j', async (suffix) => {
+    const directory = path.join(projectBaseDir, 'synthetic-project');
+    await fs.mkdir(directory);
+    await fs.mkdir(`${directory} `);
+    const { service, sessions, queue } = makeService({ session: null });
+    const input = {
+      origin: 'cli', chatId: TARGET_CHAT_ID, agentId: 'claude',
+      projectPath: `${directory}${suffix}`, command: 'Synthetic task', model: 'opus',
+      agentSettings: agentSettings(), clientRequestId: 'req-start-path', clientMessageId: 'msg-start-path',
+    };
+    const first = await service.submitStart(input);
+    expect(sessions.get(TARGET_CHAT_ID).projectPath).toBe(input.projectPath);
+    await expect(service.submitStart(input)).resolves.toMatchObject({ status: 'duplicate', turnId: first.turnId });
+    await expect(service.submitStart({ ...input, projectPath: `${directory}${suffix ? '' : ' '}` }))
+      .rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(queue.runInitialInput).toHaveBeenCalledTimes(1);
   });
 
   it('replays an accepted start before revalidating a removed project path', async () => {
@@ -2471,7 +2670,7 @@ describe('ChatCommandService', () => {
       await enqueueAllowed.promise;
       return enqueueAccepted(input);
     });
-    const { service, forkChatFileCopy } = makeService({
+    const { service, createForkedChat } = makeService({
       queueService,
     });
 
@@ -2534,7 +2733,7 @@ describe('ChatCommandService', () => {
       pause: null,
     });
     expect(fork.success).toBe(true);
-    expect(forkChatFileCopy).toHaveBeenCalledTimes(1);
+    expect(createForkedChat).toHaveBeenCalledTimes(1);
     expect(runAgentTurn.mock.calls.filter(([, content]) => content === 'send now successor')).toHaveLength(1);
   });
 
@@ -3501,7 +3700,7 @@ describe('ChatCommandService', () => {
 
   it('rolls back a fork target before admitting a pre-schedule retry', async () => {
     const rollbacks = [];
-    const forkChatFileCopy = mock(async () => {
+    const createForkedChat = mock(async () => {
       const rollback = mock(async () => undefined);
       rollbacks.push(rollback);
       return {
@@ -3512,7 +3711,7 @@ describe('ChatCommandService', () => {
         rollback,
       };
     });
-    const { service, queue } = makeService({ forkChatFileCopy });
+    const { service, queue } = makeService({ createForkedChat });
     const input = {
       sourceChatId: SOURCE_CHAT_ID,
       chatId: TARGET_CHAT_ID,
@@ -3528,7 +3727,7 @@ describe('ChatCommandService', () => {
     const retry = await service.submitForkRun(input);
 
     expect(retry.status).toBe('accepted');
-    expect(forkChatFileCopy).toHaveBeenCalledTimes(2);
+    expect(createForkedChat).toHaveBeenCalledTimes(2);
     expect(rollbacks[0]).toHaveBeenCalledOnce();
     expect(rollbacks[1]).not.toHaveBeenCalled();
     expect(queue.admitUserInput).toHaveBeenCalledTimes(2);
@@ -3536,7 +3735,7 @@ describe('ChatCommandService', () => {
   });
 
   it('retries a refused fork run with consent under the same command identity', async () => {
-    const forkChatFileCopy = mock(async (input) => {
+    const createForkedChat = mock(async (input) => {
       if (!input.allowHandoffFork) {
         throw new DomainError(
           'TRANSCRIPT_NOT_YET_PERSISTED',
@@ -3553,7 +3752,7 @@ describe('ChatCommandService', () => {
         rollback: mock(async () => undefined),
       };
     });
-    const { service, queue } = makeService({ forkChatFileCopy });
+    const { service, queue } = makeService({ createForkedChat });
     const request = {
       sourceChatId: SOURCE_CHAT_ID,
       chatId: TARGET_CHAT_ID,
@@ -3569,15 +3768,15 @@ describe('ChatCommandService', () => {
     const retry = await service.submitForkRun({ ...request, allowHandoffFork: true });
 
     expect(retry.status).toBe('accepted');
-    expect(forkChatFileCopy).toHaveBeenCalledTimes(2);
-    expect(forkChatFileCopy.mock.calls[0][0]).not.toHaveProperty('allowHandoffFork');
-    expect(forkChatFileCopy.mock.calls[1][0]).toMatchObject({ allowHandoffFork: true });
+    expect(createForkedChat).toHaveBeenCalledTimes(2);
+    expect(createForkedChat.mock.calls[0][0]).not.toHaveProperty('allowHandoffFork');
+    expect(createForkedChat.mock.calls[1][0]).toMatchObject({ allowHandoffFork: true });
     expect(queue.admitUserInput).toHaveBeenCalledOnce();
     expect(queue.runReservedTurn).toHaveBeenCalledOnce();
   });
 
   it('cleans a fork target when preparation fails before returning its result', async () => {
-    const forkChatFileCopy = mock(async ({ registry }) => {
+    const createForkedChat = mock(async ({ registry }) => {
       registry.addChat({
         id: TARGET_CHAT_ID,
         agentId: 'claude',
@@ -3591,7 +3790,7 @@ describe('ChatCommandService', () => {
       });
       throw new Error('fork setup failed');
     });
-    const { service, ownership, sessions, settings } = makeService({ forkChatFileCopy });
+    const { service, ownership, sessions, settings } = makeService({ createForkedChat });
 
     await expect(service.submitForkRun({
       sourceChatId: SOURCE_CHAT_ID,
@@ -3612,14 +3811,14 @@ describe('ChatCommandService', () => {
     const rollback = mock(async () => {
       throw new Error('rollback failed');
     });
-    const forkChatFileCopy = mock(async () => ({
+    const createForkedChat = mock(async () => ({
       sourceChatId: SOURCE_CHAT_ID,
       chatId: TARGET_CHAT_ID,
       agentId: 'claude',
       agentSessionId: 'agent-2',
       rollback,
     }));
-    const { service, queue, ledger } = makeService({ forkChatFileCopy });
+    const { service, queue, ledger } = makeService({ createForkedChat });
     queue.admitUserInput.mockRejectedValueOnce(new Error('append failed'));
 
     await expect(service.submitForkRun({
@@ -3644,6 +3843,82 @@ describe('ChatCommandService', () => {
         sourceChatId: SOURCE_CHAT_ID,
       },
     });
+  });
+
+  it('uses retained native cleanup rather than the current chat binding on fork-run retry', async () => {
+    const cleanup = { scope: { executorId: 'local', instanceId: 'original', integrationId: 'claude' },
+      session: { agentSessionId: 'original-native', nativeSession: null, nativeSeedReceipt: null } };
+    const createForkedChat = mock(async ({ registry }) => {
+      registry.addChat({ ...registry.getChat(SOURCE_CHAT_ID), id: TARGET_CHAT_ID, agentSessionId: 'rebound-native' });
+      return { sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID, agentId: 'claude',
+        agentSessionId: 'original-native', nativeCleanup: cleanup, rollback: async () => { throw new Error('rollback failed'); } };
+    });
+    const { service, queue, agents, ledger } = makeService({ createForkedChat });
+    const update = ledger.update.bind(ledger);
+    let failSettlement = true;
+    ledger.update = mock((key, patch) => {
+      if (failSettlement && patch.status === 'failed') {
+        failSettlement = false;
+        return Promise.reject(new Error('settlement unavailable'));
+      }
+      return update(key, patch);
+    });
+    queue.admitUserInput.mockRejectedValue(new Error('append failed'));
+    const input = { sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID, command: 'continue',
+      clientRequestId: 'fork-captured-cleanup', clientMessageId: 'fork-captured-cleanup-message' };
+    await expect(service.submitForkRun(input)).rejects.toThrow('settlement unavailable');
+    expect((await readLedgerRecord(ledger, 'fork-run', input.clientRequestId, TARGET_CHAT_ID)).forkPreparation.nativeCleanup).toEqual(cleanup);
+    await expect(service.submitForkRun(input)).rejects.toThrow('append failed');
+    expect(createForkedChat).toHaveBeenCalledOnce();
+    expect(agents.discardForkedAgentSession).toHaveBeenCalledWith(cleanup);
+    expect((await readLedgerRecord(ledger, 'fork-run', input.clientRequestId, TARGET_CHAT_ID)).forkPreparation).toBeUndefined();
+  });
+
+  it.each(['transient', 'persistent', 'none'])('retains only unresolved native cleanup after creation throws: %s discard failure', async (failure) => {
+    const session = { agentSessionId: 'original-native', nativeSession: null, nativeSeedReceipt: null };
+    const cleanup = { scope: { executorId: 'local', instanceId: 'original', integrationId: 'claude' }, session };
+    const queue = makeRealQueue(makeInputProjection());
+    const f = makeService({
+      queueService: queue,
+      session: { carryOverSegments: [], preambleSelection: { revision: 0, orderedPreambleIds: [] } },
+      createForkedChat: (input) => createForkedChatTransaction({ ...input, readForkedNativeHistory: async () => null }),
+      agents: { forkAgentSession: mock(async () => ({ kind: 'materialized', session, cleanup })) },
+    });
+    f.transcripts.currentView.mockImplementation((chatId) => chatId === SOURCE_CHAT_ID
+      ? { viewId: 'view-1', contentStartOrdinal: 1 } : null);
+    f.settings.setDerivedSessionName = mock(async () => { throw new Error('synthetic finalization failure'); });
+    f.settings.removeFromAllOrderLists.mockRejectedValueOnce(new Error('synthetic settings rollback failure'));
+    let artifactPresent = true;
+    let discards = 0;
+    f.agents.discardForkedAgentSession.mockImplementation(async (captured) => {
+      expect(captured).toEqual(cleanup);
+      discards++;
+      if (failure === 'persistent' || failure === 'transient' && discards === 1) {
+        f.chats.updateChat(TARGET_CHAT_ID, { agentSessionId: 'rebound-native' });
+        throw new Error('synthetic native discard failure');
+      }
+      artifactPresent = false;
+    });
+    const input = { sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID, command: 'continue',
+      clientRequestId: 'fork-pre-return-cleanup', clientMessageId: 'fork-pre-return-message' };
+    await expect(f.service.submitForkRun(input)).rejects.toThrow('Failed to');
+    await queue.waitForDispatches();
+    expect(discards).toBe(failure === 'none' ? 1 : 2);
+    expect(artifactPresent).toBe(failure === 'persistent');
+    expect(f.sessions.has(TARGET_CHAT_ID)).toBe(false);
+    const record = await readLedgerRecord(f.ledger, 'fork-run', input.clientRequestId, TARGET_CHAT_ID);
+    if (failure === 'persistent') {
+      expect(record.status).toBe('failed');
+      expect(record.forkPreparation).toEqual({ phase: 'creating', sourceChatId: SOURCE_CHAT_ID, nativeCleanup: cleanup });
+      await expect(f.service.submitForkRun(input)).rejects.toMatchObject({ code: 'INTERNAL_ERROR', status: 409 });
+      expect(f.agents.forkAgentSession).toHaveBeenCalledTimes(1);
+      expect(discards).toBe(2);
+      expect((await readLedgerRecord(f.ledger, 'fork-run', input.clientRequestId, TARGET_CHAT_ID)).forkPreparation)
+        .toEqual(record.forkPreparation);
+    } else {
+      expect(record.forkPreparation).toBeUndefined();
+      expect(record.errorCode).toBe('PRE_SCHEDULE_FAILED');
+    }
   });
 
   it('recovers a duplicate accepted command instead of returning false success', async () => {
@@ -3686,7 +3961,7 @@ describe('ChatCommandService', () => {
   });
 
   it('copies from the serving ledger while the native source is running', async () => {
-    const { service, agents, forkChatFileCopy } = makeService();
+    const { service, agents, createForkedChat } = makeService();
     agents.isAgentSessionRunning.mockReturnValue(true);
 
     await service.forkChat({
@@ -3694,7 +3969,7 @@ describe('ChatCommandService', () => {
       chatId: TARGET_CHAT_ID,
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledOnce();
+    expect(createForkedChat).toHaveBeenCalledOnce();
   });
 
   it('admits a fork run without consulting provider-native settlement state', async () => {
@@ -3719,7 +3994,7 @@ describe('ChatCommandService', () => {
 
   it('admits the fork target immediately after its ledger is built', async () => {
     const order = [];
-    const forkChatFileCopy = mock(async () => {
+    const createForkedChat = mock(async () => {
       order.push('target-created');
       return {
         sourceChatId: SOURCE_CHAT_ID,
@@ -3729,7 +4004,7 @@ describe('ChatCommandService', () => {
         rollback: mock(() => Promise.resolve(undefined)),
       };
     });
-    const { service, queue } = makeService({ forkChatFileCopy });
+    const { service, queue } = makeService({ createForkedChat });
     queue.releaseTranscriptSnapshot.mockImplementation(async () => {
       order.push('source-released');
     });
@@ -3750,7 +4025,7 @@ describe('ChatCommandService', () => {
   });
 
   it('copies a point fork from committed rows while a lazy source materializes', async () => {
-    const { service, queue, forkChatFileCopy } = makeService({
+    const { service, queue, createForkedChat } = makeService({
       session: { agentSessionId: null, nativeSession: null },
     });
     queue.ownsExecution.mockReturnValue(true);
@@ -3761,7 +4036,7 @@ describe('ChatCommandService', () => {
       upToOrdinal: 1,
       transcriptViewId: 'view-1',
     });
-    expect(forkChatFileCopy).toHaveBeenCalledOnce();
+    expect(createForkedChat).toHaveBeenCalledOnce();
   });
 
   it('serializes source chat submissions behind an in-progress fork snapshot', async () => {
@@ -3773,7 +4048,7 @@ describe('ChatCommandService', () => {
     const holdFork = new Promise((resolve) => {
       releaseFork = resolve;
     });
-    const forkChatFileCopy = mock(async () => {
+    const createForkedChat = mock(async () => {
       markForkStarted();
       await holdFork;
       return {
@@ -3784,7 +4059,7 @@ describe('ChatCommandService', () => {
         rollback: mock(() => Promise.resolve(undefined)),
       };
     });
-    const { service, queue } = makeService({ forkChatFileCopy });
+    const { service, queue } = makeService({ createForkedChat });
 
     const fork = service.forkChat({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID });
     await forkStarted;
@@ -4019,7 +4294,7 @@ describe('ChatCommandService', () => {
   });
 
   it('rejects malformed message-point fork sequence values at the request boundary', async () => {
-    const { forkChatFileCopy } = makeService();
+    const { createForkedChat } = makeService();
 
     expect(() =>
       parseForkChatCommandRequest({
@@ -4030,7 +4305,7 @@ describe('ChatCommandService', () => {
       }),
     ).toThrow('upToOrdinal must be a positive integer');
 
-    expect(forkChatFileCopy).not.toHaveBeenCalled();
+    expect(createForkedChat).not.toHaveBeenCalled();
   });
 
   it('parses a view-qualified fork point and rejects an empty view', () => {
@@ -4062,7 +4337,7 @@ describe('ChatCommandService', () => {
     const nativeMessages = {
       loadNativeMessages: mock(() => Promise.resolve([])),
     };
-    const { service, agents, forkChatFileCopy } = makeService({
+    const { service, agents, createForkedChat } = makeService({
       nativeMessages,
     });
     agents.supportsForkAtMessage.mockReturnValue(false);
@@ -4080,11 +4355,11 @@ describe('ChatCommandService', () => {
     });
 
     expect(nativeMessages.loadNativeMessages).not.toHaveBeenCalled();
-    expect(forkChatFileCopy).not.toHaveBeenCalled();
+    expect(createForkedChat).not.toHaveBeenCalled();
   });
 
   it('copies a whole-head fork from the ledger regardless of native fork support', async () => {
-    const { service, agents, forkChatFileCopy } = makeService();
+    const { service, agents, createForkedChat } = makeService();
     agents.isAgentSessionRunning.mockReturnValue(true);
     agents.supportsForkWhileRunning.mockReturnValue(false);
 
@@ -4093,14 +4368,14 @@ describe('ChatCommandService', () => {
       chatId: TARGET_CHAT_ID,
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledOnce();
+    expect(createForkedChat).toHaveBeenCalledOnce();
   });
 
   describe('repeated fork requests', () => {
     function registeringForkCopy(failures = 0) {
       let registry;
       let remainingFailures = failures;
-      const forkChatFileCopy = mock(async ({ sourceChatId, targetChatId }) => {
+      const createForkedChat = mock(async ({ sourceChatId, targetChatId }) => {
         registry.set(targetChatId, {
           ...registry.get(sourceChatId),
           id: targetChatId,
@@ -4118,24 +4393,24 @@ describe('ChatCommandService', () => {
           rollback: mock(async () => undefined),
         };
       });
-      const fixture = makeService({ forkChatFileCopy });
+      const fixture = makeService({ createForkedChat });
       registry = fixture.sessions;
       return fixture;
     }
 
     it('returns the completed fork for a repeated request ID', async () => {
-      const { service, forkChatFileCopy } = registeringForkCopy();
+      const { service, createForkedChat } = registeringForkCopy();
       const request = { sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID, clientRequestId: 'fork-request-1' };
 
       const first = await service.forkChat(request);
       const repeated = await service.forkChat(request);
 
       expect(repeated).toEqual(first);
-      expect(forkChatFileCopy).toHaveBeenCalledOnce();
+      expect(createForkedChat).toHaveBeenCalledOnce();
     });
 
     it('refuses a repeated request ID that names a different fork point', async () => {
-      const { service, forkChatFileCopy } = registeringForkCopy();
+      const { service, createForkedChat } = registeringForkCopy();
       await service.forkChat({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID, clientRequestId: 'fork-request-1' });
 
       await expect(service.forkChat({
@@ -4149,48 +4424,48 @@ describe('ChatCommandService', () => {
         status: 409,
         message: 'clientRequestId was reused with different payload',
       });
-      expect(forkChatFileCopy).toHaveBeenCalledOnce();
+      expect(createForkedChat).toHaveBeenCalledOnce();
     });
 
     it('does not report a fork that failed after registering its target as created', async () => {
-      const { service, forkChatFileCopy } = registeringForkCopy(1);
+      const { service, createForkedChat } = registeringForkCopy(1);
       const request = { sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID, clientRequestId: 'fork-request-1' };
 
       await expect(service.forkChat(request)).rejects.toThrow('Synthetic fork settings failure');
       await expect(service.forkChat(request)).rejects.toMatchObject({
-        code: 'IDEMPOTENCY_CONFLICT',
+        code: 'CHAT_ID_COLLISION',
         message: `Session already exists: ${TARGET_CHAT_ID}`,
       });
-      expect(forkChatFileCopy).toHaveBeenCalledOnce();
+      expect(createForkedChat).toHaveBeenCalledOnce();
     });
 
     it('runs a fork that failed without leaving a target again under the same request ID', async () => {
-      const { service, forkChatFileCopy } = makeService();
-      forkChatFileCopy.mockImplementationOnce(async () => { throw new Error('Synthetic provider fork failure'); });
+      const { service, createForkedChat } = makeService();
+      createForkedChat.mockImplementationOnce(async () => { throw new Error('Synthetic provider fork failure'); });
       const request = { sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID, clientRequestId: 'fork-request-1' };
 
       await expect(service.forkChat(request)).rejects.toThrow('Synthetic provider fork failure');
       await service.forkChat(request);
 
-      expect(forkChatFileCopy).toHaveBeenCalledTimes(2);
+      expect(createForkedChat).toHaveBeenCalledTimes(2);
     });
 
     it('refuses an existing target when the request has no ID', async () => {
-      const { service, forkChatFileCopy } = registeringForkCopy();
+      const { service, createForkedChat } = registeringForkCopy();
       const request = { sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID };
       await service.forkChat(request);
 
       await expect(service.forkChat(request)).rejects.toMatchObject({
-        code: 'IDEMPOTENCY_CONFLICT',
+        code: 'CHAT_ID_COLLISION',
         status: 409,
         message: `Session already exists: ${TARGET_CHAT_ID}`,
       });
-      expect(forkChatFileCopy).toHaveBeenCalledOnce();
+      expect(createForkedChat).toHaveBeenCalledOnce();
     });
   });
 
   it('captures the authoritative source binding after first-use fork adoption', async () => {
-    const { service, agents, sessions, forkChatFileCopy } = makeService();
+    const { service, agents, sessions, createForkedChat } = makeService();
     sessions.get(SOURCE_CHAT_ID).agentSessionId = null;
     const nativeSession = { ownerId: 'test', schemaVersion: 1, value: { id: 'current' } };
     agents.currentTranscriptViewId.mockImplementation(async () => {
@@ -4201,26 +4476,26 @@ describe('ChatCommandService', () => {
     });
     await service.forkChat({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID });
     expect(agents.currentTranscriptViewId).toHaveBeenCalledTimes(1);
-    expect(forkChatFileCopy.mock.calls[0][0].sourceSession).toMatchObject({
+    expect(createForkedChat.mock.calls[0][0].sourceSession).toMatchObject({
       agentSessionId: 'current', nativeSession,
     });
   });
 
   it('copies the transcript for a whole-head fork while the source is running', async () => {
-    const { service, agents, queue, forkChatFileCopy } = makeService();
+    const { service, agents, queue, createForkedChat } = makeService();
     queue.ownsExecution.mockReturnValue(true);
     agents.isAgentSessionRunning.mockReturnValue(true);
     agents.supportsForkWhileRunning.mockReturnValue(true);
 
     await service.forkChat({ sourceChatId: SOURCE_CHAT_ID, chatId: TARGET_CHAT_ID });
 
-    expect(forkChatFileCopy).toHaveBeenCalledWith(
+    expect(createForkedChat).toHaveBeenCalledWith(
       expect.objectContaining({ sourceChatId: SOURCE_CHAT_ID, targetChatId: TARGET_CHAT_ID }),
     );
   });
 
   it('copies committed rows while a whole-head source session materializes', async () => {
-    const { service, queue, forkChatFileCopy } = makeService({
+    const { service, queue, createForkedChat } = makeService({
       session: { agentSessionId: null, nativeSession: null },
     });
     queue.ownsExecution.mockReturnValue(true);
@@ -4230,11 +4505,11 @@ describe('ChatCommandService', () => {
       chatId: TARGET_CHAT_ID,
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledOnce();
+    expect(createForkedChat).toHaveBeenCalledOnce();
   });
 
   it('forks a committed ledger point without consulting native coverage', async () => {
-    const { service, agents, queue, forkChatFileCopy } = makeService();
+    const { service, agents, queue, createForkedChat } = makeService();
     queue.ownsExecution.mockReturnValue(true);
     agents.isAgentSessionRunning.mockReturnValue(true);
     agents.supportsForkWhileRunning.mockReturnValue(true);
@@ -4246,11 +4521,11 @@ describe('ChatCommandService', () => {
       transcriptViewId: 'view-1',
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledOnce();
+    expect(createForkedChat).toHaveBeenCalledOnce();
   });
 
   it('resolves a fork point against the ledger view boundary', async () => {
-    const { service, forkChatFileCopy } = makeService();
+    const { service, createForkedChat } = makeService();
 
     await service.forkChat({
       sourceChatId: SOURCE_CHAT_ID,
@@ -4259,13 +4534,13 @@ describe('ChatCommandService', () => {
       transcriptViewId: 'view-1',
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledWith(
+    expect(createForkedChat).toHaveBeenCalledWith(
       expect.objectContaining({ upToOrdinal: 2 }),
     );
   });
 
   it('refuses a fork point bound to a stale transcript view', async () => {
-    const { service, agents, forkChatFileCopy } = makeService();
+    const { service, agents, createForkedChat } = makeService();
     agents.currentTranscriptViewId.mockResolvedValue('view-2');
 
     await expect(service.forkChat({
@@ -4279,11 +4554,11 @@ describe('ChatCommandService', () => {
       retryable: true,
     });
 
-    expect(forkChatFileCopy).not.toHaveBeenCalled();
+    expect(createForkedChat).not.toHaveBeenCalled();
   });
 
   it('rejects a transcript-view binding without a message cutoff', async () => {
-    const { service, forkChatFileCopy } = makeService();
+    const { service, createForkedChat } = makeService();
 
     await expect(service.forkChat({
       sourceChatId: SOURCE_CHAT_ID,
@@ -4294,11 +4569,11 @@ describe('ChatCommandService', () => {
       status: 400,
     });
 
-    expect(forkChatFileCopy).not.toHaveBeenCalled();
+    expect(createForkedChat).not.toHaveBeenCalled();
   });
 
   it('allows an idle ledger point without native coverage', async () => {
-    const { service, forkChatFileCopy } = makeService();
+    const { service, createForkedChat } = makeService();
 
     await service.forkChat({
       sourceChatId: SOURCE_CHAT_ID,
@@ -4307,11 +4582,11 @@ describe('ChatCommandService', () => {
       transcriptViewId: 'view-1',
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledOnce();
+    expect(createForkedChat).toHaveBeenCalledOnce();
   });
 
   it('allows a fork point that native history already covers', async () => {
-    const { service, agents, queue, forkChatFileCopy } = makeService();
+    const { service, agents, queue, createForkedChat } = makeService();
     queue.ownsExecution.mockReturnValue(true);
     agents.isAgentSessionRunning.mockReturnValue(true);
     agents.supportsForkWhileRunning.mockReturnValue(true);
@@ -4322,13 +4597,13 @@ describe('ChatCommandService', () => {
       transcriptViewId: 'view-1',
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledWith(
+    expect(createForkedChat).toHaveBeenCalledWith(
       expect.objectContaining({ upToOrdinal: 2 }),
     );
   });
 
   it('passes the canonical message cutoff to the owning integration', async () => {
-    const { service, forkChatFileCopy } = makeService();
+    const { service, createForkedChat } = makeService();
 
     await service.forkChat({
       sourceChatId: SOURCE_CHAT_ID,
@@ -4337,7 +4612,7 @@ describe('ChatCommandService', () => {
       transcriptViewId: 'view-1',
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledWith(
+    expect(createForkedChat).toHaveBeenCalledWith(
       expect.objectContaining({
         sourceChatId: SOURCE_CHAT_ID,
         targetChatId: TARGET_CHAT_ID,
@@ -4347,7 +4622,7 @@ describe('ChatCommandService', () => {
   });
 
   it('allows message-point forks while the source is processing when the agent supports running forks', async () => {
-    const { service, agents, forkChatFileCopy } = makeService();
+    const { service, agents, createForkedChat } = makeService();
     agents.isAgentSessionRunning.mockReturnValue(true);
     agents.supportsForkWhileRunning.mockReturnValue(true);
 
@@ -4358,7 +4633,7 @@ describe('ChatCommandService', () => {
       transcriptViewId: 'view-1',
     });
 
-    expect(forkChatFileCopy).toHaveBeenCalledWith(
+    expect(createForkedChat).toHaveBeenCalledWith(
       expect.objectContaining({
         sourceChatId: SOURCE_CHAT_ID,
         targetChatId: TARGET_CHAT_ID,
@@ -4383,6 +4658,7 @@ describe('ChatCommandService', () => {
       permissionOccurrenceId: 'incarnation-1',
     };
 
+    const requested = performance.now();
     await service.submitPermissionDecision({
       chatId: SOURCE_CHAT_ID,
       permissionOccurrenceId: 'incarnation-1',
@@ -4393,11 +4669,15 @@ describe('ChatCommandService', () => {
       control,
     });
 
+    // The answer shares the deadline its request took when asking for the chat lock.
     expect(agents.resolvePermission).toHaveBeenCalledWith(SOURCE_CHAT_ID, 'incarnation-1', {
       allow: true,
       alwaysAllow: false,
       response,
-    }, control);
+    }, control, expect.any(Number));
+    const deadline = agents.resolvePermission.mock.calls[0][4];
+    expect(deadline).toBeGreaterThanOrEqual(requested + INTERACTIVE_EXECUTOR_WAIT_MS);
+    expect(deadline).toBeLessThanOrEqual(performance.now() + INTERACTIVE_EXECUTOR_WAIT_MS);
 
     const record = await readLedgerRecord(ledger, 'permission-decision', 'req-perm-1');
     expect(record).toMatchObject({ status: 'finished', payload: {} });
@@ -4794,6 +5074,91 @@ describe('ChatCommandService', () => {
     expect(queue.triggerDrain).toHaveBeenCalledTimes(1);
   });
 
+  it('pins literal queue admission to captured ownership and mode, without changing accepted retries', async () => {
+    const { service, queue, agents, chats } = makeService({ session: { model: 'notes' } });
+    agents.executionPolicy.mockReturnValue('literal');
+    const input = { chatId: SOURCE_CHAT_ID, content: 'synthetic command-shaped note', clientRequestId: 'queue-mode',
+      expectedModel: 'notes', expectedAgentId: 'claude', expectedAgentOwnershipEpoch: 'epoch-1' };
+    await expect(service.submitQueueEntryCreate({ ...input, expectedModel: 'sh' })).rejects.toMatchObject({ code: 'VALIDATION_FAILED', status: 409 });
+    await expect(service.submitQueueEntryCreate({ ...input, expectedAgentId: 'other' })).rejects.toMatchObject({ code: 'EXPECTED_AGENT_MISMATCH' });
+    await expect(service.submitQueueEntryCreate({ ...input, expectedAgentOwnershipEpoch: 'old' })).rejects.toMatchObject({ code: 'STALE_CHAT_OWNERSHIP' });
+    expect(queue.enqueueAccepted).not.toHaveBeenCalled();
+    expect((await service.submitQueueEntryCreate(input)).status).toBe('accepted');
+    chats.updateChat(SOURCE_CHAT_ID, { model: 'sh', agentOwnershipEpoch: 'epoch-2' });
+    expect((await service.submitQueueEntryCreate(input)).status).toBe('duplicate');
+    expect(queue.enqueueAccepted).toHaveBeenCalledTimes(1);
+    await expect(service.submitQueueEntryCreate({ ...input, expectedModel: 'sh' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+
+  it('passes queued attachments through and keys create retries by their content', async () => {
+    const { service, queue } = makeService();
+    const images = [{ data: 'data:image/png;base64,AAAA', name: 'screen.png', mimeType: 'image/png' }];
+    const input = {
+      chatId: SOURCE_CHAT_ID,
+      content: '',
+      images,
+      clientRequestId: 'request-queued-image',
+    };
+
+    const first = await service.submitQueueEntryCreate(input);
+    const retry = await service.submitQueueEntryCreate({
+      ...input,
+      images: images.map((image) => ({ ...image })),
+    });
+
+    expect(first.status).toBe('accepted');
+    expect(retry.status).toBe('duplicate');
+    expect(queue.enqueueAccepted).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueAccepted).toHaveBeenCalledWith(
+      expect.objectContaining({ content: '', images }),
+    );
+    await expect(service.submitQueueEntryCreate({
+      ...input,
+      images: [{ ...images[0], data: 'data:image/png;base64,BBBB' }],
+    })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(service.submitQueueEntryCreate({
+      chatId: SOURCE_CHAT_ID,
+      content: '  ',
+      clientRequestId: 'request-queued-empty',
+    })).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+  });
+
+  it('allows empty replacement text only for a queued entry with attachments', async () => {
+    const withImage = queueEntry('entry-image', 'caption', 'queued', 1, [
+      { data: 'data:image/png;base64,AAAA', name: 'screen.png', mimeType: 'image/png' },
+    ]);
+    const textOnly = queueEntry('entry-text', 'words', 'queued', 1);
+    const repository = new InMemoryChatExecutionControlRepository('server-instance-test');
+    repository.save(SOURCE_CHAT_ID, storedQueue([withImage, textOnly]));
+    const queue = makeRealQueue(makeInputProjection(), {}, undefined, repository);
+    const { service } = makeService({ queueService: queue });
+
+    const emptyTextReplacement = {
+      chatId: SOURCE_CHAT_ID,
+      entryId: 'entry-text',
+      content: ' ',
+      expectedRevision: 1,
+      clientRequestId: 'request-replace-text',
+    };
+    await expect(service.submitQueueEntryReplace(emptyTextReplacement))
+      .rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    await expect(service.submitQueueEntryReplace(emptyTextReplacement))
+      .rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    const replaced = await service.submitQueueEntryReplace({
+      chatId: SOURCE_CHAT_ID,
+      entryId: 'entry-image',
+      content: '',
+      expectedRevision: 1,
+      clientRequestId: 'request-replace-image',
+    });
+
+    expect(replaced.status).toBe('accepted');
+    expect((await queue.readChatExecutionControl(SOURCE_CHAT_ID)).entries).toEqual([
+      expect.objectContaining({ id: 'entry-image', content: '', images: withImage.images, revision: 2 }),
+      textOnly,
+    ]);
+  });
+
   it('recovers an accepted queue create from its in-process queue receipt', async () => {
     const { service, queue, ledger } = makeService();
     const clientRequestId = 'request-ambiguous-retry';
@@ -5051,6 +5416,7 @@ describe('ChatCommandService', () => {
   it('delivers strict steering once under the captured active turn identity', async () => {
     const target = {
       attempt: {},
+      providerTarget: {},
       identity: { clientRequestId: 'request-active', turnId: 'turn-active' },
     };
     const { service, queue, ledger } = makeService({
@@ -5075,6 +5441,8 @@ describe('ChatCommandService', () => {
     });
 
     expect(queue.captureSteerTarget).toHaveBeenCalledTimes(2);
+    // Capture starts the steer's interactive deadline, which its delivery shares.
+    expect(queue.captureSteerTarget).toHaveBeenCalledWith(SOURCE_CHAT_ID, expect.any(Number));
     expect(queue.deliverAcceptedSteer).toHaveBeenCalledTimes(1);
     expect(queue.readChatExecutionControl).not.toHaveBeenCalled();
     expect(queue.createChatQueueEntry).not.toHaveBeenCalled();
@@ -5088,6 +5456,7 @@ describe('ChatCommandService', () => {
   it('steers the authoritative queue head once and replays its terminal result', async () => {
     const target = {
       attempt: {},
+      providerTarget: {},
       identity: { clientRequestId: 'request-active', turnId: 'turn-active' },
     };
     const queued = storedQueue([
@@ -5169,7 +5538,7 @@ describe('ChatCommandService', () => {
   });
 
   it('identifies a queued-steer replay after chat deletion without returning control', async () => {
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const queued = storedQueue([
       queueEntry('entry-head', 'authoritative content', 'queued', 1),
     ]);
@@ -5212,7 +5581,7 @@ describe('ChatCommandService', () => {
     const events = [];
     const deliveryEntered = deferred();
     const releaseDelivery = deferred();
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const queued = storedQueue([
       queueEntry('entry-head', 'authoritative content', 'queued', 1),
     ]);
@@ -5267,7 +5636,7 @@ describe('ChatCommandService', () => {
   });
 
   it('rejects a changed queued-steer identity without another native delivery', async () => {
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const queued = storedQueue([
       queueEntry('entry-head', 'authoritative content', 'queued', 3),
     ], { reorderRevision: 7 });
@@ -5299,7 +5668,7 @@ describe('ChatCommandService', () => {
     const current = storedQueue([
       queueEntry('entry-next', 'later turn', 'queued', 1),
     ], { reorderRevision: 8, version: 5 });
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const { service, queue } = makeService({
       queue: {
         captureSteerTarget: mock(() => target),
@@ -5323,8 +5692,38 @@ describe('ChatCommandService', () => {
     expect(queue.deliverAcceptedQueueEntrySteer).not.toHaveBeenCalled();
   });
 
+  it('rejects steering a queued entry with attachments before provider delivery', async () => {
+    const current = storedQueue([
+      queueEntry('entry-image', 'look at this', 'queued', 3, [
+        { data: 'data:image/png;base64,AAAA', name: 'screen.png', mimeType: 'image/png' },
+      ]),
+    ], { reorderRevision: 7, version: 5 });
+    const { service, queue } = makeService({
+      queue: {
+        captureSteerTarget: mock(() => ({ attempt: {}, identity: { turnId: 'turn-active' } })),
+        readChatExecutionControl: mock(async () => current),
+      },
+    });
+
+    await expect(service.submitQueueEntrySteer({
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-queue-steer-image',
+      clientMessageId: 'message-queue-steer-image',
+      entryId: 'entry-image',
+      expectedRevision: 3,
+      expectedReorderRevision: 7,
+    })).rejects.toMatchObject({
+      code: 'OPERATION_UNSUPPORTED',
+      deliveryOutcome: 'not-sent',
+      control: current,
+    });
+
+    expect(queue.deliverAcceptedQueueEntrySteer).not.toHaveBeenCalled();
+    expect(queue.markAcceptedQueueEntrySteer).not.toHaveBeenCalled();
+  });
+
   it('does not mask a queued-steer observation rejection when ledger settlement fails', async () => {
-    const ledger = new CommandLedger(workspaceDir);
+    const ledger = new CommandLedger();
     ledger.update = mock(async () => {
       throw new Error('ledger unavailable');
     });
@@ -5332,7 +5731,7 @@ describe('ChatCommandService', () => {
     const { service, queue } = makeService({
       ledger,
       queue: {
-        captureSteerTarget: mock(() => ({ attempt: {}, identity: { turnId: 'turn-active' } })),
+        captureSteerTarget: mock(() => ({ attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } })),
         readChatExecutionControl: mock(async () => current),
       },
     });
@@ -5361,7 +5760,7 @@ describe('ChatCommandService', () => {
       expectedRevision: 3,
       expectedReorderRevision: 7,
     };
-    const ledger = new CommandLedger(workspaceDir);
+    const ledger = new CommandLedger();
     await ledger.accept({
       commandType: 'steer',
       chatId: input.chatId,
@@ -5370,7 +5769,6 @@ describe('ChatCommandService', () => {
       payload: {
         chatId: input.chatId,
         transcriptViewId: 'view-1',
-        clientMessageId: input.clientMessageId,
         source: {
           kind: 'queue-entry',
           entryId: input.entryId,
@@ -5394,7 +5792,7 @@ describe('ChatCommandService', () => {
     const { service, queue } = makeService({
       ledger,
       queue: {
-        captureSteerTarget: mock(() => ({ attempt: {}, identity: { turnId: 'turn-active' } })),
+        captureSteerTarget: mock(() => ({ attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } })),
         readChatExecutionControl: mock(async () => current),
         recoverQueueEntrySteer,
       },
@@ -5458,8 +5856,8 @@ describe('ChatCommandService', () => {
     const lock = new KeyedPromiseLock();
     const entered = deferred();
     const release = deferred();
-    const initialTarget = { attempt: {}, identity: { turnId: 'turn-initial' } };
-    const replacementTarget = { attempt: {}, identity: { turnId: 'turn-replacement' } };
+    const initialTarget = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-initial' } };
+    const replacementTarget = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-replacement' } };
     let currentTarget = initialTarget;
     const held = lock.runExclusive(`chat:${SOURCE_CHAT_ID}`, async () => {
       entered.resolve();
@@ -5488,11 +5886,580 @@ describe('ChatCommandService', () => {
     }));
   });
 
+  it('queues a steer the active turn cannot take yet and replays it as queued', async () => {
+    const startingTarget = { attempt: {}, providerTarget: null, identity: { turnId: 'turn-active' } };
+    const { service, queue, ledger } = makeService({
+      queue: { captureSteerTarget: mock(() => startingTarget) },
+    });
+    const input = {
+      chatId: SOURCE_CHAT_ID,
+      content: 'steer once the turn starts',
+      clientRequestId: 'request-steer-queued',
+      clientMessageId: 'message-steer-queued',
+      whenTurnUnavailable: 'queue',
+    };
+
+    const queued = await service.submitSteer(input);
+    expect(queued).toMatchObject({
+      commandType: 'steer',
+      status: 'accepted',
+      delivery: 'queued',
+      control: { queue: { entries: [{ content: 'steer once the turn starts', kind: 'steer' }] } },
+    });
+    expect(queue.enqueueAcceptedSteer).toHaveBeenCalledWith(expect.objectContaining({
+      content: 'steer once the turn starts',
+      clientMessageId: 'message-steer-queued',
+      transcriptViewId: 'view-1',
+    }));
+    expect(queue.deliverAcceptedSteer).not.toHaveBeenCalled();
+    expect(await readLedgerRecord(ledger, 'steer', input.clientRequestId)).toMatchObject({
+      status: 'finished',
+      entryId: queued.entryId,
+      turnId: undefined,
+    });
+
+    await expect(service.submitSteer(input)).resolves.toMatchObject({
+      status: 'duplicate',
+      delivery: 'queued',
+      entryId: queued.entryId,
+    });
+    expect(queue.enqueueAcceptedSteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats a steer identity reused with another unavailable-turn policy as a conflict', async () => {
+    const startingTarget = { attempt: {}, providerTarget: null, identity: { turnId: 'turn-active' } };
+    const { service, queue } = makeService({
+      queue: { captureSteerTarget: mock(() => startingTarget) },
+    });
+    const input = {
+      chatId: SOURCE_CHAT_ID,
+      content: 'steer once the turn starts',
+      clientRequestId: 'request-steer-policy',
+      clientMessageId: 'message-steer-policy',
+    };
+
+    await expect(service.submitSteer({ ...input, whenTurnUnavailable: 'queue' }))
+      .resolves.toMatchObject({ delivery: 'queued' });
+    await expect(service.submitSteer(input)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(queue.enqueueAcceptedSteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('queues a steer behind earlier queued steers even when the turn could take it', async () => {
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
+    const waiting = storedQueue([queueEntry('steer-earlier', 'earlier guidance', 'queued', 1, [], 'steer')]);
+    const { service, queue } = makeService({
+      queue: {
+        captureSteerTarget: mock(() => target),
+        readChatExecutionControl: mock(async () => waiting),
+      },
+    });
+
+    await expect(service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'later guidance',
+      clientRequestId: 'request-steer-behind',
+      clientMessageId: 'message-steer-behind',
+      whenTurnUnavailable: 'queue',
+    })).resolves.toMatchObject({ delivery: 'queued' });
+    expect(queue.deliverAcceptedSteer).not.toHaveBeenCalled();
+    expect(queue.enqueueAcceptedSteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivers a queue-mode steer at once when the turn can take it and no steer waits', async () => {
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
+    const { service, queue } = makeService({
+      queue: { captureSteerTarget: mock(() => target) },
+    });
+
+    await expect(service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'immediate guidance',
+      clientRequestId: 'request-steer-immediate',
+      clientMessageId: 'message-steer-immediate',
+      whenTurnUnavailable: 'queue',
+    })).resolves.toMatchObject({ status: 'accepted', turnId: 'turn-active' });
+    expect(queue.deliverAcceptedSteer).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueAcceptedSteer).not.toHaveBeenCalled();
+  });
+
+  it('queues a queue-mode steer whose target could not be captured', async () => {
+    const { service, queue } = makeService({
+      queue: {
+        captureSteerTarget: mock(async () => {
+          throw new DomainError('EXECUTOR_UNAVAILABLE', 'Executor is unavailable', 503, true);
+        }),
+      },
+    });
+
+    await expect(service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'guidance while reconnecting',
+      clientRequestId: 'request-steer-reconnecting',
+      clientMessageId: 'message-steer-reconnecting',
+      whenTurnUnavailable: 'queue',
+    })).resolves.toMatchObject({ delivery: 'queued' });
+    expect(queue.enqueueAcceptedSteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('queues a queue-mode steer as typed when its executor cannot prepare file context', async () => {
+    const executorUnavailable = () => new DomainError(
+      'EXECUTOR_UNAVAILABLE',
+      'Executor is unavailable',
+      503,
+      true,
+    );
+    const { service, queue, ledger } = makeService({
+      fileMentions: { resolve: mock(async () => { throw executorUnavailable(); }) },
+      queue: { captureSteerTarget: mock(async () => { throw executorUnavailable(); }) },
+    });
+    const input = {
+      chatId: SOURCE_CHAT_ID,
+      content: 'check @notes.txt while offline',
+      clientRequestId: 'request-steer-offline',
+      clientMessageId: 'message-steer-offline',
+    };
+
+    await expect(service.submitSteer({ ...input, whenTurnUnavailable: 'queue' }))
+      .resolves.toMatchObject({ delivery: 'queued' });
+    expect(queue.enqueueAcceptedSteer).toHaveBeenCalledWith(expect.objectContaining({
+      content: 'check @notes.txt while offline',
+    }));
+
+    await expect(service.submitSteer({
+      ...input,
+      clientRequestId: 'request-steer-offline-reject',
+      clientMessageId: 'message-steer-offline-reject',
+    })).rejects.toMatchObject({ code: 'EXECUTOR_UNAVAILABLE' });
+    expect(await readLedgerRecord(ledger, 'steer', 'request-steer-offline-reject')).toBeNull();
+    expect(queue.enqueueAcceptedSteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a queued message as a steer when its executor cannot prepare file context', async () => {
+    const executorUnavailable = () => new DomainError(
+      'EXECUTOR_UNAVAILABLE',
+      'Executor is unavailable',
+      503,
+      true,
+    );
+    const queued = storedQueue([queueEntry('entry-head', 'check @notes.txt', 'queued', 2)]);
+    const { service, queue } = makeService({
+      fileMentions: { resolve: mock(async () => { throw executorUnavailable(); }) },
+      queue: {
+        captureSteerTarget: mock(async () => { throw executorUnavailable(); }),
+        readChatExecutionControl: mock(async () => queued),
+      },
+    });
+
+    await expect(service.submitQueueEntrySteer({
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-queue-steer-offline',
+      entryId: 'entry-head',
+      expectedRevision: 2,
+      expectedReorderRevision: 0,
+    })).resolves.toMatchObject({ delivery: 'queued', entryId: 'entry-head' });
+    expect(queue.markAcceptedQueueEntrySteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a queue-mode steer for an agent that cannot be steered', async () => {
+    const { service, queue } = makeService({
+      queue: {
+        captureSteerTarget: mock(async () => {
+          throw new DomainError('OPERATION_UNSUPPORTED', 'This agent does not support steering', 422);
+        }),
+      },
+    });
+
+    await expect(service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'guidance',
+      clientRequestId: 'request-steer-unsupported',
+      clientMessageId: 'message-steer-unsupported',
+      whenTurnUnavailable: 'queue',
+    })).rejects.toMatchObject({ code: 'OPERATION_UNSUPPORTED' });
+    expect(queue.enqueueAcceptedSteer).not.toHaveBeenCalled();
+  });
+
+  it('rejects a queue-mode steer for an idle agent that cannot be steered', async () => {
+    const { service, queue, agents } = makeService({
+      queue: { captureSteerTarget: mock(async () => null) },
+    });
+    agents.steeringSupport.mockImplementation(() => 'unsupported');
+
+    await expect(service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'guidance for an idle chat',
+      clientRequestId: 'request-steer-idle-unsupported',
+      clientMessageId: 'message-steer-idle-unsupported',
+      whenTurnUnavailable: 'queue',
+    })).rejects.toMatchObject({ code: 'OPERATION_UNSUPPORTED', status: 422 });
+    expect(queue.enqueueAcceptedSteer).not.toHaveBeenCalled();
+  });
+
+  it('keeps a queued message as a turn for an idle agent that cannot be steered', async () => {
+    const queued = storedQueue([queueEntry('entry-head', 'queued guidance', 'queued', 2)]);
+    const { service, queue, agents } = makeService({
+      queue: {
+        captureSteerTarget: mock(async () => null),
+        readChatExecutionControl: mock(async () => queued),
+      },
+    });
+    agents.steeringSupport.mockImplementation(() => 'unsupported');
+
+    await expect(service.submitQueueEntrySteer({
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-queue-steer-idle-unsupported',
+      entryId: 'entry-head',
+      expectedRevision: 2,
+      expectedReorderRevision: 0,
+    })).rejects.toMatchObject({ code: 'OPERATION_UNSUPPORTED', deliveryOutcome: 'not-sent' });
+    expect(queue.markAcceptedQueueEntrySteer).not.toHaveBeenCalled();
+  });
+
+  it('lets steers wait for an agent its executor has not reported yet', async () => {
+    const queued = storedQueue([queueEntry('entry-head', 'queued guidance', 'queued', 2)]);
+    const { service, queue, agents } = makeService({
+      queue: {
+        captureSteerTarget: mock(async () => null),
+        readChatExecutionControl: mock(async () => queued),
+      },
+    });
+    agents.steeringSupport.mockImplementation(() => 'unknown');
+
+    await expect(service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'guidance before the executor reports',
+      clientRequestId: 'request-steer-unreported-agent',
+      clientMessageId: 'message-steer-unreported-agent',
+      whenTurnUnavailable: 'queue',
+    })).resolves.toMatchObject({ delivery: 'queued' });
+    await expect(service.submitQueueEntrySteer({
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-queue-steer-unreported-agent',
+      entryId: 'entry-head',
+      expectedRevision: 2,
+      expectedReorderRevision: 0,
+    })).resolves.toMatchObject({ delivery: 'queued' });
+    expect(queue.enqueueAcceptedSteer).toHaveBeenCalledTimes(1);
+    expect(queue.markAcceptedQueueEntrySteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a queued message as a steer when the turn cannot take it and replays that', async () => {
+    const startingTarget = { attempt: {}, providerTarget: null, identity: { turnId: 'turn-active' } };
+    const queued = storedQueue([queueEntry('entry-head', 'queued guidance', 'queued', 2)], {
+      reorderRevision: 3,
+    });
+    const { service, queue, ledger } = makeService({
+      queue: {
+        captureSteerTarget: mock(() => startingTarget),
+        readChatExecutionControl: mock(async () => queued),
+      },
+    });
+    const input = {
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-queue-steer-kept',
+      entryId: 'entry-head',
+      expectedRevision: 2,
+      expectedReorderRevision: 3,
+    };
+
+    await expect(service.submitQueueEntrySteer(input)).resolves.toMatchObject({
+      status: 'accepted',
+      delivery: 'queued',
+      entryId: 'entry-head',
+      serverInstanceId: 'server-instance-test',
+      control: { queue: { entries: [{ id: 'entry-head', kind: 'steer' }] } },
+    });
+    expect(queue.markAcceptedQueueEntrySteer).toHaveBeenCalledWith(expect.objectContaining({
+      expectedRevision: 2,
+      expectedReorderRevision: 3,
+    }));
+    expect(queue.deliverAcceptedQueueEntrySteer).not.toHaveBeenCalled();
+    expect(await readLedgerRecord(ledger, 'steer', input.clientRequestId)).toMatchObject({
+      status: 'finished',
+      entryId: 'entry-head',
+      turnId: undefined,
+    });
+    await expect(service.submitQueueEntrySteer(input)).resolves.toMatchObject({
+      status: 'duplicate',
+      delivery: 'queued',
+      entryId: 'entry-head',
+    });
+    expect(queue.markAcceptedQueueEntrySteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('queues selected guidance behind earlier pending steers even when the turn is ready', async () => {
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
+    const queued = storedQueue([
+      queueEntry('earlier-steer', 'earlier guidance', 'queued', 1, [], 'steer'),
+      queueEntry('future-turn', 'future work', 'queued', 1),
+      queueEntry('selected-entry', 'selected guidance', 'queued', 2),
+    ], { reorderRevision: 3 });
+    const { service, queue } = makeService({
+      queue: {
+        captureSteerTarget: mock(() => target),
+        readChatExecutionControl: mock(async () => queued),
+      },
+    });
+
+    await expect(service.submitQueueEntrySteer({
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-selected-behind-pending',
+      entryId: 'selected-entry',
+      expectedRevision: 2,
+      expectedReorderRevision: 3,
+    })).resolves.toMatchObject({ delivery: 'queued', entryId: 'selected-entry' });
+    expect(queue.markAcceptedQueueEntrySteer).toHaveBeenCalledWith(expect.objectContaining({
+      command: expect.objectContaining({ entryId: 'selected-entry' }),
+      expectedRevision: 2,
+      expectedReorderRevision: 3,
+    }));
+    expect(queue.deliverAcceptedQueueEntrySteer).not.toHaveBeenCalled();
+  });
+
+  it('replays a queued-message steer after delivery consumed its entry and compaction dropped its payload', async () => {
+    const ledger = new CommandLedger({ recordLimit: 1 });
+    let currentControl = storedQueue([{
+      ...queueEntry('entry-head', 'queued guidance', 'queued', 2),
+      submission: { clientMessageId: 'message-queued-guidance', transcriptViewId: 'view-1' },
+    }]);
+    const { service, queue } = makeService({
+      ledger,
+      queue: {
+        captureSteerTarget: mock(() => null),
+        readChatExecutionControl: mock(async () => currentControl),
+      },
+    });
+    const input = {
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-queue-steer-compacted',
+      entryId: 'entry-head',
+      expectedRevision: 2,
+      expectedReorderRevision: 0,
+    };
+
+    await expect(service.submitQueueEntrySteer(input)).resolves.toMatchObject({ delivery: 'queued' });
+    currentControl = storedQueue([]);
+    const filler = await ledger.accept({
+      commandType: 'agent-run',
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'compaction-filler',
+      payload: {},
+    });
+    await ledger.settleTerminal(filler.record.key, 'finished');
+    expect(await readLedgerRecord(ledger, 'steer', input.clientRequestId)).toMatchObject({
+      status: 'finished',
+      entryId: 'entry-head',
+      payload: {},
+    });
+
+    await expect(service.submitQueueEntrySteer(input)).resolves.toMatchObject({
+      status: 'duplicate',
+      delivery: 'queued',
+      entryId: 'entry-head',
+    });
+    expect(queue.markAcceptedQueueEntrySteer).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a queued message as a steer behind a steer in flight', async () => {
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
+    const queued = storedQueue([
+      queueEntry('entry-steering', 'earlier guidance', 'steering', 1, [], 'steer'),
+      queueEntry('entry-head', 'queued guidance', 'queued', 2),
+    ], { reorderRevision: 3 });
+    const { service, queue } = makeService({
+      queue: {
+        captureSteerTarget: mock(() => target),
+        readChatExecutionControl: mock(async () => queued),
+      },
+    });
+
+    await expect(service.submitQueueEntrySteer({
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-queue-steer-behind',
+      entryId: 'entry-head',
+      expectedRevision: 2,
+      expectedReorderRevision: 3,
+    })).resolves.toMatchObject({ delivery: 'queued' });
+    expect(queue.deliverAcceptedQueueEntrySteer).not.toHaveBeenCalled();
+  });
+
+  it('captures the steering target again when its turn could not be steered before the lock', async () => {
+    const lock = new KeyedPromiseLock();
+    const entered = deferred();
+    const release = deferred();
+    const startingTarget = { attempt: {}, providerTarget: null, identity: { turnId: 'turn-active' } };
+    const steerableTarget = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
+    let currentTarget = startingTarget;
+    const held = lock.runExclusive(`chat:${SOURCE_CHAT_ID}`, async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    await entered.promise;
+    const { service, queue } = makeService({
+      chatMutationLock: lock,
+      queue: { captureSteerTarget: mock(() => currentTarget) },
+    });
+
+    const steering = service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'steer once the turn starts',
+      clientRequestId: 'request-steer-recaptured',
+      clientMessageId: 'message-steer-recaptured',
+    });
+    expect(queue.captureSteerTarget).toHaveBeenCalledOnce();
+    currentTarget = steerableTarget;
+    release.resolve();
+
+    await expect(steering).resolves.toMatchObject({ status: 'accepted', turnId: 'turn-active' });
+    await held;
+    expect(queue.captureSteerTarget).toHaveBeenCalledTimes(2);
+    const deadline = queue.captureSteerTarget.mock.calls[0][1];
+    expect(deadline).toEqual(expect.any(Number));
+    expect(queue.captureSteerTarget.mock.calls[1][1]).toBe(deadline);
+    expect(queue.deliverAcceptedSteer).toHaveBeenCalledWith(expect.objectContaining({
+      target: steerableTarget,
+    }));
+  });
+
+  it('does not carry a steer to a turn that replaced the one it saw before the lock', async () => {
+    const lock = new KeyedPromiseLock();
+    const entered = deferred();
+    const release = deferred();
+    const startingTarget = { attempt: {}, providerTarget: null, identity: { turnId: 'turn-first' } };
+    const replacingTarget = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-second' } };
+    let currentTarget = startingTarget;
+    const held = lock.runExclusive(`chat:${SOURCE_CHAT_ID}`, async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    await entered.promise;
+    const { service, queue } = makeService({
+      chatMutationLock: lock,
+      queue: { captureSteerTarget: mock(() => currentTarget) },
+    });
+
+    const strict = service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'steer the first turn',
+      clientRequestId: 'request-steer-replaced-turn',
+      clientMessageId: 'message-steer-replaced-turn',
+    });
+    const waiting = service.submitSteer({
+      chatId: SOURCE_CHAT_ID,
+      content: 'steer the first turn or wait',
+      clientRequestId: 'request-steer-replaced-turn-queued',
+      clientMessageId: 'message-steer-replaced-turn-queued',
+      whenTurnUnavailable: 'queue',
+    });
+    currentTarget = replacingTarget;
+    release.resolve();
+
+    await expect(strict).rejects.toMatchObject({ code: 'STEER_TURN_CHANGED', status: 409 });
+    await expect(waiting).resolves.toMatchObject({ delivery: 'queued' });
+    await held;
+    expect(queue.deliverAcceptedSteer).not.toHaveBeenCalled();
+  });
+
+  it('reports a failed steering target capture as a steer that was not delivered', async () => {
+    const { service, queue, ledger } = makeService({
+      queue: { captureSteerTarget: mock(async () => { throw new Error('Executor link closed'); }) },
+    });
+    const input = {
+      chatId: SOURCE_CHAT_ID,
+      content: 'steer through a closed link',
+      clientRequestId: 'request-steer-capture-failed',
+      clientMessageId: 'message-steer-capture-failed',
+    };
+
+    await expect(service.submitSteer(input)).rejects.toMatchObject({
+      code: 'STEER_NOT_DELIVERED',
+      status: 500,
+    });
+    await expect(service.submitSteer(input)).rejects.toMatchObject({ code: 'STEER_NOT_DELIVERED' });
+    expect(queue.deliverAcceptedSteer).not.toHaveBeenCalled();
+    expect(await readLedgerRecord(ledger, 'steer', input.clientRequestId)).toMatchObject({
+      status: 'failed',
+      errorCode: 'STEER_NOT_DELIVERED',
+    });
+  });
+
+  it('keeps the code of a domain error from steering target capture', async () => {
+    const { service, queue } = makeService({
+      queue: {
+        captureSteerTarget: mock(async () => {
+          throw new DomainError('EXECUTOR_UNAVAILABLE', 'Executor is unavailable', 503, true);
+        }),
+      },
+    });
+
+    const input = {
+      chatId: SOURCE_CHAT_ID,
+      content: 'steer an offline executor',
+      clientRequestId: 'request-steer-executor-offline',
+      clientMessageId: 'message-steer-executor-offline',
+    };
+
+    await expect(service.submitSteer(input))
+      .rejects.toMatchObject({ code: 'EXECUTOR_UNAVAILABLE', status: 503 });
+    await expect(service.submitSteer(input))
+      .rejects.toMatchObject({ code: 'EXECUTOR_UNAVAILABLE', status: 503 });
+    expect(queue.deliverAcceptedSteer).not.toHaveBeenCalled();
+  });
+
+  it('captures a queued steering target again when its turn could not be steered before the lock', async () => {
+    const lock = new KeyedPromiseLock();
+    const entered = deferred();
+    const release = deferred();
+    const startingTarget = { attempt: {}, providerTarget: null, identity: { turnId: 'turn-active' } };
+    const steerableTarget = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
+    let currentTarget = startingTarget;
+    const held = lock.runExclusive(`chat:${SOURCE_CHAT_ID}`, async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    await entered.promise;
+    const queued = storedQueue([queueEntry('entry-head', 'queued guidance', 'queued', 2)], {
+      reorderRevision: 3,
+    });
+    const captured = deferred();
+    const { service, queue } = makeService({
+      chatMutationLock: lock,
+      queue: {
+        captureSteerTarget: mock(() => {
+          captured.resolve();
+          return currentTarget;
+        }),
+        readChatExecutionControl: mock(async () => queued),
+      },
+    });
+
+    const steering = service.submitQueueEntrySteer({
+      chatId: SOURCE_CHAT_ID,
+      clientRequestId: 'request-queue-steer-recaptured',
+      entryId: 'entry-head',
+      expectedRevision: 2,
+      expectedReorderRevision: 3,
+    });
+    await captured.promise;
+    currentTarget = steerableTarget;
+    release.resolve();
+
+    await expect(steering).resolves.toMatchObject({ status: 'accepted', turnId: 'turn-active' });
+    await held;
+    expect(queue.captureSteerTarget).toHaveBeenCalledTimes(2);
+    const deadline = queue.captureSteerTarget.mock.calls[0][1];
+    expect(deadline).toEqual(expect.any(Number));
+    expect(queue.captureSteerTarget.mock.calls[1][1]).toBe(deadline);
+    expect(queue.deliverAcceptedQueueEntrySteer).toHaveBeenCalledWith(expect.objectContaining({
+      target: steerableTarget,
+    }));
+  });
+
   it('resolves steering file context without holding the chat mutation lock', async () => {
     const resolutionStarted = deferred();
     const releaseResolution = deferred();
     const lock = new KeyedPromiseLock();
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const fileMentions = {
       resolve: mock(async () => {
         resolutionStarted.resolve();
@@ -5531,8 +6498,8 @@ describe('ChatCommandService', () => {
   it('keeps the first same-identity steering admission while file preparation is delayed', async () => {
     const resolutionStarted = deferred();
     const releaseResolution = deferred();
-    const firstTarget = { attempt: {}, identity: { turnId: 'turn-first' } };
-    const secondTarget = { attempt: {}, identity: { turnId: 'turn-second' } };
+    const firstTarget = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-first' } };
+    const secondTarget = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-second' } };
     let captureCount = 0;
     let resolutionCount = 0;
     const { service, queue, fileMentions } = makeService({
@@ -5582,7 +6549,7 @@ describe('ChatCommandService', () => {
     const firstDeliveryStarted = deferred();
     const releaseFirstDelivery = deferred();
     const secondResolutionStarted = deferred();
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const deliveries = [];
     const { service, queue, fileMentions } = makeService({
       fileMentions: {
@@ -5656,7 +6623,7 @@ describe('ChatCommandService', () => {
   it('bounds stalled steering file preparation and skips additional uncancellable reads', async () => {
     const resolutionStarted = deferred();
     const releaseResolution = deferred();
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const deliveries = [];
     const { service, queue, fileMentions } = makeService({
       fileMentions: {
@@ -5722,7 +6689,7 @@ describe('ChatCommandService', () => {
     const stalled = deferred();
     let signal;
     let count = 0;
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const { service, queue, fileMentions } = makeService({
       fileMentions: { resolve: mock(async (_content, _path, _executorId, options) => {
         if (++count > 1) return 'Synthetic expanded context';
@@ -5764,7 +6731,7 @@ describe('ChatCommandService', () => {
       await release.promise;
     });
     await entered.promise;
-    const target = { attempt: {}, identity: { turnId: 'turn-initial' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-initial' } };
     const { service, queue, ledger, sessions } = makeService({
       chatMutationLock: lock,
       queue: { captureSteerTarget: mock(() => target) },
@@ -5797,7 +6764,7 @@ describe('ChatCommandService', () => {
   });
 
   it('replays a completed steer identity after its chat is deleted', async () => {
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const { service, queue, sessions } = makeService({
       queue: { captureSteerTarget: mock(() => target) },
     });
@@ -5826,7 +6793,7 @@ describe('ChatCommandService', () => {
   });
 
   it('replays an unknown steer outcome after its chat is deleted', async () => {
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const deliveryError = new SteerDeliveryError(new Error('connection closed'), 'unknown');
     const { service, queue, sessions } = makeService({
       queue: {
@@ -5857,7 +6824,7 @@ describe('ChatCommandService', () => {
   });
 
   it('replays a compact steering tombstone after its chat is deleted', async () => {
-    const ledger = new CommandLedger(workspaceDir);
+    const ledger = new CommandLedger();
     const input = {
       chatId: SOURCE_CHAT_ID,
       content: 'retain compact evidence',
@@ -5874,6 +6841,7 @@ describe('ChatCommandService', () => {
         content: input.content,
         clientMessageId: input.clientMessageId,
         userMessagePresentation: null,
+        whenTurnUnavailable: 'reject',
       },
     });
     await ledger.settleTerminal(accepted.record.key, 'finished', { turnId: 'turn-compact' });
@@ -5924,7 +6892,7 @@ describe('ChatCommandService', () => {
   });
 
   it('rejects new steer identities after the process-lifetime capacity is exhausted', async () => {
-    const ledger = new CommandLedger(workspaceDir, { steerIdentityLimit: 1 });
+    const ledger = new CommandLedger({ steerIdentityLimit: 1 });
     const retained = await ledger.accept({
       commandType: 'steer',
       chatId: SOURCE_CHAT_ID,
@@ -5962,7 +6930,7 @@ describe('ChatCommandService', () => {
   });
 
   it('never redelivers a steer whose provider outcome is unknown', async () => {
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const deliveryError = new SteerDeliveryError(new Error('connection closed'), 'unknown');
     const { service, queue, ledger } = makeService({
       queue: {
@@ -5997,7 +6965,7 @@ describe('ChatCommandService', () => {
   });
 
   it('never redelivers the same steer identity after a definite pre-send failure', async () => {
-    const target = { attempt: {}, identity: { turnId: 'turn-active' } };
+    const target = { attempt: {}, providerTarget: {}, identity: { turnId: 'turn-active' } };
     const deliveryError = new SteerDeliveryError(new Error('serialization failed'), 'not-sent');
     const { service, queue, ledger } = makeService({
       queue: {
@@ -6035,7 +7003,7 @@ describe('ChatCommandService', () => {
 
     const outcome = await service.submitScheduledExistingChat({
       chatId: SOURCE_CHAT_ID,
-      command: 'scheduled prompt',
+      command: '  scheduled prompt  \n',
       busyBehavior: 'queue',
       clientRequestId: 'scheduled-prompt-1',
       clientMessageId: 'scheduled-message-1',
@@ -6052,6 +7020,37 @@ describe('ChatCommandService', () => {
       }),
     );
     expect(queue.createChatQueueEntry).not.toHaveBeenCalled();
+  });
+
+  it('admits a schedule after the destination becomes literal', async () => {
+    const { service, queue, agents } = makeService();
+    agents.executionPolicy.mockReturnValue('literal');
+    await expect(service.submitScheduledExistingChat({
+      chatId: SOURCE_CHAT_ID, command: '<garcon-schedule-action>echo must-not-run</garcon-schedule-action>',
+      busyBehavior: 'queue', clientRequestId: 'stale-schedule', clientMessageId: 'stale-schedule-input',
+    })).resolves.toMatchObject({ type: 'sent' });
+    expect(queue.admitUserInput).toHaveBeenCalled();
+  });
+
+  it('validates deferred conversational schedule syntax at dispatch', async () => {
+    const { service, queue } = makeService();
+    await expect(service.submitScheduledExistingChat({
+      chatId: SOURCE_CHAT_ID, command: '  /rename invalid-scheduled-input  \n',
+      busyBehavior: 'queue', clientRequestId: 'deferred-schedule', clientMessageId: 'deferred-input',
+    })).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect(queue.admitUserInput).not.toHaveBeenCalled();
+    expect(queue.createChatQueueEntry).not.toHaveBeenCalled();
+  });
+
+  it('admits explicitly literal schedules without trimming command source', async () => {
+    const { service, queue, agents } = makeService();
+    agents.executionPolicy.mockReturnValue('literal');
+    const source = '  printf source  \n';
+    await service.submitScheduledExistingChat({
+      chatId: SOURCE_CHAT_ID, command: source,
+      busyBehavior: 'queue', clientRequestId: 'literal-schedule', clientMessageId: 'literal-schedule-input',
+    });
+    expect(queue.admitUserInput).toHaveBeenCalledWith(SOURCE_CHAT_ID, source, expect.anything());
   });
 
   it('strictly queues scheduled input when the existing chat is busy', async () => {
@@ -6241,7 +7240,7 @@ describe('ChatCommandService', () => {
     { executorId: '22222222-2222-4222-8222-222222222222' },
     { agentOwnershipEpoch: 'next-owner' },
     { projectPath: '/another-project' },
-  ])('checks a captured folder binding under the chat lock before machine IO: %j', async (change) => {
+  ])('checks a captured folder binding under the chat lock before executor IO: %j', async (change) => {
     const lock = new KeyedPromiseLock();
     const entered = deferred();
     const release = deferred();
@@ -6305,7 +7304,7 @@ describe('ChatCommandService', () => {
     expect(queue.discardPendingChatInput).not.toHaveBeenCalled();
   });
 
-  it('persists a prepared native session before provider cleanup', async () => {
+  it('persists and publishes a prepared native session before provider cleanup', async () => {
     const relocated = {
       ownerId: 'claude',
       schemaVersion: 1,
@@ -6317,6 +7316,8 @@ describe('ChatCommandService', () => {
     let sessions;
     const commit = mock(async () => {
       expect(sessions.get(SOURCE_CHAT_ID).nativeSession).toEqual(relocated);
+      expect(fixture.agents.publishSessionFact).toHaveBeenCalledTimes(1);
+      expect(fixture.queue.discardPendingChatInput).not.toHaveBeenCalled();
     });
     const rollback = mock(() => Promise.resolve());
     const fixture = makeService({
@@ -6737,7 +7738,7 @@ describe('ChatCommandService', () => {
     expect(queue.discardPendingChatInput).toHaveBeenCalledWith(SOURCE_CHAT_ID);
   });
 
-  it('discards pending input but propagates an authoritative session commit failure', async () => {
+  it('preserves both native copies and pending input on authoritative publication failure', async () => {
     const queueService = makeRealQueue(makeInputProjection());
     const publishSessionFact = mock(() => {
       throw new Error('publication failed');
@@ -6747,13 +7748,15 @@ describe('ChatCommandService', () => {
       schemaVersion: 1,
       value: { path: '/synthetic/relocated.jsonl', agentSessionId: 'agent-1' },
     };
+    const commit = mock(async () => undefined);
+    const rollback = mock(async () => undefined);
     const { service, chats } = makeService({
       queueService,
       agents: {
         prepareProjectPathUpdate: mock(async () => ({
           nativeSession: relocated,
-          commit: mock(async () => undefined),
-          rollback: mock(async () => undefined),
+          commit,
+          rollback,
         })),
         publishSessionFact,
       },
@@ -6779,11 +7782,10 @@ describe('ChatCommandService', () => {
     })).rejects.toThrow('publication failed');
 
     expect(chats.getChat(SOURCE_CHAT_ID).projectPath).toBe(nextPath);
-    expect(await queueService.readChatExecutionControl(SOURCE_CHAT_ID)).toMatchObject({
-      entries: [],
-      controlEntries: [],
-      pause: null,
-    });
+    expect((await queueService.readChatExecutionControl(SOURCE_CHAT_ID)).entries).toHaveLength(1);
+    expect((await queueService.readChatExecutionControl(SOURCE_CHAT_ID)).controlEntries).toHaveLength(1);
+    expect(commit).not.toHaveBeenCalled();
+    expect(rollback).not.toHaveBeenCalled();
     expect(publishSessionFact).toHaveBeenCalledTimes(1);
   });
 

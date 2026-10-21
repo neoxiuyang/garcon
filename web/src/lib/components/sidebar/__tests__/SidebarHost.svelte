@@ -3,7 +3,7 @@
 	setExecutorsTestContext();
 	import { untrack } from 'svelte';
 	import Sidebar from '../Sidebar.svelte';
-	import SidebarSearchDialogs from '../SidebarSearchDialogs.svelte';
+	import SidebarSearchDialogs from '../search/SidebarSearchDialogs.svelte';
 	import {
 		setAppShell,
 		setLocalSettings,
@@ -20,7 +20,7 @@
 		createSidebarSearchStore,
 		type SidebarSearchStore,
 	} from '$lib/sidebar/search/sidebar-search-store.svelte.js';
-	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types';
 	import type { ChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 	import type {
 		SidebarChatGrouping,
@@ -45,6 +45,7 @@
 		sidebarInactivityDuration?: SidebarInactivityDuration;
 		sidebarGroupNestedProjectPaths?: boolean;
 		sidebarChatItemLayout?: ChatItemLayout;
+		sidebarShowProjectPath?: boolean;
 		chatListAutohide?: boolean;
 		chatListAutohideAvailable?: boolean;
 		chatListDock?: ChatListDock;
@@ -70,6 +71,7 @@
 		sidebarInactivityDuration = '3-days',
 		sidebarGroupNestedProjectPaths = false,
 		sidebarChatItemLayout = 'detailed',
+		sidebarShowProjectPath = false,
 		chatListAutohide = false,
 		chatListAutohideAvailable = false,
 		chatListDock = 'left',
@@ -141,6 +143,9 @@
 		get sidebarChatItemLayout() {
 			return sidebarChatItemLayout;
 		},
+		get sidebarShowProjectPath() {
+			return sidebarShowProjectPath;
+		},
 		get sidebarSortMode() {
 			return sidebarSortMode;
 		},
@@ -156,8 +161,9 @@
 		get reduceMotion() {
 			return reduceMotion;
 		},
-		toggle(_key: 'sidebarGroupNestedProjectPaths') {
-			sidebarGroupNestedProjectPaths = !sidebarGroupNestedProjectPaths;
+		toggle(key: 'sidebarGroupNestedProjectPaths' | 'sidebarShowProjectPath') {
+			if (key === 'sidebarShowProjectPath') sidebarShowProjectPath = !sidebarShowProjectPath;
+			else sidebarGroupNestedProjectPaths = !sidebarGroupNestedProjectPaths;
 		},
 		set(
 			key:

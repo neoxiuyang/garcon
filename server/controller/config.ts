@@ -6,6 +6,8 @@ import path from 'path';
 import os from 'os';
 import { resolveConfigDirectory } from '@garcon/common/config-dir';
 import { defaultUserShell } from '../common/user-shell.js';
+import { parsePublicUrl } from './executors/public-url.js';
+import { parseBasePath } from '@garcon/common/base-path';
 
 const CLI_VALUE_FLAGS = {
   '--config-dir': '<directory>',
@@ -14,6 +16,8 @@ const CLI_VALUE_FLAGS = {
   '--port': '<number>',
   '--bind-address': '<hostname-or-ip>',
   '--project-base-dir': '<directory>',
+  '--public-url': '<url>',
+  '--base-path': '<path>',
 } as const;
 
 type CliValueFlag = keyof typeof CLI_VALUE_FLAGS;
@@ -24,6 +28,8 @@ export interface ServerConfig {
   workspaceName: string | null;
   port: number;
   bindAddress: string;
+  publicUrl: string | null;
+  basePath: string;
   jwtTokenExpiry: string;
   testEnvironment: boolean;
   projectBasePath: string;
@@ -108,6 +114,12 @@ function parseServerConfig(): ServerConfig {
   const configDir = parseConfigDir();
   const workspace = parseWorkspace(configDir);
   const maxWsClients = envInt('MAX_WS_CLIENTS', 128);
+  const publicUrl = cliValue('--public-url') ?? envValue('GARCON_PUBLIC_URL');
+  const basePath = parseBasePath(cliValue('--base-path') ?? envValue('GARCON_BASE_PATH') ?? '');
+  const parsedPublicUrl = publicUrl === null ? null : parsePublicUrl(publicUrl);
+  if (parsedPublicUrl !== null && new URL(parsedPublicUrl).pathname !== `${basePath}/`) {
+    throw new Error('Public URL path must match --base-path / GARCON_BASE_PATH');
+  }
   if (maxWsClients < 1) {
     throw new Error('Invalid GARCON_MAX_WS_CLIENTS value: must be at least 1.');
   }
@@ -117,6 +129,8 @@ function parseServerConfig(): ServerConfig {
     workspaceName: workspace.workspaceName,
     port: parsePortConfig(),
     bindAddress: parseBindAddress(),
+    publicUrl: parsedPublicUrl,
+    basePath,
     jwtTokenExpiry: envValue('GARCON_JWT_TOKEN_EXPIRY') ?? '30d',
     testEnvironment: envValue('NODE_ENV') === 'test',
     projectBasePath: parseProjectBasePath(),
@@ -217,8 +231,12 @@ export function getPort(): number {
   return currentConfig().port;
 }
 
-export function getBindAddress(): string {
-  return currentConfig().bindAddress;
+export function getPublicUrl(): string | null {
+  return currentConfig().publicUrl;
+}
+
+export function getBasePath(): string {
+  return currentConfig().basePath;
 }
 
 // JWT token expiry (secret is managed by auth/store).
@@ -237,31 +255,6 @@ export function getProjectBasePath(): string {
 
 export function getHomeDirectoryPath(): string {
   return currentConfig().homeDirectoryPath;
-}
-
-// HTTP / WebSocket server tuning
-export function getMaxRequestBodySize(): number {
-  return currentConfig().maxRequestBodySize;
-}
-
-export function getMaxConnections(): number {
-  return currentConfig().maxConnections;
-}
-
-export function getMaxWsClients(): number {
-  return currentConfig().maxWsClients;
-}
-
-export function getWsIdleTimeoutSeconds(): number {
-  return currentConfig().wsIdleTimeoutSeconds;
-}
-
-export function getWsBackpressureLimit(): number {
-  return currentConfig().wsBackpressureLimit;
-}
-
-export function getWsMaxPayloadLength(): number {
-  return currentConfig().wsMaxPayloadLength;
 }
 
 export function getHttpIdleTimeoutSeconds(): number {

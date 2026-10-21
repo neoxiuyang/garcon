@@ -1,13 +1,17 @@
-import { describe, expect, test } from 'bun:test';
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import * as filesystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BoundedLog } from '../../support/bounded-log.js';
-import { Deferred } from '../../support/deferred.js';
+import { Deferred, withTimeout } from '../../support/deferred.js';
 import { FakeAnthropicServer } from '../../support/fake-anthropic-server.js';
 import { FakeClaudeModel } from '../../support/fake-claude-model.js';
-import { FakeCodexModel } from '../../support/fake-codex-model.js';
+import {
+  codexAssistantMessage,
+  FakeCodexModel,
+} from '../../support/fake-codex-model.js';
 import { FakeOpenAiServer } from '../../support/fake-openai-server.js';
 import { FakeOpenAiResponsesServer } from '../../support/fake-openai-responses-server.js';
 import { GarconTestClient } from '../../support/garcon-client.js';
@@ -30,12 +34,17 @@ import {
 } from '../../support/integration-fixture.js';
 import {
   assertScriptedOpenCodePlatform,
+  OPENCODE_BINARY,
   OPENCODE_PLUGIN_SEED_FILES,
+  OPENCODE_RIPGREP_VERSION,
   OPENCODE_VERSION,
   startScriptedOpenCodeTestEnvironment,
   writeOpenCodePluginSeed,
+  writeOpenCodeRipgrepSeed,
 } from '../../support/scripted-opencode.js';
 import { startScriptedPiTestEnvironment } from '../../support/scripted-pi.js';
+import { waitForProxyBaseUrl } from '../../support/live-codex.js';
+import { DEFAULT_LIVE_OPENCODE_MODEL } from '../../support/live-opencode.js';
 import {
   linuxProcessStartTimeTicks,
   processIdentityAlive,
@@ -47,6 +56,7 @@ import {
   type BackendReadinessProcess,
   type OpenCodeProcessState,
 } from '../../support/opencode-process-supervisor.js';
+import { rejectionOf, throwingRejectionOf } from '../../support/promise-assertions.js';
 
 class ControlledWebSocket extends EventTarget {
   readyState = 0;
@@ -88,6 +98,63 @@ function anthropicStreamText(body: string): string {
 }
 
 describe('integration support contracts', () => {
+  test('waits for the complete Codex proxy startup record after file creation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'garcon-codex-proxy-startup-'));
+    const serverInfoPath = join(root, 'server-info.json');
+    let observed = new Deferred<void>();
+    let exitCode: number | null = null;
+    const child = {
+      get exitCode() {
+        observed.resolve();
+        return exitCode;
+      },
+    } satisfies Parameters<typeof waitForProxyBaseUrl>[0];
+    let startup: Promise<string> | undefined;
+    try {
+      startup = waitForProxyBaseUrl(child, serverInfoPath);
+      const settledEarly = startup.then(() => {
+        throw new Error('Proxy startup accepted an incomplete record.');
+      });
+      // The exit check acknowledges a poll of each incomplete file version.
+      for (const next of ['', '{"port":', '{"port":43210}', '{"port":43210}\n']) {
+        await Promise.race([observed.promise, settledEarly]);
+        await writeFile(serverInfoPath, next);
+        observed = new Deferred<void>();
+      }
+      expect(await startup).toBe('http://127.0.0.1:43210');
+      await settledEarly.catch(() => undefined);
+    } finally {
+      exitCode = 1;
+      await startup?.catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('rejects completed invalid Codex proxy metadata and exited partial writers', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'garcon-codex-proxy-invalid-'));
+    const serverInfoPath = join(root, 'server-info.json');
+    try {
+      for (const record of ['{\n', 'null\n', '{}\n', '{"port":0}\n', '{"port":65536}\n', '{"port":"43210"}\n']) {
+        await writeFile(serverInfoPath, record);
+        const error = await waitForProxyBaseUrl({ exitCode: null }, serverInfoPath)
+          .catch((error: unknown) => error);
+        expect(error).toBeInstanceOf(Error);
+        if (record === '{\n') {
+          expect(error).toBeInstanceOf(SyntaxError);
+        } else {
+          expect(error).toMatchObject({ message: 'Live Codex credential proxy wrote invalid startup metadata.' });
+        }
+      }
+      await writeFile(serverInfoPath, '{"port":');
+      const error = await waitForProxyBaseUrl({ exitCode: 1 }, serverInfoPath)
+        .catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ message: 'Live Codex credential proxy exited before startup.' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('adds only the fixture Node shim to scripted Pi system paths', async () => {
     const root = await mkdtemp(join(tmpdir(), 'garcon-scripted-pi-path-'));
     const environment = startScriptedPiTestEnvironment();
@@ -163,6 +230,28 @@ describe('integration support contracts', () => {
     })).toBe('key=[REDACTED] token=[REDACTED] path=/tmp/test-home');
   });
 
+  test('audits persisted credentials while provider temporary files disappear', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'garcon-sensitive-race-'));
+    const temporary = join(root, 'temporary-index');
+    const sensitive = 'synthetic-persisted-credential';
+    await writeFile(temporary, 'temporary data');
+    const read = spyOn(filesystem, 'readFile').mockRejectedValueOnce(
+      Object.assign(new Error('Synthetic expired temporary index'), { code: 'ENOENT' }),
+    );
+    try {
+      await assertSensitiveValuesNotPersisted({ directory: root, diagnostics: {}, values: [sensitive] });
+      expect(read).toHaveBeenCalledWith(temporary);
+      await rm(temporary);
+      expect(await rejectionOf(access(temporary))).toMatchObject({ code: 'ENOENT' });
+      await writeFile(join(root, 'persisted'), sensitive);
+      expect(await rejectionOf(assertSensitiveValuesNotPersisted({ directory: root, diagnostics: {}, values: [sensitive] })))
+        .toMatchObject({ message: 'A sensitive integration credential was persisted by the test workflow.' });
+      read.mockRejectedValueOnce(Object.assign(new Error('Synthetic read denied'), { code: 'EACCES' }));
+      expect(await rejectionOf(assertSensitiveValuesNotPersisted({ directory: root, diagnostics: {}, values: [sensitive] })))
+        .toMatchObject({ code: 'EACCES' });
+    } finally { read.mockRestore(); await rm(root, { recursive: true, force: true }); }
+  });
+
   test('rejects persisted sensitive values without echoing them', async () => {
     const root = await mkdtemp(join(tmpdir(), 'garcon-sensitive-audit-'));
     const sensitiveValue = 'credential-value-that-must-not-escape';
@@ -170,11 +259,11 @@ describe('integration support contracts', () => {
       const nested = join(root, 'nested');
       await mkdir(nested);
       await writeFile(join(nested, 'safe.txt'), 'ordinary diagnostic content');
-      await expect(assertSensitiveValuesNotPersisted({
+      expect(await assertSensitiveValuesNotPersisted({
         directory: root,
         diagnostics: { status: 'safe' },
         values: [sensitiveValue],
-      })).resolves.toBeUndefined();
+      })).toBeUndefined();
 
       let diagnosticError: unknown;
       try {
@@ -255,7 +344,7 @@ describe('integration support contracts', () => {
     const root = fixture.dirs.root;
     await fixture.dispose();
     expect(observations).toEqual([{ rootExisted: true, garconRunning: false }]);
-    await expect(access(root)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await rejectionOf(access(root))).toMatchObject({ code: 'ENOENT' });
 
     const hookCalls: string[] = [];
     let creationError: unknown;
@@ -280,7 +369,7 @@ describe('integration support contracts', () => {
   test('cleans fixture resources when the environment resolver throws', async () => {
     let root = '';
     const cleanupRoots: string[] = [];
-    await expect(createIntegrationFixture({
+    expect(await throwingRejectionOf(createIntegrationFixture({
       resolveServerEnvironment: (directories) => {
         root = directories.root;
         throw new Error('deliberate resolver failure');
@@ -288,10 +377,10 @@ describe('integration support contracts', () => {
       afterGarconStop: async (directories) => {
         cleanupRoots.push(directories.root);
       },
-    })).rejects.toThrow('deliberate resolver failure');
+    }))).toThrow('deliberate resolver failure');
 
     expect(cleanupRoots).toEqual([root]);
-    await expect(access(root)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await rejectionOf(access(root))).toMatchObject({ code: 'ENOENT' });
   });
 
   test('includes diagnostic extensions in failure artifacts', async () => {
@@ -313,6 +402,41 @@ describe('integration support contracts', () => {
     };
     expect(artifact.extensions?.marker).toBe('extension-value');
     await rm(artifactMatch![1], { force: true });
+  }, 120_000);
+
+  test.each([false, true])('writes teardown-only diagnostics with redaction=%s', async (redact) => {
+    let root = '';
+    let artifactPath = '';
+    const marker = 'synthetic-private-cleanup-detail';
+    try {
+      const failure = await rejectionOf(withIntegrationFixture('support-contract-teardown', async (fixture) => {
+        root = fixture.dirs.root;
+      }, {
+        redactSensitiveDiagnostics: redact,
+        afterGarconStop: async () => { throw new Error(marker); },
+        extraDiagnostics: () => ({ marker }),
+      }));
+      expect(failure).toBeInstanceOf(Error);
+      const message = (failure as Error).message;
+      const match = /Integration diagnostics: (\S+)/.exec(message);
+      expect(match).not.toBeNull();
+      artifactPath = match![1];
+      const contents = await readFile(artifactPath, 'utf8');
+      const artifact = JSON.parse(contents);
+      expect(artifact.testName).toBe('support-contract-teardown');
+      if (redact) {
+        expect(contents).not.toContain(marker);
+        expect(contents).not.toContain(root);
+        expect(message).not.toContain(marker);
+        expect(await rejectionOf(access(root))).toMatchObject({ code: 'ENOENT' });
+      } else {
+        expect(artifact.extensions.marker).toBe(marker);
+        expect((failure as AggregateError).errors[0].message).toBe(marker);
+      }
+    } finally {
+      if (artifactPath) await rm(artifactPath, { force: true });
+      if (root) await rm(root, { recursive: true, force: true });
+    }
   }, 120_000);
 
   test('escalates a stuck supervised child from SIGTERM to SIGKILL', async () => {
@@ -339,7 +463,7 @@ describe('integration support contracts', () => {
       const snapshot = await readJsonFile<{ index: number; payload: string }>(path);
       expect(snapshot?.payload).toHaveLength(2_000);
       await writeFile(path, '{"torn":');
-      await expect(readJsonFile(path)).rejects.toThrow();
+      expect(await throwingRejectionOf(readJsonFile(path))).toThrow();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -367,6 +491,82 @@ describe('integration support contracts', () => {
     }
   });
 
+  test('seeds the pinned real ripgrep helper for hermetic OpenCode tools', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'garcon-ripgrep-seed-'));
+    try {
+      const bin = join(root, 'bin');
+      await mkdir(bin, { recursive: true });
+      await writeOpenCodeRipgrepSeed(bin);
+      const binary = join(bin, 'rg');
+      expect((await stat(binary)).mode & 0o111).not.toBe(0);
+      const child = Bun.spawn([binary, '--version'], {
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const [exitCode, stdout] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+      ]);
+      expect(exitCode).toBe(0);
+      expect(stdout.startsWith(`ripgrep ${OPENCODE_RIPGREP_VERSION} `)).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('includes the default live model in the pinned OpenCode catalog', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'garcon-opencode-model-catalog-'));
+    try {
+      const directories = {
+        config: join(root, 'config'),
+        data: join(root, 'data'),
+        state: join(root, 'state'),
+        cache: join(root, 'cache'),
+        temp: join(root, 'temp'),
+      };
+      await Promise.all(Object.values(directories).map((directory) =>
+        mkdir(directory, { recursive: true })));
+      const child = Bun.spawn([
+        OPENCODE_BINARY,
+        'models',
+        'deepseek',
+      ], {
+        cwd: root,
+        env: {
+          HOME: root,
+          XDG_CONFIG_HOME: directories.config,
+          XDG_DATA_HOME: directories.data,
+          XDG_STATE_HOME: directories.state,
+          XDG_CACHE_HOME: directories.cache,
+          TMPDIR: directories.temp,
+          DEEPSEEK_API_KEY: 'test-key',
+          OPENCODE_AUTH_CONTENT: '{}',
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({ enabled_providers: ['deepseek'] }),
+          OPENCODE_DISABLE_MODELS_FETCH: '1',
+          OPENCODE_DISABLE_DEFAULT_PLUGINS: '1',
+          OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+          PATH: process.env.PATH ?? '',
+        },
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      if (exitCode !== 0) {
+        throw new Error(`Pinned OpenCode model inventory failed: ${stderr.trim()}`);
+      }
+      expect(stdout.split('\n').map((line) => line.trim()))
+        .toContain(DEFAULT_LIVE_OPENCODE_MODEL);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('refuses the scripted OpenCode tier off Linux and verifies pinned versions hermetically', async () => {
     expect(() => assertScriptedOpenCodePlatform('linux')).not.toThrow();
     expect(() => assertScriptedOpenCodePlatform('darwin')).toThrow('require Linux');
@@ -375,13 +575,11 @@ describe('integration support contracts', () => {
     try {
       const good = join(root, 'good-opencode');
       await writeFile(good, `#!/bin/sh\necho ${OPENCODE_VERSION}\n`, { mode: 0o755 });
-      await expect(verifyPinnedBinaryVersion({ binary: good, env: {} }))
-        .resolves.toBe(OPENCODE_VERSION);
+      expect(await verifyPinnedBinaryVersion({ binary: good, env: {} })).toBe(OPENCODE_VERSION);
 
       const bad = join(root, 'bad-opencode');
       await writeFile(bad, '#!/bin/sh\necho 0.0.0\n', { mode: 0o755 });
-      await expect(verifyPinnedBinaryVersion({ binary: bad, env: {} }))
-        .rejects.toThrow(OPENCODE_VERSION);
+      expect(await throwingRejectionOf(verifyPinnedBinaryVersion({ binary: bad, env: {} }))).toThrow(OPENCODE_VERSION);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -401,8 +599,7 @@ describe('integration support contracts', () => {
       exited: new Promise<number>(() => undefined),
     } satisfies BackendReadinessProcess;
 
-    await expect(waitForBackendReady(backend, 43123))
-      .resolves.toBe('http://127.0.0.1:43123');
+    expect(await waitForBackendReady(backend, 43123)).toBe('http://127.0.0.1:43123');
   });
 
   test('does not spawn a provider when shutdown lands inside startup', async () => {
@@ -470,7 +667,7 @@ describe('integration support contracts', () => {
         Bun.sleep(5_000).then(() => -1),
       ]);
       expect(exitCode).toBe(0);
-      await expect(access(spawnMarker)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await rejectionOf(access(spawnMarker))).toMatchObject({ code: 'ENOENT' });
       const state = await readJsonFile<OpenCodeProcessState>(statePath);
       expect(state).toMatchObject({ status: 'stopped', providerPid: 0, reason: 'signal' });
     } finally {
@@ -641,7 +838,7 @@ describe('integration support contracts', () => {
 
       const expired = await post('third', secondId);
       expect(expired.status).toBe(404);
-      await expect(expired.json()).resolves.toMatchObject({
+      expect(await expired.json()).toMatchObject({
         error: {
           code: 'previous_response_not_found',
           param: 'previous_response_id',
@@ -757,6 +954,72 @@ describe('integration support contracts', () => {
     }
   });
 
+  test('keeps ordered Codex turns ahead of later routed turns', async () => {
+    const fake = FakeCodexModel.start();
+    try {
+      fake.scriptTurn([codexAssistantMessage('ordered response')]);
+      fake.scriptTurnMatching(
+        'later routed response',
+        (request) => request.lastUserText === 'matching request',
+        [codexAssistantMessage('routed response')],
+      );
+      const request = () => fetch(fake.responsesUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          model: 'scripted',
+          input: [{ type: 'message', role: 'user', content: 'matching request' }],
+        }),
+      }).then((response) => response.text());
+
+      const first = await request();
+      expect(first).toContain('ordered response');
+      expect(first).not.toContain('routed response');
+      const second = await request();
+      expect(second).toContain('routed response');
+      fake.assertSettled();
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test.each(['sync', 'async'])('contains %s Codex script failures with bounded diagnostics', async (kind) => {
+    const fake = FakeCodexModel.start();
+    try {
+      const failure = new Error('Synthetic script failure');
+      fake.scriptTurn(kind === 'sync'
+        ? () => { throw failure; }
+        : async () => { throw failure; });
+      const response = await fetch(fake.responsesUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          model: 'scripted',
+          instructions: 'Excluded synthetic instructions',
+          client_metadata: { thread_id: 'synthetic-thread', turn_id: 'synthetic-turn' },
+          input: [
+            { type: 'message', role: 'user', content: 'Excluded prefix' + 'x'.repeat(1_100) },
+            { type: 'function_call_output', call_id: 'synthetic-gate', output: 'exit 23\n' + 'y'.repeat(1_100) },
+          ],
+        }),
+      });
+      expect(response.status).toBe(400);
+      const body = await response.json();
+      const issue = fake.issues()[0]!;
+      expect(body.error).toEqual({ type: 'invalid_request_error', message: issue });
+      expect(issue).toContain('Synthetic script failure');
+      expect(issue).toContain('synthetic-thread');
+      expect(issue).toContain('synthetic-turn');
+      expect(issue).toContain('synthetic-gate');
+      expect(issue).toContain('exit 23');
+      expect(issue).not.toContain('Excluded');
+      expect(issue.length).toBeLessThan(3_000);
+      expect(() => fake.assertSettled()).toThrow('Synthetic script failure');
+      fake.reset();
+      fake.assertSettled();
+    } finally {
+      fake.stop();
+    }
+  });
+
   test('holds and explicitly releases a matched request', async () => {
     const fake = FakeOpenAiServer.start({ defaultDelayMs: 0 });
     try {
@@ -820,6 +1083,54 @@ describe('integration support contracts', () => {
       expect(response.status).toBe(400);
       expect(fake.protocolViolations()).toHaveLength(1);
       expect(() => fake.assertNoProtocolViolations()).toThrow('protocol violations');
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test('does not report an interrupted upload as malformed JSON', async () => {
+    const fake = FakeOpenAiServer.start({ defaultDelayMs: 0 });
+    const entered = new Deferred<Request>();
+    const settled = new Deferred<void>();
+    const readJson = Request.prototype.json;
+    // Observes the real body read so cancellation cannot precede request admission.
+    const reading = spyOn(Request.prototype, 'json').mockImplementation(function (this: Request) {
+      entered.resolve(this);
+      return readJson.call(this).finally(() => { settled.resolve(); });
+    });
+    const abort = new AbortController();
+    try {
+      const response = fetch(`${fake.baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: fakeOpenAiRequestHeaders(),
+        signal: abort.signal,
+        body: new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode('{"model":')); },
+        }),
+      }).catch((error) => error);
+      const request = await withTimeout(entered.promise, 5_000, () => 'Body read did not start');
+      abort.abort();
+      await response;
+      await withTimeout(settled.promise, 5_000, () => 'Body read did not settle');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(request.signal.aborted).toBe(true);
+      expect(fake.requests()).toHaveLength(0);
+      fake.assertNoProtocolViolations();
+    } finally {
+      abort.abort();
+      reading.mockRestore();
+      fake.stop();
+    }
+  });
+
+  test('still rejects a complete malformed JSON upload', async () => {
+    const fake = FakeOpenAiServer.start({ defaultDelayMs: 0 });
+    try {
+      const response = await fetch(`${fake.baseUrl}/v1/chat/completions`, {
+        method: 'POST', headers: fakeOpenAiRequestHeaders(), body: '{"model":',
+      });
+      expect(response.status).toBe(400);
+      expect(fake.protocolViolations()).toEqual(['Chat completion body is not valid JSON']);
     } finally {
       fake.stop();
     }
@@ -912,9 +1223,9 @@ describe('integration support contracts', () => {
     let client: GarconTestClient | null = null;
     try {
       client = await GarconTestClient.connect(`http://${server.hostname}:${server.port}`);
-      await expect(client.ping()).rejects.toThrow('Unknown or malformed WebSocket payload');
-      await expect(client.reconnect()).rejects.toThrow('Unknown or malformed WebSocket payload');
-      await expect(client.close()).rejects.toThrow('Unknown or malformed WebSocket payload');
+      expect(await throwingRejectionOf(client.ping())).toThrow('Unknown or malformed WebSocket payload');
+      expect(await throwingRejectionOf(client.reconnect())).toThrow('Unknown or malformed WebSocket payload');
+      expect(await throwingRejectionOf(client.close())).toThrow('Unknown or malformed WebSocket payload');
     } finally {
       await client?.disconnect().catch(() => undefined);
       server.stop(true);
@@ -934,7 +1245,31 @@ describe('integration support contracts', () => {
     socket!.receive(JSON.stringify({ type: 'not-a-garcon-message' }));
     socket!.finishClose();
 
-    await expect(close).rejects.toThrow('Unknown or malformed WebSocket payload');
+    expect(await throwingRejectionOf(close)).toThrow('Unknown or malformed WebSocket payload');
+  });
+
+  test('fails a request the controller never answers with its method and path', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => new Promise<Response>(() => undefined),
+    });
+    let socket: ControlledWebSocket | null = null;
+    const client = await GarconTestClient.connect(`http://${server.hostname}:${server.port}`, {
+      createWebSocket: () => {
+        socket = new ControlledWebSocket();
+        return socket;
+      },
+      requestTimeoutMs: 50,
+    });
+    try {
+      expect(await throwingRejectionOf(client.get('/api/v1/chats'))).toThrow('GET /api/v1/chats did not respond within 50 ms');
+    } finally {
+      const close = client.close();
+      socket!.finishClose();
+      await close;
+      server.stop(true);
+    }
   });
 
   test('redacts credential-backed event diagnostics without changing live events', async () => {

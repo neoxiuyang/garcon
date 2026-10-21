@@ -10,6 +10,7 @@ import type { GarconTestClient } from '../../support/garcon-client.js';
 import { userContents } from '../../support/chat-assertions.js';
 import type { RemoteSettingsSnapshot } from '../../../common/settings.js';
 import type { PreamblesSnapshot } from '../../../common/preambles.js';
+import { rejectionOf } from '../../support/promise-assertions.js';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 
@@ -44,7 +45,8 @@ test('executor onboarding is available offline and keeps credentials out of publ
       label: 'Waiting worker', direction: 'executor-connects',
     });
     const descriptor = new URL(created.connectionUrl);
-    expect(descriptor.hostname).toBe('example.com');
+    expect(descriptor.host).toBe(new URL(fixture.garcon.baseUrl).host);
+    expect(descriptor.protocol).toBe('ws:');
     expect(descriptor.pathname).toBe(`/executor/${created.id}`);
     const secret = new URLSearchParams(descriptor.hash.slice(1)).get('secret')!;
     expect(secret).toHaveLength(43);
@@ -53,9 +55,14 @@ test('executor onboarding is available offline and keeps credentials out of publ
     expect(JSON.stringify(executors)).not.toContain(secret);
     const reveal = await fixture.client.fetch(`/api/v1/executors/${created.id}/connection`);
     expect(reveal.headers.get('cache-control')).toBe('no-store');
-    expect(await reveal.json()).toEqual({ connectionUrl: created.connectionUrl, allowInsecureDevelopment: false, allowUnverifiedTls: false });
-    await expect(client.get(`/api/v1/models?executorId=${created.id}`)).rejects.toMatchObject({ status: 503 });
-    await expect(client.delete('/api/v1/executors/local')).rejects.toMatchObject({
+    expect(await reveal.json()).toEqual({ connectionUrl: created.connectionUrl, noTls: false, allowUnverifiedTls: false });
+    await client.patch(`/api/v1/executors/${created.id}`, { connection: { direction: 'executor-connects', noTls: true } });
+    const inherited = await client.fetch(`/api/v1/executors/${created.id}/connection`, { headers: { host: 'next-controller.test' } });
+    expect(new URL((await inherited.json()).connectionUrl).host).toBe('next-controller.test');
+    const stored = JSON.parse(await readFile(join(fixture.dirs.workspace, 'executors.json'), 'utf8'));
+    expect(stored.executors[0].connection).toEqual({ kind: 'executor-connects', advertisedUrl: null });
+    expect(await rejectionOf(client.get(`/api/v1/models?executorId=${created.id}`))).toMatchObject({ status: 503 });
+    expect(await rejectionOf(client.delete('/api/v1/executors/local'))).toMatchObject({
       status: 404, body: { errorCode: 'EXECUTOR_NOT_FOUND' },
     });
     await client.patch(`/api/v1/executors/${created.id}`, { label: 'Renamed', enabled: false });
@@ -73,7 +80,7 @@ test('Local and two public workers coexist and retain chats and settings for del
       const a = await directories(join(fixture.dirs.root, 'worker-a'));
       const b = await directories(join(fixture.dirs.root, 'worker-b'));
       const inbound = await client.post<ExecutorConnection & { id: string }>('/api/v1/executors', {
-        label: 'Inbound', direction: 'executor-connects', allowInsecureDevelopment: true,
+        label: 'Inbound', direction: 'executor-connects', noTls: true,
       });
       const inboundUrl = new URL(inbound.connectionUrl);
       inboundUrl.protocol = 'ws:';
@@ -91,7 +98,7 @@ test('Local and two public workers coexist and retain chats and settings for del
       const outboundUrl = new URL(await workerB.connectionUrl());
       outboundUrl.hostname = '127.0.0.1';
       const outbound = await client.post<ExecutorConnection & { id: string }>('/api/v1/executors', {
-        label: 'Outbound', direction: 'controller-connects', connectionUrl: outboundUrl.href, allowInsecureDevelopment: true,
+        label: 'Outbound', direction: 'controller-connects', connectionUrl: outboundUrl.href, noTls: true,
       });
       await waitReady(client, outbound.id);
       expect((await executorSnapshots(client)).map((executor) => executor.availability)).toEqual(['ready', 'ready', 'ready']);
@@ -130,8 +137,8 @@ test('Local and two public workers coexist and retain chats and settings for del
       const held = fixture.fakeProviders.openAi.holdNext({ model: agent.provider.model });
       const startedB = await client.startDirectChat({ executorId: outbound.id, chatId: chatB, projectPath: b.project, agent, content: 'Synthetic input B' });
       await held.received;
-      await expect(client.patch(`/api/v1/executors/${outbound.id}`, { enabled: false })).rejects.toMatchObject({ status: 409 });
-      await expect(client.delete(`/api/v1/executors/${outbound.id}`)).rejects.toMatchObject({ status: 409 });
+      expect(await rejectionOf(client.patch(`/api/v1/executors/${outbound.id}`, { enabled: false }))).toMatchObject({ status: 409 });
+      expect(await rejectionOf(client.delete(`/api/v1/executors/${outbound.id}`))).toMatchObject({ status: 409 });
       await client.patch(`/api/v1/executors/${outbound.id}`, { label: 'Running worker' });
       await client.patch(`/api/v1/executors/${inbound.id}`, { enabled: false });
       expect((await executorSnapshots(client)).find((executor) => executor.id === outbound.id)?.availability).toBe('ready');
@@ -155,10 +162,9 @@ test('Local and two public workers coexist and retain chats and settings for del
         modelProtocol: agent.provider.protocol, thinkingMode: 'none',
       } } });
       await client.delete(`/api/v1/executors/${inbound.id}`);
-      await expect(client.get(`/api/v1/models?executorId=${inbound.id}`)).rejects.toMatchObject({ status: 503 });
+      expect(await rejectionOf(client.get(`/api/v1/models?executorId=${inbound.id}`))).toMatchObject({ status: 503 });
       const requestCount = fixture.fakeProviders.openAi.requests().length;
-      await expect(client.refinePrompt({ draft: 'Synthetic draft', target: 'prompt' }))
-        .rejects.toMatchObject({ status: 502, body: { errorCode: 'PROMPT_REFINEMENT_FAILED' } });
+      expect(await rejectionOf(client.refinePrompt({ draft: 'Synthetic draft', target: 'prompt' }))).toMatchObject({ status: 502, body: { errorCode: 'PROMPT_REFINEMENT_FAILED' } });
       expect(fixture.fakeProviders.openAi.requests()).toHaveLength(requestCount);
 
       for (const worker of workers) await worker.stop();

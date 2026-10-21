@@ -12,9 +12,9 @@ mock.module('../../../common/http-body.js', () => ({
 
 import createAgentRoutes from '../agents.js';
 import createApiProviderRoutes from '../api-providers.js';
-import { ModelCatalogResponseCache } from '../model-catalog-cache.js';
+import { ModelCatalogResponseCache } from '../../agents/model-catalog-cache.js';
 import { AgentCallError, AgentIntegrationError } from '@garcon/server-agent-interface';
-import { CorruptStateFileError } from '../../../common/json-file-store.ts';
+import { AtomicJsonWriteError, CorruptStateFileError } from '../../../common/json-file-store.ts';
 import { DomainError } from '../../../common/domain-error.ts';
 
 describe('agent auth login routes', () => {
@@ -36,6 +36,7 @@ describe('agent auth login routes', () => {
     getAgentAuthLoginStatus: mock(() => Promise.resolve({
       state: 'running',
       running: true,
+      completionPending: false,
       sessionId: 'session-a',
       deviceAuth: { url: 'https://example.test/device', code: 'AAAA-BBBBB' },
     })),
@@ -74,6 +75,20 @@ describe('agent auth login routes', () => {
     expect(agents.launchAgentAuthLogin).toHaveBeenCalledWith('claude', 'local');
   });
 
+  it.each([
+    ['/api/v1/api-providers', 'create'],
+    ['/api/v1/api-providers/models', 'discoverModels'],
+  ])('codes existing provider input failures at %s', async (route, operation) => {
+    parseJsonBody.mockResolvedValueOnce({});
+    apiProviders[operation].mockRejectedValueOnce(new Error('endpoint.baseUrl is required'));
+    const url = new URL(`http://localhost${route}`);
+    const response = await routes[route].POST(new Request(url, { method: 'POST' }), url);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      success: false, error: 'endpoint.baseUrl is required', errorCode: 'VALIDATION_FAILED', retryable: false,
+    });
+  });
+
   it('returns executor unavailability when auth completion disconnects', async () => {
     parseJsonBody.mockResolvedValueOnce({ agentId: 'claude', sessionId: 'session-a', code: 'synthetic-code', executorId: '22222222-2222-4222-8222-222222222222' });
     agents.completeAgentAuthLogin.mockRejectedValueOnce(new AgentCallError('unknown', 'Executor disconnected'));
@@ -109,10 +124,29 @@ describe('agent auth login routes', () => {
     expect(body).toEqual({
       state: 'running',
       running: true,
+      completionPending: false,
       sessionId: 'session-a',
       deviceAuth: { url: 'https://example.test/device', code: 'AAAA-BBBBB' },
     });
     expect(agents.getAgentAuthLoginStatus).toHaveBeenCalledWith('codex', 'session-a', 'local');
+  });
+
+  it('forwards pending completion and safe retry errors for the owned session', async () => {
+    for (const fields of [{ completionPending: true }, { completionPending: false, retryableError: 'Copy the complete code.' }]) {
+      const status = { state: 'running', running: true, sessionId: 'session-a', ...fields };
+      agents.getAgentAuthLoginStatus.mockResolvedValueOnce(status);
+      const request = new Request('http://localhost/api/v1/agents/auth/login?agent=claude&session=session-a');
+      const response = await routes['/api/v1/agents/auth/login'].GET(request, new URL(request.url));
+      expect(await response.json()).toEqual(status);
+    }
+  });
+
+  it('returns a retryable validation response for an incomplete authorization code', async () => {
+    parseJsonBody.mockResolvedValueOnce({ agentId: 'claude', sessionId: 'session-a', code: 'synthetic-incomplete-code' });
+    agents.completeAgentAuthLogin.mockRejectedValueOnce(new AgentIntegrationError('AUTH_LOGIN_CODE_INVALID', 'Copy the complete authorization code.', true));
+    const response = await routes['/api/v1/agents/auth/login/complete'].POST(new Request('http://localhost/api/v1/agents/auth/login/complete', { method: 'POST' }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ success: false, error: 'Copy the complete authorization code.', errorCode: 'AUTH_LOGIN_CODE_INVALID', retryable: true });
   });
 
   it('validates the missing agent query for login status', async () => {
@@ -124,6 +158,7 @@ describe('agent auth login routes', () => {
 
     expect(response.status).toBe(400);
     expect(body.error).toBe('agent is required');
+    expect(body).toMatchObject({ success: false, errorCode: 'VALIDATION_FAILED', retryable: false });
     expect(agents.getAgentAuthLoginStatus).not.toHaveBeenCalled();
   });
 
@@ -191,6 +226,7 @@ describe('agent auth login routes', () => {
 
     expect(response.status).toBe(409);
     expect(body.error).toBe('No matching pending auth login for agent: claude');
+    expect(body).toMatchObject({ success: false, errorCode: 'AUTH_LOGIN_SESSION_MISMATCH', retryable: false });
   });
 
   it('returns a client error when the agent does not support auth completion', async () => {
@@ -261,7 +297,7 @@ describe('agent auth login routes', () => {
   });
 
   it('returns the clean agent/API provider catalog', async () => {
-    agents.getAgentCatalogEntries.mockImplementationOnce(() => Promise.resolve([{ id: 'claude', kind: 'agent', models: [] }]));
+    agents.getAgentCatalogEntries.mockImplementationOnce(() => Promise.resolve([{ id: 'claude', executionPolicy: 'conversation', selectionLabel: 'Model', inputFormatByModel: {}, kind: 'agent', models: [] }]));
     apiProviders.getCatalog.mockImplementationOnce(() => [{ id: 'zai', endpoints: [] }]);
     const handler = routes['/api/v1/agents'].GET;
 
@@ -271,7 +307,7 @@ describe('agent auth login routes', () => {
 
     expect(response.status).toBe(200);
     expect(body).toEqual({
-      agents: [{ id: 'claude', kind: 'agent', models: [] }],
+      agents: [{ id: 'claude', executionPolicy: 'conversation', selectionLabel: 'Model', inputFormatByModel: {}, kind: 'agent', models: [] }],
       apiProviders: [{ id: 'zai', endpoints: [] }],
     });
   });
@@ -300,14 +336,17 @@ describe('agent auth login routes', () => {
     expect(body.id).toBe('custom_one');
   });
 
-  it('reports corrupt provider state as an opaque server error', async () => {
-    apiProviders.create.mockRejectedValueOnce(new CorruptStateFileError(
+  it.each([
+    ['/api/v1/api-providers', 'create'],
+    ['/api/v1/api-providers/models', 'discoverModels'],
+  ])('reports corrupt provider state as an opaque server error at %s', async (route, operation) => {
+    apiProviders[operation].mockRejectedValueOnce(new CorruptStateFileError(
       '/server/config/api-providers.json',
       '/server/config/api-providers.json.corrupt-test',
     ));
-    const handler = routes['/api/v1/api-providers'].POST;
+    const handler = routes[route].POST;
 
-    const url = new URL('http://localhost/api/v1/api-providers');
+    const url = new URL(`http://localhost${route}`);
     const response = await handler(new Request(url, { method: 'POST' }), url);
 
     expect(response.status).toBe(500);
@@ -342,6 +381,14 @@ describe('agent auth login routes', () => {
     expect(body).toEqual({ success: true });
     expect(apiProviders.test).toHaveBeenCalledWith(input, 'local');
     expect(apiProviders.create).not.toHaveBeenCalled();
+  });
+
+  it.each(['POST', 'PUT'])('reports uncertain provider persistence explicitly for %s', async (method) => {
+    apiProviders[method === 'POST' ? 'create' : 'update'].mockRejectedValueOnce(new AtomicJsonWriteError('Synthetic sync failure', true));
+    const url = new URL('http://localhost/api/v1/api-providers?id=custom_one');
+    const response = await routes['/api/v1/api-providers'][method](new Request(url, { method }), url);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ errorCode: 'API_PROVIDER_STORAGE_UNAVAILABLE', retryable: false });
   });
 
   it('discovers API provider models without persisting them', async () => {

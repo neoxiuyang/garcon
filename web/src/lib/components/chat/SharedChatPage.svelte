@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
+	import { isPlainTextInput } from '$shared/input-format';
 	import { onMount, tick } from 'svelte';
 	import { getSharedChat } from '$lib/api/shares.js';
 	import { ApiError } from '$lib/api/client.js';
@@ -13,14 +15,18 @@
 		CliRowMessage,
 		isToolUseMessage,
 	} from '$shared/chat-types';
-	import Markdown from '$lib/components/chat/Markdown.svelte';
-	import MessageRenderFallback from '$lib/components/chat/MessageRenderFallback.svelte';
+	import Markdown from '$lib/components/rich-text/Markdown.svelte';
+	import CodeBlock from '$lib/components/rich-text/CodeBlock.svelte';
+	import MessageRenderFallback from '$lib/components/chat/transcript/MessageRenderFallback.svelte';
 	import ChatToolEventRenderer from '$lib/components/chat/tools/ChatToolEventRenderer.svelte';
-	import ChatEventCard from '$lib/components/chat/rows/ChatEventCard.svelte';
-	import CliRow from '$lib/components/chat/rows/CliRow.svelte';
-	import CliPresentationHeader from '$lib/components/chat/rows/CliPresentationHeader.svelte';
-	import CollapsibleBody from '$lib/components/chat/rows/CollapsibleBody.svelte';
-	import TranscriptNoticeRow from '$lib/components/chat/rows/TranscriptNoticeRow.svelte';
+	import ChatEventCard from '$lib/components/chat/transcript/rows/ChatEventCard.svelte';
+	import CliRow from '$lib/components/chat/transcript/rows/CliRow.svelte';
+	import CommandStatusRow from '$lib/components/chat/transcript/rows/CommandStatusRow.svelte';
+	import { projectCommandOutput } from '$shared/command-output-projection.js';
+	import { commandResultPresentation } from '$lib/chat/transcript/command-result-presentation.js';
+	import CliPresentationHeader from '$lib/components/chat/transcript/rows/CliPresentationHeader.svelte';
+	import CollapsibleBody from '$lib/components/chat/transcript/rows/CollapsibleBody.svelte';
+	import TranscriptNoticeRow from '$lib/components/chat/transcript/rows/TranscriptNoticeRow.svelte';
 	import { cliPresentationSurfaceClass } from '$lib/chat/transcript/cli-presentation-style';
 	import { userMessageBodyDisclosure } from '$lib/chat/transcript/user-message-body-disclosure.js';
 	import { cn } from '$lib/utils/cn';
@@ -46,6 +52,14 @@
 	type SharedViewError = 'not-found' | 'load-failed';
 
 	let messages = $state<SharedMessageEntry[]>([]);
+	const renderedMessages = $derived.by(() => {
+		const output = projectCommandOutput(messages.map(entry => entry.message));
+		return messages.map((entry, index) => {
+			const message = output.get(index);
+			return message ? { ...entry, message } : entry;
+		}).filter(entry => entry.message.type !== 'command-result'
+			|| commandResultPresentation(entry.message.result) !== 'hidden');
+	});
 	let title = $state('');
 	let agentId = $state('');
 	let sharedAt = $state('');
@@ -174,7 +188,7 @@
 	<header class="sticky top-0 z-10 bg-background/95 backdrop-blur border-b border-border">
 		<div class="max-w-4xl mx-auto px-4 sm:px-6 py-3 flex items-center gap-3">
 			<a
-				href="/"
+				href={resolve('/')}
 				class="size-8 flex-shrink-0 transition-opacity hover:opacity-90"
 				title={m.sidebar_app_title()}
 			>
@@ -233,7 +247,9 @@
 							{m.common_retry()}
 						</button>
 					{/if}
-					<a href="/" class="text-sm text-primary hover:underline">{m.shared_view_back_to_app()}</a>
+					<a href={resolve('/')} class="text-sm text-primary hover:underline"
+						>{m.shared_view_back_to_app()}</a
+					>
 				</div>
 			</div>
 		{:else}
@@ -259,7 +275,7 @@
 						<div class="h-px flex-1 bg-border/70"></div>
 					</div>
 				{/if}
-				{#each messages as entry (entry.index)}
+				{#each renderedMessages as entry (entry.index)}
 					{@const message = entry.message}
 					{@const userPresentation =
 						message instanceof UserMessage ? message.presentation : undefined}
@@ -277,6 +293,8 @@
 									<div
 										class={cn(
 											'mt-1 bg-user-bubble text-user-bubble-foreground rounded-xl border border-border px-3 py-2 shadow-sm',
+											!userPresentation?.style &&
+												'selection:bg-user-bubble-foreground selection:text-user-bubble',
 											userPresentation?.style &&
 												cliPresentationSurfaceClass(userPresentation.style),
 										)}
@@ -295,11 +313,15 @@
 											previewHeight={userPresentation?.style ? 'default' : 'tall'}
 										>
 											<div class={userPresentation?.style ? 'mt-1 text-sm' : 'text-sm'}>
+												{#if isPlainTextInput(message)}
+													<pre class="whitespace-pre-wrap break-words font-mono">{message.content}</pre>
+												{:else}
 												<Markdown
 													source={message.content}
 													variant={userPresentation?.style ? 'presented' : 'user'}
 													chatReferencePolicy="explicit"
 												/>
+												{/if}
 											</div>
 										</CollapsibleBody>
 										{#if message.images && message.images.length > 0}
@@ -315,6 +337,14 @@
 										{/if}
 									</div>
 								</div>
+							{:else if message.type === 'command-result' || (message.type === 'command-output' && message.channel === 'stderr')}
+								<CommandStatusRow {message} />
+							{:else if message.type === 'command-output'}
+								{#if message.format === 'markdown'}
+									<Markdown source={message.content} variant="assistant" chatReferencePolicy="explicit" />
+								{:else}
+									<CodeBlock text={message.content} />
+								{/if}
 							{:else if message instanceof AssistantMessage}
 								<div class="text-sm text-foreground">
 									<Markdown
@@ -380,7 +410,7 @@
 			class="max-w-4xl mx-auto px-4 sm:px-6 flex items-center justify-between text-xs text-muted-foreground"
 		>
 			<span>{m.shared_view_via_app()}</span>
-			<span>{messages.length} of {totalMessages} messages</span>
+			<span>{m.shared_view_message_count({ count: messages.length, total: totalMessages })}</span>
 		</div>
 	</footer>
 </div>

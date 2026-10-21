@@ -107,13 +107,22 @@ describe('ticket CLI execution', () => {
   });
 
   test('encodes assignees without conflating colons, Unicode or unassigned', () => {
-    for (const assignee of ['unassigned', { kind: 'user', username: 'é:team' }, { kind: 'chat', chatId: '1000000000000001' }] as const) {
+    for (const assignee of ['unassigned', { kind: 'user', ownerKey: 'é:team' }, { kind: 'chat', chatId: '1000000000000001' }] as const) {
       expect(ticketQueryParams(ticketSearchParams({ assignee }))).toEqual({ assignee });
     }
   });
 
   test('never automatically retries an ambiguous write and exposes no false success', async () => {
     const testCase = harness(() => { throw new Error('Synthetic lost response'); });
+    expect(await testCase.run(['comment', 'G-1', '--body', 'Synthetic', '--request-id', REQUEST, '--expected-store-id', STORE])).toBe(3);
+    expect(testCase.calls).toHaveLength(1);
+    expect(testCase.stdout).toEqual([]);
+    expect(testCase.stderr.join('')).toContain('Save not confirmed');
+    expect(testCase.stderr.join('')).toContain(REQUEST);
+  });
+
+  test.each([408, 425, 429, 500, 502, 503, 504])('preserves ticket retry identity after ambiguous HTTP %i', async (status) => {
+    const testCase = harness(() => new Response('Synthetic intermediary failure', { status }));
     expect(await testCase.run(['comment', 'G-1', '--body', 'Synthetic', '--request-id', REQUEST, '--expected-store-id', STORE])).toBe(3);
     expect(testCase.calls).toHaveLength(1);
     expect(testCase.stdout).toEqual([]);

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { SettingsStore } from '../store.js';
 import { GENERATION_UI_SETTING_KEYS, normalizeRemoteSettingsSnapshot, parseExecutorProjectPreferences } from '../../../../common/settings.js';
 import { resolveEffectiveGenerationConfig } from '../generation-effective.js';
-import { buildRemoteSettingsSnapshot } from '../../routes/workspace.js';
+import { buildRemoteSettingsSnapshot } from '../remote-snapshot.js';
 import type { AgentRegistryServiceContract } from '../../agents/registry.js';
 
 const EXECUTOR = '22222222-2222-4222-8222-222222222222';
@@ -18,18 +18,43 @@ test('executor-specific paths and recents survive restart without contaminating 
   const settings = new SettingsStore(root);
   await settings.init();
   const selection = { agentId: 'test', model: 'synthetic-model' };
-  await settings.recordChatStartup({ ...selection, projectPath: '/local' });
-  await settings.recordChatStartup({ ...selection, executorId: EXECUTOR, projectPath: '/remote' });
-  expect(settings.getRecentProjectPaths()).toEqual(['/local']);
-  expect(settings.getPathSettings().byExecutor).toEqual({ [EXECUTOR]: { recentPaths: ['/remote'], pinnedPaths: [] } });
+  await settings.recordChatStartup({ ...selection, projectPath: '/local ' });
+  await settings.recordChatStartup({ ...selection, executorId: EXECUTOR, projectPath: '/remote ' });
+  expect(settings.getRecentProjectPaths()).toEqual(['/local ']);
+  expect(settings.getPathSettings().byExecutor).toEqual({ [EXECUTOR]: { recentPaths: ['/remote '], pinnedPaths: [] } });
   expect(settings.getRecentAgentSettings()).toHaveLength(2);
   const restarted = new SettingsStore(root);
   await restarted.init();
+  expect(restarted.getRecentProjectPaths()).toEqual(['/local ']);
+  expect(restarted.getPathSettings().byExecutor?.[EXECUTOR]?.recentPaths).toEqual(['/remote ']);
   expect(restarted.getRecentAgentSettings()[0]?.executorId).toBe(EXECUTOR);
   expect(restarted.getRecentAgentSettings()[1]?.executorId).toBeUndefined();
   await restarted.forgetExecutor(EXECUTOR);
   expect(restarted.getRecentAgentSettings()).toHaveLength(1);
   expect(restarted.getPathSettings().byExecutor).toEqual({});
+});
+
+test('busy executor histories cannot evict other executors across recording, restart and deletion', async () => {
+  const root = await mkdtemp(join(homedir(), 'garcon-executor-recents-'));
+  roots.push(root);
+  const settings = new SettingsStore(root);
+  await settings.init();
+  for (let index = 0; index < 25; index += 1) {
+    for (const executorId of ['local', EXECUTOR]) {
+      await settings.recordChatStartup({ executorId, agentId: 'claude', model: `synthetic-${index}` });
+    }
+  }
+  await settings.recordChatStartup({ agentId: 'claude', model: 'synthetic-10' });
+  const expected = settings.getRecentAgentSettings();
+  expect(expected).toHaveLength(40);
+  expect(expected[0]?.model).toBe('synthetic-10');
+  expect(expected[0]?.executorId).toBeUndefined();
+  const restarted = new SettingsStore(root);
+  await restarted.init();
+  expect(restarted.getRecentAgentSettings()).toEqual(expected);
+  await restarted.forgetExecutor(EXECUTOR);
+  expect(restarted.getRecentAgentSettings()).toEqual(expected.filter(entry => !entry.executorId));
+  expect(restarted.getRecentAgentSettings()).toHaveLength(20);
 });
 
 test('all generation selections persist their explicit target and reject invalid identities', async () => {

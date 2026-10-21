@@ -12,9 +12,10 @@ export async function resolveStartProjectPath(
   projectPath: string | undefined,
   inspect: ProjectInspector,
   executorId?: string | null,
+  options?: Parameters<ProjectInspector>[2],
 ): Promise<string> {
   const requestedPath = requiredProjectPath(projectPath);
-  const resolution = await inspect(requestedPath, executorId);
+  const resolution = await inspect(requestedPath, executorId, options);
   if (resolution.kind === 'unavailable') {
     throw new StartProjectUnavailableError(resolution.reason, startPathError(requestedPath, resolution.reason));
   }
@@ -33,8 +34,8 @@ export async function resolveUpdatedProjectPath(
 }
 
 function requiredProjectPath(projectPath: string | undefined): string {
-  const requestedPath = String(projectPath || '').trim();
-  if (!requestedPath) {
+  const requestedPath = String(projectPath || '');
+  if (!requestedPath.trim()) {
     throw new CommandValidationError('VALIDATION_FAILED', 'projectPath is required');
   }
   return requestedPath;

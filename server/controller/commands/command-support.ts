@@ -37,19 +37,23 @@ import type {
   AgentExecutionCommandType,
   ForkedAgentSessionOutcome,
   RunAgentTurnOptions,
-  StartedAgentSession,
+  NativeForkCleanup,
 } from '../agents/session-types.js';
 import type { ChatExecutionCommands } from '../chat-execution/chat-execution-coordinator.js';
-import { assertAttachmentsSupported } from '../attachments/support.js';
+import {
+  assertAttachmentsSupported,
+  type AttachmentSupportInput,
+} from '../attachments/support.js';
 import type { DirectInputPreparation } from '../chat-execution/types.js';
 import { agentHandoffReplayDisposition, withHandoffChatProjection } from '../agents/agent-handoff-command.js';
 import { agentRunCommandPayload } from '../agents/agent-run-command-input.js';
 import type { AgentOwnershipJournal } from '../chats/agent-ownership-journal.js';
 import type { AgentHandoffService } from '../agents/agent-handoff-service.js';
 import type { ChatListProjector } from '../chats/chat-list-projector.js';
-import type { ForkChatFileCopyResult } from '../chats/fork-chat.js';
+import type { ForkedChatResult } from '../chats/fork-chat.js';
 import type { RecentTitleIconSource } from '../chats/recent-title-icons.js';
-import type { ChatRegistryEntry, IChatRegistry } from '../chats/store.js';
+import type { IChatRegistry } from '../chats/store.js';
+import type { ChatRegistryEntry } from '../chats/registry-contracts.js';
 import type { ChatTagMutationService } from '../chats/chat-tag-mutation-service.js';
 import type { ChatTransientFeedStore } from '../chats/chat-transient-feed.js';
 import type { LedgerRowDraft, TranscriptWatermark } from '../ledger/contracts.js';
@@ -61,6 +65,7 @@ import {
 } from '../lib/command-execution-control-error.js';
 import { CommandValidationError } from '../lib/command-validation-error.js';
 import { KeyedPromiseLock } from '../../common/keyed-lock.js';
+import { interactiveDeadline } from '../../common/interactive-deadline.js';
 import { ChatCommandSettlement } from './chat-command-settlement.ts';
 import {
   PRE_SCHEDULE_FAILURE_ERROR_CODE,
@@ -90,9 +95,10 @@ export interface MetadataDep {
 export type AgentRegistryDep = Pick<
   AgentRegistryServiceContract,
   | 'hasAgent'
+  | 'executionPolicy'
   | 'assertExecutorReady'
   | 'supportsImages'
-  | 'supportsFileAttachmentMimeType'
+  | 'fileAttachmentAdmission'
   | 'modelSupportsImages'
   | 'startSession'
   | 'resolvePermission'
@@ -106,6 +112,7 @@ export type AgentRegistryDep = Pick<
   | 'supportsFork'
   | 'supportsForkAtMessage'
   | 'supportsForkWhileRunning'
+  | 'steeringSupport'
   | 'supportsUpdateProjectPath'
   | 'requiresNativePathForProjectPathUpdate'
   | 'isAgentSessionRunning'
@@ -121,12 +128,12 @@ export type AgentRegistryDep = Pick<
 export type ForkedNativeHistoryReaderDep = (args: {
   targetChatId: string;
   sourceSession: ChatRegistryEntry;
-  fork: StartedAgentSession;
+  fork: NativeForkCleanup;
   signal: AbortSignal;
   preambleEvidence: readonly PreambleHistoryEvidence[];
 }) => Promise<LedgerRowDraft[] | null>;
 
-export type ForkChatFileCopyDep = (args: {
+export type CreateForkedChat = (args: {
   sourceSession: ChatRegistryEntry;
   sourceChatId: string;
   targetChatId: string;
@@ -146,9 +153,9 @@ export type ForkChatFileCopyDep = (args: {
     providerMeta?: JsonObject | null;
     signal: AbortSignal;
   }) => Promise<ForkedAgentSessionOutcome | null>;
-  discardForkedAgentSession: (agentId: string, session: StartedAgentSession) => Promise<void>;
+  discardForkedAgentSession: (cleanup: NativeForkCleanup) => Promise<void>;
   readForkedNativeHistory: ForkedNativeHistoryReaderDep;
-}) => Promise<ForkChatFileCopyResult>;
+}) => Promise<ForkedChatResult>;
 
 export interface FileMentionResolverDep {
   resolve(command: string, projectPath: string, executorId?: string | null, options?: { readonly signal?: AbortSignal }): Promise<string>;
@@ -164,7 +171,7 @@ export interface ChatCommandServiceDeps {
   agents: AgentRegistryDep;
   fileMentions: FileMentionResolverDep;
   inspectProject: ProjectInspector;
-  forkChatFileCopy: ForkChatFileCopyDep;
+  createForkedChat: CreateForkedChat;
   readForkedNativeHistory: ForkedNativeHistoryReaderDep;
   transcripts: TranscriptLedgerService;
   chatListProjector: Pick<ChatListProjector, 'buildOne'>;
@@ -234,6 +241,7 @@ export interface AgentCommandStopInput {
 }
 
 export interface ScheduledChatStartInput {
+  title?: string;
   executorId?: string | null;
   chatId: ChatId;
   clientRequestId: string;
@@ -264,6 +272,7 @@ export interface NormalizedChatStart {
   agentId: string;
   projectPath: string;
   idempotencyProjectPath: string;
+  idempotencyCommand: string;
   command: string;
   images: NonNullable<RunAgentTurnOptions['images']>;
   model: string;
@@ -350,13 +359,17 @@ export class CommandSupport {
     this.settlement = new ChatCommandSettlement(deps.ledger);
   }
 
-  withChatMutationLock<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
-    return this.#chatMutationLocks.runExclusive(`chat:${chatId}`, fn);
+  // Hands the operation its interactive deadline, which starts when the lock is
+  // requested, so operations queued behind a long wait give up in turn.
+  withChatMutationLock<T>(chatId: string, fn: (deadline: number) => Promise<T>): Promise<T> {
+    const deadline = interactiveDeadline();
+    return this.#chatMutationLocks.runExclusive(`chat:${chatId}`, () => fn(deadline));
   }
 
-  withChatMutationLocks<T>(chatIds: string[], fn: () => Promise<T>): Promise<T> {
+  withChatMutationLocks<T>(chatIds: string[], fn: (deadline: number) => Promise<T>): Promise<T> {
+    const deadline = interactiveDeadline();
     return this.#chatMutationLocks.runExclusiveMany(
-      chatIds.map((chatId) => `chat:${chatId}`), fn,
+      chatIds.map((chatId) => `chat:${chatId}`), () => fn(deadline),
     );
   }
 
@@ -412,15 +425,8 @@ export class CommandSupport {
     }
   }
 
-  async assertAttachmentsSupported(input: {
-    executorId?: string | null;
-    agentId: string;
-    model: string;
-    apiProviderId?: string | null;
-    modelEndpointId?: string | null;
-    attachments: NonNullable<RunAgentTurnOptions['images']>;
-  }): Promise<void> {
-    await assertAttachmentsSupported(this.deps.agents, input);
+  assertAttachmentsSupported(input: AttachmentSupportInput): void {
+    assertAttachmentsSupported(this.deps.agents, input);
   }
 
   optionsWithoutAttachments(options: RunAgentTurnOptions | undefined): RunAgentTurnOptions {
@@ -488,6 +494,7 @@ export class CommandSupport {
 
   async submitHttpRun(
     input: NormalizedSubmitRunInput,
+    admissionDeadline: number | null,
     preparation?: DirectInputPreparation,
   ): Promise<AgentTurnCommandResponse> {
     const clientRequestId = this.requireClientRequestId(input.clientRequestId);
@@ -505,12 +512,14 @@ export class CommandSupport {
       input,
       { clientRequestId, clientMessageId, turnId },
       'agent-run',
+      admissionDeadline,
       preparation,
     );
   }
 
   async replayHttpRun(
     input: NormalizedSubmitRunInput,
+    admissionDeadline: number | null,
   ): Promise<AgentTurnCommandResponse | null> {
     const clientRequestId = this.requireClientRequestId(input.clientRequestId);
     const clientMessageId = this.requireClientRequestId(input.clientMessageId, 'clientMessageId');
@@ -548,6 +557,7 @@ export class CommandSupport {
       input,
       { clientRequestId, clientMessageId, turnId: existing.turnId },
       'agent-run',
+      admissionDeadline,
     );
   }
 
@@ -556,6 +566,7 @@ export class CommandSupport {
     input: NormalizedSubmitRunInput,
     ids: { clientRequestId: string; clientMessageId: string; turnId: string },
     commandType: Extract<AgentExecutionCommandType, 'agent-run' | 'fork-run'>,
+    admissionDeadline: number | null,
     preparation?: DirectInputPreparation,
   ): Promise<AgentTurnCommandResponse> {
     if (ledger.kind === 'conflict') {
@@ -597,6 +608,7 @@ export class CommandSupport {
         userMessagePresentation: input.userMessagePresentation,
         settlement: this.settlement,
         preparation,
+        admissionDeadline,
       });
       if (scheduleOutcome === 'duplicate') {
         return this.agentTurnResultWithOptionalChat(

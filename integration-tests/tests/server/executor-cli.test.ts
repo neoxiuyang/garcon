@@ -16,6 +16,7 @@ import { liveClaudeStartRequest } from '../../support/live-claude.js';
 import { claudeText, claudeToolUse } from '../../support/fake-claude-model.js';
 import { cliRuntimeFile, type RuntimeSelection } from '../../../common/cli-runtime-paths.js';
 import { cliEnvironment } from '../../support/cli-environment.js';
+import { throwingRejectionOf } from '../../support/promise-assertions.js';
 
 const CLI = fileURLToPath(new URL('../../../cli/main.ts', import.meta.url));
 
@@ -69,7 +70,7 @@ for (const backend of ['remote-controller-dials', 'remote-executor-dials'] as co
       const executorId = client.executorId;
       await runtimeFile(fixture);
       const discover = () => discoverRuntime({ configDir: fixture.executionDirs.config });
-      await expect(discover()).rejects.toThrow('HTTP 403');
+      expect(await throwingRejectionOf(discover())).toThrow('HTTP 403');
       await client.patch(`/api/v1/executors/${executorId}`, { allowControllerCli: true });
       const connection = await discover();
       expect(connection).toMatchObject({ defaultExecutorId: executorId, workspaceName: 'cli-executor-integration' });
@@ -83,6 +84,12 @@ for (const backend of ['remote-controller-dials', 'remote-executor-dials'] as co
       expect(started).toMatchObject({ exitCode: 0, stderr: '' });
       const chatId = /^chat id: (\d{16})/m.exec(started.stdout)?.[1];
       expect(chatId).toBeDefined();
+      const tagged = await runCli(fixture, ['set-tags', chatId!, '--tag', 'Review', '--json']);
+      expect(tagged, tagged.stderr).toMatchObject({ exitCode: 0 });
+      expect(JSON.parse(tagged.stdout)).toMatchObject({ tags: ['review'], changed: true });
+      const sameTags = await runCli(fixture, ['set-tags', chatId!, '--tag', 'review', '--json']);
+      expect(sameTags, sameTags.stderr).toMatchObject({ exitCode: 0 });
+      expect(JSON.parse(sameTags.stdout)).toMatchObject({ tags: ['review'], changed: false });
       expect((await client.getChatSnapshot(chatId!)).chat).toMatchObject({ executorId, projectPath: fixture.executionDirs.project });
       const resumed = await runCli(fixture, ['resume', chatId!, '--model', agent.provider.model, 'Synthetic CLI continuation.'], 'executor');
       expect(resumed).toMatchObject({ exitCode: 0, stderr: '' });
@@ -114,12 +121,14 @@ for (const backend of ['remote-controller-dials', 'remote-executor-dials'] as co
       });
       let attachment = await attach(client, terminal.terminalId, inventory);
       client.sendTerminal({ type: 'terminal-input', terminalId: terminal.terminalId, attachmentId: attachment, data: 'stty -echo\r' });
+      expect(await shellCommand(client, terminal.terminalId, attachment,
+        'printf "credential-length:%s" "${#GARCON_CONTROLLER_URL}"')).toContain('credential-length:0');
       const command = `${shellQuote(process.execPath)} ${shellQuote(CLI)} status ${chatId} --messages 0 --json`;
       expect(await shellCommand(client, terminal.terminalId, attachment, command)).toContain(`"id": "${chatId}"`);
       await fixture.crashAndRestartGarcon({ preserveExecutorWorker: true });
       client = fixture.client;
       expect(await oldInvocation.verifyRuntime()).toBe(false);
-      await expect(oldInvocation.listChats()).rejects.toThrow('restarted');
+      expect(await throwingRejectionOf(oldInvocation.listChats())).toThrow('restarted');
       const restarted = await discover();
       expect(restarted.endpointInstanceId).toBe(connection.endpointInstanceId);
       expect(restarted.instanceId).not.toBe(connection.instanceId);

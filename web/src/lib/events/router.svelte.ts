@@ -150,7 +150,7 @@ export interface EventRouterStores {
 	startup: EventRouterStartupStore;
 	readState: EventRouterReadStateStore;
 	chatPresentations: EventRouterChatPresentations;
-	notifyCompletion: () => void;
+	notifyCompletion: (chatId: string) => void;
 }
 
 export function createChatMessagesAccumulator(
@@ -343,6 +343,7 @@ function buildDispatch(
 		},
 		'chat-transcript-replaced': (msg) => {
 			if (!(msg instanceof ChatTranscriptReplacedMessage)) return;
+			void stores.sessions.quietRefreshChats();
 			transientTranscriptViews.set(msg.chatId, msg.transcriptViewId);
 			stores.conversationUi.removeTransientFeed(msg.chatId);
 			handleViewTransition(msg.chatId, msg.transcriptViewId);

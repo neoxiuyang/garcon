@@ -13,9 +13,8 @@ import { createVersionedSettings } from '@garcon/server-agent-common/settings/ve
 import { createVersion1RecordMigration } from '@garcon/server-agent-common/migration/version-1-record-migration';
 import { createAgentProducerAdapter } from '@garcon/server-agent-common/execution/producer-adapter';
 import type { AgentRuntimeExecution, AgentRuntimePublisher, AgentRuntimeStartRequest } from '@garcon/server-agent-common/execution/runtime-events';
-import { ExecutorRpc } from '../transport/rpc.js';
 import type { SessionSocket } from '../transport/message-session.js';
-import { connectRemoteExecutor } from './runtime-adapter.js';
+import { connectRemoteExecutor, servePairedRuntime } from './runtime-adapter.js';
 import { WebSocketLink } from '../transport/websocket-link.js';
 import { serveExecutionRuntime } from '../server/executor-rpc-server.js';
 import { ProducerRelay, type ProducerRelayOptions } from '../server/producer-relay.js';
@@ -24,7 +23,7 @@ import type { RemoteExecutorClientOptions } from '../client/executor-client.js';
 import { ProjectService } from '../../runtime/projects/project-service.js';
 import { discoverApiProviderModels } from '../../runtime/providers/discovery.js';
 
-export const linkOptions = { executorId: 'test-executor', secret: Buffer.alloc(32, 42).toString('base64url'), allowInsecureDevelopment: true, redialDelaysMs: [20] };
+export const linkOptions = { executorId: 'test-executor', secret: Buffer.alloc(32, 42).toString('base64url'), noTls: true, redialDelaysMs: [20] };
 
 export function integrationFixture(projectBasePath = '/test-project', executorId = 'test-executor') {
   const scope: AgentResourceScope = { executorId, instanceId: crypto.randomUUID(), integrationId: 'test' };
@@ -71,6 +70,7 @@ export function integrationFixture(projectBasePath = '/test-project', executorId
     nativeHistoryImport: { async *load({ signal }) { calls.import++; yield* hooks.history(signal); } },
     singleQuery: { async run(request: AgentSingleQueryRequest) { calls.query++; return hooks.query(request); } },
     auth: null, commands: null, compaction: null, forking: null, steering: null, endpoints: null,
+    literalExecution: null, readiness: null,
     legacyHistoryImport: null, nativeActivity: null, nativeSessions: null, configurationValidation: null,
     sessionConfiguration: null, projectPathUpdates: null,
   } satisfies AgentIntegration;
@@ -87,7 +87,7 @@ export function integrationFixture(projectBasePath = '/test-project', executorId
       return {
         executorId: scope.executorId, instanceId: scope.instanceId, integrationIds: ['test'],
         projectBasePath,
-        services: { files: false, git: false, gh: false, terminals: false },
+        services: { files: false, git: false, gh: false, terminals: false, directoryCreation: false },
       };
     },
     async getAgentIntegration() { return integration; },
@@ -116,7 +116,7 @@ export async function remoteFixture(
   const journal = new RpcReplyJournal();
   configure(controller, worker, fixture);
   worker.onSession((session) => {
-    scopes.push(serveExecutionRuntime(fixture.executor, new ExecutorRpc(session, { journal }), relay));
+    scopes.push(servePairedRuntime(worker, session, fixture.executor, relay, journal));
   });
   const connected = connectRemoteExecutor(controller, undefined, resumption.client);
   if (dialer === 'controller') controller.dial(worker.listen());

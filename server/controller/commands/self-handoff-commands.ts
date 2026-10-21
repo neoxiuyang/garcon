@@ -12,7 +12,7 @@
 import crypto from 'crypto';
 import type { ForkRunCommandResponse } from '../../../common/chat-command-contracts.js';
 import type { SelfHandoffRunCommandRequest } from '../../../common/self-handoff-contracts.js';
-import type { ChatRegistryEntry } from '../chats/store.js';
+import type { ChatRegistryEntry } from '../chats/registry-contracts.js';
 import { createLogger } from '../../common/log.js';
 import { createPreambleBoundaryBinding } from '../preambles/boundary.js';
 import { commandLedgerKey, PRE_SCHEDULE_FAILURE_ERROR_CODE } from './command-ledger.js';
@@ -41,11 +41,11 @@ export class SelfHandoffCommands {
     }
     return this.support.withChatMutationLocks(
       [sourceChatId, chatId],
-      () => this.#submit({ ...input, sourceChatId, chatId }),
+      (deadline) => this.#submit({ ...input, sourceChatId, chatId }, deadline),
     );
   }
 
-  async #submit(input: SelfHandoffRunCommandRequest): Promise<ForkRunCommandResponse> {
+  async #submit(input: SelfHandoffRunCommandRequest, deadline: number): Promise<ForkRunCommandResponse> {
     const clientRequestId = this.support.requireClientRequestId(input.clientRequestId);
     const clientMessageId = this.support.requireClientRequestId(
       input.clientMessageId,
@@ -87,7 +87,7 @@ export class SelfHandoffCommands {
     const targetExists = this.deps.chats.getChat(input.chatId) !== null;
     if (targetExists && (!priorRecord || retryingPreScheduleFailure)) {
       throw new CommandValidationError(
-        'IDEMPOTENCY_CONFLICT',
+        'CHAT_ID_COLLISION',
         `Session already exists: ${input.chatId}`,
         409,
       );
@@ -100,7 +100,7 @@ export class SelfHandoffCommands {
     const replaying = targetExists && priorRecord !== undefined && !retryingPreScheduleFailure;
     const source = replaying ? null : this.#requireSource(input.sourceChatId);
     if (source) {
-      await this.support.assertAttachmentsSupported({
+      this.support.assertAttachmentsSupported({
         agentId: source.agentId,
         executorId: source.executorId,
         model: source.model,
@@ -141,6 +141,7 @@ export class SelfHandoffCommands {
       },
       { clientRequestId, clientMessageId, turnId },
       'fork-run',
+      deadline,
       {
         operation: 'fork-run',
         prepare: async (context) => {
@@ -220,7 +221,7 @@ export class SelfHandoffCommands {
       });
       if (!added) {
         throw new CommandValidationError(
-          'IDEMPOTENCY_CONFLICT',
+          'CHAT_ID_COLLISION',
           `Session already exists: ${input.chatId}`,
           409,
         );

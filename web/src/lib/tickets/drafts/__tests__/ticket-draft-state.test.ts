@@ -45,7 +45,12 @@ const ticket: Ticket = {
 	updatedAt: '2026-01-01T00:00:00.000Z',
 	createdBy: { kind: 'user', principalMode: 'local', username: 'local', declaredChatId: null },
 };
-const confirmed: TicketWriteResult = { success: true, ticket, storeId: STORE, collectionRevision: 2 };
+const confirmed: TicketWriteResult = {
+	success: true,
+	ticket,
+	storeId: STORE,
+	collectionRevision: 2,
+};
 
 function storage(): Storage {
 	const entries = new Map<string, string>();
@@ -94,6 +99,40 @@ afterEach(() => {
 });
 
 describe('ticket draft state', () => {
+	it('recovers frozen legacy assignments without changing request or recovery identities', () => {
+		const recovered = parseTicketDraft({
+			...initial,
+			id: 'fields:G-1:',
+			kind: 'fields',
+			baseRevision: 1,
+			fields: { assignee: 'user:original' },
+			frozen: {
+				version: 0,
+				request: {
+					requestId: OTHER_STORE,
+					expectedStoreId: STORE,
+					payload: {
+						action: 'update',
+						ticketId: 'G-1',
+						expectedRevision: 1,
+						patch: { assignee: { kind: 'user', username: 'original' } },
+					},
+				},
+			},
+		});
+		expect(recovered.viewerKey).toBe(initial.viewerKey);
+		expect(recovered.fields.assignee).toBe('user:original');
+		expect(recovered.frozen?.request).toEqual({
+			requestId: OTHER_STORE,
+			expectedStoreId: STORE,
+			payload: {
+				action: 'update',
+				ticketId: 'G-1',
+				expectedRevision: 1,
+				patch: { assignee: { kind: 'user', ownerKey: 'original' } },
+			},
+		});
+	});
 	it('submits a valid request without secure-context-only randomUUID', async () => {
 		const unavailable = vi.spyOn(crypto, 'randomUUID').mockImplementation(() => {
 			throw new TypeError('crypto.randomUUID is unavailable');
@@ -116,7 +155,7 @@ describe('ticket draft state', () => {
 	it('sends only changed fields, preserving another user’s assignment and remote metadata', () => {
 		const fields = ticketEditorFields({
 			...ticket,
-			assignee: { kind: 'user', username: 'another-user' },
+			assignee: { kind: 'user', ownerKey: 'another-user' },
 		});
 		const { draft } = harness({
 			...initial,
@@ -274,6 +313,36 @@ describe('ticket draft state', () => {
 		});
 		expect(api.mutate.mock.calls[1]![0].requestId).not.toBe(request.requestId);
 	});
+
+	it.each([false, true])(
+		'advances the draft version on a definitive rejection (retry=%s)',
+		async (retry) => {
+			const recovery = memoryRecovery();
+			const { draft, api, onConfirmed } = harness(initial, recovery);
+			draft.setField('body', 'Preserved text');
+			const version = draft.current.version;
+			if (retry) api.mutate.mockRejectedValueOnce(new Error('Lost response'));
+			api.mutate.mockRejectedValueOnce(new ApiError(404, 'Ticket not found.', 'TICKET_NOT_FOUND'));
+			await draft.submit({ action: 'comment', ticketId: ticket.id, body: 'Preserved text' });
+			if (retry) {
+				expect(draft.current.version).toBe(version);
+				expect(draft.canRetry).toBe(true);
+				await draft.retry();
+				expect(api.mutate.mock.calls[1]![0]).toEqual(api.mutate.mock.calls[0]![0]);
+			}
+			expect(draft.current.version).toBe(version + 1);
+			expect(draft.current.frozen).toBeNull();
+			expect(draft.field('body')).toBe('Preserved text');
+			expect(draft.canEdit).toBe(true);
+			expect(draft.dirty).toBe(true);
+			expect(onConfirmed).not.toHaveBeenCalled();
+			expect(recovery.list(initial)[0]?.draft).toMatchObject({
+				version: version + 1,
+				frozen: null,
+				fields: { body: 'Preserved text' },
+			});
+		},
+	);
 
 	it('retains frozen identity after storage uncertainty or a store replacement', async () => {
 		for (const error of [

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { parseChatId } from '../../../common/chat-id.js';
 import { AgentStartController } from '../../../server/controller/chats/agent-start-controller.js';
 import { AgentStartProgress } from '../../../server/controller/chats/agent-start-progress.js';
-import type { ChatRegistryEntry } from '../../../server/controller/chats/store.js';
+import type { ChatRegistryEntry } from '../../../server/controller/chats/registry-contracts.js';
 import { ChatExecutionCoordinator } from '../../../server/controller/chat-execution/chat-execution-coordinator.js';
 import { InMemoryChatExecutionControlRepository } from '../../../server/controller/chat-execution/chat-execution-control-repository.js';
 import { CommandLedger } from '../../../server/controller/commands/command-ledger.js';
@@ -31,7 +31,7 @@ describe('delegated startup admission interleavings', () => {
     transcripts = new TranscriptLedgerService(store);
     transcripts.initializeChat(PARENT);
     transcripts.initializeChat(CHILD);
-    execution = new ChatExecutionCoordinator(directory, {
+    execution = new ChatExecutionCoordinator({
       runAgentTurn: async (chatId, _command, options) => { transcripts.beginRun(chatId, options.turnId); },
       captureSteerTarget: async () => null,
       steerInput: async () => { throw new Error('Unexpected steer'); },
@@ -49,6 +49,7 @@ describe('delegated startup admission interleavings', () => {
       discardPreparedInput: (chatId, messageId) => transcripts.discardPreparedInput(chatId, messageId),
     }, () => ({}), () => true, new InMemoryChatExecutionControlRepository('synthetic-server'), {
       projectAdmission: { assertAvailable: async () => {} }, isControlInputViewCurrent: () => true,
+      attachmentAdmission: { assertSupported: () => {} },
     });
   });
   afterEach(async () => {
@@ -81,7 +82,10 @@ describe('delegated startup admission interleavings', () => {
     };
     const controller = new AgentStartController({
       registry: { getChat: () => parent }, notices: transcripts,
-      execution: { deliverServerControlInput: deliver }, turns,
+      execution: {
+        deliverServerControlInput: deliver,
+        queueServerControlInput: async () => { throw new Error('Unexpected queued agent reply'); },
+      }, turns,
       chatMutationLock: lock, isEnabled: () => true, chatIds: { allocate: () => CHILD },
       settings: { getExecutionDefaults: () => ({ global: {
         permissionMode: 'default', thinkingMode: 'none', agentSettingsById: {},
@@ -100,6 +104,7 @@ describe('delegated startup admission interleavings', () => {
           content: input.command, options: { commandType: 'chat-start', turnId: TURN,
             clientRequestId: input.clientRequestId, clientMessageId: input.clientMessageId },
           settlement: new ChatCommandSettlement(turns),
+          admissionDeadline: null,
           dispatch: async (admission) => {
             await gate.promise;
             admission.signal.throwIfAborted();

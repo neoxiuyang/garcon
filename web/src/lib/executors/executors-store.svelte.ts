@@ -11,13 +11,15 @@ const localFallback: readonly ExecutorSnapshot[] = [
 		label: 'Local',
 		kind: 'local',
 		enabled: true,
-		allowControllerCli: true,
+		allowControllerCli: true, allowExecutorManagement: true,
 		direction: null,
 		availability: 'ready',
+		bulk: null,
 		instanceId: null,
 		projectBasePath: null,
 		lastError: null,
-		machineServices: { files: true, git: true, gh: true, terminals: true },
+		// Creation stays hidden until the controller reports what Local supports.
+		executorServices: { files: true, git: true, gh: true, terminals: true, directoryCreation: false },
 	},
 ];
 
@@ -55,15 +57,20 @@ export class ExecutorsStore {
 	}
 
 	filesAvailable(id?: string | null): boolean {
-		return this.isReady(id) && this.get(id)?.machineServices.files === true;
+		return this.isReady(id) && this.get(id)?.executorServices.files === true;
+	}
+
+	/** A capability of the executor, not its readiness: controls stay in place across a reconnect. */
+	supportsDirectoryCreation(id?: string | null): boolean {
+		return this.get(id)?.executorServices.directoryCreation === true;
 	}
 
 	gitAvailable(id?: string | null): boolean {
-		return this.isReady(id) && this.get(id)?.machineServices.git === true;
+		return this.isReady(id) && this.get(id)?.executorServices.git === true;
 	}
 
 	ghAvailable(id?: string | null): boolean {
-		return this.gitAvailable(id) && this.get(id)?.machineServices.gh === true;
+		return this.gitAvailable(id) && this.get(id)?.executorServices.gh === true;
 	}
 
 	gitContextKey(id?: string | null): string {
@@ -74,8 +81,8 @@ export class ExecutorsStore {
 			executor?.projectBasePath,
 			executor?.enabled,
 			executor?.availability,
-			executor?.machineServices.git,
-			executor?.machineServices.gh,
+			executor?.executorServices.git,
+			executor?.executorServices.gh,
 		]);
 	}
 
@@ -87,7 +94,7 @@ export class ExecutorsStore {
 			executor?.projectBasePath,
 			executor?.enabled,
 			executor?.availability,
-			executor?.machineServices.files,
+			executor?.executorServices.files,
 		]);
 	}
 

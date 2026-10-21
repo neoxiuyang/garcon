@@ -41,7 +41,7 @@ Requirements:
 
 - [Bun](https://bun.sh/), `git`, and a modern browser.
 - At least one working coding agent or API provider.
-- Optional pull request support: an authenticated GitHub CLI on the Garcon host.
+- Optional pull request support: an authenticated GitHub CLI on the selected executor, with support for `gh auth status --json hosts` and `gh api --paginate --slurp`.
 
 Garcon publishes an official multi-platform container image for every commit on `main`:
 
@@ -62,7 +62,7 @@ Garcon keeps that development loop coherent:
 - **Coordinate agents visibly.** Exchange provenance-labeled messages between chats, launch delegated children, receive their final results, and keep parentage auditable instead of hiding it in a side channel.
 - **Track durable work.** Create workspace tickets in a list or status board, assign and claim work, discuss progress, and retain attributed change history across chat deletion and server restarts.
 - **Review the real change.** Browse and edit files, run terminals, inspect reasoning and tool calls, review diffs, then stage individual lines, hunks, files, or folders before committing and pushing.
-- **Find and reuse context.** Search chat metadata and indexed transcripts, save filters, tag, pin, archive, export Markdown or XML, build bounded handoffs, share snapshots, and schedule prompts.
+- **Find and reuse context.** Search chat metadata and indexed transcripts, save filters, tag, pin, archive, export Markdown or XML, build bounded handoffs, share snapshots, and [schedule prompts](docs/scheduled-prompts.md) with per-prompt pause and resume.
 - **Work from any screen.** Use the responsive workspace on desktop or phone and choose Classic, Phosphor, or colorblind-aware themes in light or dark mode.
 
 ## See It In Action
@@ -167,6 +167,10 @@ The installer links the skills for Claude, Codex, Pi, and other compatible agent
 
 Open **Tickets** from a workspace window's add menu. Create work without starting a chat, switch between list and board, and filter by project, status, priority, label, assignee, or readiness. The detail pane shares properties, comments, relationships, and activity across both layouts. On narrow screens, Back returns to the collection. Status menus provide a keyboard equivalent to board dragging; closing asks for Done or Canceled. Moving a card changes only its status, not its assignee.
 
+**New chat from ticket** opens the normal New Chat dialog with an editable ticket prompt. **Create & open chat** first saves a new ticket, then opens that dialog. Choose the executor, directory or worktree, model, permissions, and preambles before starting. Opening or starting the chat does not assign the ticket or change its status; the agent can use ticket tools to claim and update it. Cancelling New Chat leaves the ticket unchanged.
+
+Settings > Automation > **Ticket chat prompt** configures the template with `{{ticket_id}}`, `{{ticket_title}}`, `{{ticket_project}}`, and `{{ticket_description}}`. Only `{{ticket_id}}` is required; the other fields can be omitted, reordered, or repeated. Project is a label, not the chat's execution directory. Empty templates restore the default. Templates are limited to 32,000 characters and expanded prompts to 256,000 characters; variables inside ticket content are not expanded again. Settings use `ui.ticketChat.customPrompt`, with no separate model or executor preference.
+
 Project is an editable grouping string, not a directory permission. Enter any name, use an exact project filter, or accept the default from the selected chat's repository/folder. If Git fails or cannot identify the primary checkout, the default is the chat's project path. Tickets are also available through the [CLI](docs/cli.md#tickets) and the `garcon-ticket-*` agent commands. Agent command settings do not disable human ticket management.
 
 Drafts stay in the current browser tab's recovery storage when available. Save and comment shortcuts use Cmd/Ctrl+Enter; Enter in a multiline field inserts a newline. After an uncertain save, **Retry same request** confirms the original operation and refreshes current server values. Conflicts preserve local text for review. Recovery is not a backup: copy text before closing if storage reports a warning. Different accounts and replacement ticket databases never inherit a draft's write authority.
@@ -174,6 +178,29 @@ Drafts stay in the current browser tab's recovery storage when available. Save a
 Comment removal retains previous text in activity history; it is not redaction. Tickets live in the workspace's `tickets.sqlite`, independently of chats and transcripts. Back up a live store through SQLite's backup API or `VACUUM INTO`, not by copying only the main file while WAL writes are active. A damaged or unknown-schema store is left unavailable for explicit recovery, never rebuilt from transcripts.
 
 Activity's **Open source** opens the originating chat at the visible ticket-command result, including older rows outside the loaded transcript. If the transcript was reloaded or the exact result is missing, it opens the chat with a notification instead. Deleted chats cannot be opened. Source addresses remain immutable; navigation never substitutes a row from a replacement transcript.
+
+## Path-Prefix Deployments
+
+The webapp, API, and WebSockets can share a runtime URL prefix without rebuilding
+the frontend: set `--base-path /garcon` or `GARCON_BASE_PATH=/garcon`. Reverse
+proxies must preserve that prefix. See [path-prefix deployments](docs/cli.md#path-prefix-deployments).
+
+## Remote Executors
+
+Garcon can run agents, files, Git, and terminals on Local and on trusted remote
+workers. Either side may initiate the connection; both directions use an
+authenticated Noise-encrypted WebSocket. Worker listeners support native TLS
+or explicit `--no-tls` behind a protected TLS proxy.
+
+Add a target in the Executors dialog. Dialing workers receive their full
+connection credential through `GARCON_CONTROLLER_URL`, never `--connect`.
+Configure the controller's external address with `--public-url` or
+`GARCON_PUBLIC_URL`; its path must match `--base-path`. Proxy deployments should not rely on Host fallback.
+Workspace-wide CLI access is a separate default-off grant.
+
+See [executor deployment and onboarding](docs/cli.md#executor-connections) and
+[executor trust, credentials, and revocation](docs/security.md#executor-trust-boundary)
+before enabling remote access.
 
 ## Trusted Local Use
 

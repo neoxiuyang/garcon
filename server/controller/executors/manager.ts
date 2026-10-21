@@ -3,22 +3,25 @@ import {
   type ExecutionProjectService, type ExecutorAvailability, type ExecutorCallOptions,
 } from '@garcon/server-agent-interface';
 import {
-  effectiveExecutorId, LOCAL_EXECUTOR_ID, type AgentExecutionTarget,
+  effectiveExecutorId, LOCAL_EXECUTOR_ID, LOCAL_EXECUTOR_LABEL, type AgentExecutionTarget,
   type CreateExecutorRequest, type ExecutorSnapshot, type ExecutorSnapshotAvailability, type UpdateExecutorRequest,
 } from '../../../common/executors.js';
 import { IntegrationRegistry } from '../../runtime/agents/integration-registry.js';
 import { DomainError } from '../../common/domain-error.js';
-import { createLogger } from '../../common/log.js';
+import { createLogger, type Logger } from '../../common/log.js';
 import { ExecutorConfigStore, type RemoteExecutorConfig } from './config-store.js';
 import { ExecutionRuntime } from '../../runtime/execution-runtime.js';
 import { RemoteExecutorClient, type RemoteExecutorInventory } from '../../remote/client/executor-client.js';
-import { WebSocketLink } from '../../remote/transport/websocket-link.js';
+import { shouldLogLinkFailure, WebSocketLink } from '../../remote/transport/websocket-link.js';
+import { ExecutorSocketAdmission } from '../../remote/transport/socket-admission.js';
 import { ExecutorReferenceWrites } from './reference-writes.js';
 import type { ControllerCliDispatcher } from './cli-dispatcher.js';
 
-const logger = createLogger('executors');
-
 type LocalExecutorOptions = ConstructorParameters<typeof ExecutionRuntime>[0];
+
+// Clients learn of an executor's link failures at most this often, so a peer
+// that keeps failing, however its failures alternate, cannot flood them.
+const LINK_FAILURE_NOTICE_MS = 1_000;
 
 interface ManagedRemote {
   config: RemoteExecutorConfig;
@@ -35,6 +38,7 @@ interface ManagedRemote {
 
 export class ExecutorManager {
   readonly #remotes = new Map<string, ManagedRemote>();
+  readonly #socketAdmission = new ExecutorSocketAdmission();
   readonly #changes = new Set<() => void>();
   readonly #availability = new Set<(executorId: string, value: ExecutorAvailability) => void>();
   readonly #changing = new Set<string>();
@@ -57,16 +61,17 @@ export class ExecutorManager {
     readonly localInfo: ExecutorInfo,
     readonly config: ExecutorConfigStore,
     private readonly options: LocalExecutorOptions,
+    private readonly logger: Logger,
   ) {}
 
-  static async create(options: LocalExecutorOptions): Promise<ExecutorManager> {
+  static async create(options: LocalExecutorOptions, logger: Logger = createLogger('executors')): Promise<ExecutorManager> {
     const config = new ExecutorConfigStore(options.workspaceDir);
     await config.initialize();
     const local = new ExecutionRuntime({ ...options, id: LOCAL_EXECUTOR_ID });
     try {
       const info = await local.getInfo();
       const integrations = new IntegrationRegistry({ instances: await Promise.all(info.integrationIds.map((id) => local.getAgentIntegration(id))) });
-      const manager = new ExecutorManager(local, integrations, info, config, options);
+      const manager = new ExecutorManager(local, integrations, info, config, options, logger);
       await manager.#applyConfig();
       return manager;
     } catch (error) { await local.dispose(); throw error; }
@@ -126,19 +131,23 @@ export class ExecutorManager {
 
   list(): readonly ExecutorSnapshot[] {
     return [{
-      id: LOCAL_EXECUTOR_ID, label: 'Local', kind: 'local', enabled: true, direction: null,
+      id: LOCAL_EXECUTOR_ID, label: LOCAL_EXECUTOR_LABEL, kind: 'local', enabled: true, direction: null,
       allowControllerCli: true,
+      allowExecutorManagement: true,
       availability: this.#disposed ? 'offline' : 'ready', projectBasePath: this.localInfo.projectBasePath,
       instanceId: this.localInfo.instanceId,
-      lastError: null, machineServices: { files: true, git: true, gh: true, terminals: true },
+      bulk: null,
+      lastError: null, executorServices: { files: true, git: true, gh: true, terminals: true, directoryCreation: this.localInfo.services.directoryCreation },
     }, ...[...this.#remotes.values()].map((entry): ExecutorSnapshot => ({
       id: entry.config.id, label: entry.config.label, kind: 'remote', enabled: entry.config.enabled,
       allowControllerCli: entry.config.allowControllerCli,
+      allowExecutorManagement: entry.config.allowExecutorManagement,
       direction: entry.config.connection.kind,
       availability: this.#snapshotAvailability(entry.config.id),
       projectBasePath: entry.info?.projectBasePath ?? null, lastError: entry.error,
       instanceId: entry.info?.instanceId ?? null,
-      machineServices: { files: entry.info?.services.files === true, git: entry.info?.services.git === true, gh: entry.info?.services.gh === true, terminals: entry.info?.services.terminals === true },
+      bulk: entry.executor?.bulkStatus ?? { availability: 'offline', lastError: null },
+      executorServices: { files: entry.info?.services.files === true, git: entry.info?.services.git === true, gh: entry.info?.services.gh === true, terminals: entry.info?.services.terminals === true, directoryCreation: entry.info?.services.directoryCreation === true },
     }))];
   }
 
@@ -158,23 +167,23 @@ export class ExecutorManager {
     return () => { this.#availability.delete(listener); };
   }
 
-  create(request: CreateExecutorRequest): Promise<RemoteExecutorConfig> {
-    return this.#mutate(async () => this.config.create(request));
+  create(request: CreateExecutorRequest, options: { publicBase?: string; assertCurrent?: () => void } = {}): Promise<RemoteExecutorConfig> {
+    return this.#mutate(async () => this.config.create(request, options.publicBase), options.assertCurrent);
   }
 
-  update(id: string, request: UpdateExecutorRequest): Promise<RemoteExecutorConfig> {
+  update(id: string, request: UpdateExecutorRequest, assertCurrent?: () => void): Promise<RemoteExecutorConfig> {
     return this.#mutate((requireIdle) => this.config.update(id, request, (previous, next) => {
       if (!sameConnector(previous, next)) requireIdle(id);
-    }));
+    }), assertCurrent);
   }
 
-  remove(id: string): Promise<void> {
+  remove(id: string, assertCurrent?: () => void): Promise<void> {
     return this.#mutate(async (requireIdle) => {
       requireIdle(id);
       this.#referenceWrites.assertNoWrites(id);
       this.#guards.assertRemovable(id);
       await this.config.remove(id);
-    });
+    }, assertCurrent);
   }
 
   async dispose(): Promise<void> {
@@ -194,9 +203,10 @@ export class ExecutorManager {
     for (const entry of this.#remotes.values()) { entry.cliLease.abort(); entry.link?.quiesce(); }
   }
 
-  #mutate<T>(operation: (requireIdle: (executorId: string) => void) => Promise<T>): Promise<T> {
+  #mutate<T>(operation: (requireIdle: (executorId: string) => void) => Promise<T>, assertCurrent?: () => void): Promise<T> {
     const result = this.#mutations.then(async () => {
       if (this.#disposed || this.#quiescing) throw new DomainError('SERVER_SHUTTING_DOWN', 'Executors are stopping', 503);
+      assertCurrent?.();
       let executorId: string | null = null;
       const requireIdle = (id: string) => {
         this.config.require(id);
@@ -221,12 +231,15 @@ export class ExecutorManager {
   }
 
   async #applyConfig(): Promise<void> {
-    const executors = this.config.list();
+    const executors = this.config.list().map((config) => this.config.isDurable(config.id) ? config : {
+      ...config, enabled: false, allowControllerCli: false, allowExecutorManagement: false,
+    });
     const previous = new Map(this.#remotes);
     for (const [id, entry] of this.#remotes) {
       const next = executors.find((executor) => executor.id === id);
       if (next && sameConnector(entry.config, next)) {
-        if (next.allowControllerCli !== entry.config.allowControllerCli) {
+        if (next.allowControllerCli !== entry.config.allowControllerCli
+          || next.allowExecutorManagement !== entry.config.allowExecutorManagement) {
           entry.cliLease.abort();
           entry.cliLease = new AbortController();
         }
@@ -245,31 +258,45 @@ export class ExecutorManager {
         knownIntegrations: known?.knownIntegrations ?? null, inventory: known?.inventory ?? null,
         info: known?.info ?? null, error: null, preparation: null, cliLease: new AbortController() };
       this.#remotes.set(config.id, entry);
+      if (!this.config.isDurable(config.id)) {
+        entry.error = { code: 'EXECUTOR_UNAVAILABLE', message: 'Executor configuration durability is unknown. Restart the controller.' };
+      }
       if (!config.enabled) continue;
-      const reportError = (message: string) => {
-        if (!this.#current(entry)) return;
+      // Returns whether the executor's error changed.
+      const recordError = (message: string): boolean => {
+        if (!this.#current(entry) || entry.error?.message === message) return false;
         entry.error = { code: 'EXECUTOR_UNAVAILABLE', message };
-        this.#changed();
+        return true;
+      };
+      const reportError = (message: string) => { if (recordError(message)) this.#changed(); };
+      const noticeLinkFailure = throttledNotice(LINK_FAILURE_NOTICE_MS, () => { if (this.#current(entry)) this.#changed(); });
+      const showLinkFailure = (message: string, reason?: string) => {
+        if (recordError(reason ? `${message}: ${reason}` : message)) noticeLinkFailure();
       };
       const link = new WebSocketLink({ role: 'controller', executorId: config.id, secret: config.secret,
-        allowInsecureDevelopment: config.allowInsecureDevelopment, allowUnverifiedTls: config.allowUnverifiedTls });
+        noTls: config.noTls, allowUnverifiedTls: config.allowUnverifiedTls, socketAdmission: this.#socketAdmission });
       entry.link = link;
-      // Logs each distinct link failure once until a session starts, as the worker does.
-      let lastLinkError: string | null = null;
-      link.onError((message) => {
-        if (message !== lastLinkError) logger.warn('Executor link failed', { executorId: config.id, message });
-        lastLinkError = message;
-        reportError(message);
+      link.onError((failure) => {
+        if (shouldLogLinkFailure(failure)) this.logger.warn('Executor link failed', { executorId: config.id, ...failure });
+        // Unidentified inbound sockets cannot explain the loss of an established primary.
+        const availability = entry.executor?.availability;
+        const unclassifiedOffline = failure.lane === undefined && availability === 'offline' && link.current === null;
+        if (availability !== 'ready' && (failure.lane === 'primary' || unclassifiedOffline)) showLinkFailure(failure.message, failure.reason);
       });
-      link.onSession(() => { lastLinkError = null; });
       link.onClosure((closure) => {
-        logger.warn('Executor link closed', { executorId: config.id, ...closure });
+        this.logger.warn('Executor link closed', { executorId: config.id, ...closure, ...entry.executor?.diagnostics });
+        // Only the connection carrying the session reports a closure, so this is the
+        // executor's own loss, unless setup retired the session after reporting why.
+        if (closure.lane === 'bulk' || closure.cause === 'local-close' || (closure.cause === 'session-retired' && entry.error !== null)) return;
+        showLinkFailure('Executor connection lost', closure.reason);
       });
       entry.executor = new RemoteExecutorClient(config.id, link, (rpc) => rpc.handle(async (call, signal, guardReply) => {
         if (call.method === 'controllerCli.describe' || call.method === 'controllerCli.request') {
           const lease = entry.cliLease;
           const assertCurrent = () => {
-            if (!this.#current(entry) || this.#quiescing || entry.link?.current !== rpc.transport || !this.isReady(config.id)) {
+            const currentLane = rpc.transport.lane === 'primary' ? entry.link?.current : entry.link?.bulk;
+            if (!this.#current(entry) || this.#quiescing || currentLane !== rpc.transport
+              || entry.link?.current?.id !== rpc.transport.primarySessionId || !this.isReady(config.id)) {
               throw new DomainError('CLI_CONTROLLER_UNAVAILABLE', 'Controller CLI connection is unavailable', 503, true);
             }
             if (call.integrationId !== '' || !entry.config.allowControllerCli || lease.signal.aborted || entry.cliLease !== lease) {
@@ -278,7 +305,13 @@ export class ExecutorManager {
           };
           assertCurrent();
           if (!this.#cliDispatcher) throw new DomainError('CLI_CONTROLLER_UNAVAILABLE', 'Controller CLI is initializing', 503, true);
-          const access = { executorId: config.id, rpc, signal: AbortSignal.any([signal, lease.signal]), assertCurrent };
+          const assertManagement = () => {
+            assertCurrent();
+            if (!entry.config.allowExecutorManagement) {
+              throw new DomainError('CLI_ACCESS_DENIED', 'Executor management is not enabled for this executor', 403);
+            }
+          };
+          const access = { executorId: config.id, rpc, signal: AbortSignal.any([signal, lease.signal]), assertCurrent, assertManagement };
           if (call.method === 'controllerCli.describe') {
             if (call.request !== null) throw new DomainError('VALIDATION_FAILED', 'Invalid CLI context request', 400);
             return this.#cliDispatcher.describe(access, guardReply);
@@ -290,7 +323,8 @@ export class ExecutorManager {
           throw new AgentCallError('rejected', 'Operation is not permitted on the controller');
         }
         return this.options.resolveCredential({ executorId: config.id, agentId: call.integrationId, reference: call.request.reference, signal });
-      }), reportError, entry.inventory, { logger });
+      }), reportError, entry.inventory, { logger: this.logger });
+      entry.executor.onBulkChanged(() => { if (this.#current(entry)) this.#changed(); });
       entry.executor.onAvailabilityChanged((value) => {
         if (!this.#current(entry)) return;
         if (value === 'ready') {
@@ -346,8 +380,28 @@ export class ExecutorManager {
   }
 }
 
+// Notifies at once, then at most once per interval, each time with the latest state.
+function throttledNotice(intervalMs: number, notify: () => void): () => void {
+  let notifiedAt = Number.NEGATIVE_INFINITY;
+  let pending: ReturnType<typeof setTimeout> | null = null;
+  const fire = () => {
+    pending = null;
+    notifiedAt = performance.now();
+    notify();
+  };
+  return () => {
+    if (pending) return;
+    const wait = notifiedAt + intervalMs - performance.now();
+    if (wait <= 0) fire();
+    else {
+      pending = setTimeout(fire, wait);
+      pending.unref();
+    }
+  };
+}
+
 function sameConnector(left: RemoteExecutorConfig, right: RemoteExecutorConfig): boolean {
-  if (left.enabled !== right.enabled || left.secret !== right.secret || left.allowInsecureDevelopment !== right.allowInsecureDevelopment
+  if (left.enabled !== right.enabled || left.secret !== right.secret || left.noTls !== right.noTls
     || left.allowUnverifiedTls !== right.allowUnverifiedTls
     || left.connection.kind !== right.connection.kind) return false;
   return left.connection.kind !== 'controller-connects' || right.connection.kind !== 'controller-connects'

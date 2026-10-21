@@ -3,6 +3,7 @@
 // the UI component so ConversationWorkspace stays composition-focused.
 
 import { goto } from '$app/navigation';
+import { resolve } from '$app/paths';
 import { createEventRouter, type EventRouterStores } from '$lib/events/router.svelte';
 import { gotoChat } from '$lib/chat/actions/chat-navigation.js';
 import type { WsConnection } from '$lib/ws/connection.svelte';
@@ -53,7 +54,7 @@ export interface ConversationRouterStoreDeps {
 	conversationUi: ConversationUiPort;
 	startupCoordinator: StartupCoordinator;
 	readReceiptOutbox: { enqueue: (chatId: string, readAt: string) => void };
-	notifyCompletion: () => void;
+	notifyCompletion: (chatId: string) => void;
 	chatDrafts?: Pick<ChatDraftStore, 'discardChat'>;
 	panels: ConversationPanelRegistry;
 	clearDeletedChat: (chatId: string) => void;
@@ -117,7 +118,10 @@ export function buildRouterStores(deps: ConversationRouterStoreDeps): EventRoute
 					// Leaves the stale cache flag set so a later activation retries.
 				}
 			},
-			markRenderedChatStale: (chatId) => deps.panels.handleViewReplacement(chatId),
+			markRenderedChatStale: (chatId) => {
+				deps.chatState.discardChat(chatId);
+				deps.panels.handleViewReplacement(chatId);
+			},
 			appendLocalNotice: (noticeType, content) => {
 				const chatId = deps.sessions.selectedChatId;
 				if (chatId) deps.panels.appendLocalNotice(chatId, noticeType, content);
@@ -131,7 +135,10 @@ export function buildRouterStores(deps: ConversationRouterStoreDeps): EventRoute
 				deps.panels.removeChat(chatId);
 				deps.chatDrafts?.discardChat(chatId);
 			},
-			markChatTranscriptStale: (chatId) => deps.panels.markChatStale(chatId),
+			markChatTranscriptStale: (chatId) => {
+				deps.chatState.discardChat(chatId);
+				deps.panels.handleViewReplacement(chatId);
+			},
 			markChatTranscriptValidated: (chatId) => transcriptCache.markValidated(chatId),
 		},
 		lifecycle: {
@@ -160,7 +167,7 @@ export function buildRouterStores(deps: ConversationRouterStoreDeps): EventRoute
 					void gotoChat(neighborId);
 				} else {
 					deps.sessions.setSelectedChatId(null);
-					goto('/');
+					goto(resolve('/'));
 				}
 			},
 		},

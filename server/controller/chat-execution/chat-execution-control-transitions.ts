@@ -1,11 +1,16 @@
-import type { AutomaticQueuePauseKind, QueueEntry } from '../../../common/queue-state.ts';
+import type { AutomaticQueuePauseKind, QueueEntry, QueueEntryKind } from '../../../common/queue-state.ts';
 import type { QueueEntryPlacement } from '../../../common/chat-command-contracts.ts';
+import type { AgentCommandImage } from '../../../common/ws-requests.ts';
 import {
+  MAX_QUEUED_ATTACHMENT_BYTES,
   MAX_RECENTLY_DISPATCHED_QUEUE_ENTRIES,
   MAX_CONTROL_INPUT_ENTRIES,
   MAX_STORED_APPLIED_QUEUE_COMMANDS,
   cloneStoredChatExecutionControl,
+  cloneStoredQueueEntry,
   hasPendingTurnInput,
+  queuedAttachmentBytes,
+  toClientQueueEntry,
   type StoredControlInputEntry,
   type StoredAppliedQueueCommand,
   type StoredChatExecutionControlState,
@@ -25,6 +30,7 @@ export interface QueueCommandIdentity {
 }
 
 export type TransitionRejection =
+  | { code: 'VALIDATION_FAILED' }
   | { code: 'IDEMPOTENCY_CONFLICT'; clientMessageId: string }
   | { code: 'QUEUE_ENTRY_NOT_FOUND'; entryId: string }
   | { code: 'QUEUE_ENTRY_ALREADY_SENT'; entryId: string }
@@ -32,7 +38,8 @@ export type TransitionRejection =
   | { code: 'QUEUE_ENTRY_REVISION_CONFLICT'; entryId: string; actualRevision: number }
   | { code: 'QUEUE_ENTRY_REORDER_CONFLICT' }
   | { code: 'QUEUE_PAUSE_CHANGED' }
-  | { code: 'CONTROL_INPUT_QUEUE_FULL' };
+  | { code: 'CONTROL_INPUT_QUEUE_FULL' }
+  | { code: 'QUEUE_ATTACHMENTS_FULL' };
 
 export type TransitionOutcome<T> =
   | { status: 'ok'; value: T }
@@ -61,6 +68,13 @@ export type DequeuedTurnInput =
 
 export interface ReservedQueueSteer {
   entry: StoredQueueEntry;
+}
+
+// The selected queued message and order a steer operation observed.
+export interface ObservedQueueEntry {
+  entryId: string;
+  expectedRevision: number;
+  expectedReorderRevision: number;
 }
 
 function isPendingQueueEntry(entry: StoredQueueEntry): boolean {
@@ -99,9 +113,15 @@ function bump(control: StoredChatExecutionControlState, now: string): void {
   control.updatedAt = now;
 }
 
-function toQueueEntry(entry: StoredQueueEntry): QueueEntry {
-  const { status: _status, submission: _submission, ...clientEntry } = entry;
-  return { ...clientEntry };
+function sameImages(
+  left: readonly AgentCommandImage[],
+  right: readonly AgentCommandImage[],
+): boolean {
+  return left.length === right.length && left.every((image, index) => (
+    image.data === right[index].data
+    && image.name === right[index].name
+    && image.mimeType === right[index].mimeType
+  ));
 }
 
 function findAppliedCommand(
@@ -153,13 +173,35 @@ function missingEntryRejection(
     : { code: 'QUEUE_ENTRY_NOT_FOUND', entryId };
 }
 
+interface QueueEntryInput {
+  content: string;
+  images: readonly AgentCommandImage[];
+  command?: QueueCommandIdentity;
+  submission?: StoredQueueSubmissionIdentity;
+}
+
 export function createQueueEntry(
   current: StoredChatExecutionControlState,
-  input: {
-    content: string;
-    command?: QueueCommandIdentity;
-    submission?: StoredQueueSubmissionIdentity;
-  },
+  input: QueueEntryInput,
+  context: TransitionContext,
+): ControlTransition<QueueMutationValue> {
+  return insertQueueEntry(current, input, 'turn', context);
+}
+
+// Steers stay in submission order ahead of turn entries, so each reaches the active turn
+// before any queued turn starts.
+export function createQueuedSteer(
+  current: StoredChatExecutionControlState,
+  input: Omit<QueueEntryInput, 'images'>,
+  context: TransitionContext,
+): ControlTransition<QueueMutationValue> {
+  return insertQueueEntry(current, { ...input, images: [] }, 'steer', context);
+}
+
+function insertQueueEntry(
+  current: StoredChatExecutionControlState,
+  input: QueueEntryInput,
+  kind: QueueEntryKind,
   context: TransitionContext,
 ): ControlTransition<QueueMutationValue> {
   const next = cloneStoredChatExecutionControl(current);
@@ -169,7 +211,7 @@ export function createQueueEntry(
       && entry.submission.transcriptViewId === input.submission!.transcriptViewId
     ));
     if (submitted) {
-      if (submitted.content !== input.content) {
+      if (submitted.content !== input.content || !sameImages(submitted.images, input.images)) {
         return rejected(current, {
           code: 'IDEMPOTENCY_CONFLICT',
           clientMessageId: input.submission.clientMessageId,
@@ -177,7 +219,7 @@ export function createQueueEntry(
       }
       return accepted(next, {
         entryId: submitted.id,
-        entry: toQueueEntry(submitted),
+        entry: toClientQueueEntry(submitted),
         duplicate: true,
       }, false);
     }
@@ -188,25 +230,44 @@ export function createQueueEntry(
       const entry = next.entries.find((candidate) => candidate.id === applied.entryId);
       return accepted(next, {
         entryId: applied.entryId,
-        entry: entry ? toQueueEntry(entry) : null,
+        entry: entry ? toClientQueueEntry(entry) : null,
         duplicate: true,
       }, false);
     }
   }
 
+  if (
+    input.images.length > 0
+    && queuedAttachmentBytes(next.entries.flatMap((queued) => queued.images))
+      + queuedAttachmentBytes(input.images) > MAX_QUEUED_ATTACHMENT_BYTES
+  ) {
+    return rejected(current, { code: 'QUEUE_ATTACHMENTS_FULL' });
+  }
+
   const entry: StoredQueueEntry = {
     id: input.command?.entryId ?? context.newId(),
     content: input.content,
+    kind,
+    images: input.images.map((image) => ({ ...image })),
     revision: 1,
     status: 'queued',
     createdAt: context.now,
     updatedAt: context.now,
     ...(input.submission ? { submission: { ...input.submission } } : {}),
   };
-  next.entries.push(entry);
+  if (kind === 'steer') insertPendingSteer(next.entries, entry);
+  else next.entries.push(entry);
   if (input.command) recordAppliedCommand(next, input.command, 'create', context);
   bump(next, context.now);
-  return accepted(next, { entryId: entry.id, entry: toQueueEntry(entry), duplicate: false }, true);
+  return accepted(next, { entryId: entry.id, entry: toClientQueueEntry(entry), duplicate: false }, true);
+}
+
+function insertPendingSteer(entries: StoredQueueEntry[], entry: StoredQueueEntry): number {
+  const lastSteer = entries.findLastIndex((candidate) => candidate.kind === 'steer');
+  const nextTurn = entries.findIndex((candidate) => candidate.status === 'queued' && candidate.kind === 'turn');
+  const index = lastSteer >= 0 ? lastSteer + 1 : nextTurn < 0 ? entries.length : nextTurn;
+  entries.splice(index, 0, entry);
+  return index;
 }
 
 export function enqueueControlInput(
@@ -247,7 +308,7 @@ export function replaceQueueEntry(
       const entry = next.entries.find((candidate) => candidate.id === applied.entryId);
       return accepted(next, {
         entryId: applied.entryId,
-        entry: entry ? toQueueEntry(entry) : null,
+        entry: entry ? toClientQueueEntry(entry) : null,
         duplicate: true,
       }, false);
     }
@@ -269,12 +330,16 @@ export function replaceQueueEntry(
     });
   }
 
+  if (!input.content.trim() && entry.images.length === 0) {
+    return rejected(current, { code: 'VALIDATION_FAILED' });
+  }
+
   entry.content = input.content;
   entry.revision += 1;
   entry.updatedAt = context.now;
   if (input.command) recordAppliedCommand(next, input.command, 'replace', context);
   bump(next, context.now);
-  return accepted(next, { entryId: entry.id, entry: toQueueEntry(entry), duplicate: false }, true);
+  return accepted(next, { entryId: entry.id, entry: toClientQueueEntry(entry), duplicate: false }, true);
 }
 
 export function deleteQueueEntry(
@@ -335,7 +400,7 @@ export function moveQueueEntry(
       const entry = next.entries.find((candidate) => candidate.id === applied.entryId);
       return accepted(next, {
         entryId: applied.entryId,
-        entry: entry ? toQueueEntry(entry) : null,
+        entry: entry ? toClientQueueEntry(entry) : null,
         duplicate: true,
         rebased: null,
       }, false);
@@ -415,7 +480,7 @@ export function moveQueueEntry(
   if (changed) bump(next, context.now);
   return accepted(next, {
     entryId: source.id,
-    entry: toQueueEntry(source),
+    entry: toClientQueueEntry(source),
     duplicate: false,
     rebased: targetWasDispatched,
   }, changed);
@@ -510,23 +575,19 @@ export function dequeueNextTurn(
   bump(next, context.now);
   return accepted(next, {
     kind: 'user',
-    entry: cloneQueueEntry(entry),
+    entry: cloneStoredQueueEntry(entry),
   }, true);
 }
 
 export function reserveQueueSteer(
   current: StoredChatExecutionControlState,
-  input: {
-    entryId: string;
-    expectedRevision: number;
-    expectedReorderRevision: number;
-  },
+  input: ObservedQueueEntry,
   context: TransitionContext,
 ): ControlTransition<ReservedQueueSteer> {
   const next = cloneStoredChatExecutionControl(current);
   const entry = next.entries.find((candidate) => candidate.id === input.entryId);
   if (!entry) return rejected(current, missingEntryRejection(current, input.entryId));
-  if (entry.status === 'steering' || next.entries.some((candidate) => candidate.status === 'steering')) {
+  if (next.entries.some((candidate) => candidate.status === 'steering')) {
     return rejected(current, { code: 'QUEUE_ENTRY_IN_FLIGHT', entryId: input.entryId });
   }
   if (entry.revision !== input.expectedRevision) {
@@ -539,16 +600,53 @@ export function reserveQueueSteer(
   if (next.reorderRevision !== input.expectedReorderRevision) {
     return rejected(current, { code: 'QUEUE_ENTRY_REORDER_CONFLICT' });
   }
-  const head = next.entries.find((candidate) => candidate.status === 'queued');
-  if (head?.id !== entry.id) {
-    return rejected(current, { code: 'QUEUE_ENTRY_REORDER_CONFLICT' });
-  }
-
   entry.status = 'steering';
   bump(next, context.now);
-  return accepted(next, {
-    entry: cloneQueueEntry(entry),
-  }, true);
+  return accepted(next, { entry: cloneStoredQueueEntry(entry) }, true);
+}
+
+// Automatic delivery holds back while the queue is paused, although the Steer action on a
+// queued message reserves through `reserveQueueSteer` regardless of the pause.
+export function reservePendingSteer(
+  current: StoredChatExecutionControlState,
+  input: ObservedQueueEntry,
+  context: TransitionContext,
+): ControlTransition<ReservedQueueSteer> {
+  if (current.pause) return rejected(current, { code: 'QUEUE_PAUSE_CHANGED' });
+  const head = current.entries.find((candidate) => candidate.status === 'queued');
+  if (head?.id !== input.entryId) {
+    return rejected(current, { code: 'QUEUE_ENTRY_REORDER_CONFLICT' });
+  }
+  return reserveQueueSteer(current, input, context);
+}
+
+// Places the selected message after existing guidance, preserving its drag order.
+export function markQueueEntrySteer(
+  current: StoredChatExecutionControlState,
+  input: ObservedQueueEntry,
+  context: TransitionContext,
+): ControlTransition<void> {
+  const next = cloneStoredChatExecutionControl(current);
+  const previousIndex = next.entries.findIndex((candidate) => candidate.id === input.entryId);
+  const entry = next.entries[previousIndex];
+  if (!entry) return rejected(current, missingEntryRejection(current, input.entryId));
+  if (entry.status !== 'queued') return rejected(current, { code: 'QUEUE_ENTRY_IN_FLIGHT', entryId: input.entryId });
+  if (entry.revision !== input.expectedRevision) {
+    return rejected(current, {
+      code: 'QUEUE_ENTRY_REVISION_CONFLICT',
+      entryId: input.entryId,
+      actualRevision: entry.revision,
+    });
+  }
+  if (next.reorderRevision !== input.expectedReorderRevision) {
+    return rejected(current, { code: 'QUEUE_ENTRY_REORDER_CONFLICT' });
+  }
+  if (entry.kind === 'steer') return accepted(next, undefined, false);
+  entry.kind = 'steer';
+  next.entries.splice(previousIndex, 1);
+  if (insertPendingSteer(next.entries, entry) !== previousIndex) next.reorderRevision += 1;
+  bump(next, context.now);
+  return accepted(next, undefined, true);
 }
 
 export function releaseQueueSteer(
@@ -619,28 +717,24 @@ export function requeueAndPause(
   return accepted(next, undefined, true);
 }
 
-export function pauseAfterDispatchFailure(
+export type FailurePauseCause =
+  | { readonly kind: 'queued-turn-failed'; readonly entryId: string }
+  | { readonly kind: 'turn-failed'; readonly turnId: string };
+
+export function pauseAfterFailure(
   current: StoredChatExecutionControlState,
-  entryId: string,
+  cause: FailurePauseCause,
   context: TransitionContext,
 ): ControlTransition<void> {
   const next = cloneStoredChatExecutionControl(current);
   if (!hasPendingTurnInput(next)) return accepted(next, undefined, false);
   next.pause = {
     id: context.newId(),
-    kind: 'queued-turn-failed',
-    entryId,
+    ...cause,
     pausedAt: context.now,
   };
   bump(next, context.now);
   return accepted(next, undefined, true);
-}
-
-function cloneQueueEntry(entry: StoredQueueEntry): StoredQueueEntry {
-  return {
-    ...entry,
-    ...(entry.submission ? { submission: { ...entry.submission } } : {}),
-  };
 }
 
 function cloneControlInputEntry(entry: StoredControlInputEntry): StoredControlInputEntry {

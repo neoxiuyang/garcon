@@ -43,6 +43,7 @@ import type {
 } from '../../ledger/service.js';
 import type { TranscriptAdoptionService } from '../../ledger/adoption.js';
 import { TranscriptSearchUnavailableError } from './errors.js';
+import { withActivity } from '../../../common/event-loop-stalls.js';
 
 const DEFAULT_SEARCH_TIMEOUT_MS = 5_000;
 const LEDGER_PAGE_ROWS = 512;
@@ -66,6 +67,8 @@ export class TranscriptSearchController {
   readonly #deps: TranscriptSearchControllerDeps;
   readonly #lifecycleAbort = new AbortController();
   readonly #chatTails = new Map<string, Promise<void>>();
+  readonly #dirtyChats = new Set<string>();
+  readonly #commitJobs = new Set<string>();
   readonly #ingestPacer = new IngestPacer();
   readonly #indexedViews = new Map<
     string,
@@ -308,6 +311,7 @@ export class TranscriptSearchController {
     await this.#resyncTail.catch(() => undefined);
     await Promise.allSettled(this.#chatTails.values());
     this.#chatTails.clear();
+    this.#dirtyChats.clear();
     this.#indexedViews.clear();
     this.#ledgerSnapshots.clear();
     this.#adoptionFailedChatIds.clear();
@@ -327,6 +331,7 @@ export class TranscriptSearchController {
     await this.#resyncTail.catch(() => undefined);
     await Promise.allSettled(this.#chatTails.values());
     this.#chatTails.clear();
+    this.#dirtyChats.clear();
     this.#indexedViews.clear();
     this.#ledgerSnapshots.clear();
     this.#adoptionFailedChatIds.clear();
@@ -341,13 +346,14 @@ export class TranscriptSearchController {
   ): Promise<{ view: TranscriptView; through: number } | null> {
     try {
       let view = await this.#ingestPacer.pay(
+        'ledger open',
         () => this.#deps.ledger.existingCurrentView(chatId),
       );
       if (!view) {
         this.#adoptingChatIds.add(chatId);
         try {
           const signal = this.#enableAbort?.signal ?? this.#lifecycleAbort.signal;
-          const adopted = await this.#ingestPacer.pay(() => (
+          const adopted = await this.#ingestPacer.pay('adoption', () => (
             this.#deps.hasChat(chatId)
               ? this.#deps.adoption.ensure(chatId, signal)
               : null
@@ -361,18 +367,21 @@ export class TranscriptSearchController {
           this.#adoptingChatIds.delete(chatId);
         }
       }
-      const watermark = await this.#ingestPacer.pay(() => {
+      const viewId = view.viewId;
+      const watermark = await this.#ingestPacer.pay('watermark', () => {
         if (!this.#deps.hasChat(chatId)) throw new Error('SEARCH_VIEW_MISMATCH');
-        return this.#deps.ledger.highWatermark(chatId);
+        const watermark = this.#deps.ledger.highWatermark(chatId);
+        if (watermark.viewId !== viewId) throw new Error('SEARCH_VIEW_MISMATCH');
+        // Publishes before pacing yields so a newer commit cannot be overwritten.
+        this.#ledgerSnapshots.set(chatId, { viewId, through: watermark.ordinal });
+        this.#adoptionFailedChatIds.delete(chatId);
+        this.#fencedChatIds.delete(chatId);
+        return watermark;
       });
-      if (watermark.viewId !== view.viewId) throw new Error('SEARCH_VIEW_MISMATCH');
       if (!this.#deps.hasChat(chatId)) {
         this.#forgetChat(chatId);
         return null;
       }
-      this.#ledgerSnapshots.set(chatId, { viewId: view.viewId, through: watermark.ordinal });
-      this.#adoptionFailedChatIds.delete(chatId);
-      this.#fencedChatIds.delete(chatId);
       return { view, through: watermark.ordinal };
     } catch (error) {
       this.#adoptingChatIds.delete(chatId);
@@ -538,7 +547,7 @@ export class TranscriptSearchController {
     while (cursor < throughOrdinal) {
       let frame: TranscriptSearchSyncFrame;
       try {
-        frame = await this.#ingestPacer.pay(() => {
+        frame = await this.#ingestPacer.pay('ledger page', () => {
           if (!this.#deps.hasChat(chatId)) throw new Error('SEARCH_VIEW_MISMATCH');
           const page = this.#deps.ledger.replayRows(
             chatId,
@@ -589,7 +598,7 @@ export class TranscriptSearchController {
       this.#ledgerSnapshots.delete(event.chatId);
       this.#adoptionFailedChatIds.delete(event.chatId);
       this.#fencedChatIds.delete(event.chatId);
-      this.#schedule(event.chatId, 'view-replacement', () => this.#syncCurrentChat(event.chatId));
+      this.#scheduleCommit(event.chatId);
       return;
     }
     const rows = rowsForCommit(event);
@@ -600,35 +609,49 @@ export class TranscriptSearchController {
     });
     this.#adoptionFailedChatIds.delete(event.chatId);
     this.#fencedChatIds.delete(event.chatId);
-    this.#schedule(event.chatId, 'append', async () => {
-      if (!this.#deps.hasChat(event.chatId)) {
-        this.#forgetChat(event.chatId);
-        return;
-      }
-      const first = rows[0]!.ordinal;
-      const last = rows.at(-1)!.ordinal;
+    this.#scheduleCommit(event.chatId);
+  }
+
+  #scheduleCommit(chatId: string): void {
+    this.#dirtyChats.add(chatId);
+    if (this.#commitJobs.has(chatId)) return;
+    this.#commitJobs.add(chatId);
+    this.#schedule(chatId, 'commit', async () => {
       try {
-        await this.#deps.service.syncChat({
-          mode: 'append',
-          chatId: event.chatId,
-          transcriptViewId: event.viewId,
-          expectedAfterOrdinal: first - 1,
-          targetThrough: last,
-          source: async function* (afterOrdinal) {
-            const fresh = rows.filter((row) => row.ordinal > afterOrdinal);
-            yield { rows: searchableRows(fresh), advanceTo: last };
-          },
-        });
-        if (!this.#deps.hasChat(event.chatId)) {
-          this.#forgetChat(event.chatId);
-          return;
+        while (this.#enabled && !this.#closed && this.#dirtyChats.delete(chatId)) {
+          try {
+            await this.#syncCommittedChat(chatId);
+          } catch (error) {
+            this.#warnIndexFailure(chatId, 'append', error);
+          }
         }
-        this.#indexedViews.set(event.chatId, { viewId: event.viewId, through: last });
-      } catch (error) {
-        if (!isIndexPositionMismatch(error)) throw error;
-        await this.#syncCurrentChat(event.chatId);
+      } finally {
+        this.#commitJobs.delete(chatId);
       }
     });
+  }
+
+  async #syncCommittedChat(chatId: string): Promise<void> {
+    if (!this.#deps.hasChat(chatId)) {
+      this.#forgetChat(chatId);
+      return;
+    }
+    const target = this.#ledgerSnapshots.get(chatId);
+    const indexed = this.#indexedViews.get(chatId);
+    if (!target || !indexed || target.viewId !== indexed.viewId) return this.#syncCurrentChat(chatId);
+    if (indexed.through >= target.through) return;
+    try {
+      await this.#deps.service.syncChat({
+        mode: 'append', chatId, transcriptViewId: target.viewId,
+        expectedAfterOrdinal: indexed.through, targetThrough: target.through,
+        source: afterOrdinal => this.#ledgerFrames(chatId, target.viewId, afterOrdinal, target.through),
+      });
+      if (!this.#deps.hasChat(chatId)) this.#forgetChat(chatId);
+      else this.#indexedViews.set(chatId, target);
+    } catch (error) {
+      if (!isIndexPositionMismatch(error)) throw error;
+      await this.#syncCurrentChat(chatId);
+    }
   }
 
   #schedule(chatId: string, operation: string, work: () => Promise<void>): void {
@@ -664,6 +687,7 @@ export class TranscriptSearchController {
   }
 
   #forgetChat(chatId: string): void {
+    this.#dirtyChats.delete(chatId);
     this.#indexedViews.delete(chatId);
     this.#ledgerSnapshots.delete(chatId);
     this.#adoptionFailedChatIds.delete(chatId);
@@ -689,16 +713,16 @@ class IngestPacer {
   #debtMs = 0;
   #tail: Promise<void> = Promise.resolve();
 
-  pay<T>(work: () => T | Promise<T>): Promise<T> {
-    const run = this.#tail.then(() => this.#pay(work));
+  pay<T>(activity: string, work: () => T | Promise<T>): Promise<T> {
+    const run = this.#tail.then(() => this.#pay(activity, work));
     this.#tail = run.then(() => undefined, () => undefined);
     return run;
   }
 
-  async #pay<T>(work: () => T | Promise<T>): Promise<T> {
+  async #pay<T>(activity: string, work: () => T | Promise<T>): Promise<T> {
     const started = performance.now();
     try {
-      return await work();
+      return await withActivity(`search ${activity}`, work);
     } finally {
       const busyMs = performance.now() - started;
       this.#debtMs += busyMs * (1 - INGEST_PACING_RATIO) / INGEST_PACING_RATIO;

@@ -4,6 +4,23 @@ import { ExecutorsStore, executorStatus } from '../executors-store.svelte.ts';
 import { localExecutor, remoteExecutor } from './fixtures';
 
 describe('ExecutorsStore', () => {
+	it('keeps primary readiness, capabilities, and context keys stable across bulk-only loss', () => {
+		const executors = new ExecutorsStore();
+		const remote = { ...remoteExecutor, executorServices: localExecutor.executorServices };
+		executors.applySnapshot([localExecutor, remote]);
+		const gitContext = executors.gitContextKey(remote.id);
+		const pathContext = executors.pathContextKey(remote.id);
+		for (const availability of ['connecting', 'reconnecting', 'offline', 'ready'] as const) {
+			executors.applySnapshot([localExecutor, { ...remote, bulk: { availability, lastError: null } }]);
+			expect(executors.isReady(remote.id)).toBe(true);
+			expect(executors.filesAvailable(remote.id)).toBe(true);
+			expect(executors.gitAvailable(remote.id)).toBe(true);
+			expect(executors.gitContextKey(remote.id)).toBe(gitContext);
+			expect(executors.pathContextKey(remote.id)).toBe(pathContext);
+			expect(executors.get('local')?.bulk).toBeNull();
+		}
+	});
+
 	it('changes path context only for the affected executor, including missed disconnects', () => {
 		const executors = new ExecutorsStore();
 		executors.applySnapshot([localExecutor, remoteExecutor]);
@@ -30,6 +47,27 @@ describe('ExecutorsStore', () => {
 		executors.applySnapshot([{ ...localExecutor, availability: 'offline' }]);
 		expect(executors.hasSnapshot).toBe(true);
 		expect(executors.isReady('local')).toBe(false);
+	});
+
+	it('reports directory creation as each executor reports it, independent of readiness', () => {
+		const executors = new ExecutorsStore();
+		expect(executors.filesAvailable('local')).toBe(true);
+		expect(executors.supportsDirectoryCreation('local')).toBe(false);
+		const services = localExecutor.executorServices;
+		executors.applySnapshot([
+			localExecutor,
+			{ ...remoteExecutor, executorServices: { ...services, directoryCreation: false } },
+		]);
+		expect(executors.supportsDirectoryCreation('local')).toBe(true);
+		expect(executors.filesAvailable(remoteExecutor.id)).toBe(true);
+		expect(executors.supportsDirectoryCreation(remoteExecutor.id)).toBe(false);
+		executors.applySnapshot([
+			localExecutor,
+			{ ...remoteExecutor, availability: 'reconnecting', executorServices: services },
+		]);
+		expect(executors.filesAvailable(remoteExecutor.id)).toBe(false);
+		expect(executors.supportsDirectoryCreation(remoteExecutor.id)).toBe(true);
+		expect(executors.supportsDirectoryCreation('99999999-9999-4999-8999-999999999999')).toBe(false);
 	});
 
 	it('keeps unknown targets unavailable and removes deleted executors', () => {

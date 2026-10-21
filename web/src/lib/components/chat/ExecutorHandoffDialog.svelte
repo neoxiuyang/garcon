@@ -13,15 +13,15 @@
 	import { effectiveExecutorId } from '$shared/executors';
 	import ComposerModelSelector from '$lib/components/model-selector/ComposerModelSelector.svelte';
 	import GitWorktreePickerModal from '$lib/components/git/GitWorktreePickerModal.svelte';
-	import ProjectPathField from './ProjectPathField.svelte';
-	import ProjectPinnedPathList from './ProjectPinnedPathList.svelte';
+	import ProjectPathField from '$lib/components/project-paths/ProjectPathField.svelte';
+	import ProjectPinnedPathList from '$lib/components/project-paths/ProjectPinnedPathList.svelte';
 	import { isDirectAgentId, nonDirectAgentIds } from '$lib/agents/direct-agents';
-	import { ProjectPathDialogState } from '$lib/chat/project-paths/project-path-dialog-state.svelte.js';
-	import { isPinnedProjectPath } from '$lib/chat/project-paths/project-pinned-paths.js';
+	import { ProjectPathDialogState } from '$lib/project-paths/project-path-dialog-state.svelte.js';
+	import { isPinnedProjectPath } from '$lib/project-paths/project-pinned-paths.js';
 	import {
 		executorPinnedProjectPaths,
 		togglePinnedProjectPathOptimistically,
-	} from '$lib/chat/project-paths/pinned-project-path-settings.js';
+	} from '$lib/project-paths/pinned-project-path-settings.js';
 	import type { ExecutorHandoffProjectState } from '$lib/chat/conversation/executor-handoff-project.svelte.js';
 	import type { ModelSelectorChange } from '$lib/components/model-selector/model-selector-types';
 	import * as m from '$lib/paraglide/messages.js';
@@ -51,16 +51,20 @@
 	const canConfirm = $derived(
 		handoff.canConfirm &&
 			destination.validationStatus === 'valid' &&
-			Boolean(destination.trimmedPath),
+			Boolean(destination.nonblankPath),
 	);
 	// A failed confirmation describes the path it checked, not later edits.
 	const confirmError = $derived(
-		handoff.error && destination.trimmedPath === confirmedPath ? handoff.error : null,
+		handoff.error && destination.nonblankPath === confirmedPath ? handoff.error : null,
 	);
+	const selectableAgents = $derived(catalog.getSelectableAgents().filter((agentId) =>
+		(handoff.target && sessions.isDraft(handoff.target.chatId))
+		|| catalog.getAgent(agentId)?.executionPolicy !== 'literal',
+	));
 	const agents = $derived(
 		localSettings.allowDirectChats || isDirectAgentId(handoff.selection?.agentId ?? '')
-			? catalog.getSelectableAgents()
-			: nonDirectAgentIds(catalog.getSelectableAgents()),
+			? selectableAgents
+			: nonDirectAgentIds(selectableAgents),
 	);
 	// A destination has no current path, so each request validates its suggested
 	// folder like an edit; a new executor also replaces the browser and worktrees.
@@ -73,7 +77,7 @@
 	});
 	$effect(() => {
 		if (!handoff.target) return;
-		void destination.trimmedPath;
+		void destination.nonblankPath;
 		const contextKey = executors.pathContextKey(executorId);
 		untrack(() => destination.scheduleValidation(contextKey));
 	});
@@ -97,7 +101,7 @@
 	}
 
 	async function togglePinnedPath(): Promise<void> {
-		const path = destination.trimmedPath;
+		const path = destination.nonblankPath;
 		if (!path || isUpdatingPinnedPath) return;
 		isUpdatingPinnedPath = true;
 		try {
@@ -112,7 +116,7 @@
 	function handleSubmit(event: SubmitEvent): void {
 		event.preventDefault();
 		if (!canConfirm) return;
-		confirmedPath = destination.trimmedPath;
+		confirmedPath = destination.nonblankPath;
 		destination.showBrowser = false;
 		void handoff.confirm(confirmedPath);
 	}
@@ -148,8 +152,8 @@
 					validationStatus={destination.validationStatus}
 					validationError={destination.validationError}
 					pin={{
-						isPinned: isPinnedProjectPath(pinnedProjectPaths, destination.trimmedPath),
-						disabled: !destination.trimmedPath || handoff.checking,
+						isPinned: isPinnedProjectPath(pinnedProjectPaths, destination.nonblankPath),
+						disabled: !destination.nonblankPath || handoff.checking,
 						loading: isUpdatingPinnedPath,
 						onToggle: togglePinnedPath,
 					}}
@@ -159,7 +163,7 @@
 						executorContextKey: executors.pathContextKey(executorId),
 						basePath,
 						isMobile: shell.isMobile,
-						currentPath: destination.trimmedPath || basePath,
+						currentPath: destination.nonblankPath || basePath,
 						onSelect: (path) => destination.setCandidatePath(path),
 						onClose: () => (destination.showBrowser = false),
 						button: {
@@ -179,7 +183,7 @@
 			</div>
 			<ProjectPinnedPathList
 				{pinnedProjectPaths}
-				selectedPath={destination.trimmedPath}
+				selectedPath={destination.nonblankPath}
 				disabled={pathLocked}
 				onSelect={selectPinnedPath}
 			/>

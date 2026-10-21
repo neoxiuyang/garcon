@@ -2,11 +2,13 @@ import { AgentCallError } from '@garcon/server-agent-interface';
 import { mkdir, rm } from 'node:fs/promises';
 import { defaultAgentIntegrations } from '../runtime/agents/default-agent-integrations.js';
 import { ExecutorRpc } from './transport/rpc.js';
+import { ExecutorRpcConnection } from './transport/rpc-connection.js';
+import { RpcAdmissionBudgets } from './transport/rpc-admission.js';
 import { RpcReplyJournal } from './transport/rpc-journal.js';
 import { serveExecutionRuntime } from './server/executor-rpc-server.js';
 import { ProducerRelay } from './server/producer-relay.js';
 import { ExecutionRuntime } from '../runtime/execution-runtime.js';
-import { WebSocketLink } from './transport/websocket-link.js';
+import { shouldLogLinkFailure, WebSocketLink, type ExecutorListenerTls } from './transport/websocket-link.js';
 import { TerminalRuntime } from '../runtime/terminals/runtime.js';
 import { startCliGateway } from './server/cli-gateway.js';
 import { cliGatewayRuntimeFile, executorDataDirectory } from '../../common/cli-runtime-paths.js';
@@ -18,10 +20,10 @@ import { reportSlowSteps } from '@garcon/server-agent-common/shared/event-loop';
 export interface ExecutorWorkerOptions {
   readonly configDir: string;
   readonly projectBasePath: string;
-  readonly allowInsecureDevelopment: boolean;
+  readonly noTls: boolean;
   readonly allowUnverifiedTls?: boolean;
   readonly connection: { readonly kind: 'dial'; readonly url: string; readonly secret: string }
-    | { readonly kind: 'listen'; readonly port: number; readonly bindAddress?: string };
+    | { readonly kind: 'listen'; readonly port: number; readonly bindAddress?: string; readonly tls?: ExecutorListenerTls };
   readonly advertisedUrl?: string;
 }
 
@@ -29,6 +31,7 @@ export async function runExecutorWorker(
   options: ExecutorWorkerOptions,
   onListening: (url: string, secret: string) => void = (url) => console.log(JSON.stringify({ type: 'executor-listening', url })),
 ): Promise<void> {
+  delete process.env.GARCON_CONTROLLER_URL;
   const dataDir = executorDataDirectory(options.configDir);
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   const lease = await acquireWorkspaceLease(dataDir, { onCompromised(error) {
@@ -51,25 +54,26 @@ async function serveExecutorWorker(options: ExecutorWorkerOptions, dataDir: stri
   process.env.GARCON_RUNTIME = 'executor';
   const secret = options.connection.kind === 'dial' ? options.connection.secret : await loadListenerSecret(dataDir);
   const link = new WebSocketLink({ role: 'worker', secret,
-    allowInsecureDevelopment: options.allowInsecureDevelopment, allowUnverifiedTls: options.allowUnverifiedTls });
+    noTls: options.noTls, allowUnverifiedTls: options.allowUnverifiedTls });
   let serving: ReturnType<typeof serveExecutionRuntime> | null = null;
   let runtime: ExecutionRuntime | null = null;
   const relay = new ProducerRelay();
   const journal = new RpcReplyJournal();
+  const admission = new RpcAdmissionBudgets();
   // A stalled worker stops answering pings, and the controller retires its link after 15 s.
-  const stopStallMonitor = monitorEventLoopStalls((stallMs) => {
-    console.warn(JSON.stringify({ type: 'executor-event-loop-stalled', stallMs }));
+  const stopStallMonitor = monitorEventLoopStalls(({ stallMs, activities, heapUsedMb }) => {
+    console.warn(JSON.stringify({ type: 'executor-event-loop-stalled', stallMs, heapUsedMb, activities }));
   });
   const stopSlowStepReports = reportSlowSteps((operation, stepMs) => {
     console.warn(JSON.stringify({ type: 'executor-slow-step', operation, stepMs: Math.round(stepMs) }));
   });
-  let currentRpc: ExecutorRpc | null = null;
+  let currentConnection: ExecutorRpcConnection | null = null;
   let gateway: Awaited<ReturnType<typeof startCliGateway>> | null = null;
   let terminals: TerminalRuntime | null = null;
   const stopped = Promise.withResolvers<void>();
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= (async () => {
-    currentRpc = null;
+    currentConnection = null;
     let failure: unknown;
     try {
       for (const dispose of [stopStallMonitor, stopSlowStepReports, () => gateway?.dispose(), () => link.dispose(), () => serving?.dispose(), () => relay.dispose(), () => journal.dispose(), () => runtime?.dispose(), () => terminals?.shutdown()]) {
@@ -80,7 +84,7 @@ async function serveExecutorWorker(options: ExecutorWorkerOptions, dataDir: stri
   })();
   const onSignal = () => { void stop().catch((error: unknown) => { console.error('Executor cleanup failed:', error); }); };
   try {
-    gateway = await startCliGateway({ dataDir, currentRpc: () => currentRpc }).catch((error: unknown) => {
+    gateway = await startCliGateway({ dataDir, currentConnection: () => currentConnection }).catch((error: unknown) => {
       console.warn(JSON.stringify({ type: 'executor-cli-unavailable',
         message: error instanceof Error ? error.message : 'CLI gateway could not start' }));
       return null;
@@ -88,19 +92,17 @@ async function serveExecutorWorker(options: ExecutorWorkerOptions, dataDir: stri
     terminals = new TerminalRuntime({ projectBasePath: options.projectBasePath, terminalRuntimeId: link.runtimeId });
     process.on('SIGTERM', onSignal);
     process.on('SIGINT', onSignal);
-    let lastError: string | null = null;
     link.onClosure((closure) => {
-      console.warn(JSON.stringify({ type: 'executor-link-closed', ...closure }));
+      console.warn(JSON.stringify({ type: 'executor-link-closed', ...closure, ...currentConnection?.diagnostics }));
     });
-    link.onError((message) => {
-      if (message !== lastError) console.warn(JSON.stringify({ type: 'executor-unavailable', message }));
-      lastError = message;
+    link.onError((failure) => {
+      if (shouldLogLinkFailure(failure)) console.warn(JSON.stringify({ type: 'executor-unavailable', ...failure }));
     });
     link.onSession((transport) => {
       void serving?.dispose();
       if (runtime && transport.executorId !== runtime.id) {
         const rpc = new ExecutorRpc(transport);
-        currentRpc = null;
+        currentConnection = null;
         const retained = runtime;
         // Description lets the controller report the required restart without rebinding retained processes.
         rpc.handle(async (call) => {
@@ -110,28 +112,34 @@ async function serveExecutorWorker(options: ExecutorWorkerOptions, dataDir: stri
         return;
       }
       // Replies outlive sessions only for the controller of the executor this worker serves.
-      const rpc = new ExecutorRpc(transport, { journal });
-      currentRpc = rpc;
-      transport.onFailure(() => { if (currentRpc === rpc) currentRpc = null; });
+      const connection = new ExecutorRpcConnection(link, transport, { journal, admission,
+        bulkFailed: (failure) => {
+          if (Number.isInteger(Math.log2(failure.retries + 1))) console.warn(JSON.stringify({ type: 'executor-bulk-failed', ...failure }));
+        },
+      });
+      const rpc = connection.primary;
+      currentConnection = connection;
+      transport.onFailure(() => { if (currentConnection === connection) currentConnection = null; });
       runtime ??= new ExecutionRuntime({
         id: transport.executorId, workspaceDir: dataDir, projectBasePath: options.projectBasePath,
         integrations: defaultAgentIntegrations,
         terminalRuntime: terminals!,
         resolveCredential: ({ agentId, reference, signal }) => {
-          if (!currentRpc) throw new AgentCallError('not-dispatched', 'Executor controller is disconnected');
-          return currentRpc.call(agentId, 'credentials.resolve', { reference }, { signal });
+          if (!currentConnection) throw new AgentCallError('not-dispatched', 'Executor controller is disconnected');
+          return currentConnection.primary.call(agentId, 'credentials.resolve', { reference }, { signal });
         },
       });
       serving = serveExecutionRuntime(runtime, rpc, relay);
+      const scope = serving;
+      connection.onEndpoint((endpoint) => { if (endpoint !== rpc) scope.attachBulk(endpoint); });
       transport.onAvailability((connected) => {
         if (!connected) return;
-        lastError = null;
         console.log(JSON.stringify({ type: 'executor-connected', executorId: transport.executorId, runtimeId: link.runtimeId }));
       });
     });
     if (options.connection.kind === 'listen') {
       const bindAddress = options.connection.bindAddress ?? '0.0.0.0';
-      const address = new URL(link.listen(options.connection.port, bindAddress));
+      const address = new URL(link.listen(options.connection.port, bindAddress, options.connection.tls));
       if (bindAddress === '0.0.0.0') address.hostname = bindAddress;
       onListening(address.href, secret);
     } else {

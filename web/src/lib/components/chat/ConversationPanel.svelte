@@ -1,10 +1,12 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import ConversationFeed from './ConversationFeed.svelte';
+	import ConversationFeed from './transcript/ConversationFeed.svelte';
 	import ConversationPanelScrollControls from './ConversationPanelScrollControls.svelte';
 	import ConversationPanelStatusDock from './ConversationPanelStatusDock.svelte';
-	import MessageRenderFallback from './MessageRenderFallback.svelte';
-	import QueueControls from './QueueControls.svelte';
+	import ComposerAvailabilityNotice from './composer/ComposerAvailabilityNotice.svelte';
+	import type { ComposerAvailabilityNoticePresentation } from '$lib/chat/composer/composer-availability.js';
+	import MessageRenderFallback from './transcript/MessageRenderFallback.svelte';
+	import QueueControls from './queue/QueueControls.svelte';
 	import type { ConversationPanelActions } from './conversation-panel-actions.js';
 	import type { ConversationPanelRegistration } from '$lib/chat/conversation/conversation-panel-registry.svelte.js';
 	import type { ConversationFeedPresentationPort } from '$lib/chat/transcript/conversation-feed-presentation-port.js';
@@ -12,7 +14,7 @@
 	import type { ConversationViewportPort } from '$lib/chat/transcript/conversation-viewport-port.js';
 	import { observeConversationViewportScrollGestures } from '$lib/chat/transcript/conversation-scroll-gesture.js';
 	import { registerManagedWorkspaceScrollRegion } from '$lib/workspace/workspace-scroll-region.js';
-	import type { ChatSessionRecord } from '$lib/types/chat-session.js';
+	import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types.js';
 	import type { ChatViewSurfaceId } from '$lib/workspace/surface-types.js';
 	import {
 		getAppShell,
@@ -45,7 +47,7 @@
 		isVisible?: boolean;
 		actions: ConversationPanelActions | null;
 		composerInsetPx?: number;
-		composerNoticeShown?: boolean;
+		composerNotice?: ComposerAvailabilityNoticePresentation | null;
 		reserveMobileToolbar?: boolean;
 	}
 
@@ -58,7 +60,7 @@
 		isVisible = true,
 		actions,
 		composerInsetPx = 0,
-		composerNoticeShown = false,
+		composerNotice = null,
 		reserveMobileToolbar = false,
 	}: Props = $props();
 
@@ -67,12 +69,19 @@
 	const localSettings = getLocalSettings();
 	const rootModelCatalog = getModelCatalog();
 	const modelCatalog = $derived(rootModelCatalog.forExecutor(chat.executorId));
+	const conversationActions = $derived.by(() => {
+		const agent = modelCatalog.getAgent(chat.agentId);
+		return Boolean(agent && agent.executionPolicy !== 'literal');
+	});
 	const appShell = getAppShell();
 	const quickGit = getGitQuickSummary();
 	const quickGitBranches = getGitBranchActions();
 	const executors = getExecutors();
 
 	const chatId = $derived(chat.id);
+	const availabilityNotice = $derived(
+		ownsComposer && composerNotice?.chatId === chatId ? composerNotice : null,
+	);
 	const queue = $derived(conversationUi.getExecutionControl(chatId)?.queue ?? null);
 	const pendingPermissions = $derived(conversationUi.pendingPermissionsFor(chatId));
 	const isProcessing = $derived(sessions.isChatProcessing(chatId));
@@ -81,7 +90,9 @@
 	);
 	const canSteer = $derived(isProcessing && modelCatalog.supportsSteering(chat.agentId));
 	const executorId = $derived(chat.executorId ?? 'local');
-	const projectPath = $derived(executors.gitAvailable(executorId) ? chat.projectPath || null : null);
+	const projectPath = $derived(
+		executors.gitAvailable(executorId) ? chat.projectPath || null : null,
+	);
 	const gitProject = $derived(projectPath ? { executorId, projectPath } : null);
 	const quickGitSummary = $derived(quickGit.summaryFor(gitProject));
 	const quickGitBranchError = $derived(
@@ -93,13 +104,10 @@
 	);
 	const quickGitError = $derived(quickGit.lastErrorFor(gitProject) ?? quickGitBranchError);
 	const quickGitRefreshing = $derived(quickGit.isRefreshingFor(gitProject));
-	// The composer's availability notice occupies the tray's place above the composer.
 	const quickGitTrayVisible = $derived(
-		!isProcessing &&
-			!(ownsComposer && composerNoticeShown) &&
-			localSettings.showQuickCommitTray &&
-			quickGit.canShowTrayFor(gitProject),
+		!isProcessing && localSettings.showQuickCommitTray && quickGit.canShowTrayFor(gitProject),
 	);
+	const statusTrayVisible = $derived(isProcessing || quickGitTrayVisible);
 	const reserveStatusCap = $derived(
 		shouldReserveComposerCapSlot({
 			hasProjectPath: Boolean(projectPath),
@@ -107,16 +115,21 @@
 		}),
 	);
 	const queueVisible = $derived((queue?.entries.length ?? 0) > 0);
-	const capSpace = $derived(composerCapReservation(reserveStatusCap, queueVisible));
+	const capSpace = $derived(
+		composerCapReservation(reserveStatusCap, queueVisible, availabilityNotice !== null),
+	);
+	const dockShellClass = $derived(
+		cn(CHAT_DOCK_SHELL_BASE_CLASS, CHAT_MAX_WIDTH_DOCK_SHELL_CLASS[localSettings.chatMaxWidth]),
+	);
 	const queueShellClass = $derived.by(() => {
 		if (!queueVisible) return '';
 		return cn(
-			CHAT_DOCK_SHELL_BASE_CLASS,
+			'flex min-h-0 flex-col',
 			CHAT_MAX_WIDTH_DOCK_SHELL_CLASS[localSettings.chatMaxWidth],
 			capSpace.queue ? 'pb-14' : 'pb-2',
 		);
 	});
-	const queueFrameClass = $derived(chatDockFrameClass(localSettings.chatMaxWidth));
+	const dockFrameClass = $derived(chatDockFrameClass(localSettings.chatMaxWidth));
 	const surfaceIdentity = $derived(`${surfaceId}:${panel.transcript.transcriptViewId}`);
 	const isPreparingInitialScroll = $derived(
 		panel.scroll.isPreparingInitialScroll && localSettings.autoScrollToBottom,
@@ -252,7 +265,11 @@
 	<div class="relative min-h-0 flex-1">
 		<svelte:boundary>
 			<ConversationFeed
-				chatContext={{ chatId, executorId: chat.executorId ?? 'local', projectPath: chat.projectPath }}
+				chatContext={{
+					chatId,
+					executorId: chat.executorId ?? 'local',
+					projectPath: chat.projectPath,
+				}}
 				transcript={panel.transcript}
 				agentId={chat.agentId}
 				bind:scrollContainer
@@ -267,7 +284,8 @@
 				pendingPermissionRequests={pendingPermissions}
 				onRetry={() => actions?.reload(surfaceId, chatId)}
 				onForkChat={(ordinal) => actions?.fork(surfaceId, chatId, ordinal)}
-				onAppendToDraft={(block) => actions?.appendToDraft(surfaceId, chatId, block)}
+				onClearBefore={(ordinal) => actions?.clearBefore(surfaceId, chatId, ordinal)}
+				onAppendToDraft={conversationActions ? (block) => actions?.appendToDraft(surfaceId, chatId, block) : undefined}
 				onGenerateTitleFromMessage={(message, ordinal) =>
 					actions?.generateTitle(surfaceId, chatId, message, ordinal) ?? Promise.resolve()}
 				reserveComposerTraySpace={capSpace.feed}
@@ -289,7 +307,7 @@
 	</div>
 
 	<div bind:this={queueControlsContainer} class={queueShellClass}>
-		<div class={queueFrameClass}>
+		<div class={cn(dockFrameClass, 'flex min-h-0 flex-col')}>
 			<QueueControls
 				{chatId}
 				{queue}
@@ -301,15 +319,29 @@
 				onPause={() => actions?.pauseQueue(surfaceId, chatId) ?? Promise.resolve()}
 				onResume={(pauseId) =>
 					actions?.resumeQueue(surfaceId, chatId, pauseId) ?? Promise.resolve()}
-				onQueueControlError={(action, error) =>
-					actions?.reportQueueControlError(surfaceId, chatId, action, error)}
+				onQueueControlError={(operationChatId, action, error) =>
+					actions?.reportQueueControlError(surfaceId, operationChatId, action, error)}
 				onEdit={(entry) => actions?.editQueue(surfaceId, chatId, entry)}
-				onOpenManager={() => actions?.openQueue(surfaceId, chatId)}
+				onMove={(source, target, placement, revision) =>
+					actions?.moveQueue(surfaceId, chatId, source, target, placement, revision) ??
+					Promise.resolve()}
 				onDelete={(entryId) =>
 					actions?.deleteQueue(surfaceId, chatId, entryId) ?? Promise.resolve()}
 			/>
 		</div>
 	</div>
+
+	{#if availabilityNotice}
+		<!-- The notice reserves only the visible tray height: min-h-14 minus translate-y-3. -->
+		<div
+			class={cn(dockShellClass, capSpace.notice && statusTrayVisible && 'pb-11')}
+			data-conversation-panel-notice
+		>
+			<div class={dockFrameClass}>
+				<ComposerAvailabilityNotice {...availabilityNotice} />
+			</div>
+		</div>
+	{/if}
 
 	<ConversationPanelStatusDock
 		chatMaxWidth={localSettings.chatMaxWidth}
@@ -330,6 +362,7 @@
 		onQuickCommit={() => actions?.openCommit(surfaceId, chatId)}
 	/>
 	<div
+		class="shrink-0"
 		aria-hidden="true"
 		data-conversation-panel-composer-spacer
 		style:height={`${ownsComposer ? composerInsetPx : 0}px`}

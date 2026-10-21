@@ -3,17 +3,20 @@
 	// rendered panels own transcript presentation and scrolling.
 
 	import { onDestroy, onMount } from 'svelte';
-	import PromptComposer from './PromptComposer.svelte';
-	import QueuedInputsDialog from './QueuedInputsDialog.svelte';
+	import type { ComposerAvailabilityNoticePresentation } from '$lib/chat/composer/composer-availability.js';
+	import PromptComposer from './composer/PromptComposer.svelte';
+	import QueuedInputEditorDialog from './queue/QueuedInputEditorDialog.svelte';
 	import HandoffForkDialog from './HandoffForkDialog.svelte';
+	import ClearChatDialog from './ClearChatDialog.svelte';
 	import ExecutorHandoffDialog from './ExecutorHandoffDialog.svelte';
 	import ReloadChatDialog from './ReloadChatDialog.svelte';
-	import UserMessageNavigatorDialog from './UserMessageNavigatorDialog.svelte';
+	import UserMessageNavigatorDialog from './transcript/UserMessageNavigatorDialog.svelte';
 	import {
 		StaleConversationSurfaceError,
 		type ConversationPanelActions,
 	} from './conversation-panel-actions.js';
 	import { INITIAL_VISIBLE_MESSAGES } from '$lib/chat/transcript/active-transcript-state.svelte.js';
+	import { recentRecallPrompts } from '$lib/chat/composer/prompt-recall';
 	import { sameGitProject } from '$lib/git/targets/git-target.js';
 	import type { ProjectTarget } from '$shared/project-resolution';
 	import { ChatTranscriptCache } from '$lib/chat/transcript/chat-transcript-cache.svelte.js';
@@ -87,7 +90,7 @@
 		onRegisterPrepareHide?: (prepare: (() => void) | null) => void;
 		onRegisterPanelActions?: (actions: ConversationPanelActions | null) => void;
 		onComposerHeightChange?: (height: number) => void;
-		onComposerNoticeChange?: (shown: boolean) => void;
+		onComposerNoticeChange?: (notice: ComposerAvailabilityNoticePresentation | null) => void;
 		onChooseProjectFolder?: (chatId: string) => void;
 		subagentToolbar: SubagentToolbarState;
 		transcriptCache?: ChatTranscriptCache;
@@ -155,12 +158,10 @@
 	});
 	const conversationUi = getConversationUi();
 
-	let queuedInputsDialogOpen = $state(false);
-	let queuedInputsDialogChatId = $state<string | null>(null);
+	let queueEditorChatId = $state<string | null>(null);
 	let composerEditorOpenRequestId = $state(0);
 	const reloadDialog = new ReloadChatDialogState();
-	const dialogControl = $derived(conversationUi.getExecutionControl(queuedInputsDialogChatId));
-	const dialogQueue = $derived(dialogControl?.queue ?? null);
+	const editorQueue = $derived(conversationUi.getExecutionControl(queueEditorChatId)?.queue ?? null);
 	const composerRequiresQueuedSubmission = $derived.by(() => {
 		const chatId = sessions.selectedChatId;
 		return requiresQueuedSubmission({
@@ -170,7 +171,7 @@
 	});
 	const queuedInputEditor = new QueuedInputEditorState({
 		get queue() {
-			return dialogQueue;
+			return editorQueue;
 		},
 	});
 	const quickGit = getGitQuickSummary();
@@ -220,6 +221,7 @@
 	onDestroy(() => {
 		controller.executorHandoff.cancel();
 		reloadDialog.dispose();
+		controller.clearHistory.handleChatSwitch(null);
 		drainHandle.cleanup();
 		transcriptCache.flush();
 	});
@@ -235,7 +237,8 @@
 		conversationUi,
 		startupCoordinator,
 		readReceiptOutbox,
-		notifyCompletion: () => {
+		notifyCompletion: (chatId) => {
+			if (!allowsConversationalActions(chatId)) return;
 			void playCompletionSound({
 				mode: localSettings.completionSoundMode,
 				volume: localSettings.completionSoundVolume,
@@ -354,6 +357,13 @@
 		return panel;
 	}
 
+	function allowsConversationalActions(chatId: string): boolean {
+		const chat = sessions.byId[chatId];
+		if (!chat) return false;
+		const agent = rootModelCatalog.forExecutor(chat.executorId).getAgent(chat.agentId);
+		return agent?.executionPolicy === 'conversation';
+	}
+
 	const panelActions: ConversationPanelActions = {
 		reload(surfaceId, chatId) {
 			const panel = assertRenderedPanel(surfaceId, chatId);
@@ -373,8 +383,18 @@
 			const panel = assertRenderedPanel(surfaceId, chatId);
 			void controller.forkChat(chatId, upToOrdinal, panel.transcript);
 		},
+		clearBefore(surfaceId, chatId, ordinal) {
+			const panel = assertRenderedPanel(surfaceId, chatId);
+			const chat = sessions.byId[chatId];
+			if (!chat || rootModelCatalog.forExecutor(chat.executorId).getAgent(chat.agentId)?.executionPolicy !== 'literal') return;
+			controller.clearHistory.requestBeforeMessage(chatId, {
+				transcriptViewId: panel.transcript.transcriptViewId,
+				lastOrdinal: panel.transcript.lastOrdinal,
+			}, ordinal);
+		},
 		appendToDraft(surfaceId, chatId, block) {
 			assertRenderedPanel(surfaceId, chatId);
+			if (!allowsConversationalActions(chatId)) return;
 			composerState.appendDraftBlock(chatId, block, { allowDuplicate: true });
 		},
 		async generateTitle(surfaceId, chatId, message, ordinal) {
@@ -398,16 +418,15 @@
 			return controller.resumeQueueForChat(chatId, pauseId);
 		},
 		reportQueueControlError(surfaceId, chatId, action, error) {
-			assertRenderedPanel(surfaceId, chatId);
 			controller.handleQueueControlErrorForChat(chatId, action, error);
 		},
 		editQueue(surfaceId, chatId, entry) {
 			assertRenderedPanel(surfaceId, chatId);
 			editQueuedInput(chatId, entry);
 		},
-		openQueue(surfaceId, chatId) {
+		moveQueue(surfaceId, chatId, source, target, placement, reorderRevision) {
 			assertRenderedPanel(surfaceId, chatId);
-			openQueuedInputsManager(chatId);
+			return controller.moveQueueEntryForChat(chatId, source, target, placement, reorderRevision);
 		},
 		deleteQueue(surfaceId, chatId, entryId) {
 			assertRenderedPanel(surfaceId, chatId);
@@ -494,8 +513,8 @@
 		const chatId = sessions.selectedChatId;
 		// The selected record may hydrate after the route-selected ID.
 		void sessions.selectedChat;
-		if (queuedInputsDialogOpen && queuedInputsDialogChatId !== chatId) {
-			closeQueuedInputsDialog();
+		if (queueEditorChatId && queueEditorChatId !== chatId) {
+			closeQueueEditor();
 		}
 		if (reloadDialog.open && !reloadDialog.running && reloadDialog.chatId !== chatId) {
 			reloadDialog.cancel();
@@ -561,23 +580,14 @@
 		void controller.submitComposerWithSteerPreference(chatId);
 	}
 
-	function openQueuedInputsManager(chatId = sessions.selectedChatId): void {
-		if (!chatId || !sessions.byId[chatId]) return;
-		queuedInputEditor.close();
-		queuedInputsDialogChatId = chatId;
-		queuedInputsDialogOpen = true;
-	}
-
 	function editQueuedInput(chatId: string, entry: QueueEntry): void {
 		if (!sessions.byId[chatId]) return;
-		queuedInputsDialogChatId = chatId;
+		queueEditorChatId = chatId;
 		queuedInputEditor.begin(entry);
-		queuedInputsDialogOpen = true;
 	}
 
-	function closeQueuedInputsDialog(): void {
-		queuedInputsDialogOpen = false;
-		queuedInputsDialogChatId = null;
+	function closeQueueEditor(): void {
+		queueEditorChatId = null;
 		queuedInputEditor.close();
 	}
 
@@ -588,7 +598,7 @@
 	// Exposes a chat submit function for sibling components (e.g. git review).
 	async function submitToActiveChat(message: string): Promise<boolean> {
 		const chatId = sessions.selectedChatId;
-		if (!chatId) return false;
+		if (!chatId || !allowsConversationalActions(chatId)) return false;
 		try {
 			return isAcceptedConversationSubmission(await controller.submitForChat(chatId, message));
 		} catch {
@@ -597,7 +607,9 @@
 	}
 
 	function appendToActiveDraft(block: string) {
-		return composerState.appendDraftBlock(sessions.selectedChatId ?? '', block);
+		const chatId = sessions.selectedChatId;
+		if (!chatId || !allowsConversationalActions(chatId)) return 'unavailable';
+		return composerState.appendDraftBlock(chatId, block);
 	}
 
 	async function reloadSelectedChat(chatId: string): Promise<void> {
@@ -866,6 +878,10 @@
 			onAgentSettingChange={(descriptor, value) =>
 				controller.handleAgentSettingChange(descriptor, value)}
 			resendCandidates={chatState.resendCandidates}
+			recallIdentity={sessions.selectedChatId && chatState.activeChatId === sessions.selectedChatId
+				? `${sessions.selectedChatId}:${chatState.transcriptViewId}`
+				: null}
+			recallPrompts={recentRecallPrompts(chatState.entries)}
 			onExcludeResendCandidate={(ordinal) => chatState.excludeResendCandidate(ordinal)}
 		/>
 	</div>
@@ -874,41 +890,30 @@
 		<UserMessageNavigatorDialog controller={userMessageNavigator} />
 	{/if}
 
-	{#if queuedInputsDialogOpen}
-		<QueuedInputsDialog
-			open={true}
-			queue={dialogQueue}
+	{#if queueEditorChatId}
+		<QueuedInputEditorDialog
+			chatId={queueEditorChatId}
+			executionKey={JSON.stringify([sessions.byId[queueEditorChatId]?.executorId, sessions.byId[queueEditorChatId]?.agentId])}
 			editor={queuedInputEditor}
-			onClose={closeQueuedInputsDialog}
+			onClose={closeQueueEditor}
+			onFocusComposer={(chatId) => {
+				if (sessions.selectedChatId === chatId && isPresented)
+					composerHost
+						?.querySelector<HTMLElement>('[data-composer-markdown-editor] [role="textbox"], textarea')
+						?.focus({ preventScroll: true });
+			}}
 			onCreate={async (content) => {
-				if (!queuedInputsDialogChatId) return;
-				await controller.createQueueEntryForChat(queuedInputsDialogChatId, content);
+				if (!queueEditorChatId) return;
+				await controller.createQueueEntryForChat(queueEditorChatId, content);
 			}}
 			onReplace={async (entryId, content, expectedRevision) => {
-				if (!queuedInputsDialogChatId) return;
+				if (!queueEditorChatId) return;
 				await controller.replaceQueueEntryForChat(
-					queuedInputsDialogChatId,
+					queueEditorChatId,
 					entryId,
 					content,
 					expectedRevision,
 				);
-			}}
-			onDelete={async (entryId) => {
-				if (!queuedInputsDialogChatId) return;
-				await controller.deleteQueueEntryForChat(queuedInputsDialogChatId, entryId);
-			}}
-			onMove={async (source, target, placement, reorderRevision) => {
-				const chatId = queuedInputsDialogChatId;
-				if (!chatId) return;
-				await controller.moveQueueEntryForChat(chatId, source, target, placement, reorderRevision);
-			}}
-			onPause={async () => {
-				if (!queuedInputsDialogChatId) return;
-				await controller.pauseQueueForChat(queuedInputsDialogChatId);
-			}}
-			onResume={async (pauseId) => {
-				if (!queuedInputsDialogChatId) return;
-				await controller.resumeQueueForChat(queuedInputsDialogChatId, pauseId);
 			}}
 		/>
 	{/if}
@@ -923,6 +928,14 @@
 		onConfirm={() => void reloadDialog.confirm(reloadFromNative)}
 	/>
 	<ExecutorHandoffDialog handoff={controller.executorHandoff} />
+	<ClearChatDialog
+		open={controller.clearHistory.isOpen}
+		targetKind={controller.clearHistory.targetKind}
+		busy={controller.clearHistory.busy}
+		error={controller.clearHistory.error}
+		onCancel={() => controller.clearHistory.cancel()}
+		onConfirm={() => void controller.clearHistory.confirm()}
+	/>
 	<HandoffForkDialog
 		open={controller.handoffForkConfirmation.isOpen}
 		onCancel={() => controller.handoffForkConfirmation.cancel()}

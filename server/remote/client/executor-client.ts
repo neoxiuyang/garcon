@@ -14,13 +14,21 @@ import type { ExecutorRpcMethods, IntegrationManifest } from '../transport/rpc-p
 import type { SessionTransport } from '../transport/session-transport.js';
 import type { WebSocketLink } from '../transport/websocket-link.js';
 import { failureReason } from '../transport/failure-reason.js';
+import { BULK_ACQUIRE_TIMEOUT_MS, EXECUTOR_RECONNECT_GRACE_MS } from '../transport/limits.js';
+import { ExecutorRpcConnection } from '../transport/rpc-connection.js';
+import { RpcAdmissionBudgets } from '../transport/rpc-admission.js';
+import { rpcLane } from '../transport/rpc-routing.js';
+import type { RpcLane } from '../transport/rpc-lane.js';
+import type { BulkConnectionStatus } from '../transport/bulk-connection.js';
 import { createLogger, type Logger } from '../../common/log.js';
+import { ExecutorSessionLostError, reconnectTimedOut } from '../../common/executor-disconnect.js';
 import { unavailableService } from '../../common/unavailable-service.js';
 import { MODEL_DISCOVERY_TIMEOUT_MS } from '../../common/provider-discovery.js';
 import { RemoteFilesService } from './remote-files.js';
 import { RemoteGitServices } from './remote-git.js';
 import { RemoteTerminalService } from './remote-terminals.js';
 import { parseTicketProjectDefault } from '../../../common/ticket-responses.js';
+import type { ExecutorBulkStatus } from '../../../common/executors.js';
 
 export interface RemoteSessionBacking {
   readonly rpc: ExecutorRpc;
@@ -37,6 +45,13 @@ export interface RemoteExecutorInventory {
 export interface HeldCallOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number | null;
+  // Bounds only the wait; see `ExecutorCallOptions`.
+  readonly dispatchDeadline?: number;
+  // Pins the call to one worker instance: a session of another instance fails it
+  // as not dispatched. Cleanup belongs to the instance holding its resource. A
+  // worker restart already fails waiting calls and forgets that instance's
+  // bindings, so this guards the rule for any later caller.
+  readonly instanceId?: string;
 }
 
 export interface HeldSession {
@@ -52,23 +67,25 @@ export interface RemoteSessions {
   // The last installed session. A reconnect to the same worker keeps its
   // identity, capabilities, and manifests.
   latest(): RemoteSessionBacking;
-  acquire(options?: HeldCallOptions): Promise<HeldSession>;
+  acquire(lane: RpcLane, options?: HeldCallOptions): Promise<HeldSession>;
+  // Sends through a held session. A send that provably never left, because its
+  // session retired first, is repeated on the next session of the same worker
+  // within the caller's deadline.
+  send<T>(lane: RpcLane, options: HeldCallOptions | undefined, send: (session: HeldSession) => Promise<T>): Promise<T>;
   call<K extends keyof ExecutorRpcMethods>(
     integrationId: string, method: K, request: ExecutorRpcMethods[K]['request'],
-    options?: RpcCallOptions<ExecutorRpcMethods[K]['result']>,
+    options?: RpcCallOptions<ExecutorRpcMethods[K]['result']> & Pick<HeldCallOptions, 'dispatchDeadline' | 'instanceId'>,
   ): Promise<ExecutorRpcMethods[K]['result']>;
 }
 
 interface SessionWaiter {
+  readonly lane: RpcLane;
   resolve(backing: RemoteSessionBacking): void;
   reject(error: Error): void;
 }
 
 class ExecutorConfigurationError extends Error {}
 
-// Matches the worker relay's grace. Within it, a replacement session resumes
-// transcript bindings; after it, active runs fail as disconnected.
-const EXECUTOR_RECONNECT_GRACE_MS = 3 * 60 * 60 * 1000;
 // A held call keeps up to this much of its deadline for the call itself, so it is
 // not dispatched just before timing out with an unknown outcome.
 const HELD_CALL_BUDGET_MS = 1_000;
@@ -87,22 +104,29 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
   readonly #unsubscribe: () => void;
   #availability: ExecutorAvailability = 'offline';
   #current: RemoteSessionBacking | null = null;
+  #bulkCurrent: RemoteSessionBacking | null = null;
+  #connection: ExecutorRpcConnection | null = null;
+  #bulkStatus: ExecutorBulkStatus = { availability: 'offline', lastError: null };
+  #bulkActivated = false;
+  readonly #bulkListeners = new Set<(status: ExecutorBulkStatus) => void>();
   #latest: RemoteSessionBacking | null = null;
   #candidate: SessionTransport | null = null;
   #initialized = false;
   #instanceId: string | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #waiters = new Set<SessionWaiter>();
-  readonly #parked = new ParkedRpcCalls();
+  readonly #parked = { primary: new ParkedRpcCalls(), bulk: new ParkedRpcCalls() };
+  readonly #admission = new RpcAdmissionBudgets();
+  #bulkReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #reconnectGraceMs: number;
   readonly #log: Logger;
   readonly #sessions: RemoteSessions = {
     latest: () => this.#latestSession(),
-    acquire: (options) => this.#acquire(options),
-    call: async (integrationId, method, request, options) => {
-      const { backing, timeoutMs } = await this.#acquire(options);
-      return backing.rpc.call(integrationId, method, request, { ...options, timeoutMs });
-    },
+    acquire: (lane, options) => this.#acquire(lane, options),
+    send: (lane, options, send) => this.#send(lane, options, send),
+    call: (integrationId, method, request, options) => this.#send(rpcLane(method, request), options, ({ backing, timeoutMs }) => (
+      backing.rpc.call(integrationId, method, request, { ...options, timeoutMs })
+    )),
   };
   readonly #files = new RemoteFilesService(this.#sessions);
   readonly #git = new RemoteGitServices(this.#sessions);
@@ -125,14 +149,25 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
     this.#log = options.logger ?? createLogger('executors');
     this.#unsubscribe = link.onSession((transport) => {
       this.#candidate = transport;
-      const rpc = new ExecutorRpc(transport, { parked: this.#parked });
+      const connection = new ExecutorRpcConnection(link, transport, {
+        parked: this.#parked, admission: this.#admission,
+        bulkFailed: (failure) => {
+          if (Number.isInteger(Math.log2(failure.retries + 1))) this.#log.warn('Executor bulk setup or recovery failed', { executorId: this.id, ...failure });
+        },
+      });
+      this.#connection = connection;
+      const rpc = connection.primary;
       rpc.onTerminal((frame) => this.#terminals.receive(frame, rpc));
-      setupRpc(rpc);
+      connection.onEndpoint(setupRpc);
+      connection.onBulkChanged((status) => {
+        if (this.#connection === connection) this.#changeBulk(status);
+      });
       transport.onFailure(() => {
         rpc.retireUnknown();
         if (this.#availability === 'disposed' || this.#candidate !== transport) return;
         this.#terminals.disconnect();
         this.#current = null;
+        this.#bulkCurrent = null;
         // A candidate that fails while already reconnecting keeps the original deadline.
         if (this.#availability === 'ready') this.#beginReconnecting();
       });
@@ -143,6 +178,8 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
           // so the session's own reason is the one worth reporting.
           this.#log.warn('Executor session setup failed', {
             executorId: this.id, stage: setup.stage, reason: failureReason(transport.channel.failure ?? error),
+            lane: 'primary', primarySessionId: transport.id, sessionId: transport.id,
+            queues: transport.channel.queueSnapshot, ...connection.diagnostics,
           });
           this.reportError(error instanceof ExecutorConfigurationError ? error.message
             : 'Executor initialization failed; check worker configuration and matching builds');
@@ -153,6 +190,13 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
   }
 
   get availability(): ExecutorAvailability { return this.#availability; }
+  get bulkStatus(): ExecutorBulkStatus { return this.#bulkStatus; }
+  get diagnostics() { return this.#connection?.diagnostics ?? null; }
+
+  onBulkChanged(listener: (status: ExecutorBulkStatus) => void): () => void {
+    this.#bulkListeners.add(listener);
+    return () => { this.#bulkListeners.delete(listener); };
+  }
 
   get inventory(): RemoteExecutorInventory | null {
     return !this.#initialized ? null : {
@@ -216,10 +260,14 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
     this.#unsubscribe();
     this.#terminals.disconnect();
     this.#current = null;
-    this.#parked.close();
+    this.#bulkCurrent = null;
+    this.#clearBulkReconnectTimer();
+    this.#parked.primary.close();
+    this.#parked.bulk.close();
     for (const integration of this.#integrations.values()) integration.retire();
     await this.link.dispose();
     this.#listeners.clear();
+    this.#bulkListeners.clear();
   }
 
   async #install(transport: SessionTransport, rpc: ExecutorRpc, setup: { stage: SessionSetupStage }): Promise<void> {
@@ -227,7 +275,7 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
     const { info, integrations } = await rpc.call('', 'executor.describe', null);
     if (info.executorId !== this.id || transport.executorId !== this.id) throw new ExecutorConfigurationError(`Executor identity mismatch: worker serves ${info.executorId}; restart the worker to serve ${this.id}`);
     if (typeof info.projectBasePath !== 'string' || !info.projectBasePath) throw new ExecutorConfigurationError('Executor project base is missing');
-    if (!info.services || (['files', 'git', 'gh', 'terminals'] as const).some(key => typeof info.services[key] !== 'boolean')) throw new ExecutorConfigurationError('Executor machine capabilities are invalid');
+    if (!info.services || (['files', 'git', 'gh', 'terminals', 'directoryCreation'] as const).some(key => typeof info.services[key] !== 'boolean')) throw new ExecutorConfigurationError('Executor service capabilities are invalid');
     const manifests = new Map<string, IntegrationManifest>();
     for (const manifest of integrations) {
       if (manifest.scope.executorId !== info.executorId || manifest.scope.instanceId !== info.instanceId
@@ -288,7 +336,47 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
     this.#current = backing;
     this.#latest = backing;
     this.#setAvailability('ready');
-    for (const waiter of [...this.#waiters]) waiter.resolve(backing);
+    this.#resolveWaiters('primary', backing);
+    this.#connection!.activate();
+  }
+
+  #changeBulk(status: BulkConnectionStatus): void {
+    const previous = this.#bulkCurrent;
+    this.#bulkCurrent = null;
+    if (status.phase === 'ready' && this.#current && this.#connection?.bulk.current) {
+      this.#bulkCurrent = { ...this.#current, rpc: this.#connection.bulk.current };
+      this.#clearBulkReconnectTimer();
+      this.#resolveWaiters('bulk', this.#bulkCurrent);
+    } else if (previous && !this.#bulkReconnectTimer && this.#availability !== 'disposed') {
+      this.#bulkReconnectTimer = setTimeout(() => {
+        this.#bulkReconnectTimer = null;
+        this.link.fenceBulk();
+        this.#parked.bulk.rejectAll();
+      }, this.#reconnectGraceMs);
+      this.#bulkReconnectTimer.unref?.();
+    }
+    let availability: ExecutorBulkStatus['availability'];
+    if (status.phase === 'ready') {
+      this.#bulkActivated = true;
+      availability = 'ready';
+    } else if (status.phase === 'offline') availability = 'offline';
+    else availability = this.#bulkActivated ? 'reconnecting' : 'connecting';
+    let lastError = this.#bulkStatus.lastError;
+    if (availability === 'ready') lastError = null;
+    else if (status.error) lastError = { code: 'EXECUTOR_BULK_UNAVAILABLE', message: failureReason(status.error) };
+    const snapshot = { availability, lastError };
+    if (isDeepStrictEqual(snapshot, this.#bulkStatus)) return;
+    this.#bulkStatus = snapshot;
+    for (const listener of this.#bulkListeners) listener(snapshot);
+  }
+
+  #resolveWaiters(lane: RpcLane, backing: RemoteSessionBacking): void {
+    for (const waiter of [...this.#waiters]) if (waiter.lane === lane) waiter.resolve(backing);
+  }
+
+  #clearBulkReconnectTimer(): void {
+    if (this.#bulkReconnectTimer) clearTimeout(this.#bulkReconnectTimer);
+    this.#bulkReconnectTimer = null;
   }
 
   #candidateRetired(transport: SessionTransport): boolean {
@@ -308,7 +396,9 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
   #abandonBindings(): void {
     this.#clearReconnectTimer();
     for (const integration of this.#integrations.values()) integration.retire();
-    this.#parked.rejectAll();
+    this.#parked.primary.rejectAll();
+    this.#parked.bulk.rejectAll();
+    this.#clearBulkReconnectTimer();
     this.#setAvailability('offline');
   }
 
@@ -328,19 +418,55 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
     return this.#availability === 'ready' || this.#availability === 'reconnecting';
   }
 
-  async #acquire(options: HeldCallOptions = {}): Promise<HeldSession> {
-    const timeoutMs = options.timeoutMs === undefined ? DEFAULT_RPC_TIMEOUT_MS : options.timeoutMs;
-    if (this.#current?.rpc.transport.connected) return { backing: this.#current, timeoutMs };
-    if (!this.#latest || !this.#holdsCalls()) throw new AgentCallError('not-dispatched', `Executor is ${this.#availability}`);
-    if (options.signal?.aborted) throw heldCallCancelled();
-    if (timeoutMs === null) return { backing: await this.#nextSession(options.signal, null), timeoutMs };
-    const reserved = Math.min(HELD_CALL_BUDGET_MS, Math.floor(timeoutMs / 2));
-    const started = performance.now();
-    const backing = await this.#nextSession(options.signal, timeoutMs - reserved);
-    return { backing, timeoutMs: Math.max(reserved, Math.ceil(timeoutMs - (performance.now() - started))) };
+  async #acquire(lane: RpcLane, options: HeldCallOptions = {}): Promise<HeldSession> {
+    const session = await this.#holdSession(lane, options);
+    if (options.instanceId !== undefined && session.backing.info.instanceId !== options.instanceId) {
+      throw new AgentCallError('not-dispatched', 'The executor restarted before the request was sent.');
+    }
+    return session;
   }
 
-  #nextSession(signal: AbortSignal | undefined, timeoutMs: number | null): Promise<RemoteSessionBacking> {
+  async #holdSession(lane: RpcLane, options: HeldCallOptions): Promise<HeldSession> {
+    const timeoutMs = options.timeoutMs === undefined ? DEFAULT_RPC_TIMEOUT_MS : options.timeoutMs;
+    if (options.signal?.aborted) throw heldCallCancelled();
+    const current = lane === 'primary' ? this.#current : this.#bulkCurrent;
+    if (current?.rpc.active) return { backing: current, timeoutMs };
+    if (!this.#latest || !this.#holdsCalls()) throw new AgentCallError('not-dispatched', `Executor is ${this.#availability}`);
+    const dispatchWaitMs = options.dispatchDeadline === undefined ? null : options.dispatchDeadline - performance.now();
+    if (dispatchWaitMs !== null && dispatchWaitMs <= 0) throw reconnectTimedOut();
+    const reserved = timeoutMs === null ? 0 : Math.min(HELD_CALL_BUDGET_MS, Math.floor(timeoutMs / 2));
+    const waitMs = Math.min(timeoutMs === null ? Infinity : timeoutMs - reserved,
+      dispatchWaitMs ?? Infinity, lane === 'bulk' ? BULK_ACQUIRE_TIMEOUT_MS : Infinity);
+    const started = performance.now();
+    const release = this.#admission.outgoing.acquire(lane);
+    try {
+      const backing = await this.#nextSession(lane, options.signal, Number.isFinite(waitMs) ? waitMs : null);
+      return { backing, timeoutMs: timeoutMs === null ? null : Math.max(reserved, Math.ceil(timeoutMs - (performance.now() - started))) };
+    } finally { release(); }
+  }
+
+  async #send<T>(lane: RpcLane, options: HeldCallOptions = {}, send: (session: HeldSession) => Promise<T>): Promise<T> {
+    const timeoutMs = options.timeoutMs === undefined ? DEFAULT_RPC_TIMEOUT_MS : options.timeoutMs;
+    const started = performance.now();
+    const dispatchDeadline = lane === 'bulk'
+      ? Math.min(options.dispatchDeadline ?? Infinity, started + BULK_ACQUIRE_TIMEOUT_MS)
+      : options.dispatchDeadline;
+    let held = { ...options, dispatchDeadline };
+    for (let previous: RemoteSessionBacking | null = null; ;) {
+      const session = await this.#acquire(lane, held);
+      try {
+        return await send(session);
+      } catch (error) {
+        const remaining = timeoutMs === null ? null : Math.ceil(timeoutMs - (performance.now() - started));
+        const unsent = error instanceof ExecutorSessionLostError && error.outcome === 'not-dispatched';
+        if (!unsent || session.backing === previous || (remaining !== null && remaining < 1)) throw error;
+        previous = session.backing;
+        held = { ...options, dispatchDeadline, timeoutMs: remaining, instanceId: session.backing.info.instanceId };
+      }
+    }
+  }
+
+  #nextSession(lane: RpcLane, signal: AbortSignal | undefined, timeoutMs: number | null): Promise<RemoteSessionBacking> {
     const next = Promise.withResolvers<RemoteSessionBacking>();
     const finish = () => {
       this.#waiters.delete(waiter);
@@ -348,6 +474,7 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
       signal?.removeEventListener('abort', cancel);
     };
     const waiter: SessionWaiter = {
+      lane,
       resolve: (backing) => { finish(); next.resolve(backing); },
       reject: (error) => { finish(); next.reject(error); },
     };
@@ -371,8 +498,4 @@ export class RemoteExecutorClient implements ExecutionRuntimeApi {
 
 function heldCallCancelled(): AgentCallError {
   return new AgentCallError('not-dispatched', 'The request was cancelled while the executor reconnected.');
-}
-
-function reconnectTimedOut(): AgentCallError {
-  return new AgentCallError('not-dispatched', 'The executor did not reconnect in time.');
 }

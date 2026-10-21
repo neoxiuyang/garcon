@@ -5,11 +5,11 @@
 	import { onDestroy, untrack } from 'svelte';
 	import { getExecutors, getNotifications } from '$lib/context';
 	import * as Dialog from '$lib/components/ui/dialog';
-	import ProjectPathField from '$lib/components/chat/ProjectPathField.svelte';
-	import ProjectPinnedPathList from '$lib/components/chat/ProjectPinnedPathList.svelte';
+	import ProjectPathField from '$lib/components/project-paths/ProjectPathField.svelte';
+	import ProjectPinnedPathList from '$lib/components/project-paths/ProjectPinnedPathList.svelte';
 	import GitWorktreePickerModal from './GitWorktreePickerModal.svelte';
 	import { GitTargetDialogState } from '$lib/git/targets/git-target-dialog.svelte.js';
-	import { isPinnedProjectPath } from '$lib/chat/project-paths/project-pinned-paths.js';
+	import { isPinnedProjectPath } from '$lib/project-paths/project-pinned-paths.js';
 	import type { GitTargetCandidate } from '$lib/api/git.js';
 	import Folder from '@lucide/svelte/icons/folder';
 	import X from '@lucide/svelte/icons/x';
@@ -60,9 +60,9 @@
 		},
 	});
 	let isUpdatingPinnedProjectPath = $state(false);
-	const isCandidatePinned = $derived(isPinnedProjectPath(pinnedProjectPaths, dialog.trimmedPath));
+	const isCandidatePinned = $derived(isPinnedProjectPath(pinnedProjectPaths, dialog.nonblankPath));
 	const canTogglePinnedProjectPath = $derived(
-		Boolean(dialog.trimmedPath) &&
+		Boolean(dialog.nonblankPath) &&
 			Boolean(onTogglePinnedProjectPath) &&
 			!isUpdatingPinnedProjectPath &&
 			!dialog.isConfirming,
@@ -92,7 +92,7 @@
 	}
 
 	async function togglePinnedProjectPath(): Promise<void> {
-		const path = dialog.trimmedPath;
+		const path = dialog.nonblankPath;
 		if (!path || !onTogglePinnedProjectPath || isUpdatingPinnedProjectPath) return;
 		isUpdatingPinnedProjectPath = true;
 		try {
@@ -187,7 +187,7 @@
 									executors.filesAvailable(executorId),
 								executorId,
 								executorContextKey: executors.pathContextKey(executorId),
-								currentPath: dialog.trimmedPath || projectBasePath,
+								currentPath: dialog.nonblankPath || projectBasePath,
 								basePath: projectBasePath,
 								isMobile,
 								onSelect: (path) => {

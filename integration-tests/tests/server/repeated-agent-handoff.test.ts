@@ -17,6 +17,7 @@ import {
   withIntegrationFixture,
 } from '../../support/integration-fixture.js';
 import { waitForPersistedChat } from '../../support/persisted-chat.js';
+import { rejectionOf } from '../../support/promise-assertions.js';
 
 interface RecordedProviderRequest {
   readonly lastUserText: string;
@@ -116,16 +117,20 @@ describe('repeated agent handoff lifecycle', () => {
         targetAgent.agentId,
         recoverableTargetEpoch,
       );
-      await expect(fixture.client.runDirectChat({
+      expect(await rejectionOf(fixture.client.runDirectChat({
         chatId: blockedChatId,
         content: 'blocked-chat-must-stay-fenced',
         agent: sourceAgent,
-      })).rejects.toMatchObject({
+      }))).toMatchObject({
         status: 409,
         body: { errorCode: 'OWNERSHIP_TRANSFER_PENDING' },
       });
       const blockedHistory = await fixture.client.getMessages(blockedChatId);
       expect(blockedHistory).toEqual(histories[0]);
+      expect(await rejectionOf(fixture.client.post('/api/v1/chats/clear', {
+        chatId: blockedChatId, transcriptViewId: blockedHistory.transcriptViewId, lastOrdinal: blockedHistory.lastOrdinal, target: { kind: 'all' },
+      }))).toMatchObject({ status: 409, body: { errorCode: 'OWNERSHIP_TRANSFER_PENDING' } });
+      expect(await fixture.client.getMessages(blockedChatId)).toEqual(blockedHistory);
       const blockedListing = (await fixture.client.listChats()).sessions.find(
         (chat) => chat.id === blockedChatId,
       );
@@ -183,12 +188,12 @@ describe('repeated agent handoff lifecycle', () => {
       const transcript = await fixture.client.getMessages(chatId);
       const anthropicRequestCount = fixture.fakeProviders.anthropic.requests().length;
 
-      await expect(fixture.client.handoffDirectChat({
+      expect(await rejectionOf(fixture.client.handoffDirectChat({
         chatId,
         content: 'blocked-handoff-input',
         agent: fixture.directAgents.anthropic,
         expectedAgentOwnershipEpoch: before.agentOwnershipEpoch,
-      })).rejects.toMatchObject({
+      }))).toMatchObject({
         status: 409,
         body: { errorCode: 'AGENT_HANDOFF_REQUIRES_IDLE' },
       });

@@ -12,6 +12,8 @@ import type {
   AgentSettings,
   AgentSingleQuery,
   AgentSteering,
+  AgentReadiness,
+  AgentLiteralExecution,
 } from './services.js';
 import type { AgentNativeFork } from './native-fork.js';
 import type {
@@ -29,6 +31,8 @@ import type {
 
 export interface AgentIntegration {
   readonly descriptor: AgentDescriptor;
+  readonly literalExecution: AgentLiteralExecution | null;
+  readonly readiness: AgentReadiness | null;
   readonly attachments: AgentAttachments | null;
   readonly execution: AgentExecutionV5;
   readonly producers: AgentProducers;
@@ -44,6 +48,8 @@ export interface AgentIntegration {
   readonly steering: AgentSteering | null;
   readonly endpoints: AgentEndpoints | null;
   readonly singleQuery: AgentSingleQuery | null;
+  // Imports what a chat's recorded native session held before its transcript
+  // ledger existed; core skips it for a chat that records no native session.
   readonly legacyHistoryImport: AgentHistoryImport | null;
   readonly nativeHistoryImport: AgentHistoryImport | null;
   readonly nativeActivity: AgentNativeActivityProbe | null;

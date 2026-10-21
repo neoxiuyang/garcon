@@ -7,27 +7,20 @@ import {
   type ChatStopIntent,
   type ChatStopOutcome,
 } from '../../../common/chat-types.ts';
-import {
-  type AgentExecutionAdmission,
-  type RunAgentTurnOptions,
-} from '../agents/session-types.js';
+import type { AgentExecutionAdmission, RunAgentTurnOptions } from '../agents/session-types.js';
+import { waitAbortably } from '../../common/abortable-wait.js';
 import { KeyedPromiseLock } from '../../common/keyed-lock.js';
 import { createLogger } from '../../common/log.js';
 import { DomainError } from '../../common/domain-error.js';
 import type { TurnIdentity } from '../lib/turn-identity.js';
 import { QueueExecutionAttempt } from './execution-attempt.ts';
-import {
-  type QueuedTurnFinalizationOutcome,
-} from './turn-finalization-tracker.js';
+import type { QueuedTurnFinalizationOutcome } from './turn-finalization-tracker.js';
 import {
   hasPendingTurnInput,
-  type StoredControlInputEntry,
   type StoredChatExecutionControlState,
 } from './control-state.ts';
 import type { ChatExecutionControlRepository } from './chat-execution-control-repository.ts';
-import {
-  type QueueCommandIdentity,
-} from './chat-execution-control-transitions.ts';
+import type { QueueCommandIdentity } from './chat-execution-control-transitions.ts';
 import {
   executionTurnIdentity,
   type AcceptedDirectInput,
@@ -39,10 +32,13 @@ import {
   type AcceptedSteerInput,
   type AcceptedSteerOutcome,
   type AcceptedQueueEntrySteer,
+  type AcceptedQueueEntrySteerMark,
   type AcceptedQueueEntrySteerOutcome,
+  type AcceptedQueueSteerCreate,
   type AgentTurnRunnerPort,
   type ChatExecutionService,
   type ChatExecutionCoordinatorEvents,
+  type ChatExecutionCoordinatorOptions,
   type ChatExistsResolver,
   type CapturedSteerTarget,
   type ChatIdleCallback,
@@ -51,12 +47,14 @@ import {
   type ExecutionControlUpdatedCallback,
   type ServerControlDisposition,
   type ServerControlInput,
+  type ServerControlOffer,
   type UserInputAdmissionOptions,
   type ProcessingInvalidatedCallback,
   type ProjectAdmissionPort,
   type ProjectUnavailableCallback,
   type QueueCommandMutationResult,
   type QueueDrainOptionsResolver,
+  type QueuedAttachmentAdmissionPort,
   type SessionStoppedCallback,
   type StopActiveTurnResult,
   type TranscriptSnapshotReservation,
@@ -67,11 +65,14 @@ import { QueueDrainer } from './queue-drainer.ts';
 import { ChatExecutionControlOperations } from './chat-execution-control-operations.ts';
 import { ExecutionOwnership } from './execution-ownership.ts';
 import { AcceptedInputHandler } from './accepted-input-handler.ts';
-import { AcceptedInputTranscript } from './accepted-input-transcript.ts';
-import type { AcceptedInputTranscriptPort } from './accepted-input-transcript.ts';
+import { AcceptedInputTranscript, type AcceptedInputTranscriptPort } from './accepted-input-transcript.ts';
 import { SteerInputDelivery } from './steer-input-delivery.ts';
+import { QueuedSteerDelivery } from './queued-steer-delivery.ts';
 import { ControlInputDelivery } from './control-input-delivery.ts';
-import { ControlSteerDelivery } from './control-steer-delivery.ts';
+import { settleAgentTurn } from './turn-terminal-settlement.js';
+import { controlInputBlockedError, serverShuttingDownError, chatNotFoundError } from './execution-errors.js';
+import type { TurnEventMetadata } from '../agents/event-bus.js';
+import type { WorkingDirectorySettlement, WorkingDirectorySettlementPort } from '../projects/working-directory-settlement.js';
 
 export type { QueueCommandIdentity } from './chat-execution-control-transitions.ts';
 export {
@@ -87,15 +88,6 @@ export {
 } from './types.ts';
 
 const logger = createLogger('queue');
-
-interface ChatExecutionCoordinatorOptions {
-  projectAdmission: ProjectAdmissionPort;
-  canDispatch?: (chatId: string) => boolean;
-  isControlInputViewCurrent: (chatId: string, viewId: string) => boolean;
-  unsettledQueueReceiptKeys?: (chatId: string) => ReadonlySet<string>;
-  appendControlReceipt?: (chatId: string, entry: StoredControlInputEntry) => void;
-  selectionAdmissionLock?: KeyedPromiseLock;
-}
 
 export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordinatorEvents> implements ChatExecutionService {
   #locks = new KeyedPromiseLock();
@@ -113,17 +105,18 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
   #acceptedInputHandler: AcceptedInputHandler;
   #acceptedInputTranscript: AcceptedInputTranscript;
   #steerInputDelivery: SteerInputDelivery;
+  #queuedSteers: QueuedSteerDelivery;
   #controlInputDelivery: ControlInputDelivery;
-  #controlSteerDelivery: ControlSteerDelivery;
+  #executionPolicy: (chatId: string) => 'conversation' | 'literal';
+  #workingDirectorySettlement?: WorkingDirectorySettlementPort;
 
   constructor(
-    _workspaceDir: string,
     turnRunner: AgentTurnRunnerPort,
     inputTranscript: AcceptedInputTranscriptPort,
     getDrainOptions: QueueDrainOptionsResolver,
     chatExists: ChatExistsResolver,
     controls: ChatExecutionControlRepository,
-    options: ChatExecutionCoordinatorOptions,
+    options: ChatExecutionCoordinatorOptions & { selectionAdmissionLock?: KeyedPromiseLock },
   ) {
     super();
     if (!turnRunner) throw new Error('ChatExecutionCoordinator requires an agent turn runner');
@@ -136,10 +129,15 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
     if (!options?.projectAdmission) {
       throw new Error('ChatExecutionCoordinator requires project admission');
     }
+    if (!options.attachmentAdmission) {
+      throw new Error('ChatExecutionCoordinator requires attachment admission');
+    }
     const unsettledQueueReceiptKeys = options.unsettledQueueReceiptKeys ?? (() => new Set());
     const appendControlReceipt = options.appendControlReceipt ?? (() => undefined);
     const selectionAdmissionLock = options.selectionAdmissionLock ?? new KeyedPromiseLock();
     this.#turnRunner = turnRunner;
+    this.#executionPolicy = options.executionPolicy ?? (() => 'conversation');
+    this.#workingDirectorySettlement = options.workingDirectorySettlement;
     this.#getDrainOptions = getDrainOptions;
     this.#chatExists = chatExists;
     this.#canDispatch = options.canDispatch ?? (() => true);
@@ -150,9 +148,10 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
       chatExists: (chatId) => this.#chatExists(chatId),
       unsettledQueueReceiptKeys,
       publish: (chatId, control) => {
+        this.#queuedSteers.observe(chatId, control);
         this.emit('execution-control-updated', chatId, control);
       },
-    }, options.projectAdmission);
+    }, options.projectAdmission, options.attachmentAdmission);
     const inputDeliveryOptions = {
       turnRunner: this.#turnRunner,
       ownership: this.#ownership,
@@ -169,16 +168,18 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
       ...inputDeliveryOptions,
       isShuttingDown: () => this.#shuttingDown,
     });
-    const deliverControlSteer = (
-      chatId: string,
-      content: string,
-      viewId: string,
-      target: CapturedSteerTarget,
-    ) => this.#steerInputDelivery.deliverControl(chatId, content, viewId, target);
-    this.#controlSteerDelivery = new ControlSteerDelivery(deliverControlSteer);
+    this.#queuedSteers = new QueuedSteerDelivery({
+      controls: this.#controlOperations,
+      steerInput: this.#steerInputDelivery,
+      resolveContent: options.resolveSteerContent ?? (async ({ content }) => content),
+      canDeliver: (chatId) => !this.#shuttingDown && this.#chatExists(chatId),
+      requestDrain: (chatId, context) => { this.#requestDrain(chatId, context); },
+      trackTask: (task) => { this.#trackDispatch(task); },
+    });
     this.#controlInputDelivery = new ControlInputDelivery({
-      captureTarget: (chatId) => this.#steerInputDelivery.captureControlTarget(chatId),
-      deliverSteer: deliverControlSteer,
+      // Chat ID disclosures hold no chat lock, so their steers keep their own deadlines.
+      captureTarget: (chatId) => this.#steerInputDelivery.captureControlTarget(chatId, null),
+      deliverSteer: (chatId, content, viewId, target) => this.#steerInputDelivery.deliverControl(chatId, content, viewId, target),
       scheduleRun: (chatId, content, viewId, onReserved) => (
         this.#scheduleControlRun(chatId, content, viewId, onReserved)
       ),
@@ -218,6 +219,7 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
       runSelectionAdmissionExclusive: (chatId, operation) =>
         selectionAdmissionLock.runExclusive(`chat:${chatId}`, operation),
       projectAdmission: options.projectAdmission,
+      attachmentAdmission: options.attachmentAdmission,
       callbacks: {
         canDispatch: this.#canDispatch,
         isShuttingDown: () => this.#shuttingDown,
@@ -296,20 +298,19 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
 
   async onAgentTurnTerminal(
     chatId: string,
-    turn: TurnIdentity | undefined,
+    turn: TurnEventMetadata | undefined,
     outcome: 'finished' | 'failed' = 'finished',
-  ): Promise<void> {
-    const attempt = this.#ownership.attempt(chatId);
-    if (!attempt?.matches(turn)) {
-      await this.checkChatIdle(chatId);
-      return;
-    }
-    if (outcome === 'failed' && attempt.entryId) {
-      await this.#controlOperations.pauseAfterDispatchFailure(chatId, attempt.entryId);
-    }
-    this.#retireAttempt(chatId, attempt);
-    this.#invalidateProcessing(chatId);
+  ): Promise<WorkingDirectorySettlement> {
+    return settleAgentTurn({ ownership: this.#ownership, control: this.#controlOperations,
+      workingDirectory: this.#workingDirectorySettlement, executionPolicy: this.#executionPolicy,
+      checkIdle: id => this.checkChatIdle(id), retire: (id, attempt) => {
+        this.#retireAttempt(id, attempt);
+        this.#invalidateProcessing(id);
+      },
+    }, chatId, turn, outcome);
   }
+
+  markRunTerminalCommitted = (chatId: string, runId: string): void => this.#ownership.markRunTerminalCommitted(chatId, runId);
 
   replaceTurnWithTranscriptSnapshotReservation(
     chatId: string,
@@ -351,6 +352,9 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
     }
   }
 
+  // Server wiring calls this once the chat's active run can take steering input.
+  retryQueuedSteers(chatId: string): void { this.#queuedSteers.retry(chatId); }
+
   async readChatExecutionControl(chatId: string): Promise<StoredChatExecutionControlState> {
     return this.#controlOperations.read(chatId);
   }
@@ -360,7 +364,7 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
     content: string,
     command?: QueueCommandIdentity,
   ): Promise<QueueCommandMutationResult & { entry: QueueEntry | null }> {
-    return this.#controlOperations.create(chatId, content, command);
+    return this.#controlOperations.create(chatId, { content, images: [], command });
   }
 
   async replaceChatQueueEntry(
@@ -430,8 +434,8 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
     await this.#acceptedInputHandler.scheduleOperation(input);
   }
 
-  captureSteerTarget(chatId: string): Promise<CapturedSteerTarget | null> {
-    return this.#steerInputDelivery.captureTarget(chatId);
+  captureSteerTarget(chatId: string, deadline: number): Promise<CapturedSteerTarget | null> {
+    return this.#steerInputDelivery.captureTarget(chatId, deadline);
   }
 
   async deliverControlInput(
@@ -442,16 +446,32 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
     signal: AbortSignal,
     onControlRun: (turnId: string) => void,
   ): Promise<void> {
-    return this.#controlInputDelivery.deliver(
-      chatId, content, transcriptViewId, emittingRunId, signal, onControlRun,
-    );
+    return this.#controlInputDelivery.deliver(chatId, content, transcriptViewId, emittingRunId, signal, onControlRun);
   }
 
+  // For callers that hold no chat lock, such as agent command replies, whose
+  // steers keep their own deadlines.
   async deliverServerControlInput(
     chatId: string,
     input: ServerControlInput,
     signal: AbortSignal,
   ): Promise<ServerControlDisposition> {
+    const offer = await this.offerServerControlInput(chatId, input, signal, null);
+    if (offer.kind !== 'after-turn') return offer.kind;
+    await waitAbortably(offer.turnSettled, signal);
+    return this.queueServerControlInput(chatId, input, signal);
+  }
+
+  // Steers server control input into the running turn, or queues it while the chat
+  // is idle or its queue is paused or holds control input. A running turn that
+  // provably did not receive it is returned instead: the caller queues the input
+  // once that turn settles, and need not hold a lock Stop needs meanwhile.
+  async offerServerControlInput(
+    chatId: string,
+    input: ServerControlInput,
+    signal: AbortSignal,
+    deadline: number | null,
+  ): Promise<ServerControlOffer> {
     signal.throwIfAborted();
     if (this.#shuttingDown) throw serverShuttingDownError();
     if (!this.#chatExists(chatId)) throw chatNotFoundError();
@@ -459,22 +479,25 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
     const control = await this.#controlOperations.read(chatId);
     signal.throwIfAborted();
     if (control.pause || control.controlEntries.length > 0) {
-      return this.#enqueueServerControlInput(chatId, input, signal);
+      return { kind: await this.queueServerControlInput(chatId, input, signal) };
     }
 
-    const target = await this.#steerInputDelivery.captureControlTarget(chatId);
-    if (target) {
-      const outcome = await this.#controlSteerDelivery.toCapturedTarget(
-        chatId,
-        input.content,
-        input.transcriptViewId,
-        target,
-        signal,
-      );
-      if (outcome === 'delivered') return 'delivered';
-    }
+    const target = await this.#steerInputDelivery.captureControlTarget(chatId, deadline);
+    if (!target) return { kind: await this.queueServerControlInput(chatId, input, signal) };
+    return this.#controlInputDelivery.offerToCapturedTarget(chatId, input.content, input.transcriptViewId, target, signal);
+  }
 
-    return this.#enqueueServerControlInput(chatId, input, signal);
+  async queueServerControlInput(
+    chatId: string,
+    input: ServerControlInput,
+    signal: AbortSignal,
+  ): Promise<'queued'> {
+    signal.throwIfAborted();
+    if (this.#shuttingDown) throw serverShuttingDownError();
+    if (!this.#chatExists(chatId)) throw chatNotFoundError();
+    await this.#controlOperations.enqueueControl(chatId, input);
+    this.#requestDrain(chatId, 'server control input');
+    return 'queued';
   }
 
   async deliverAcceptedSteer(input: AcceptedSteerInput): Promise<AcceptedSteerOutcome> {
@@ -484,6 +507,10 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
   async deliverAcceptedQueueEntrySteer(input: AcceptedQueueEntrySteer): Promise<AcceptedQueueEntrySteerOutcome> {
     return this.#acceptedInputHandler.steerQueueEntry(input);
   }
+
+  enqueueAcceptedSteer(input: AcceptedQueueSteerCreate) { return this.#acceptedInputHandler.enqueueSteer(input); }
+
+  markAcceptedQueueEntrySteer(input: AcceptedQueueEntrySteerMark) { return this.#acceptedInputHandler.markQueueEntrySteer(input); }
 
   async recoverQueueEntrySteer(chatId: string, entryId: string): Promise<StoredChatExecutionControlState> {
     return this.#acceptedInputHandler.recoverQueueEntrySteer(chatId, entryId);
@@ -673,6 +700,7 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
         chatId,
         new Error('Turn interrupted because the chat was deleted'),
       );
+      this.#queuedSteers.forget(chatId);
       await this.#controlOperations.deleteStored(chatId);
     });
   }
@@ -776,7 +804,8 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
       if (hasPendingTurnInput(control) || control.pause) {
         throw controlInputBlockedError();
       }
-      await this.#projectAdmission.assertAvailable(chatId);
+      // Control runs start in the background, holding no chat lock.
+      await this.#projectAdmission.assertAvailable(chatId, null);
       this.#checkpointDirect(reservation);
       reservation.executionAdmission.signal.throwIfAborted();
       options = {
@@ -810,19 +839,6 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
     this.#trackDispatch(task);
   }
 
-  async #enqueueServerControlInput(
-    chatId: string,
-    input: ServerControlInput,
-    signal: AbortSignal,
-  ): Promise<'queued'> {
-    signal.throwIfAborted();
-    if (this.#shuttingDown) throw serverShuttingDownError();
-    if (!this.#chatExists(chatId)) throw chatNotFoundError();
-    await this.#controlOperations.enqueueControl(chatId, input);
-    this.#requestDrain(chatId, 'server control input');
-    return 'queued';
-  }
-
   #retireAttempt(chatId: string, attempt: QueueExecutionAttempt, reason?: Error): void {
     if (!this.#ownership.retireAttempt(chatId, attempt, reason)) return;
     this.emit('turn-settled', chatId, attempt.identity());
@@ -838,14 +854,29 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
       // settles. Its late finally block has no execution state left to release.
       return;
     }
-    this.#ownership.releaseDirect(reservation);
     const attempt = this.#ownership.attempt(reservation.chatId);
-    if (attempt && outcome !== 'completed' && !this.#turnRunner.isChatRunning(reservation.chatId)) {
-      this.#retireAttempt(reservation.chatId, attempt);
+    let released = false;
+    try {
+      if (outcome === 'failed' && !attempt?.hasTerminalCommit && this.#chatExists(reservation.chatId)
+        && this.#executionPolicy(reservation.chatId) === 'literal') {
+        const turnId = attempt?.identity().turnId;
+        if (turnId) await this.#controlOperations.pauseAfterFailure(reservation.chatId, { kind: 'turn-failed', turnId });
+      }
+    } finally {
+      if (this.#ownership.isDirectCurrent(reservation)) {
+        this.#ownership.releaseDirect(reservation);
+        released = true;
+        // Startup compensation removes the chat before its terminal notification can retire the attempt.
+        const awaitingTerminal = attempt?.hasTerminalCommit && this.#chatExists(reservation.chatId);
+        if (attempt && outcome !== 'completed' && !awaitingTerminal && !this.#turnRunner.isChatRunning(reservation.chatId)) {
+          this.#retireAttempt(reservation.chatId, attempt);
+        }
+        this.#ownership.notifyOwnersChanged();
+        this.#invalidateProcessing(reservation.chatId);
+      }
     }
+    if (!released) return;
     const drainRequested = this.#ownership.hasDrainRequest(reservation.chatId);
-    this.#ownership.notifyOwnersChanged();
-    this.#invalidateProcessing(reservation.chatId);
     if (!this.#chatExists(reservation.chatId) || this.#shuttingDown) return;
     if (outcome !== 'released' || drainRequested) {
       try {
@@ -928,6 +959,7 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
 
   async #performStop(chatId: string): Promise<ChatStopOutcome> {
     const attempt = this.#ownership.attempt(chatId);
+    if (attempt?.hasTerminalCommit) return 'already-idle';
     const interruption = new Error('Turn interrupted by the user');
     if (attempt) this.#ownership.abortAdmission(chatId, interruption);
     try {
@@ -958,21 +990,4 @@ export class ChatExecutionCoordinator extends EventEmitter<ChatExecutionCoordina
     this.#ownership.clearDeletionSuppression(chatId);
     this.#requestDrain(chatId, 'deletion rollback');
   }
-}
-
-function controlInputBlockedError(): DomainError {
-  return new DomainError(
-    'SESSION_BUSY',
-    'Server control input is currently blocked',
-    409,
-    true,
-  );
-}
-
-function serverShuttingDownError(): DomainError {
-  return new DomainError('SERVER_SHUTTING_DOWN', 'The server is shutting down', 503, true);
-}
-
-function chatNotFoundError(): DomainError {
-  return new DomainError('SESSION_NOT_FOUND', 'Session not found', 404);
 }

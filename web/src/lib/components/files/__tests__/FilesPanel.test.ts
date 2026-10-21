@@ -1,9 +1,11 @@
+import { unusedSingletonFactories } from '$lib/workspace/__tests__/unused-singleton-factories';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FileSessionRegistry } from '$lib/files/sessions/file-session-registry.svelte.js';
 import { CommitController } from '$lib/git/commit/commit-controller.svelte.js';
 import { createGitSurfaceTestDeps } from '$lib/git/__tests__/git-surface-test-deps.js';
 import { PullRequestsStore } from '$lib/git/pull-requests/pull-requests-store.svelte.js';
+import { PullRequestReviewsStore } from '$lib/git/pull-requests/pull-request-reviews-store.svelte.js';
 import { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
 import FilesPanelTestHost from './FilesPanelTestHost.svelte';
 import { setFilesPanelTestContext } from './files-panel-test-context.js';
@@ -100,9 +102,10 @@ describe('FilesPanel', () => {
 			const exportDraft = vi.spyOn(fileSessions, 'exportDraft').mockReturnValue(undefined);
 			const gitSurfaceDeps = createGitSurfaceTestDeps();
 			const singletonSurfaces = new SingletonSurfaceRegistry({
+		...unusedSingletonFactories,
 				...gitSurfaceDeps,
 				createCommit: () => new CommitController(gitSurfaceDeps),
-				createPullRequests: () => new PullRequestsStore(),
+				createPullRequests: () => new PullRequestsStore({ reviews: new PullRequestReviewsStore() }),
 			});
 			setFilesPanelTestContext({ fileSessions, singletonSurfaces, notifications, executors });
 			try {
@@ -204,9 +207,10 @@ describe('FilesPanel', () => {
 			const open = vi.spyOn(fileSessions, 'open');
 			const gitSurfaceDeps = createGitSurfaceTestDeps();
 			const singletonSurfaces = new SingletonSurfaceRegistry({
+		...unusedSingletonFactories,
 				...gitSurfaceDeps,
 				createCommit: () => new CommitController(gitSurfaceDeps),
-				createPullRequests: () => new PullRequestsStore(),
+				createPullRequests: () => new PullRequestsStore({ reviews: new PullRequestReviewsStore() }),
 			});
 			const tree = singletonSurfaces.files().tree;
 			tree.navigation = {
@@ -238,7 +242,12 @@ describe('FilesPanel', () => {
 			};
 
 			setFilesPanelTestContext({ fileSessions, singletonSurfaces });
-			render(FilesPanelTestHost, { presentation });
+			tree.showBreadcrumbs = true;
+			const { container } = render(FilesPanelTestHost, { presentation });
+			expect(screen.queryByRole('button', { name: 'Executor: Local' })).toBeNull();
+			expect(container.querySelector('[data-file-tree-breadcrumbs]')?.firstElementChild?.classList.contains('lucide-folder')).toBe(true);
+			tree.showBreadcrumbs = false;
+			await waitFor(() => expect(container.querySelector('[data-file-tree-breadcrumbs]')).toBeNull());
 			await fireEvent.click(screen.getByRole('rowheader', { name: /^file\.ts/ }));
 
 			expect(open).toHaveBeenCalledWith(

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { unusedSingletonFactories } from '$lib/workspace/__tests__/unused-singleton-factories';
 	import { setExecutorsTestContext } from '$lib/executors/__tests__/executors-test-context';
 	setExecutorsTestContext();
 	import { onDestroy, tick, untrack } from 'svelte';
@@ -31,9 +32,10 @@
 	import { createGitSurfaceTestDeps } from '$lib/git/__tests__/git-surface-test-deps.js';
 	import { CommitController } from '$lib/git/commit/commit-controller.svelte.js';
 	import { PullRequestsStore } from '$lib/git/pull-requests/pull-requests-store.svelte.js';
+	import { PullRequestReviewsStore } from '$lib/git/pull-requests/pull-request-reviews-store.svelte.js';
 	import { ChatDraftStore } from '$lib/chat/composer/chat-draft-store.svelte.js';
 	import { createNotificationsStore } from '$lib/stores/notifications.svelte.js';
-	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types';
 	import type { ConversationPanelActions } from '../conversation-panel-actions.js';
 	import type { DrainCursor } from '$lib/ws/connection.svelte';
 	import type { ChatProcessingPresentationRegistry } from '$lib/ws/chat-processing-reconciler.svelte.js';
@@ -56,9 +58,14 @@
 	import { ProjectResolutionStore } from '$lib/workspace/project-resolution-store.svelte.js';
 	import GitBranchSelector from '$lib/components/git/GitBranchSelector.svelte';
 	import type { FocusOwner } from '$lib/workspace/surface-types.js';
+	import type { AgentMetadata } from '$lib/agents/model-catalog-store.svelte.js';
+	import type { ChatDraftAppend } from '$lib/chat/composer/chat-draft-append.js';
 	import { sameFocusOwner } from '$lib/workspace/workspace-presentation-controller.svelte.js';
 
 	interface ConversationWorkspaceEscapeHostProps {
+		executionPolicy?: 'conversation' | 'literal' | null;
+		onRegisterSubmit?: (submit: (message: string) => Promise<boolean>) => void;
+		onRegisterAppendToDraft?: (append: ChatDraftAppend) => void;
 		onPatchActivity?: (chatId: string, timestamp: string) => void;
 		fetchProjectResolution?: ConstructorParameters<typeof ProjectResolutionStore>[0];
 		commit?: CommitController;
@@ -68,6 +75,9 @@
 	}
 
 	let {
+		executionPolicy = 'conversation',
+		onRegisterSubmit,
+		onRegisterAppendToDraft,
 		onPatchActivity,
 		fetchProjectResolution,
 		commit,
@@ -103,9 +113,10 @@
 	setChatDrafts(new ChatDraftStore());
 	const gitDeps = createGitSurfaceTestDeps();
 	const singletonSurfaces = new SingletonSurfaceRegistry({
+		...unusedSingletonFactories,
 		...gitDeps,
 		createCommit: () => commit ?? new CommitController(gitDeps),
-		createPullRequests: () => new PullRequestsStore(),
+		createPullRequests: () => new PullRequestsStore({ reviews: new PullRequestReviewsStore() }),
 	});
 	setSingletonSurfaces(singletonSurfaces);
 	onDestroy(() => singletonSurfaces.destroy());
@@ -188,6 +199,16 @@
 	} as never);
 	setRemoteSettings({} as never);
 	setModelCatalog({
+		getAgent: (id: string): AgentMetadata | null => executionPolicy === null ? null : ({
+			selectionLabel: 'Model',
+			inputFormatByModel: {},
+			id, label: id, executionPolicy, defaultModel: 'sonnet',
+			supportsCompact: false, supportsFork: true, supportsForkAtMessage: true,
+			supportsForkWhileRunning: true, supportsUpdateProjectPath: true, supportsSteering: true,
+			supportsImages: false, fileAttachmentMimeTypes: [], acceptsApiProviderEndpoints: false,
+			supportedProtocols: [], authLoginSupported: false, supportedPermissionModes: [],
+			supportedThinkingModes: [], settings: [], defaultSettings: { ownerId: id, schemaVersion: 1, values: {} },
+		}),
 		forExecutor() {
 			return this;
 		},
@@ -247,6 +268,8 @@
 		focusPreviousTabInFocusedWindow: () => false,
 		focusNextTabInFocusedWindow: () => false,
 		cycleWindowFocus: () => undefined,
+		toggleWindowFullscreen: async () => undefined,
+		isMobile: false,
 		layout: {
 			surface: (surfaceId: string) =>
 				surfaceId === CANONICAL_CHAT_SURFACE_ID
@@ -274,6 +297,7 @@
 		navigation: {} as never,
 		commands: { execute: async () => false, isEnabled: () => false },
 		localSettings: { globalShortcuts: {} } as never,
+		onError: () => undefined,
 	});
 	setWorkspaceCoordinator(workspace as WorkspaceCoordinator);
 	setWorkspaceShortcuts(workspaceShortcuts);
@@ -420,6 +444,8 @@
 	</div>
 {/if}
 <ConversationWorkspace
+	{onRegisterSubmit}
+	{onRegisterAppendToDraft}
 	isVisible={!showTestLayer}
 	isPresented={true}
 	{subagentToolbar}

@@ -1,7 +1,9 @@
 import { effectiveExecutorId, LOCAL_EXECUTOR_ID } from '../../../common/executors.js';
+import type { CreateCarriedContextInput } from '../chats/carryover/context.js';
 import {
   AgentIntegrationError,
   AgentCallError,
+  assertAgentResourceScope,
   type AgentProjectPathUpdatePreparation,
   type AgentSteerResult,
   type AgentSteerTarget,
@@ -25,29 +27,30 @@ import { assertSameApiProviderBoundary } from '../api-providers/endpoint-resolve
 import { getMaxSessions } from '../config.js';
 import { createLogger } from '../../common/log.js';
 import { DomainError, transcriptUnavailableMessage } from '../../common/domain-error.js';
+import { steeringUnsupportedError } from '../chat-execution/steering-errors.js';
 import { ownershipTransferPendingError } from './ownership-transfer-fence.js';
 import type { AgentDirectory } from './directory.js';
 import type { AgentEventBus, TurnEventMetadata } from './event-bus.js';
 import type {
   AgentChatEntry,
   AgentExecutionAdmission,
-  AgentExecutionCommandType,
+  StartSessionOptions,
   AgentSteerOptions,
   ForkedAgentSessionOutcome,
   PrepareProjectPathUpdateRequest,
+  PreparedAgentPrompt,
   RunAgentTurnOptions,
-  StartedAgentSession,
+  NativeForkCleanup,
 } from './session-types.js';
 import { assertExecutionAdmissionOpen } from './session-types.js';
 import { requireAgentChatEntry, toAgentEndpointSelection } from './execution-planning.js';
 import { toAgentChatReference } from './integration-chat-reference.js';
 import type { TranscriptAdoptionService } from '../ledger/adoption.js';
-import { resolveCarryOverOutcome, type CarryOverOutcome } from '../chats/carryover-outcome.js';
+import { resolveCarryOverOutcome, type CarryOverOutcome } from '../chats/carryover/outcome.js';
 import type {
   TranscriptLedgerService,
   TranscriptProducerLease,
 } from '../ledger/service.js';
-import type { TranscriptViewId } from '../ledger/contracts.js';
 import {
   dispatchFailureDetail,
   executionSetupFailure,
@@ -57,6 +60,7 @@ import { operationIdentity, operationMetadata } from './turn-operation.js';
 import { ProducerBindings, type LaunchSettledEvent } from './producer-bindings.js';
 import { retryAfterSessionLoss } from './session-loss-retry.js';
 import { EXECUTOR_DISCONNECTED_BEFORE_START, EXECUTOR_DISCONNECTED_MID_TURN } from '../../common/executor-disconnect.js';
+import { readBefore } from '../../common/interactive-deadline.js';
 const logger = createLogger('agents:runtime-router');
 const EXECUTOR_OUTPUT_GAP_NOTICE = 'Some agent output could not be delivered from the executor. Reload from native history after this turn finishes to recover it.';
 
@@ -73,17 +77,6 @@ export interface AgentRuntimeRouterOptions {
   resolveFileMentions(command: string, projectPath: string, executorId?: string | null, options?: ExecutorCallOptions): Promise<string>;
 }
 
-export interface CreateCarriedContextInput {
-  readonly onCompactionStarted?: () => void;
-  readonly chatId: string;
-  readonly entry: AgentChatEntry;
-  readonly messages: readonly ChatMessage[];
-  readonly transcriptViewId: TranscriptViewId;
-  readonly destinationPrompt: string;
-  readonly clientRequestId: string | null;
-  readonly signal?: AbortSignal;
-}
-
 export interface RunSingleQueryOptions {
   readonly executorId?: string | null;
   readonly agentId: string;
@@ -96,17 +89,6 @@ export interface RunSingleQueryOptions {
   readonly agentSettings?: AgentSettingsEnvelope;
   readonly [key: string]: unknown;
 }
-
-type PreparedPrompt =
-  | { readonly dispatch: false }
-  | {
-      readonly dispatch: true;
-      readonly prompt: string;
-      readonly outboundPrompt: string;
-      readonly attachments: ReturnType<typeof attachments>;
-      readonly excludedOrdinals: ReadonlySet<number>;
-      readonly viewId: TranscriptViewId;
-    };
 
 export class AgentRuntimeRouter {
   readonly #registry: IChatRegistry;
@@ -143,13 +125,20 @@ export class AgentRuntimeRouter {
       this.#ledger.failRun(chatId, runId, error);
     },
     (chatId, lease) => {
-      if (this.#producerLeases.get(chatId)?.lease !== lease) return;
-      const runId = this.#ledger.activeRunId(chatId);
-      if (!runId) return;
-      lease.sink.publish({ type: 'notice', runId, title: 'Output not delivered', content: EXECUTOR_OUTPUT_GAP_NOTICE });
+      if (this.#producerLeases.get(chatId)?.lease !== lease || lease.closed) return;
+      const view = this.#ledger.currentView(chatId);
+      if (!view) return;
+      this.#ledger.appendNotice(chatId, view.viewId, {
+        title: 'Output not delivered', content: EXECUTOR_OUTPUT_GAP_NOTICE, detail: { type: 'publication-gap' },
+      });
     },
     (chatId, lease, agentId, event) => {
       if (this.#producerLeases.get(chatId)?.lease === lease) this.#settleLostLaunch(chatId, agentId, event);
+    },
+    (chatId, lease, runId) => {
+      if (this.#producerLeases.get(chatId)?.lease !== lease) return;
+      if (this.#ledger.activeRunId(chatId) !== runId) return;
+      void this.#events.publishRunSteerable(chatId);
     },
   );
   // Stops requested while a remote executor is unavailable, delivered when it is
@@ -175,22 +164,7 @@ export class AgentRuntimeRouter {
       }
     });
   }
-  async startSession(chatId: string, prompt: string, opts: {
-    onContextPreparation?: (phase: 'compacting-context' | 'starting-agent') => void;
-    images?: RunAgentTurnOptions['images'];
-    model?: string;
-    permissionMode?: RunAgentTurnOptions['permissionMode'];
-    thinkingMode?: RunAgentTurnOptions['thinkingMode'];
-    agentSettings?: AgentSettingsEnvelope;
-    projectPath?: string;
-    clientRequestId?: string;
-    clientMessageId?: string;
-    turnId?: string;
-    commandType?: AgentExecutionCommandType;
-    executionAdmission?: AgentExecutionAdmission;
-    apiProviderId?: string | null;
-    modelEndpointId?: string | null;
-  } = {}): Promise<void> {
+  async startSession(chatId: string, prompt: string, opts: StartSessionOptions = {}): Promise<void> {
     let runId: string | null = null;
     let executionInvoked = false;
     try {
@@ -208,21 +182,22 @@ export class AgentRuntimeRouter {
       const entry = requireAgentChatEntryWithModel(chatId, persistedEntry, opts.model);
       const integration = this.#directory.require(entry.agentId, entry.executorId);
       const selection = this.#resolveExecutionSelection(persistedEntry, entry, opts);
-      await this.#validateEndpoint(integration, selection, opts.executionAdmission?.signal);
+      await this.#validateEndpoint(integration, selection, opts.executionAdmission?.signal, opts.dispatchDeadline);
       const prepared = await this.#preparePrompt(chatId, prompt, opts);
       assertExecutionAdmissionOpen(opts);
       if (!prepared.dispatch) return;
       const operation = operationIdentity(entry, opts, opts.commandType ?? 'chat-start');
-      this.#events.trackTurn(chatId, operationMetadata(operation));
       const producer = this.#producer(chatId);
+      this.#events.trackTurn(chatId, { ...operationMetadata(operation), executionSnapshot: {
+        agentId: entry.agentId, executorId: effectiveExecutorId(entry.executorId), projectPath: entry.projectPath,
+        transcriptViewId: prepared.viewId, producerLease: producer,
+      } });
       runId = this.#beginRun(chatId, operation.turnId);
       assertExecutionAdmissionOpen(opts);
-      const messages = await this.#ledger.conversationMessages(chatId, prepared.excludedOrdinals);
-      assertExecutionAdmissionOpen(opts);
-      const outcome = await this.#createCarriedContext({
+      const outcome = integration.literalExecution ? { kind: 'no-history' as const } : await this.#createCarriedContext({
         chatId,
         entry,
-        messages,
+        readMessages: () => this.#ledger.carryoverMessages(chatId, prepared.excludedOrdinals),
         transcriptViewId: prepared.viewId,
         destinationPrompt: prepared.prompt,
         clientRequestId: opts.clientRequestId ?? null,
@@ -238,22 +213,23 @@ export class AgentRuntimeRouter {
         this.#ledger.appendCarryoverNotice(chatId, prepared.viewId, carryover.notice);
       }
       opts.onContextPreparation?.('starting-agent');
+      const sending = { signal: opts.executionAdmission?.signal, dispatchDeadline: opts.dispatchDeadline };
       const request = {
         ...this.#executionContextV5(chatId, entry, selection, runId, opts),
-        producerBinding: await this.#bindings.bind(integration, chatId, producer, opts.executionAdmission?.signal),
+        producerBinding: await this.#bindings.bind(integration, chatId, producer, sending),
         prompt: prepared.outboundPrompt,
+        submission: prepared.submission,
         attachments: prepared.attachments,
         carriedContext: carryover.context,
       };
       assertExecutionAdmissionOpen(opts);
       this.#endpointResolver.resolveEndpointReference(selection);
       executionInvoked = true;
-      const handle = await this.#launch(chatId, runId, () => integration.execution.start(request, {
-        signal: opts.executionAdmission?.signal,
-      }));
+      const handle = await this.#launch(chatId, runId, () => integration.execution.start(request, sending));
       if (handle) await this.#retainOrAbortHandle(chatId, entry.agentId, runId, handle);
       assertExecutionAdmissionOpen(opts);
-      const updated = this.#registry.updateChat(chatId, {
+      // Literal overrides stay turn-local; a late startup must not change queued input's mode.
+      const updated = integration.literalExecution ? this.#registry.getChat(chatId) : this.#registry.updateChat(chatId, {
         model: selection.model,
         apiProviderId: selection.apiProviderId,
         modelEndpointId: selection.endpointId,
@@ -293,15 +269,19 @@ export class AgentRuntimeRouter {
       if (!prepared.dispatch) return;
       assertExecutionAdmissionOpen(opts);
       const operation = operationIdentity(entry, opts, opts.commandType ?? 'agent-run');
-      this.#events.trackTurn(chatId, operationMetadata(operation));
       const producer = this.#producer(chatId);
+      this.#events.trackTurn(chatId, { ...operationMetadata(operation), executionSnapshot: {
+        agentId: entry.agentId, executorId: effectiveExecutorId(entry.executorId), projectPath: entry.projectPath,
+        transcriptViewId: prepared.viewId, producerLease: producer,
+      } });
       runId = this.#beginRun(chatId, operation.turnId);
       const request = {
         ...this.#executionContextV5(chatId, entry, selection, runId, opts),
-        producerBinding: await this.#bindings.bind(integration, chatId, producer, opts.executionAdmission?.signal),
+        producerBinding: await this.#bindings.bind(integration, chatId, producer, { signal: opts.executionAdmission?.signal }),
         agentSessionId: entry.agentSessionId,
         nativeSession: entry.nativeSession ?? null,
         prompt: prepared.outboundPrompt,
+        submission: prepared.submission,
         attachments: prepared.attachments,
       };
       assertExecutionAdmissionOpen(opts);
@@ -324,6 +304,7 @@ export class AgentRuntimeRouter {
     options: AgentSteerOptions,
     target: AgentSteerTarget | null,
     prepareDelivery: () => Promise<void>,
+    deadline: number | null,
   ): Promise<AgentSteerResult> {
     const entry = requireAgentChatEntry(chatId, this.#registry.getChat(chatId));
     if (!entry.agentSessionId) {
@@ -334,13 +315,7 @@ export class AgentRuntimeRouter {
       };
     }
     const integration = this.#directory.require(entry.agentId, entry.executorId);
-    if (!integration.steering) {
-      throw new DomainError(
-        'OPERATION_UNSUPPORTED',
-        'This agent does not support steering',
-        422,
-      );
-    }
+    if (!integration.steering) throw steeringUnsupportedError();
     await prepareDelivery();
     this.#ledger.takePreparedInput(chatId, options.clientMessageId);
     return integration.steering.steer({
@@ -351,25 +326,28 @@ export class AgentRuntimeRouter {
       target,
       input,
       clientMessageId: options.clientMessageId,
-    });
+    }, { dispatchDeadline: deadline ?? undefined });
   }
 
-  async captureSteerTarget(chatId: string): Promise<AgentSteerTarget | null> {
+  // Returns null only when no turn can take steering input now, so callers can
+  // tell a turn that is not ready yet from an agent that cannot be steered.
+  async captureSteerTarget(chatId: string, deadline: number | null): Promise<AgentSteerTarget | null> {
     const entry = this.#registry.getChat(chatId);
-    if (!entry?.agentSessionId) return null;
+    if (!entry) return null;
     const integration = this.#directory.require(entry.agentId, entry.executorId);
     const steering = integration.steering;
-    if (!steering) return null;
+    if (!steering) throw steeringUnsupportedError();
+    if (!entry.agentSessionId) return null;
     const expectedRunId = this.#ledger.activeRunId(chatId);
     if (!expectedRunId) return null;
-    const producerBinding = await this.#bindings.bind(integration, chatId, this.#producer(chatId));
+    const producerBinding = await this.#bindings.bind(integration, chatId, this.#producer(chatId), { dispatchDeadline: deadline ?? undefined });
     return steering.captureTarget({
       chatId,
       agentSessionId: entry.agentSessionId,
       nativeSession: entry.nativeSession ?? null,
       producerBinding,
       expectedRunId,
-    });
+    }, readBefore(deadline ?? undefined));
   }
 
   async compactSession(chatId: string, opts: {
@@ -413,7 +391,7 @@ export class AgentRuntimeRouter {
       runId = this.#beginRun(chatId, operation.turnId);
       const request = {
         ...this.#executionContextV5(chatId, entry, selection, runId, opts),
-        producerBinding: await this.#bindings.bind(integration, chatId, producer, opts.executionAdmission?.signal),
+        producerBinding: await this.#bindings.bind(integration, chatId, producer, { signal: opts.executionAdmission?.signal }),
         agentSessionId: entry.agentSessionId,
         nativeSession: entry.nativeSession ?? null,
         prompt,
@@ -571,6 +549,7 @@ export class AgentRuntimeRouter {
     permissionOccurrenceId: string,
     decision: PermissionDecisionPayload,
     control: ChatTransientControlAction,
+    deadline: number,
   ): Promise<void> {
     if (!permissionOccurrenceId) throw new Error('Permission occurrence ID is required');
     if (
@@ -590,7 +569,7 @@ export class AgentRuntimeRouter {
       }
       await integration.permissions.respond({
         response: claim.decision.response, decision,
-      });
+      }, { dispatchDeadline: deadline });
     } catch (error) {
       if (error instanceof AgentCallError && error.outcome === 'not-dispatched') {
         this.#ledger.abandonPermissionResolution(claim);
@@ -620,6 +599,7 @@ export class AgentRuntimeRouter {
       const source = requireAgentChatEntry(args.sourceChatId, args.sourceSession);
       const integration = this.#directory.require(source.agentId, source.executorId);
       if (!integration.forking) return null;
+      const scope = { ...integration.producers.scope };
       const selection = this.#endpointResolver.resolveSelection({
         executorId: source.executorId,
         agentId: source.agentId,
@@ -628,6 +608,7 @@ export class AgentRuntimeRouter {
         modelEndpointId: source.modelEndpointId,
       });
       await this.#validateEndpoint(integration, selection, args.signal);
+      assertAgentResourceScope(integration.producers.scope, scope);
       const operation = operationIdentity(source, {}, 'fork-run');
       const sourceReference = toAgentChatReference(
         integration,
@@ -656,10 +637,11 @@ export class AgentRuntimeRouter {
         // when the anchor row carries no provider identity: an empty object
         // reaches the facet's refusal path instead of forking the tip.
         providerMeta: args.messageOrdinal === undefined ? null : args.providerMeta ?? {},
-      });
+      }, { expectedScope: scope });
       if (result.kind === 'unmaterialized') return result;
       return {
         kind: 'materialized',
+        cleanup: { scope, session: result.session },
         session: {
           agentSessionId: result.session.agentSessionId,
           nativeSession: result.session.nativeSession,
@@ -701,10 +683,12 @@ export class AgentRuntimeRouter {
     }
   }
 
-  async discardForkedAgentSession(agentId: string, session: StartedAgentSession, executorId?: string | null): Promise<void> {
-    const forking = this.#directory.require(agentId, executorId).forking;
+  async discardForkedAgentSession(cleanup: NativeForkCleanup): Promise<void> {
+    const integration = this.#directory.require(cleanup.scope.integrationId, cleanup.scope.executorId);
+    assertAgentResourceScope(integration.producers.scope, cleanup.scope);
+    const forking = integration.forking;
     if (!forking) return;
-    await forking.discard(session, new AbortController().signal);
+    await forking.discard(cleanup.session, new AbortController().signal, { expectedScope: cleanup.scope });
   }
 
   async runSingleQuery(
@@ -779,6 +763,7 @@ export class AgentRuntimeRouter {
     integration: ReturnType<AgentDirectory['require']>,
     selection: ReturnType<ApiProviderEndpointResolver['resolveSelection']>,
     signal?: AbortSignal,
+    deadline?: number,
   ): Promise<void> {
     const endpoint = toAgentEndpointSelection(this.#endpointResolver, selection);
     if (!endpoint) return;
@@ -788,14 +773,14 @@ export class AgentRuntimeRouter {
         `Agent integration ${integration.descriptor.id} does not accept API provider endpoints`,
       );
     }
-    await retryAfterSessionLoss(() => endpoints.validate(endpoint, { signal }), signal);
+    await retryAfterSessionLoss(() => endpoints.validate(endpoint, readBefore(deadline, signal)), signal);
   }
 
   async #preparePrompt(
     chatId: string,
     fallbackPrompt: string,
-    opts: Pick<RunAgentTurnOptions, 'clientMessageId' | 'images' | 'executionAdmission'>,
-  ): Promise<PreparedPrompt> {
+    opts: Pick<RunAgentTurnOptions, 'clientMessageId' | 'images' | 'executionAdmission'> & { readonly dispatchDeadline?: number },
+  ): Promise<PreparedAgentPrompt> {
     const composition = this.#ledger.takePreparedInput(chatId, opts.clientMessageId);
     if (composition && !composition.inserted) {
       return { dispatch: false };
@@ -811,10 +796,26 @@ export class AgentRuntimeRouter {
       ? promptRows.flatMap((row) => row.detail.attachments)
       : attachments(opts.images);
     const entry = requireAgentChatEntry(chatId, this.#registry.getChat(chatId));
+    if (this.#directory.require(entry.agentId, entry.executorId).literalExecution) {
+      const source = composition?.input.detail.message.content ?? fallbackPrompt;
+      return {
+        dispatch: true,
+        prompt: source,
+        outboundPrompt: source,
+        attachments: [...preparedAttachments],
+        excludedOrdinals: excluded,
+        viewId,
+        submission: composition ? {
+          clientMessageId: composition.input.detail.clientMessageId,
+          timestamp: composition.input.at,
+          presentation: composition.input.detail.message.presentation,
+        } : undefined,
+      };
+    }
     // The input is already taken, so only the resolution itself is repeated.
     const signal = opts.executionAdmission?.signal;
     const resolvedPrompt = await retryAfterSessionLoss(
-      () => this.#resolveFileMentions(prompt, entry.projectPath, entry.executorId, { signal }), signal,
+      () => this.#resolveFileMentions(prompt, entry.projectPath, entry.executorId, readBefore(opts.dispatchDeadline, signal)), signal,
     );
     return {
       dispatch: true,

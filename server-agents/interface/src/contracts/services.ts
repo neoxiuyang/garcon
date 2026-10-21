@@ -12,6 +12,8 @@ import type {
   AgentSettingsEnvelope,
 } from '@garcon/common/agent-integration';
 import type { AgentModelOption } from '@garcon/common/agents';
+import type { FileAttachmentMimeTypes } from '@garcon/common/attachments';
+import type { InputFormatByModel } from '@garcon/common/input-format';
 import type { ThinkingMode } from '@garcon/common/chat-modes';
 import type { JsonObject } from '@garcon/common/json';
 import type { SlashCommand } from '@garcon/common/slash-commands';
@@ -22,8 +24,26 @@ import type {
 import type { AgentNativeSessionRef } from './transcript.js';
 import type { AgentProducerBinding, AgentResourceRef, ExecutorCallOptions } from './resources.js';
 
+// Executes the accepted source without conversational preparation.
+export interface AgentLiteralExecution {
+  readonly selectionLabel: string;
+  readonly inputFormatByModel: InputFormatByModel;
+}
+
+export interface AgentReadiness {
+  status(signal: AbortSignal): Promise<{
+    readonly ready: boolean;
+    readonly reason: string;
+  }>;
+}
+
 export interface AgentCatalog {
-  snapshot(request: { readonly strict: boolean; readonly signal: AbortSignal }): Promise<{
+  snapshot(request: {
+    readonly strict: boolean;
+    readonly signal: AbortSignal;
+    readonly timeoutMs?: number;
+    readonly dispatchDeadline?: number;
+  }): Promise<{
     readonly models: readonly AgentModelOption[];
     readonly defaultModel: string;
     readonly requiresStrictModelDiscovery: boolean;
@@ -32,7 +52,12 @@ export interface AgentCatalog {
 }
 
 export interface AgentAttachments {
-  readonly fileMimeTypes: readonly string[];
+  // Non-image file types the agent accepts, or 'any' when it reads
+  // attachments from disk with its own tools.
+  readonly fileMimeTypes: FileAttachmentMimeTypes;
+  // Largest text attachment the agent receives whole, or null when it reads
+  // text attachments in full however large they are.
+  readonly inlineTextMaxBytes: number | null;
 }
 
 export interface AgentSettings {

@@ -23,10 +23,10 @@ import {
   parseChatExecutionControlState,
   parseExecutionControlServerInstanceId,
 } from './chat-execution-control';
-import type { RemoteSettingsSnapshot } from './settings';
 import { parseExecutors, type ExecutorSnapshot } from './executors';
 import type { ErrorCode } from './error-codes';
-import { normalizeRemoteSettingsSnapshot } from './settings';
+import { parseRevisionInvalidation, type RevisionInvalidationMessage } from './ws-revision-invalidations';
+import { normalizeRemoteSettingsSnapshot, type RemoteSettingsSnapshot } from './settings';
 import {
   isScheduledPromptsInvalidationReason,
   type ScheduledPromptsInvalidationReason,
@@ -334,6 +334,7 @@ export const CHAT_LIST_INVALIDATION_REASONS = [
   'chats-reordered',
   'agent-handoff',
   'execution-settings-updated',
+  'metadata-repaired',
 ] as const;
 
 export type ChatListInvalidationReason =
@@ -352,7 +353,7 @@ export class ChatListRefreshRequestedMessage {
   readonly type = 'chat-list-refresh-requested' as const;
   constructor(
     public reason: ChatListInvalidationReason,
-    public chatId: string,
+    public chatId: string | null,
   ) {}
 }
 
@@ -362,11 +363,6 @@ export class ChatBoardsInvalidatedMessage {
     public revision: number,
     public reason: ChatBoardInvalidationReason,
   ) {}
-}
-
-export class TicketsInvalidatedMessage {
-  readonly type = 'tickets-invalidated' as const;
-  constructor(public revision: number) {}
 }
 
 export class SettingsChangedMessage {
@@ -479,7 +475,7 @@ export type ServerWsMessage =
   | ChatReadUpdatedV1Message
   | ChatListRefreshRequestedMessage
   | ChatBoardsInvalidatedMessage
-  | TicketsInvalidatedMessage
+  | RevisionInvalidationMessage
   | SettingsChangedMessage
   | ApiProvidersInvalidatedMessage
   | ExecutorsChangedMessage
@@ -498,8 +494,11 @@ function str(v: unknown): string {
 
 function requiredStr(v: unknown): string | null {
   if (typeof v !== 'string') return null;
-  const trimmed = v.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  return v.trim() || null;
+}
+
+function requiredPath(v: unknown): string | null {
+  return typeof v === 'string' && v.trim().length > 0 ? v : null;
 }
 
 function nonNegativeInt(v: unknown): number | null {
@@ -563,12 +562,6 @@ function chatProcessingSnapshotResult(value: unknown): ChatProcessingSnapshotRes
   }
 
   return { outcome: 'snapshot', chats };
-}
-
-function parseChatListInvalidationReason(
-  v: unknown,
-): ChatListInvalidationReason | null {
-  return isChatListInvalidationReason(v) ? v : null;
 }
 
 export function parseServerWsMessage(
@@ -772,9 +765,9 @@ export function parseServerWsMessage(
     }
     case 'chat-project-path-updated': {
       const chatId = requiredStr(data.chatId);
-      const projectPath = requiredStr(data.projectPath);
-      const effectiveProjectKey = requiredStr(data.effectiveProjectKey);
-      const previousProjectPath = requiredStr(data.previousProjectPath);
+      const projectPath = requiredPath(data.projectPath);
+      const effectiveProjectKey = requiredPath(data.effectiveProjectKey);
+      const previousProjectPath = requiredPath(data.previousProjectPath);
       return chatId && projectPath && effectiveProjectKey && previousProjectPath
         ? new ChatProjectPathUpdatedMessage(
             chatId,
@@ -897,9 +890,13 @@ export function parseServerWsMessage(
         : null;
     }
     case 'chat-list-refresh-requested': {
-      const reason = parseChatListInvalidationReason(data.reason);
+      if (!isChatListInvalidationReason(data.reason)) return null;
+      const reason = data.reason;
+      if (reason === 'metadata-repaired') {
+        return data.chatId === null ? new ChatListRefreshRequestedMessage(reason, null) : null;
+      }
       const chatId = requiredStr(data.chatId);
-      return reason && chatId
+      return chatId
         ? new ChatListRefreshRequestedMessage(reason, chatId)
         : null;
     }
@@ -918,11 +915,9 @@ export function parseServerWsMessage(
         ? new ChatBoardsInvalidatedMessage(revision, reason)
         : null;
     }
-    case 'tickets-invalidated': {
-      if (Object.keys(data).length !== 2 || !Object.hasOwn(data, 'revision')) return null;
-      const revision = nonNegativeInt(data.revision);
-      return revision !== null ? new TicketsInvalidatedMessage(revision) : null;
-    }
+    case 'tickets-invalidated':
+    case 'pull-request-reviews-invalidated':
+      return parseRevisionInvalidation(data);
     case 'settings-changed': {
       const settings = normalizeRemoteSettingsSnapshot(data.settings);
       return settings ? new SettingsChangedMessage(settings) : null;

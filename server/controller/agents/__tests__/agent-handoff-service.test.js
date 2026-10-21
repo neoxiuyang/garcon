@@ -1,5 +1,6 @@
-import { describe, expect, it, mock } from 'bun:test';
+import { describe, expect, it, mock, spyOn } from 'bun:test';
 import crypto from 'node:crypto';
+import { INTERACTIVE_EXECUTOR_WAIT_MS, SENT_READ_GRACE_MS } from '../../../common/interactive-deadline.ts';
 import { AgentHandoffService } from '../agent-handoff-service.ts';
 import { AgentDirectory } from '../directory.ts';
 import { IntegrationRegistry } from '../../../runtime/agents/integration-registry.ts';
@@ -94,6 +95,39 @@ function installFakeTimers() {
 }
 
 describe('AgentHandoffService', () => {
+  it('rejects literal destinations during resolution without changing ownership', async () => {
+    const deps = targetResolutionDeps();
+    deps.integrations.get('target-agent').literalExecution = { selectionLabel: 'Runtime', inputFormatByModel: {} };
+    const service = createService(deps);
+    await expect(service.resolveTarget({ chat: sourceChat(), handoff: handoff(), deadline: Date.now() + 10_000 }))
+      .rejects.toMatchObject({ code: 'VALIDATION_FAILED', status: 422 });
+  });
+
+  it.each(['before-preparation', 'during-compaction'])('fences a destination that becomes literal %s', async (when) => {
+    const current = sourceChat();
+    const calls = [];
+    const deps = targetResolutionDeps();
+    const destination = deps.integrations.get('target-agent');
+    if (when === 'before-preparation') destination.literalExecution = { selectionLabel: 'Runtime', inputFormatByModel: {} };
+    const ownership = handoffState(current, calls).ownership;
+    const service = createService({
+      ...deps, registry: { getChat: () => current }, ownership, ledger: ledgerState(calls),
+      carryover: { planFor: async () => {
+        destination.literalExecution = { selectionLabel: 'Runtime', inputFormatByModel: {} };
+        return { kind: 'no-history' };
+      } },
+      reopenProducer: () => calls.push('reopen'),
+    });
+    await expect(service.createPreparation({ chatId: 'chat', clientRequestId: 'request-1',
+      handoff: handoff(), source: current, target: target(), command: 'continue',
+    }).prepare(context())).rejects.toMatchObject({ code: 'VALIDATION_FAILED', status: 422 });
+    expect(current.agentId).toBe('source-agent');
+    expect(ownership.pendingHandoffs()).toEqual([]);
+    expect(calls).not.toContain('decision');
+    if (when === 'before-preparation') expect(calls).toEqual([]);
+    else expect(calls.at(-1)).toBe('reopen');
+  });
+
   it('preserves delayed control input on the source when it arrives before a promptless decision', async () => {
     const current = sourceChat();
     const calls = [];
@@ -101,10 +135,11 @@ describe('AgentHandoffService', () => {
     const decisionReached = Promise.withResolvers();
     const release = Promise.withResolvers();
     const repository = new InMemoryChatExecutionControlRepository('test-instance');
-    const coordinator = new ChatExecutionCoordinator('/unused', {
+    const coordinator = new ChatExecutionCoordinator({
       captureSteerTarget: () => null, isChatRunning: () => false,
     }, {}, () => ({}), () => true, repository, {
       projectAdmission: { assertAvailable: async () => {} },
+      attachmentAdmission: { assertSupported: () => {} },
       isControlInputViewCurrent: () => true,
     });
     const snapshot = coordinator.reserveTranscriptSnapshot('chat');
@@ -160,12 +195,51 @@ describe('AgentHandoffService', () => {
       ...targetResolutionDeps(), inspectProject,
       integrations: { get: getIntegration, require: () => { throw new Error('Unexpected readiness recheck during resolution'); } },
     });
-    await expect(service.resolveTarget({ chat: current, handoff: request })).resolves.toMatchObject({
+    const deadline = performance.now() + 20_000;
+    await expect(service.resolveTarget({ chat: current, handoff: request, deadline })).resolves.toMatchObject({
       agentId: current.agentId, executorId, projectPath: '/destination/canonical',
     });
-    expect(inspectProject).toHaveBeenCalledWith('/destination/alias', executorId);
+    expect(inspectProject).toHaveBeenCalledWith('/destination/alias', executorId, expect.objectContaining({ dispatchDeadline: deadline }));
     expect(getIntegration).toHaveBeenCalledTimes(1);
     expect(current.agentSessionId).toBe('source-session');
+  });
+
+  it('bounds its executor checks by one interactive deadline', async () => {
+    let now = 1_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const request = new AbortController();
+      const inspectProject = mock(async (projectPath) => { now += 5_000; return { kind: 'available', effectiveProjectKey: projectPath }; });
+      const getAgentCatalogEntry = mock(async () => {
+        now += 5_000;
+        return { supportedPermissionModes: ['default'], supportedThinkingModes: ['none'] };
+      });
+      const validate = mock(async () => {});
+      const deps = targetResolutionDeps();
+      const withEndpoints = (agentId) => ({ ...integration(agentId), endpoints: { validate } });
+      const service = createService({
+        ...deps, inspectProject, catalog: { getAgentCatalogEntry },
+        integrations: { get: withEndpoints, require: withEndpoints },
+        endpointResolver: {
+          ...deps.endpointResolver,
+          resolveSelection: ({ model }) => ({ model, apiProviderId: 'provider', endpointId: 'endpoint', protocol: 'openai-chat', isLocal: false }),
+          resolveEndpointReference: () => ({ apiProvider: { label: 'Provider', revision: 1 }, endpoint: { baseUrl: 'https://provider.test' } }),
+        },
+      });
+      const deadline = now + INTERACTIVE_EXECUTOR_WAIT_MS;
+      await service.resolveTarget({ chat: sourceChat(), handoff: handoff(), signal: request.signal, deadline });
+      expect([
+        inspectProject.mock.calls[0][2], getAgentCatalogEntry.mock.calls[0][1], validate.mock.calls[0][1],
+      ]).toEqual([
+        { signal: request.signal, dispatchDeadline: deadline, timeoutMs: INTERACTIVE_EXECUTOR_WAIT_MS + SENT_READ_GRACE_MS },
+        expect.objectContaining({
+          signal: request.signal, dispatchDeadline: deadline, timeoutMs: INTERACTIVE_EXECUTOR_WAIT_MS - 5_000 + SENT_READ_GRACE_MS,
+        }),
+        { signal: request.signal, dispatchDeadline: deadline, timeoutMs: INTERACTIVE_EXECUTOR_WAIT_MS - 10_000 + SENT_READ_GRACE_MS },
+      ]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('fails destination validation without changing source ownership', async () => {
@@ -426,7 +500,7 @@ describe('AgentHandoffService', () => {
 
     expect(state.ownership.decideHandoff).toHaveBeenCalledTimes(2);
     expect(ledger.checkpointForHandoff).toHaveBeenCalledTimes(2);
-    expect(ledger.conversationMessages).not.toHaveBeenCalled();
+    expect(ledger.carryoverMessages).not.toHaveBeenCalled();
     expect(planFor).not.toHaveBeenCalled();
     expect(deposit).not.toHaveBeenCalled();
   });
@@ -860,12 +934,15 @@ describe('AgentHandoffService', () => {
     }
   });
 
-  it('recovers every durable handoff through the ledger boundary', async () => {
+  it('recovers durable handoffs even when the destination now requires literal execution', async () => {
     const current = sourceChat();
     const calls = [];
     const state = handoffState(current, calls);
     state.setIntent(persistedIntent());
+    const deps = targetResolutionDeps();
+    deps.integrations.require('target-agent').literalExecution = {};
     const service = createService({
+      ...deps,
       registry: { getChat: () => current },
       ownership: state.ownership,
       ledger: ledgerState(calls),
@@ -1401,7 +1478,7 @@ function ledgerState(calls) {
       calls.push('checkpoint');
       return { viewId: 'view-1', ordinal: 7 };
     }),
-    conversationMessages: mock(() => {
+    carryoverMessages: mock(() => {
       calls.push('messages');
       return [];
     }),

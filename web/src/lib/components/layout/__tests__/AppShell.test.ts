@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tick } from 'svelte';
 import {
 	AppShellBreakpointWorkspace,
 	AppShellLocalSettingsState,
@@ -13,6 +14,8 @@ import { WorkspaceInteractionGate } from '$lib/workspace/workspace-interaction-g
 import { page } from '$lib/mocks/app/state';
 import type { WorkspaceCoordinator } from '$lib/workspace/workspace-coordinator.svelte.js';
 import type { TicketsController } from '$lib/tickets/catalog/tickets-controller.svelte.js';
+import { NotificationsStore } from '$lib/stores/notifications.svelte.js';
+import type { WorkbenchCommandRegistry } from '$lib/workspace/workbench-commands.svelte.js';
 import { searchNavigationPort } from './app-shell-search-navigation-test-port.js';
 
 const testContext = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
@@ -40,10 +43,12 @@ vi.mock('$lib/context', () => ({
 	getSidebarSearch: () => testContext.current?.sidebarSearch,
 	getTerminalRegistry: () => testContext.current?.terminals,
 	getWorkspaceCoordinator: () => testContext.current?.workspace,
+	getWorkbenchCommands: () => testContext.current?.commands,
 	getSingletonSurfaces: () => testContext.current?.singletons,
 	getTransientLayers: () => testContext.current?.transientLayers,
 	getWs: () => testContext.current?.ws,
 	setChatDrafts: chatDraftContext.set,
+	setNewChatPromptDrafts: vi.fn(),
 }));
 
 vi.mock('$lib/components/workspace/WorkspaceRoot.svelte', async () => ({
@@ -61,7 +66,7 @@ vi.mock('$lib/components/workspace/BottomTabBar.svelte', async () => ({
 vi.mock('$lib/components/shared/NotificationHost.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
-vi.mock('../../chat/NewChatDialog.svelte', async () => ({
+vi.mock('../../chat/new-chat/NewChatDialog.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
 vi.mock('../../files/FileDirtyUnloadGuard.svelte', async () => ({
@@ -85,7 +90,7 @@ vi.mock('$lib/components/chat/ShareChatDialog.svelte', async () => ({
 vi.mock('$lib/components/sidebar/SidebarTagDialog.svelte', async () => ({
 	default: (await import('./AppShellGenericStub.svelte')).default,
 }));
-vi.mock('$lib/components/sidebar/SidebarSearchDialogs.svelte', async () => ({
+vi.mock('$lib/components/sidebar/search/SidebarSearchDialogs.svelte', async () => ({
 	default: (await import('./AppShellSearchDialogsStub.svelte')).default,
 }));
 
@@ -165,6 +170,11 @@ function installContext(): AppShellBreakpointWorkspace {
 	vi.spyOn(appShell, 'requestComposerFocus');
 	vi.spyOn(appShell, 'requestSidebarRecenterToSelected');
 	const transientLayers = new TransientLayerRegistry(new WorkspaceInteractionGate());
+	const notifications = new NotificationsStore();
+	vi.spyOn(notifications, 'error');
+	vi.spyOn(notifications, 'info');
+	vi.spyOn(notifications, 'hasKey');
+	vi.spyOn(notifications, 'dismissKey');
 	let selectedChatId: string | null = null;
 	const sessions = {
 		orderedChats: [],
@@ -192,6 +202,11 @@ function installContext(): AppShellBreakpointWorkspace {
 	};
 	testContext.current = {
 		workspace,
+		commands: {
+			registerChatNavigation: vi.fn<WorkbenchCommandRegistry['registerChatNavigation']>(
+				() => () => undefined,
+			),
+		} satisfies Pick<WorkbenchCommandRegistry, 'registerChatNavigation'>,
 		transientLayers,
 		navigation: {
 			onNavigateChatAboveRequested: noOpSubscription,
@@ -212,12 +227,7 @@ function installContext(): AppShellBreakpointWorkspace {
 		remoteSettings: { snapshot: null },
 		minuteClock: { currentTime: new Date('2025-01-02T00:00:00.000Z') },
 		terminals: { orderedSessions: [] },
-		notifications: {
-			error: vi.fn(),
-			info: vi.fn(),
-			hasKey: vi.fn(() => false),
-			dismissKey: vi.fn(),
-		},
+		notifications,
 		sidebarSearch: { filteredChats: [], allKnownTags: [], resetDialogs: vi.fn() },
 		projectCollapse: { collapsedProjectKeys: new Set<string>() },
 		ghCapability: { available: true },
@@ -253,6 +263,64 @@ describe('AppShell responsive workspace binding', () => {
 		searchNavigationPort.open.mockClear();
 		searchNavigationPort.cancel.mockClear();
 	});
+
+	it.each(['pageshow', 'visibilitychange', 'resize'])(
+		'restores CSS viewport sizing on %s without a visual viewport event',
+		async (resumeEvent) => {
+			setViewportWidth(390, false);
+			vi.stubGlobal('innerHeight', 800);
+			const viewport = Object.assign(new EventTarget(), {
+				height: 756,
+				offsetTop: 0,
+			}) satisfies Pick<
+				VisualViewport,
+				'height' | 'offsetTop' | 'addEventListener' | 'removeEventListener'
+			>;
+			vi.stubGlobal('visualViewport', viewport);
+			const removeListener = vi.spyOn(viewport, 'removeEventListener');
+			installContext();
+			const appShell = testContext.current!.appShell as AppShellStore;
+			appShell.keyboardHeight = 123;
+			const view = render(AppShell);
+			const style = document.documentElement.style;
+
+			await waitFor(() => expect(appShell.keyboardHeight).toBe(0));
+			expect(style.getPropertyValue('--app-height')).toBe('');
+			expect(style.getPropertyValue('--app-viewport-offset-top')).toBe('');
+			expect(style.getPropertyValue('--app-viewport-center-y')).toBe('');
+
+			viewport.height = 500;
+			viewport.offsetTop = 120;
+			viewport.dispatchEvent(new Event('resize'));
+			await waitFor(() => expect(style.getPropertyValue('--app-height')).toBe('500px'));
+			expect(style.getPropertyValue('--app-viewport-offset-top')).toBe('120px');
+			expect(style.getPropertyValue('--app-viewport-center-y')).toBe('370px');
+			expect(appShell.keyboardHeight).toBe(300);
+
+			vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+			document.dispatchEvent(new Event('visibilitychange'));
+			viewport.height = 756;
+			viewport.offsetTop = 0;
+			vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+			const eventTarget = resumeEvent === 'visibilitychange' ? document : window;
+			eventTarget.dispatchEvent(new Event(resumeEvent));
+			await waitFor(() => expect(style.getPropertyValue('--app-height')).toBe(''));
+			expect(style.getPropertyValue('--app-viewport-offset-top')).toBe('');
+			expect(style.getPropertyValue('--app-viewport-center-y')).toBe('');
+			expect(appShell.keyboardHeight).toBe(0);
+
+			viewport.height = 500;
+			viewport.dispatchEvent(new Event('scroll'));
+			await waitFor(() => expect(style.getPropertyValue('--app-height')).toBe('500px'));
+			view.unmount();
+			expect(removeListener).toHaveBeenCalledWith('resize', expect.any(Function));
+			expect(removeListener).toHaveBeenCalledWith('scroll', expect.any(Function));
+			expect(style.getPropertyValue('--app-height')).toBe('');
+			expect(style.getPropertyValue('--app-viewport-offset-top')).toBe('');
+			expect(style.getPropertyValue('--app-viewport-center-y')).toBe('');
+			expect(appShell.keyboardHeight).toBe(0);
+		},
+	);
 
 	it('waits for the dialog close update and only opens the newest selection', async () => {
 		installContext();
@@ -580,6 +648,55 @@ describe('AppShell responsive workspace binding', () => {
 		expect(chatNavigation.gotoChat).toHaveBeenCalledOnce();
 	});
 
+	it.each(['resolve', 'reject'] as const)(
+		'ignores pending chat placement %s after unmount',
+		async (outcome) => {
+			const workspace = installContext();
+			const pending =
+				Promise.withResolvers<Awaited<ReturnType<typeof workspace.showChatInCurrentWindow>>>();
+			const place = workspace.showChatInCurrentWindow.bind(workspace);
+			vi.spyOn(workspace, 'showChatInCurrentWindow').mockReturnValue(pending.promise);
+			const appShell = testContext.current?.appShell as AppShellStore;
+			const focus = vi.spyOn(appShell, 'requestComposerFocus');
+			const sessions = testContext.current?.sessions as {
+				setSelectedChatId: ReturnType<typeof vi.fn>;
+			};
+			const notifications = testContext.current?.notifications as {
+				error: ReturnType<typeof vi.fn>;
+			};
+			const view = render(AppShell);
+			await fireEvent.click(screen.getByRole('button', { name: 'Select test chat' }));
+			view.unmount();
+			sessions.setSelectedChatId.mockClear();
+			if (outcome === 'resolve') pending.resolve(await place('chat-test'));
+			else pending.reject(new Error('Late placement failure'));
+			await pending.promise.catch(() => undefined);
+			await Promise.resolve();
+			expect(sessions.setSelectedChatId).not.toHaveBeenCalled();
+			expect(chatNavigation.gotoChat).not.toHaveBeenCalled();
+			expect(focus).not.toHaveBeenCalled();
+			expect(notifications.error).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([
+		{ label: 'Chat', method: 'focusChat' },
+		{ label: 'Files', method: 'focusMobileSingleton' },
+		{ label: 'Git', method: 'focusMobileSingleton' },
+		{ label: 'Terminal', method: 'focusMostRecentTerminalOrCreate' },
+	] as const)('reports failed mobile $label navigation', async ({ label, method }) => {
+		const workspace = installContext();
+		workspace.isMobile = true;
+		setViewportWidth(390, false);
+		vi.spyOn(workspace, method).mockRejectedValue(new Error('Unable to focus view'));
+		const notifications = testContext.current?.notifications as { error: ReturnType<typeof vi.fn> };
+		render(AppShell);
+		await fireEvent.click(screen.getByRole('button', { name: `Select ${label} tab` }));
+		await waitFor(() =>
+			expect(notifications.error).toHaveBeenCalledExactlyOnceWith('Unable to focus view'),
+		);
+	});
+
 	it('reorders one mounted desktop chat list when its dock side changes', async () => {
 		installContext();
 		render(AppShell);
@@ -672,6 +789,90 @@ describe('AppShell responsive workspace binding', () => {
 			).toBe('false'),
 		);
 	});
+
+	it.each(['left', 'right'] as const)(
+		'retains an interactive %s sidebar during multi-window fullscreen',
+		async (dock) => {
+			const workspace = installContext();
+			const localSettings = testContext.current?.localSettings as AppShellLocalSettingsState;
+			localSettings.fullscreenCoversSidebar = false;
+			localSettings.chatListDock = dock;
+			render(AppShell);
+			const chatList = document.querySelector<HTMLElement>('[data-workspace-chat-list]');
+			const panel = document.querySelector<HTMLElement>('[data-workspace-chat-list-panel]');
+			const selectChat = screen.getByRole('button', { name: 'Select test chat' });
+
+			await workspace.enterWindowFullscreen('window-main');
+			await tick();
+			await waitFor(() => expect(chatList?.getAttribute('aria-hidden')).toBe('false'));
+			expect(workspace.windowCount).toBe(2);
+			expect(chatList?.style.width).toBe('320px');
+			expect(chatList?.inert).toBe(false);
+			expect(panel?.inert).toBe(false);
+			expect(chatList?.classList.contains(dock === 'left' ? 'order-first' : 'order-last')).toBe(true);
+			selectChat.focus();
+			expect(document.activeElement).toBe(selectChat);
+			await fireEvent.click(selectChat);
+			expect(workspace.showChatCalls).toBe(1);
+			expect(workspace.layout.snapshot.fullscreenWindowId).toBe('window-main');
+
+			localSettings.sidebarWidth = 360;
+			await waitFor(() => expect(chatList?.style.width).toBe('360px'));
+			localSettings.fullscreenCoversSidebar = true;
+			await waitFor(() => expect(chatList?.getAttribute('aria-hidden')).toBe('true'));
+			expect(chatList?.inert).toBe(true);
+			expect(chatList?.style.width).toBe('0px');
+			localSettings.fullscreenCoversSidebar = false;
+			await waitFor(() => expect(chatList?.getAttribute('aria-hidden')).toBe('false'));
+			await workspace.exitWindowFullscreen('window-main');
+			expect(document.querySelector('[data-workspace-chat-list]')).toBe(chatList);
+			expect(screen.getByRole('button', { name: 'Select test chat' })).toBe(selectChat);
+		},
+	);
+
+	it('always covers the sidebar when only one workspace window remains', async () => {
+		const workspace = installContext();
+		const localSettings = testContext.current?.localSettings as AppShellLocalSettingsState;
+		localSettings.fullscreenCoversSidebar = false;
+		workspace.layout.publish(
+			workspace.layout.revision,
+			reduceWorkspaceLayout(workspace.layout.snapshot, [
+				{ type: 'close-window', windowId: 'window-files' },
+			]),
+		);
+		expect(workspace.windowCount).toBe(1);
+		render(AppShell);
+		const chatList = document.querySelector<HTMLElement>('[data-workspace-chat-list]');
+		await workspace.enterWindowFullscreen('window-main');
+		await waitFor(() => expect(chatList?.getAttribute('aria-hidden')).toBe('true'));
+		expect(chatList?.style.width).toBe('0px');
+		expect(chatList?.inert).toBe(true);
+		await workspace.exitWindowFullscreen('window-main');
+		await waitFor(() => expect(chatList?.getAttribute('aria-hidden')).toBe('false'));
+		expect(chatList?.style.width).toBe('320px');
+	});
+
+	it.each([true, false])(
+		'auto-hide overrides fullscreen sidebar coverage with hover capability %s',
+		async (hoverCapable) => {
+			hoverMediaQuery.setMatches(hoverCapable);
+			const workspace = installContext();
+			const localSettings = testContext.current?.localSettings as AppShellLocalSettingsState;
+			localSettings.fullscreenCoversSidebar = false;
+			localSettings.chatListAutohide = true;
+			render(AppShell);
+			await workspace.enterWindowFullscreen('window-main');
+			const chatList = document.querySelector<HTMLElement>('[data-workspace-chat-list]');
+			await waitFor(() => expect(chatList?.getAttribute('aria-hidden')).toBe('true'));
+			expect(chatList?.style.width).toBe('0px');
+			expect(chatList?.inert).toBe(true);
+			expect(screen.queryByRole('button', { name: 'Show chat sidebar' })).toBeNull();
+			localSettings.chatListAutohide = false;
+			await waitFor(() => expect(chatList?.getAttribute('aria-hidden')).toBe('false'));
+			expect(localSettings.fullscreenCoversSidebar).toBe(false);
+			expect(chatList?.style.width).toBe('320px');
+		},
+	);
 
 	it.each(['git-history', 'git-compare', 'chat-map', 'chat-canvas', 'pull-requests'] as const)(
 		'hides the mobile bottom bar for transient %s',

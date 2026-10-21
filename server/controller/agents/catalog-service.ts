@@ -12,6 +12,9 @@ const logger = createLogger("agents:catalog-service");
 export interface AgentModelQuery {
   executorId?: string | null;
   strict?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  dispatchDeadline?: number;
 }
 
 function dedupeModels(models: readonly AgentModelOption[]): AgentModelOption[] {
@@ -42,13 +45,14 @@ export class AgentCatalogService {
     return [...(await this.#snapshot(agentId, query)).models];
   }
 
-  async modelSupportsImages(input: {
+  // Synchronous so queued dequeue can recheck support inside its admission block.
+  modelSupportsImages(input: {
     executorId?: string | null;
     agentId: string;
     model: string;
     apiProviderId?: string | null;
     modelEndpointId?: string | null;
-  }): Promise<boolean> {
+  }): boolean {
     const integration = this.deps.directory.get(input.agentId, input.executorId);
     if (!integration) return false;
     if (!input.apiProviderId || !input.modelEndpointId)
@@ -79,6 +83,9 @@ export class AgentCatalogService {
       id: integration.descriptor.id,
       label: integration.descriptor.label,
       kind: "agent",
+      executionPolicy: integration.literalExecution ? 'literal' : 'conversation',
+      selectionLabel: integration.literalExecution?.selectionLabel ?? 'Model',
+      inputFormatByModel: integration.literalExecution?.inputFormatByModel ?? {},
       supportsCompact: integration.compaction !== null,
       supportsFork: true,
       supportsForkAtMessage: true,
@@ -87,7 +94,7 @@ export class AgentCatalogService {
         integration.descriptor.supportsProjectPathUpdate,
       supportsSteering: integration.steering !== null,
       supportsImages: integration.descriptor.supportsImages,
-      fileAttachmentMimeTypes: [...(integration.attachments?.fileMimeTypes ?? [])],
+      fileAttachmentMimeTypes: integration.attachments?.fileMimeTypes ?? [],
       acceptsApiProviderEndpoints: integration.endpoints !== null,
       supportedProtocols: [...integration.descriptor.supportedEndpointProtocols],
       authLoginSupported: Boolean(integration.auth?.launchLogin),
@@ -127,11 +134,13 @@ export class AgentCatalogService {
 
   async #snapshot(agentId: string, query: AgentModelQuery) {
     const integration = this.deps.directory.require(agentId, query.executorId);
-    const signal = new AbortController().signal;
+    const signal = query.signal ?? new AbortController().signal;
     try {
       const snapshot = await integration.catalog.snapshot({
         strict: query.strict ?? false,
         signal,
+        timeoutMs: query.timeoutMs,
+        dispatchDeadline: query.dispatchDeadline,
       });
       this.#requiresStrictByAgent.set(
         JSON.stringify([effectiveExecutorId(query.executorId), agentId]),

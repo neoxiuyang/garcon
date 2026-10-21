@@ -6,8 +6,6 @@ import {
 } from '../../../common/garcon-command-results.js';
 import type { ChatExecutionCoordinator } from '../chat-execution/chat-execution-coordinator.js';
 import type { AgentCommandSource, GarconCommandRejectionSource } from '../ledger/garcon-command-publication.js';
-import type { GarconCommandIssue } from '../../../common/garcon-commands.js';
-import { garconCommandRejectionContent, TICKET_COMMAND_REJECTION_GUIDANCE } from '../../../common/garcon-command-rejection.js';
 import type { TranscriptLedgerService } from '../ledger/service.js';
 import { diagnosticErrorCode } from '../../common/errors.js';
 import type { KeyedPromiseLock } from '../../common/keyed-lock.js';
@@ -22,11 +20,14 @@ function sourceAddress(source: ReplySource) {
     ...('requestOrdinal' in source ? { requestOrdinal: source.requestOrdinal } : { noticeOrdinal: source.noticeOrdinal }) };
 }
 
-export interface AgentCommandContext {
+export interface AgentCommandReplyContext {
   readonly registry: Pick<IChatRegistry, 'getChat'>;
   readonly notices: Pick<TranscriptLedgerService, 'existingCurrentView' | 'appendNotice'>;
-  readonly execution: Pick<ChatExecutionCoordinator, 'deliverServerControlInput'>;
+  readonly execution: Pick<ChatExecutionCoordinator, 'deliverServerControlInput' | 'queueServerControlInput'>;
   readonly chatMutationLock: KeyedPromiseLock;
+}
+
+export interface AgentCommandContext extends AgentCommandReplyContext {
   readonly isEnabled: () => boolean;
 }
 
@@ -34,7 +35,7 @@ export class AgentCommandReplies {
   readonly #attempts = new Map<string, Set<AbortController>>();
   #stopped = false;
 
-  constructor(private readonly context: AgentCommandContext) {}
+  constructor(private readonly context: AgentCommandReplyContext) {}
 
   launch(
     source: ReplySource,
@@ -56,22 +57,10 @@ export class AgentCommandReplies {
   }
 
   async deliver(source: AgentCommandSource, detail: AgentCommandOutcomeNoticeDetail, signal: AbortSignal): Promise<void> {
-    return this.#deliverContent(source, () => garconCommandResultContent(detail), signal, detail);
-  }
-
-  reject(source: GarconCommandRejectionSource, issues: readonly GarconCommandIssue[]): void {
-    this.launch(source, async (signal) => {
-      if (!this.context.isEnabled() || !this.current(source, signal)) return;
-      await this.#deliverContent(source,
-        () => garconCommandRejectionContent({ issues, message: TICKET_COMMAND_REJECTION_GUIDANCE }), signal);
-    });
-  }
-
-  async #deliverContent(source: ReplySource, formatContent: () => string, signal: AbortSignal, detail?: AgentCommandOutcomeNoticeDetail): Promise<void> {
     if (signal.aborted) return;
     try {
       const disposition = await this.context.execution.deliverServerControlInput(source.chatId, {
-        content: formatContent(),
+        content: garconCommandResultContent(detail),
         transcriptViewId: source.viewId,
         createdAt: new Date().toISOString(),
         receipt: null,

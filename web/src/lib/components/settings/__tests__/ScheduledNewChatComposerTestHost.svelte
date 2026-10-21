@@ -1,16 +1,18 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { scheduledPromptVariables } from '../prompt-template-variables';
 	import { setExecutorsTestContext } from '$lib/executors/__tests__/executors-test-context';
 	import type { NewChatFormState } from '$lib/chat/new-chat/new-chat-form-state.svelte.js';
 	import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
 	import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
-	import type { SessionAgentId } from '$lib/types/app';
+	import type { SessionAgentId } from '$lib/chat/sessions/chat-session-types';
 	import { setAppShell, setPreambles } from '$lib/context';
 	import { createAppShellStore, type AppShellStore } from '$lib/stores/app-shell.svelte';
 	import { PreamblesStore } from '$lib/preambles/preambles-store.svelte';
 	import ScheduledNewChatComposer from '../ScheduledNewChatComposer.svelte';
 
 	let {
+		conversationInput = true,
 		startup,
 		modelCatalog,
 		remoteSettings,
@@ -23,6 +25,7 @@
 		onPromptKeydown,
 		onAppShell,
 	}: {
+		conversationInput?: boolean;
 		startup: NewChatFormState;
 		modelCatalog: ModelCatalogStore;
 		remoteSettings: RemoteSettingsStore;
@@ -46,11 +49,13 @@
 </script>
 
 <ScheduledNewChatComposer
+	{conversationInput}
 	{startup}
 	{modelCatalog}
 	{remoteSettings}
 	getSelectableAgentIds={() => selectableAgentIds}
 	{prompt}
+	promptVariables={scheduledPromptVariables('new-chat')}
 	{promptError}
 	{knownTags}
 	{isMobile}

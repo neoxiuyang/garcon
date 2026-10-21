@@ -6,7 +6,7 @@ import type { ChatListEntry } from '../../../common/chat-list.js';
 import type { ChatExecutionCommands } from '../chat-execution/chat-execution-coordinator.js';
 import { hasPendingTurnInput } from '../chat-execution/control-state.js';
 import type { StoredChatExecutionControlState } from '../chat-execution/control-state.js';
-import type { ChatRegistryEntry } from '../chats/store.js';
+import type { ChatRegistryEntry } from '../chats/registry-contracts.js';
 import { CommandExecutionControlError } from '../lib/command-execution-control-error.js';
 import type { ResolvedAgentHandoffTarget } from './agent-handoff-types.js';
 import {
@@ -57,6 +57,8 @@ export async function prepareAgentHandoffCommand(input: {
     ChatExecutionCommands,
     'ownsExecution' | 'readChatExecutionControl'
   >;
+  // The interactive deadline of the run holding the chat's lock.
+  readonly deadline: number;
 }): Promise<{
   readonly target: ResolvedAgentHandoffTarget;
   readonly options: RunAgentTurnOptions;
@@ -66,6 +68,7 @@ export async function prepareAgentHandoffCommand(input: {
     chat: input.source,
     handoff: input.handoff,
     permissionFallbackPolicy: input.permissionFallbackPolicy,
+    deadline: input.deadline,
   });
   const control = await input.execution.readChatExecutionControl(input.chatId);
   assertAgentHandoffIdle(control, input.execution.ownsExecution(input.chatId));

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { ComposerAvailabilityNoticePresentation } from '$lib/chat/composer/composer-availability.js';
 	import { onDestroy, untrack } from 'svelte';
 	import ChatSurface from '$lib/components/chat/ChatSurface.svelte';
 	import ChatEmptyState from '$lib/components/chat/ChatEmptyState.svelte';
@@ -170,13 +171,12 @@
 	conversationUi.mountExecutionControlPruning({
 		getActiveChatIds: () => new Set(Object.keys(sessions.byId)),
 	});
-	let chatSubmit: ((message: string) => Promise<boolean>) | null = null;
 	let openUserMessageNavigator = $state<UserMessageNavigatorCommand | null>(null);
 	let chatDraftAppend: ChatDraftAppend | null = null;
 	let renamingTerminalId = $state<string | null>(null);
 	let conversationPanelActions = $state<ConversationPanelActions | null>(null);
 	let composerInsetPx = $state(0);
-	let composerNoticeShown = $state(false);
+	let composerNotice = $state.raw<ComposerAvailabilityNoticePresentation | null>(null);
 	const PORTABLE_SURFACE_STYLE = 'inset: 0;';
 
 	const snapshot = $derived(workspace.layout.snapshot);
@@ -317,6 +317,17 @@
 		workspaceWindowTitlebarMetrics(localSettings.workspaceWindowTitlebarHeightDeltaPx),
 	);
 	const WINDOW_EDGE_EPSILON = 1e-6;
+	const highlightedWindow = $derived.by(() => {
+		if (
+			!localSettings.highlightActiveWindow ||
+			isMobile ||
+			projectedWindowId ||
+			geometry.windows.length <= 1
+		) {
+			return undefined;
+		}
+		return geometry.windows.find((entry) => entry.workspaceWindow.id === presentedCurrentWindowId);
+	});
 
 	function hasLeftSeparator(rect: WorkspaceWindowRect): boolean {
 		return rect.left > WINDOW_EDGE_EPSILON;
@@ -506,10 +517,6 @@
 		return `top: calc(${top}% - 2px); left: ${bounds.left * 100}%; width: ${bounds.width * 100}%; height: 5px;`;
 	}
 
-	async function sendToChat(message: string): Promise<boolean> {
-		return chatSubmit ? chatSubmit(message) : false;
-	}
-
 	function appendToChatDraft(block: string): ChatDraftAppendResult {
 		return chatDraftAppend ? chatDraftAppend(block) : 'unavailable';
 	}
@@ -570,7 +577,6 @@
 				{presentation}
 				{visible}
 				style={PORTABLE_SURFACE_STYLE}
-				onSendToChat={sendToChat}
 				onAppendToChatDraft={appendToChatDraft}
 				onChooseProjectFolder={modelCatalog
 					.forExecutor(sessions.selectedChat?.executorId)
@@ -609,13 +615,12 @@
 				labelFor={label}
 				panelActions={conversationPanelActions}
 				{composerInsetPx}
-				composerNoticeShown={composerBound && composerNoticeShown}
+				composerNotice={composerBound ? composerNotice : null}
 				{subagentToolbar}
 				{titlebarMetrics}
 				{surfaceMenuItems}
 				frameBridge={(surfaceId) => rootState.frameBridge(surfaceId)}
 				surfaceStyle={PORTABLE_SURFACE_STYLE}
-				onSendToChat={sendToChat}
 				onAppendToChatDraft={appendToChatDraft}
 			/>
 		{/each}
@@ -659,7 +664,7 @@
 						isVisible={true}
 						actions={conversationPanelActions}
 						composerInsetPx={composerBound ? composerInsetPx : 0}
-						composerNoticeShown={composerBound && composerNoticeShown}
+						composerNotice={composerBound ? composerNotice : null}
 						reserveMobileToolbar={true}
 					/>
 				{/key}
@@ -709,13 +714,12 @@
 				isVisible={composerBound}
 				isInteractive={liveChatLayerVisible && workspace.isChatInteractive}
 				{onRegisterReload}
-				onRegisterSubmit={(submit) => (chatSubmit = submit)}
 				onRegisterUserMessageNavigator={(command: UserMessageNavigatorRegistration) =>
 					(openUserMessageNavigator = command)}
 				onRegisterAppendToDraft={(append) => (chatDraftAppend = append)}
 				onRegisterPanelActions={(actions) => (conversationPanelActions = actions)}
 				onComposerHeightChange={(height) => (composerInsetPx = height)}
-				onComposerNoticeChange={(shown) => (composerNoticeShown = shown)}
+				onComposerNoticeChange={(notice) => (composerNotice = notice)}
 				{subagentToolbar}
 				{chatActions}
 				transcriptCache={chatTranscriptCache}
@@ -727,6 +731,19 @@
 		{#each renderedMobilePresentations as item (`${item.presentation}:${item.surfaceId}`)}
 			{@render portableSurface(item.surfaceId, item.presentation, item.visible)}
 		{/each}
+	{/if}
+	{#if highlightedWindow}
+		{@const rect = highlightedWindow.rect}
+		<!-- Covers the shared separators' pixels instead of drawing a second inset line. -->
+		<div
+			data-workspace-window-active-border={highlightedWindow.workspaceWindow.id}
+			aria-hidden="true"
+			class="pointer-events-none absolute z-40 border border-workspace-window-active-border"
+			style:left={`${rect.left * 100}%`}
+			style:top={`${rect.top * 100}%`}
+			style:width={`calc(${rect.width * 100}% + ${hasRightSeparator(rect) ? 1 : 0}px)`}
+			style:height={`calc(${rect.height * 100}% + ${rect.top + rect.height < 1 - WINDOW_EDGE_EPSILON ? 1 : 0}px)`}
+		></div>
 	{/if}
 </div>
 

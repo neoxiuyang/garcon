@@ -4,7 +4,7 @@
 
 import type { ProjectInspector, ProjectUnavailableReason } from '../../../common/project-resolution.js';
 import { jsonError } from '../../common/http-error.js';
-import { projectBoundaryErrorResponse } from '../lib/path-boundary.ts';
+import { PROJECT_BOUNDARY_ERROR_CODE, PROJECT_BOUNDARY_ERROR_MESSAGE } from '../../common/path-boundary.js';
 import type { IChatRegistry } from '../chats/store.js';
 import { executorIdFromUrl } from './executor-target.js';
 import { effectiveExecutorId } from '../../../common/executors.js';
@@ -26,15 +26,14 @@ export async function resolveAccessibleProjectPath(
 }
 
 function projectPathNotFoundResponse(projectPath: string): Response {
-  return Response.json(
-    { error: `Project path not found: ${projectPath}` },
-    { status: 404 },
-  );
+  return jsonError(`Project path not found: ${projectPath}`, 404);
 }
 
 function unavailableResponse(projectPath: string, reason: ProjectUnavailableReason): Response {
   if (reason === 'not-found') return projectPathNotFoundResponse(projectPath);
-  if (reason === 'outside-base') return projectBoundaryErrorResponse();
+  if (reason === 'outside-base') {
+    return jsonError(PROJECT_BOUNDARY_ERROR_MESSAGE, 403, PROJECT_BOUNDARY_ERROR_CODE);
+  }
   if (reason === 'not-a-directory') {
     return jsonError(
       `Project path is not a directory: ${projectPath}`,
@@ -64,7 +63,7 @@ export async function resolveProjectPathFromUrl(
     const chat = registry.getChat(chatId);
     if (!chat?.projectPath) {
       return {
-        error: Response.json({ error: 'Chat not found or missing projectPath' }, { status: 404 }),
+        error: jsonError('Chat not found or missing projectPath', 404),
       };
     }
     const projectPath = chat.projectPath;
@@ -78,7 +77,7 @@ export async function resolveProjectPathFromUrl(
 
   const projectPath = url.searchParams.get('projectPath');
   if (!projectPath) {
-    return { error: Response.json({ error: 'chatId or projectPath is required' }, { status: 400 }) };
+    return { error: jsonError('chatId or projectPath is required', 400) };
   }
   return resolveAccessibleProjectPath(projectPath, inspect, executorId, options);
 }

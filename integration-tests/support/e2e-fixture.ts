@@ -62,25 +62,30 @@ export class E2eFixture {
       context = await browser.createBrowserContext();
       const page = await context.newPage();
       await installLightpandaWorkspaceGeometry(page);
-      await page.evaluateOnNewDocument((authToken) => {
-        if (location.hostname === '127.0.0.1' && authToken && !globalThis.localStorage.getItem('bearer-token')) {
-          globalThis.localStorage.setItem('bearer-token', authToken);
+      await page.evaluateOnNewDocument(({ authToken, wsPath }) => {
+        if (location.hostname === '127.0.0.1' && authToken && !globalThis.localStorage.getItem('bearer-token')
+          && !globalThis.localStorage.getItem('garcon.logout-epoch')) {
+          globalThis.localStorage.setItem('bearer-token', JSON.stringify({ token: authToken, epoch: null }));
         }
         const localSettingsKey = 'pref_local_settings';
         try {
           const stored = JSON.parse(globalThis.localStorage.getItem(localSettingsKey) ?? '{}');
           const snapshot =
             stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
-          if (typeof snapshot.allowDirectChats !== 'boolean') {
+          if (typeof snapshot.allowDirectChats !== 'boolean' || !('composerInputMode' in snapshot)) {
             globalThis.localStorage.setItem(
               localSettingsKey,
-              JSON.stringify({ ...snapshot, allowDirectChats: true }),
+              JSON.stringify({
+                composerInputMode: 'source',
+                ...snapshot,
+                allowDirectChats: typeof snapshot.allowDirectChats === 'boolean' ? snapshot.allowDirectChats : true,
+              }),
             );
           }
         } catch {
           globalThis.localStorage.setItem(
             localSettingsKey,
-            JSON.stringify({ allowDirectChats: true }),
+            JSON.stringify({ allowDirectChats: true, composerInputMode: 'source' }),
           );
         }
         const scope = globalThis as typeof globalThis & {
@@ -95,7 +100,7 @@ export class E2eFixture {
           construct(Target, args: ConstructorParameters<typeof WebSocket>) {
             const socket = new Target(...args);
             const url = new URL(String(args[0]), globalThis.location.href);
-            if (url.pathname === '/ws') {
+            if (url.pathname === wsPath) {
               socket.addEventListener('open', () => {
                 scope.__garconSpaWsOpenCount = (scope.__garconSpaWsOpenCount ?? 0) + 1;
                 globalThis.sessionStorage.setItem(
@@ -114,7 +119,7 @@ export class E2eFixture {
             return socket;
           },
         });
-      }, integration.garcon.authToken);
+      }, { authToken: integration.garcon.authToken, wsPath: new URL(`${integration.garcon.baseUrl}/ws`).pathname });
       return new E2eFixture({
         integration,
         lightpanda,

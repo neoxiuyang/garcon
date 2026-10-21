@@ -1,6 +1,7 @@
 // Owns chat lifecycle and delegates all viewport operations through the dependency interface.
 
 import { getChatSnapshot, handoffChat, interruptAndSendChat, stopChat } from '$lib/api/chats.js';
+import { literalInputFormat } from '$shared/input-format';
 import { isStopSatisfied, type ChatImage, type ChatStopOutcome } from '$shared/chat-types';
 import { createClientCommandId } from '$lib/chat/conversation/client-command-id.js';
 import {
@@ -27,6 +28,7 @@ import {
 import { ConversationQueueController } from '$lib/chat/conversation/conversation-queue-controller.svelte.js';
 import { ConversationSettingsController } from '$lib/chat/conversation/conversation-settings-controller.svelte.js';
 import { HandoffForkConfirmationState } from './handoff-fork-confirmation.svelte.js';
+import { ConversationClearController } from './conversation-clear-controller.svelte.js';
 import { ExecutorHandoffProjectState } from './executor-handoff-project.svelte.js';
 import { ConversationPermissionService } from './conversation-permission-service.js';
 import { AcceptedInputSubmissionService } from '$lib/chat/conversation/accepted-input-submission-service.js';
@@ -55,7 +57,7 @@ import { ApiError } from '$lib/api/client.js';
 import { CommandOutcomeUnknownError } from './idempotent-command.js';
 import { resolveConversationModelSelection } from './conversation-model-selection.js';
 import { isCustomProviderSelectionAvailable } from '$lib/agents/provider-selection.js';
-import { isControllerSlashCommand } from '$lib/chat/composer/slash-commands.js';
+import { isClearCommand, isControllerSlashCommand } from '$lib/chat/composer/slash-commands.js';
 import type {
 	SessionControllerDeps,
 	SessionTranscriptLoadTarget,
@@ -88,16 +90,19 @@ export class ConversationSessionController {
 	#observedExecutionSelection = '';
 	readonly #handoffForkConfirmation = new HandoffForkConfirmationState();
 	readonly executorHandoff: ExecutorHandoffProjectState;
+	readonly clearHistory: ConversationClearController;
 
 	constructor(private deps: SessionControllerDeps) {
+		this.clearHistory = new ConversationClearController(deps);
 		this.executorHandoff = new ExecutorHandoffProjectState(
-			(executorId, selection) =>
-				deps.canSubmitToExecutor(executorId) &&
-				Boolean(
-					deps
-						.modelCatalogForExecutor(executorId)
-						.getModelForSelection(selection.agentId, selection.model, selection.modelEndpointId),
-				),
+			(executorId, selection) => {
+				if (!deps.canSubmitToExecutor(executorId)) return false;
+				const catalog = deps.modelCatalogForExecutor(executorId);
+				const target = this.executorHandoff.target;
+				const isDraft = target !== null && deps.sessions.isDraft(target.chatId);
+				if (!isDraft && catalog.getAgent(selection.agentId)?.executionPolicy === 'literal') return false;
+				return Boolean(catalog.getModelForSelection(selection.agentId, selection.model, selection.modelEndpointId));
+			},
 		);
 		this.#acceptedInputs = new AcceptedInputSubmissionService();
 		this.#slashCommands = new ConversationSlashCommandService(
@@ -256,6 +261,7 @@ export class ConversationSessionController {
 			this.#reconcileExecutionSelection(chatId);
 			return;
 		}
+		this.clearHistory.handleChatSwitch(chatId);
 		// Route selection can arrive before the chat-list record. Defers the
 		// transition so hydration can retry without poisoning the dedupe key.
 		if (chatId && !this.deps.sessions.byId[chatId]) return;
@@ -322,7 +328,7 @@ export class ConversationSessionController {
 				deps.agentState.thinkingMode = startup.thinkingMode;
 				deps.agentState.setAgentSettings(startup.agentSettings);
 				if (startup.firstMessage?.trim() || (startup.initialImages?.length ?? 0) > 0) {
-					const startupText = startup.firstMessage.trim();
+					const startupText = startup.firstMessage;
 					const startupImages = startup.initialImages ?? [];
 					const startupChatId = chatId;
 					queueMicrotask(() => {
@@ -528,8 +534,22 @@ export class ConversationSessionController {
 		if (!selected?.projectPath) return 'no-op';
 		const isDraft = selected.status === 'draft';
 		const draft = deps.composerState.draftSnapshot(chatId);
-		const text = messageOverride ?? draft.text.trim();
+		let text = messageOverride ?? draft.text;
 		const submissionImages = imageOverride ?? draft.attachments;
+		if (source === 'explicit' && isClearCommand(text)) {
+			if (isDraft) return 'no-op';
+			const owner = deps.modelCatalogForExecutor(selected.executorId ?? 'local').getAgent(selected.agentId ?? '');
+			if (owner?.executionPolicy !== 'literal') {
+				deps.chatState.appendLocalNoticeForChat(chatId, 'error', m.chat_clear_unsupported());
+				return 'rejected';
+			}
+			if (submissionImages.length > 0) {
+				deps.chatState.appendLocalNoticeForChat(chatId, 'error', m.chat_clear_no_attachments());
+				return 'rejected';
+			}
+			this.clearHistory.request(chatId, ownsComposer);
+			return 'no-op';
+		}
 		const startup = deps.sessions.startupByChatId[chatId];
 		if (
 			source === 'automatic-start' &&
@@ -545,8 +565,19 @@ export class ConversationSessionController {
 			selection = deps.agentState;
 		}
 		const executorId = selection.executorId ?? 'local';
+		const agent = deps.modelCatalogForExecutor(executorId).getAgent(selection.agentId ?? '');
+		if (!agent) return isDraft && source === 'automatic-start' ? rejectUnavailableDraftStart(deps, chatId) : 'no-op';
+		const literal = agent.executionPolicy === 'literal';
+		const contentMode = literal ? 'literal' as const : undefined;
+		const contentFormat = literal ? literalInputFormat(agent.inputFormatByModel, selection.model ?? '') : undefined;
+		const capturedSelection = {
+			model: literal ? selection.model ?? undefined : undefined,
+			expectedAgentId: selection.agentId ?? undefined,
+			expectedAgentOwnershipEpoch: selected.agentOwnershipEpoch ?? undefined,
+		};
+		if (!literal) text = text.trim();
 		if (
-			(isDraft || !isControllerSlashCommand(text)) &&
+			(literal || isDraft || !isControllerSlashCommand(text)) &&
 			(!deps.canSubmitToExecutor(executorId) ||
 				!isCustomProviderSelectionAvailable(deps.modelCatalogForExecutor(executorId), selection))
 		) {
@@ -554,10 +585,10 @@ export class ConversationSessionController {
 				? rejectUnavailableDraftStart(deps, chatId)
 				: 'no-op';
 		}
-		if (!text && submissionImages.length === 0) return 'no-op';
+		if (!text.trim() && submissionImages.length === 0) return 'no-op';
 		const previousText = draft.text;
 		const previousImages = [...draft.attachments];
-		const slash = this.#slashCommands.dispatchSubmission({
+		const slash = literal ? { kind: 'pass-through' as const, content: text } : this.#slashCommands.dispatchSubmission({
 			chatId,
 			chat: selected,
 			text,
@@ -567,6 +598,9 @@ export class ConversationSessionController {
 		if (slash.kind === 'handled') return slash.outcome;
 
 		const specializedContext = {
+			...capturedSelection,
+			contentMode,
+			contentFormat,
 			chatId,
 			chat: selected,
 			startup,
@@ -617,22 +651,7 @@ export class ConversationSessionController {
 				isDraft,
 				isProcessing: activeTurn,
 				control: deps.conversationUi.getExecutionControl(chatId),
-				hasAttachments: submissionImages.length > 0,
 			});
-			if (route === 'queue-attachments-unsupported') {
-				this.#restorePreflightSubmission(
-					chatId,
-					previousText,
-					previousImages,
-					composerRevisionAfterClear,
-				);
-				deps.chatState.appendLocalNoticeForChat(
-					chatId,
-					'error',
-					m.chat_notice_queue_attachments_unavailable(),
-				);
-				return 'rejected';
-			}
 			if (route !== 'direct' && route !== 'draft' && directAdmission) {
 				this.#releaseDirectAdmission(chatId, directAdmission);
 				directAdmission = null;
@@ -660,6 +679,9 @@ export class ConversationSessionController {
 			}
 
 			const context = {
+				...capturedSelection,
+				contentMode,
+				contentFormat,
 				chatId,
 				chat: selected,
 				startup,
@@ -693,12 +715,15 @@ export class ConversationSessionController {
 		if (deps.sessions.selectedChatId !== chatId || this.isDirectAdmissionPending(chatId)) {
 			return 'no-op';
 		}
+		if (isClearCommand(deps.composerState.inputText)) return this.submitForChat(chatId);
+		const agent = deps.modelCatalogForExecutor(deps.agentState.executorId).getAgent(deps.agentState.agentId);
+		if (!agent) return 'no-op';
 		const selected = deps.sessions.byId[chatId];
 		if (!selected?.projectPath) return 'no-op';
-		const text = deps.composerState.inputText.trim();
+		const text = agent.executionPolicy === 'literal' ? deps.composerState.inputText : deps.composerState.inputText.trim();
 		const hasAttachments = deps.composerState.images.length > 0;
-		if (!text && !hasAttachments) return 'no-op';
-		if (selected.status === 'running' && isControllerSlashCommand(text))
+		if (!text.trim() && !hasAttachments) return 'no-op';
+		if (agent.executionPolicy !== 'literal' && selected.status === 'running' && isControllerSlashCommand(text))
 			return this.submitForChat(chatId);
 		if (
 			!deps.canSubmitToExecutor(deps.agentState.executorId) ||
@@ -716,6 +741,9 @@ export class ConversationSessionController {
 			chatId,
 			chat: selected,
 			text,
+			contentMode: agent.executionPolicy === 'literal' ? 'literal' : undefined,
+			contentFormat: agent.executionPolicy === 'literal'
+				? literalInputFormat(agent.inputFormatByModel, deps.agentState.model) : undefined,
 			supportsSteering: deps
 				.modelCatalogForExecutor(selected.executorId ?? 'local')
 				.supportsSteering(selected.agentId),
@@ -820,7 +848,11 @@ export class ConversationSessionController {
 		this.#permissions.handleExitPlanMode(chatId, permissionOccurrenceId, choice, plan);
 	}
 
-	handleQueueControlErrorForChat(chatId: string, action: 'pause' | 'resume', error: unknown): void {
+	handleQueueControlErrorForChat(
+		chatId: string,
+		action: 'pause' | 'resume' | 'move',
+		error: unknown,
+	): void {
 		this.#queue.handleControlErrorForChat(chatId, action, error);
 	}
 
@@ -868,7 +900,7 @@ export class ConversationSessionController {
 		entry: QueueEntry,
 		reorderRevision: number,
 	): Promise<void> {
-		await this.#queue.steerHeadForChat(chatId, entry, reorderRevision);
+		await this.#queue.steerEntryForChat(chatId, entry, reorderRevision);
 	}
 
 	handleModelSelectionChange(next: AgentSwitchSelection): void {

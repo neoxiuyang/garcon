@@ -362,13 +362,6 @@ describe('Chromium preambles', () => {
           fixture.page,
           fixture.integration.garcon.baseUrl,
         );
-        await fixture.page.waitForFunction(
-          (height) =>
-            document.documentElement.style.getPropertyValue('--app-height') ===
-            `${String(height)}px`,
-          scenario.height,
-        );
-
         const managerLayout = await dialogLayout(manager);
         expectContainedDialog(managerLayout, scenario);
         await expectFocusWithin(fixture.page, manager);
@@ -463,7 +456,7 @@ describe('Chromium preambles', () => {
         await directoryBrowser.waitFor();
         if (scenario.touch) {
           await expectFocusWithin(fixture.page, directoryBrowser);
-          const directoryEntry = directoryBrowser.getByRole('listbox').locator('button').first();
+          const directoryEntry = directoryBrowser.getByRole('list').locator('button').first();
           const directoryEntryElement = await directoryEntry.elementHandle();
           if (!directoryEntryElement) throw new Error('Missing directory entry.');
           await directoryEntry.focus();
@@ -679,9 +672,8 @@ describe('Chromium preambles', () => {
           height: 568,
           touch: true,
         });
-        await fixture.page.waitForFunction(
-          () => document.documentElement.style.getPropertyValue('--app-height') === '568px',
-        );
+        // The responsive handoff must finish before measuring the notice.
+        await notice.scrollIntoViewIfNeeded();
         const noticeLayout = await notice.evaluate((element) => {
           const root = element as HTMLElement;
           const rootRect = root.getBoundingClientRect();

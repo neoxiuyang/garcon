@@ -1,8 +1,17 @@
 # CLI Access Through Executors
 
+Current worker startup and credential handling are documented in
+[Executor Connections](../cli.md#executor-connections): `GARCON_CONTROLLER_URL`
+replaces `--connect`; TLS listeners require a certificate/private-key pair or
+explicit `--no-tls`. The worker consumes the controller URL before creating
+provider/PTY children. These changes do not alter runtime discovery, the
+loopback gateway, or the separate workspace CLI grant below. Listener startup
+output is secret-free; `executor connection-url` explicitly reveals its existing
+credential without opening a second worker or gateway.
+
 Status: implemented and reviewed, 2026-09-24. Opus and Astra reviewed the design against `e9a9cfcf5` and the implementation through `3279b49e0`; `ce725e1d5` adds the final requested regression coverage. The [current transport contract](./transport.md) supersedes older replay and chunk-transfer proposals. Source links below identify the original investigation baseline; the corrections in this document govern implementation.
 
-This extends [Executor Interfaces](./interface.md) and [Executors In The App](./app-integration.md), which deliberately excluded a spawned-CLI bridge. It reuses the current shared channel with [Files](./files.md), [Terminals](./terminal.md), and [Git](./git.md); channel splitting remains a separate pending decision. Existing CLI behavior is documented in [Garcon CLI And Server](../cli.md).
+This extends [Executor Interfaces](./interface.md) and [Executors In The App](./app-integration.md), which deliberately excluded a spawned-CLI bridge. It reuses the paired Noise lanes with [Files](./files.md), [Terminals](./terminal.md), and [Git](./git.md). Existing CLI behavior is documented in [Garcon CLI And Server](../cli.md).
 
 ## Decision
 
@@ -20,10 +29,10 @@ Authority policy: explicit controller-side, per-executor opt-in to workspace-lev
 - Preserve CLI syntax, output formatting, application error contracts, existing command identities, and operation-specific retry rules.
 - Work in both connection directions without requiring the worker to reach the controller's HTTP listener.
 - Keep the controller as the only owner of chats, transcript ledgers, queues, permissions, application settings, and tickets.
-- Keep argument parsing, stdin, cwd resolution, receipt polling, and output-file writes on the machine running the CLI.
+- Keep argument parsing, stdin, cwd resolution, receipt polling, and output-file writes where the CLI runs.
 - Keep retained remote terminals usable after controller restart without changing their process-lifetime guarantee.
 
-No additional controller-worker channel, traffic scheduler, generic HTTP proxy, controller-side CLI subprocess, durable forwarding queue, new mutation ledger, result cache, or automatic agent recovery. Per-chat CLI capabilities and explicit cross-executor CLI selection flags are separate work. Existing executor-aware ticket project inference is reused. Controller-interpreted provider-output commands keep their existing path and authorization rules.
+No CLI-specific controller-worker channel, traffic scheduler, generic HTTP proxy, controller-side CLI subprocess, durable forwarding queue, new mutation ledger, result cache, or automatic agent recovery. Per-chat CLI capabilities are separate work. Existing executor-aware ticket project inference is reused. Controller-interpreted provider-output commands keep their existing path and authorization rules.
 
 ## Existing Behavior
 
@@ -47,7 +56,7 @@ CLI on the controller                  CLI on an executor
         v                                        v
 Controller HTTP boundary                 Worker CLI gateway
         |                                        |
-        |                        existing shared Noise WebSocket
+        |                        executor Noise lanes
         |                                        |
         |                                        v
         +------------------------ Controller CLI dispatcher
@@ -63,7 +72,35 @@ The worker gateway owns its local listener, descriptor, local capability, admiss
 
 The controller dispatcher owns the allowlist, delegated authority, controller-generation check, request validation, application dispatch, and bounded inline replies. It receives the originating executor from the authenticated link, not an HTTP header or a caller-supplied principal.
 
-The same shared socket carries agent, Files, Terminal, Git, credential-resolution, and CLI traffic. The loopback listener is local IPC, not an additional network connection between controller and worker. There is no new public worker API. Bind the gateway only to a numeric loopback address on a random port, never to `0.0.0.0`; the executor network listener remains a separate existing concern.
+The gateway shares the executor's primary/bulk authority, not a separate executor connection. The loopback listener is local IPC, not an additional network connection between controller and worker. There is no new public worker API. Bind the gateway only to a numeric loopback address on a random port, never to `0.0.0.0`; the executor network listener remains a separate existing concern.
+
+### Lane Admission
+
+`controllerCli.describe` and the exact turn-receipt, Stop, and permission-decision
+routes use primary. Every other forwarded operation uses bulk, regardless of
+its actual payload size. Both sides validate the route. Primary exchanges are
+capped at 64 KiB including RPC envelopes. Successful receipts shorten optional
+output to a tail with an explicit notice and `completeness: best-effort` when
+needed to fit the serialized envelope, without changing the retained result.
+Bulk retains 1 MiB requests and 8 MiB
+replies. Oversized mutation replies report `CLI_OUTCOME_UNKNOWN`, not a retryable
+size rejection.
+
+The gateway captures primary before reading an upload or waiting for bulk. It
+never follows a replacement generation. Bulk acquisition consumes the call's
+deadline and waits at most 20 seconds even for no-deadline execution. Ordinary
+bulk traffic waits for reconciliation and activation on both peers; fresh primary
+context and controls remain usable meanwhile. Dispatch and reply publication
+check the captured primary, actual reply lane, grants, and controller instance.
+
+Of six short slots per executor, bulk may use four; of 32 globally, bulk may
+use 24. Long pools remain two per executor/eight globally. The gateway also
+reserves four of its 16 HTTP response slots for primary, classifying and reserving
+before body upload. Body-dependent handoff policy still chooses the long pool.
+Rejected bulk uploads receive a bounded busy response and close without waiting
+for the body. The 32-connection ceiling remains finite: headerless traffic can
+still exhaust it. Neither lane reservations nor a second socket isolate host CPU
+or network bandwidth.
 
 ## HTTP Transparency
 
@@ -80,9 +117,23 @@ Content-Type: application/json
 
 Against the controller, the existing HTTP boundary invokes the start handler. Against the gateway, local authentication is consumed at the gateway and the request is carried by `controllerCli.request`; the controller dispatcher invokes that same start handler with a derived delegated-executor principal. The gateway returns the controller's application response to the CLI.
 
+Forwarded requests use an internal synthetic URL, not a public controller Host.
+Executor onboarding and connection reveal therefore use an explicit saved
+advertised URL or the controller's `GARCON_PUBLIC_URL` / `--public-url`; without
+either they return a configuration error. Host-derived suggestions remain
+available only to direct HTTP callers and are never persisted. Executor creation
+without an advertised override fails before saving when the gateway cannot
+resolve a public base.
+
 The HTTP capability is endpoint-local. A gateway capability is never forwarded as controller authentication, and the controller's local capability is never copied to the worker. The executor secret remains private to the connector.
 
 Application status codes, JSON bodies, and applicable `Retry-After` information survive the relay. Do not wrap successful application responses in a gateway-specific JSON object or translate typed domain errors to generic success/failure strings. Gateway and relay failures use explicit shared error codes in the ordinary HTTP error shape.
+
+Transcript search uses the same controller query semantics in both paths:
+punctuation-bearing identifiers match literally and case-insensitively, while
+ordinary unquoted words retain lexical prefix matching. The gateway forwards
+the unchanged search request and response; literal clauses remain internal to
+the controller's search Workers and require no executor protocol change.
 
 Only a small header set is supported. Reconstruct JSON content headers, set `Cache-Control: no-store`, and propagate validated retry metadata where needed. Do not forward cookies, caller-supplied authorization, origin, host, proxy headers, redirects, compression negotiation, or arbitrary response headers. The CLI does not currently need conditional HTTP caching or an upgrade through this endpoint.
 
@@ -161,6 +212,13 @@ Introduce an explicit delegated-executor principal with stable executor-based au
 
 Tickets gain explicit UUID-based executor actor and executor owner variants. A claim without `--from-chat` belongs to the executor; declared chat ownership remains supported. Update validation, owner keys/filters, CLI formatting, and UI presentation. Labels do not enter fingerprints or comment-edit authority. Durable retries deduplicate only from the same origin; retry hints must preserve the runtime selector and warn against switching to Local or another executor. Older builds cannot read executor-attributed tickets; no dual format is required.
 
+User ticket owners use `{kind:'user', ownerKey:string}` and CLI selectors
+`user:<ownerKey>`. This key is immutable, initially the original account username;
+login renames never change it. Historical actor usernames remain attribution,
+not assignment or retry authority. Protocol revision 26 carries this DTO in both
+forwarding directions. Account username/password endpoints are controller-browser
+only and remain excluded from the CLI allowlist.
+
 Changing or revoking CLI access does not replace the connector or terminate PTYs/agents. It invalidates an executor/session authorization lease and cancels bridge waits best effort. Revoke/re-enable cannot authorize late completion under the old lease. Already accepted work is not rolled back. Check current entry configuration, verified readiness, exact RPC backing, and quiescence on each call, not captured connector configuration. Capture these checks with the original lease and cancellation signal in a per-call RPC reply guard, including context discovery. Run that guard synchronously immediately before enqueue; validation at handler completion alone leaves a promise-continuation race.
 
 This is an OS-account trust boundary, not isolation between processes using that account. The private descriptor and local capability prevent unrelated users or unauthenticated local HTTP clients from gaining access; they do not identify which agent issued a shell command. No browser CORS access is enabled.
@@ -189,22 +247,29 @@ Return finite JSON application responses, including confirmed domain failures. N
 
 Dispatch is concurrent and asynchronous. A start or catalog request can require a controller-to-worker RPC while its worker-to-controller request is pending. Do not hold a connection-wide mutex across either call, block the event loop waiting for a response, or serialize all CLI traffic behind a long-running command.
 
-## Initial Allowlist
+## Forwarding Allowlist
 
-The following is the current CLI surface, not permission to expose every route under these prefixes. All paths have the `/api/v1/` prefix. Register each exact method/path pair, with operation-specific validation; additions require explicit contract and authorization tests.
+`CLI_OPERATIONS` in `server/remote/transport/cli-protocol.ts` is the authoritative
+method/path registry. `server/remote/transport/__tests__/cli-allowlist.test.ts`
+checks it against the HTTP operations emitted by the client. Every entry declares
+its lane, mutation semantics, deadline, and management permission. Additions
+require explicit contract and authorization tests; a route prefix never grants
+access to all routes beneath it.
 
-| Family | Exact operations |
-| --- | --- |
-| Discovery | `GET runtime`, `GET cli/context` are local endpoint operations; only context requires reverse description. |
-| Selection | `GET models`, `GET app/settings`, `GET preambles`. |
-| Chat reads | `GET chats`, `GET chats/messages`, `GET chats/snapshot`, `GET chats/turn-receipt`, `GET chats/export`, `GET chats/handoff-artifact`; `POST chats/lookup-native-session`. |
-| Search | `POST chats/search`, `GET chats/search/status`, `POST chats/search/rebuild`. |
-| Search setting | `PUT app/settings`, restricted to the exact transcript-search-enabled boolean patch used by the CLI. No other settings fields. |
-| Execution | `POST chats/start`, `POST chats/run`, `POST chats/fork`, `POST chats/fork-run`, `POST chats/steer`, `POST chats/stop`, `POST chats/permissions/decision`. |
-| Rows and organization | `GET chats/rows`, `POST chats/rows`, `PUT app/session-name`, `PUT chats/pin`, `PUT chats/archive`, `GET chats/tags`, `PATCH chats/tags`. |
-| Tickets | `GET tickets/bootstrap`, `GET tickets`, `GET tickets/detail`, `GET tickets/history`, `POST tickets/project-default`, `POST tickets/mutate`. |
+Ordinary workspace CLI access covers chat commands, catalogs, search, metadata,
+tickets, and redacted executor listing. Executor administration, connection
+credential reveal, and provider assignment operations additionally require the
+separate default-off `allowExecutorManagement` grant. Provider credential
+administration, authentication/account routes, and Files/Git/Terminal APIs remain
+excluded. `PUT app/settings` accepts only the exact transcript-search-enabled
+boolean patch. Broad endpoint allowlisting never replaces nested payload validation.
 
-Exclude executor management and its credentials, provider credential administration, authentication/account routes, Files/Git/Terminal APIs, and any route not needed by the CLI. Restricting a broad endpoint requires validating nested payload fields, not only allowing its URL. In particular, forwarding an unrestricted settings patch would defeat the allowlist.
+CLI tag replacement uses `GET chats/tags` for durability recovery and
+`PUT chats/tags` for an atomic desired-state write. Browser optimistic PATCH is
+not forwarded. Title writes are bounded to 4 KiB UTF-8 at the common parser and
+persistence boundary; legacy oversized values remain readable but can still
+exceed reply bounds until renamed. Protocol revision 12 requires matched
+controller and worker builds for these forwarded-contract changes.
 
 Ticket project inference is implemented on the selected executor at current HEAD. Send the context default executor with the CLI directory and reuse that resolver. Do not expand commands merely because their browser APIs exist.
 
@@ -214,14 +279,14 @@ Origin and target are different identities. Origin is derived from the authentic
 
 | Operation | Target rule |
 | --- | --- |
-| New `start` / `start-async` | Explicitly send `context.defaultExecutorId`; resolve cwd on the CLI machine and validate it again through that executor's project service. |
-| Standalone agent/model catalog | Use the context default executor. Provider endpoint definitions remain controller-owned; discovery still executes on the selected executor. |
-| Native-session lookup | Include the context default executor to avoid same-native-ID ambiguity across hosts. |
+| New `start` / `start-async` | Use explicit `--executor` or `context.defaultExecutorId`. Cross-executor starts require an absolute target-local cwd; otherwise resolve cwd where the CLI runs. Validate through the target executor's project service. |
+| Standalone agent/model catalog | Use explicit `--executor` or the context default executor. Provider endpoint definitions remain controller-owned; discovery executes on the selected executor. |
+| Native-session lookup | Include explicit `--executor` or the context default executor to avoid same-native-ID ambiguity across hosts. |
 | Existing-chat resume/settings selection | Use the already-fetched snapshot's durable executor/agent/epoch and that executor's catalog. Do not fetch the full chat list or use the HTTP endpoint's default. |
 | Agent handoff without an executor override | Preserve the existing chat executor and use its destination-agent catalog. Do not move execution just because the CLI ran on another worker. |
 | Fork/fork-run | Keep the source-chat executor and existing fork/handoff semantics. |
 | Read/search/status/wait/stop | Keep the explicit chat identity and existing ownership/control fences; no caller-executor filter or retargeting. |
-| Export/handoff output file | Write on the CLI machine, never on the controller by interpreting the requested output path remotely. |
+| Export/handoff output file | Write where the CLI runs, never on the controller by interpreting the requested output path remotely. |
 | Ticket project inference | Send the context default executor and CLI directory to the existing resolver. |
 
 Require explicit executor fields for bridged executor-sensitive requests where omission would otherwise mean Local. Do not repair them by blindly rewriting every executor or path at the gateway. The context default is not an authorization ceiling: an existing chat may legitimately belong to another executor. New cross-executor selection flags are not required to make this bridge useful.
@@ -276,10 +341,10 @@ Receipt polling remains in the CLI. Waiting for a turn does not reserve one reve
 
 Use one bounded inline reply, matching the current transport. Do not restore deleted Files/Git transfers or introduce CLI result handles. Starting limits, subject to resource-bounded tests:
 
-- One MiB encoded request including envelope; retain smaller domain limits.
-- Eight MiB encoded reply including envelope, below the 16 MiB application-frame ceiling.
+- One MiB encoded bulk request including envelope; primary uses 64 KiB. Retain smaller domain limits.
+- Eight MiB encoded bulk reply including envelope, below the 16 MiB application-frame ceiling; primary uses 64 KiB.
 - Refuse bulk CLI replies when queued bytes plus reply exceed eight MiB, leaving capacity for other traffic. Replies at or below 64 KiB use the ordinary shared queue budget so small mutation acknowledgments are not needlessly replaced with uncertainty. Return a small busy error for rejected bulk reads or unknown outcome for potentially committed mutations. Generic RPC reply admission also falls back to a small uncertain error instead of blindly overflowing the queue.
-- Separate per-executor admission pools: two long operations and six short operations, including discovery and polling, with controller-wide caps. Long forks must not occupy every polling slot. This is fail-fast admission, not priority scheduling.
+- Separate per-executor admission pools with primary reservations as specified above. Long forks must not occupy every polling slot. This is fail-fast admission, not priority scheduling.
 - Bound gateway HTTP concurrency and response-drain lifetimes, including slow readers.
 
 Keep reverse credential resolution and controller-to-worker callbacks independent of CLI admission. A canceled wait does not release the reservation for an unsettled handler/producer, including across session replacement. After confirmed acceptance, agent execution belongs to existing controller admission, not a bridge slot held for the whole turn.
@@ -294,7 +359,10 @@ The gateway owns real HTTP idle-timeout policy; synthetic controller requests ha
 
 Use explicit HTTP response-drain accounting, not Bun's `pendingRequests` counter: that counter can fall before a slow client has consumed a buffered response. The gateway uses Executor-compatible HTTP response close events, bounded writes with backpressure, a 16-response budget, a 32-connection ceiling, and a 30-second idle drain timeout. Bulk reply admission runs synchronously at RPC publication so simultaneous completions cannot each consume the same available queue capacity.
 
-The current shared channel permits head-of-line delay and shared failure. Noise fragments large replies; that is not traffic isolation. Chat/terminal latency under exports and polling is useful evidence for the pending channel-splitting decision, not a prerequisite or a decision to retain one channel.
+Large CLI replies cannot occupy primary's socket queue. A bulk disconnect leaves
+primary controls usable but ends sent session-class CLI calls without replay;
+mutations may have unknown outcomes. Same-lane cancellation cannot overtake a
+large frame already being sent. Primary loss fences both lanes.
 
 ## Implementation Boundaries
 
@@ -320,15 +388,15 @@ Documentation is not implementation verification. Required coverage includes:
 - Bounds: escaped JSON, oversized export/list, queue pressure, slow HTTP readers, separate long/short admission, and finite/no-deadline cancellation. Repeated cancellation/session replacement cannot admit unbounded unsettled work.
 - Public worker integration in both connection directions, with CLI processes actually spawned from a remote PTY and provider tool execution. Retain the shell across controller restart and long disconnects without retaining an old CLI request's authority.
 - Provider sandbox reachability: verify that the inherited descriptor and loopback endpoint are usable under supported provider policies. Do not disable sandboxes or broadly enable networking to make a gateway test pass; any required narrow provider integration needs explicit review.
-- Single-channel load: bounded CLI exports/polling together with Files, Git, noisy PTYs, and chat. Confirm explicit failures under pressure and measure latency without claiming isolation.
+- Paired-lane load: hold bulk exports, Files, Git, and history while primary controls, PTYs, and turns progress. Verify grants and publication across lane replacement, with explicit mutation uncertainty.
 
 Use synthetic fixtures, isolated roots, scripted providers, and held-promise/transport interleavings. No paid/live-provider calls. Run repository checks/tests, relevant real-process/browser gates, and a timed fresh server startup. Design documents must not be committed.
 
 ## Decision Boundaries
 
-The recommended initial design is a same-path HTTP gateway, one shared Noise connection, explicit workspace-level executor permission, and a context-aware but transport-agnostic CLI. A Unix-domain socket could replace only the local HTTP transport later; it is not required for controller reachability or privacy on the network hop.
+The same-path HTTP gateway uses paired executor Noise lanes, explicit workspace-level executor permission, and a context-aware but transport-agnostic CLI. A Unix-domain socket could replace only the local HTTP transport later; it is not required for controller reachability or privacy on the network hop.
 
-Workspace-wide permission is accepted as explicit opt-in. Inline caps and no replay follow the current transport design. Exact admission tuning can change with tests. Full unbounded exports, mutually untrusted per-chat workloads, cross-executor CLI flags, and a second channel require separate scope discussion. Network-restricted provider sandboxes may deny loopback just as they do for controller-local CLI; do not weaken their policies. Verify the support matrix before claiming sandboxed-provider parity.
+Workspace-wide permission is accepted as explicit opt-in. Inline caps and no CLI replay follow the current transport contract. Exact admission tuning can change with tests. Full unbounded exports and mutually untrusted per-chat workloads require separate scope discussion. Network-restricted provider sandboxes may deny loopback just as they do for controller-local CLI; do not weaken their policies. Verify the support matrix before claiming sandboxed-provider parity.
 
 ## Provider Reachability
 

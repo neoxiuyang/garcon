@@ -12,6 +12,7 @@ import { parseGarconSchedule, garconScheduleActionContent } from '../../../../co
 import { AtomicJsonWriteError } from '../../../common/json-file-store.ts';
 import { ExecutorReferenceWrites } from '../../executors/reference-writes.js';
 import { withPromiseTimeout } from '../../../common/promise-timeout.js';
+import { withFailingDirectorySync } from '../../../common/__tests__/atomic-write-failure.ts';
 
 const createdDirs = [];
 
@@ -25,6 +26,7 @@ async function tempDir() {
 function recurringPrompt(nextRunAt) {
   return {
     id: 'repeat',
+    enabled: true,
     schedule: { type: 'recurring', intervalMinutes: 60, nextRunAt, endAt: null },
     target: { type: 'existing-chat', chatId: '123', busyBehavior: 'queue' },
     prompt: 'Continue the work',
@@ -76,6 +78,8 @@ function newChatDefinition(firstRunAtUtc, thinkingMode = 'none') {
 
 function agentCapabilities(supportedThinkingModes = ['none', 'high']) {
   return {
+    executionPolicy: () => 'conversation',
+    chatExecutionPolicy: () => 'conversation',
     hasAgent() {
       return true;
     },
@@ -119,19 +123,116 @@ class FakeCron {
   }
 }
 
-async function sameChatScheduler() {
+async function sameChatScheduler(agents = agentCapabilities()) {
   const store = new ScheduledPromptStore(await tempDir());
   await store.init();
   const cron = new FakeCron();
   const scheduler = new ScheduledPromptScheduler({
     inspectProject: inspectProjectDirectory,
-    store, cron, runLog: new ScheduledPromptRunLog(), agents: agentCapabilities(),
+    store, cron, runLog: new ScheduledPromptRunLog(), agents,
     preambles: preambleCatalog(),
     chats: { getChat: (chatId) => chatId === '123' ? {} : null },
-    dispatcher: { dispatch: async () => ({ message: 'sent' }) },
+    dispatcher: { dispatch: async () => ({ outcome: 'sent', chatId: '123', message: 'sent' }) },
   });
   return { store, cron, scheduler };
 }
+
+it('retains task names and title templates through create, edit, and clearing', async () => {
+  const { store, scheduler } = await sameChatScheduler();
+  const definition = newChatDefinition('2030-01-02T09:00:00.000Z');
+  definition.name = '  Daily review  ';
+  definition.target.chatTitleTemplate = 'Review {{current_date}}';
+  const created = await scheduler.create({ expectedRevision: 0, scheduledPrompt: definition });
+  const prompt = created.prompts[0];
+  expect(prompt).toMatchObject({ name: 'Daily review', target: { chatTitleTemplate: 'Review {{current_date}}' } });
+  definition.name = 'Edited review';
+  const updated = await scheduler.update({ id: prompt.id, expectedRevision: store.revision, scheduledPrompt: definition });
+  expect(updated.prompts[0].name).toBe('Edited review');
+  expect(updated.prompts[0].target.chatTitleTemplate).toBe('Review {{current_date}}');
+  const cleared = newChatDefinition('2030-01-02T09:00:00.000Z');
+  await scheduler.update({ id: prompt.id, expectedRevision: store.revision, scheduledPrompt: cleared });
+  expect(store.list()[0]).not.toHaveProperty('name');
+  expect(store.list()[0].target).not.toHaveProperty('chatTitleTemplate');
+});
+
+it('preserves literal schedules from both user and agent admission', async () => {
+  const { scheduler } = await sameChatScheduler({ ...agentCapabilities(), chatExecutionPolicy: () => 'literal' });
+  const now = new Date('2030-01-01T00:00:00.000Z');
+  const source = '/markdown printf "{{chat_id}}"  \n';
+  const created = await scheduler.scheduleIn({ chatId: '123', duration: '1h', prompt: source }, now);
+  expect(created.scheduledPrompt).toMatchObject({ prompt: source });
+  await expect(scheduler.scheduleForChat({
+    chatId: '123', prompt: 'Conversational action', busyBehavior: 'queue', firstRun: { type: 'after', minutes: 60 },
+    intervalMinutes: null, endAtUtc: null,
+  }, now)).resolves.toBeDefined();
+});
+
+it('creates and edits existing-chat schedules without a cold executor inventory', async () => {
+  const policy = mock(() => { throw new DomainError('EXECUTOR_UNAVAILABLE', 'Offline', 503); });
+  const { scheduler, store } = await sameChatScheduler({ ...agentCapabilities(), hasAgent: () => false, chatExecutionPolicy: policy });
+  const source = '  /usr/bin/printf "{{chat_id}}"  \n';
+  const definition = { ...recurringDefinition('2099-01-01T00:00:00.000Z'), prompt: source };
+  const created = await scheduler.create({ expectedRevision: 0, scheduledPrompt: definition });
+  expect(created.prompts[0].prompt).toBe(source);
+  const edited = await scheduler.update({ expectedRevision: created.revision, id: created.prompts[0].id,
+    scheduledPrompt: { ...definition, prompt: `${source}\n` } });
+  expect(edited.prompts[0].prompt).toBe(`${source}\n`);
+  expect(store.list()[0].prompt).toBe(`${source}\n`);
+  expect(policy).not.toHaveBeenCalled();
+  await expect(scheduler.create({ expectedRevision: edited.revision,
+    scheduledPrompt: { ...definition, prompt: 'x'.repeat(32_001) } }))
+    .rejects.toMatchObject({ code: 'SCHEDULED_PROMPT_VALIDATION_FAILED' });
+});
+
+it('checks expanded schedule limits for every execution policy', async () => {
+  const now = new Date('2030-01-01T00:00:00.000Z');
+  const prompt = `${'x'.repeat(32_000 - '{{chat_id}}'.length)}{{chat_id}}`;
+  const conversational = await sameChatScheduler();
+  await expect(conversational.scheduler.scheduleIn({ chatId: '123', duration: '1h', prompt }, now))
+    .rejects.toMatchObject({ code: 'SCHEDULED_PROMPT_VALIDATION_FAILED' });
+  const literal = await sameChatScheduler({ ...agentCapabilities(), chatExecutionPolicy: () => 'literal' });
+  await expect(literal.scheduler.scheduleIn({ chatId: '123', duration: '1h', prompt }, now))
+    .rejects.toMatchObject({ code: 'SCHEDULED_PROMPT_VALIDATION_FAILED' });
+});
+
+it('checks conversation expansion after trimming but preserves literal source for validation', async () => {
+  const now = new Date('2030-01-01T00:00:00.000Z');
+  const prompt = ' '.repeat(100) + 'x'.repeat(32_000 - 100 - '{{chat_id}} '.length) + '{{chat_id}} ';
+  expect(prompt).toHaveLength(32_000);
+  const conversation = await sameChatScheduler();
+  expect((await conversation.scheduler.scheduleIn({ chatId: '123', duration: '1h', prompt }, now)).scheduledPrompt.prompt)
+    .toBe(prompt.trim());
+  const literal = await sameChatScheduler({ ...agentCapabilities(), chatExecutionPolicy: () => 'literal' });
+  await expect(literal.scheduler.scheduleIn({ chatId: '123', duration: '1h', prompt }, now))
+    .rejects.toMatchObject({ code: 'SCHEDULED_PROMPT_VALIDATION_FAILED' });
+});
+
+it('does not dispatch a registered occurrence after an uncertain schedule mutation', async () => {
+  const dir = await tempDir();
+  const store = new ScheduledPromptStore(dir);
+  await store.init();
+  const scheduledFor = '2030-01-01T09:00:00.000Z';
+  const prompt = recurringPrompt(scheduledFor);
+  await store.create(prompt, 0);
+  const cron = new FakeCron();
+  const dispatch = mock(async () => ({ message: 'Synthetic dispatch' }));
+  const scheduler = new ScheduledPromptScheduler({
+    inspectProject: inspectProjectDirectory, store, cron, runLog: new ScheduledPromptRunLog(),
+    agents: agentCapabilities(), preambles: preambleCatalog(),
+    chats: { getChat: () => ({}) }, dispatcher: { dispatch },
+  });
+  await scheduler.start(new Date('2029-12-31T00:00:00.000Z'));
+  const occurrence = cron.jobs.find(job => job.expression !== '@hourly');
+  try {
+    await expect(withFailingDirectorySync(dir, () => store.remove(prompt.id, store.revision)))
+      .rejects.toMatchObject({ renamed: true });
+    const now = spyOn(Date, 'now').mockReturnValue(Date.parse(scheduledFor));
+    try { await occurrence.fire(); }
+    finally { now.mockRestore(); }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(JSON.parse(await fs.readFile(path.join(dir, 'scheduled-prompts.json'), 'utf8')).prompts).toEqual([]);
+  } finally { scheduler.stop(); }
+});
 
 function commandScheduleRequest(content) {
   const command = parseGarconSchedule(content);
@@ -169,7 +270,7 @@ describe('scheduled prompt scheduler', () => {
     const scheduler = new ScheduledPromptScheduler({
       store, cron, runLog: new ScheduledPromptRunLog(), agents: agentCapabilities(),
       preambles: preambleCatalog(), chats: { getChat: () => ({}) },
-      dispatcher: { dispatch: async (prompt) => { dispatched.push(prompt.id); return { message: 'sent' }; } },
+      dispatcher: { dispatch: async (prompt) => { dispatched.push(prompt.id); return { outcome: 'sent', chatId: '123', message: 'sent' }; } },
       inspectProject: async (projectPath) => {
         entered.resolve();
         await release.promise;
@@ -232,7 +333,7 @@ describe('scheduled prompt scheduler', () => {
         store, cron: new FakeCron(), runLog: new ScheduledPromptRunLog(),
         agents: { ...agentCapabilities(), hasAgent: () => available },
         preambles: preambleCatalog(), chats: { getChat: () => ({}) },
-        dispatcher: { dispatch: async () => ({ message: 'sent' }) },
+        dispatcher: { dispatch: async () => ({ outcome: 'sent', chatId: '123', message: 'sent' }) },
         inspectProject: async (projectPath) => {
           entered.resolve();
           await release.promise;
@@ -275,7 +376,7 @@ describe('scheduled prompt scheduler', () => {
         },
       },
       preambles: preambleCatalog(), chats: { getChat: () => ({}) },
-      dispatcher: { dispatch: async () => ({ message: 'sent' }) },
+      dispatcher: { dispatch: async () => ({ outcome: 'sent', chatId: '123', message: 'sent' }) },
       inspectProject,
     });
     const definition = newChatDefinition('2030-01-02T09:00:00.000Z');
@@ -311,7 +412,7 @@ describe('scheduled prompt scheduler', () => {
         async dispatch(prompt) {
           observations.push({ prompt, persisted: store.get(prompt.id) });
           expect(cron.jobs.some((job) => !job.stopped && job.expression === cronExpressionForUtcInstant(nextRunAt))).toBe(true);
-          return { message: 'Prompt sent to chat 123.' };
+          return { outcome: 'sent', chatId: '123', message: 'Prompt sent to chat 123.' };
         },
       },
       chats: {
@@ -337,7 +438,169 @@ describe('scheduled prompt scheduler', () => {
     expect(observations).toHaveLength(1);
     expect(observations[0].persisted.schedule.nextRunAt).toBe(nextRunAt);
     expect(occurrence.stopped).toBe(true);
-    expect(runLog.list().at(-1)).toContain('Prompt sent to chat 123.');
+    expect(runLog.list().at(-1)).toEqual({
+      at: expect.any(String),
+      scheduledPromptId: prompt.id,
+      promptLabel: 'Continue the work',
+      outcome: 'sent',
+      chatId: '123',
+      message: 'Prompt sent to chat 123.',
+    });
+  });
+
+  it('attributes missed and failed occurrences to their prompt in the run log', async () => {
+    const dir = await tempDir();
+    const store = new ScheduledPromptStore(dir);
+    await store.init();
+    const missedPrompt = recurringPrompt('2030-01-01T06:15:00.000Z');
+    const failingPrompt = { ...recurringPrompt('2030-01-01T09:00:00.000Z'), id: 'failing-prompt' };
+    await store.create(missedPrompt, 0);
+    await store.create(failingPrompt, store.revision);
+    const cron = new FakeCron();
+    const runLog = new ScheduledPromptRunLog();
+    const scheduler = new ScheduledPromptScheduler({
+      inspectProject: inspectProjectDirectory,
+      store,
+      runLog,
+      dispatcher: {
+        async dispatch() {
+          throw new Error('Chat is unavailable');
+        },
+      },
+      chats: { getChat: () => ({}) },
+      agents: agentCapabilities(),
+      preambles: preambleCatalog(),
+      cron,
+    });
+    await scheduler.start(new Date('2030-01-01T08:30:00.000Z'));
+    const occurrence = cron.jobs.find(
+      (job) => !job.stopped && job.expression === cronExpressionForUtcInstant('2030-01-01T09:00:00.000Z'),
+    );
+    const originalNow = Date.now;
+    Date.now = () => Date.parse('2030-01-01T09:00:00.000Z');
+    try {
+      await occurrence.fire();
+    } finally {
+      Date.now = originalNow;
+      scheduler.stop();
+    }
+
+    expect(runLog.list()).toEqual([
+      {
+        at: '2030-01-01T08:30:00.000Z',
+        scheduledPromptId: missedPrompt.id,
+        promptLabel: 'Continue the work',
+        outcome: 'missed',
+        chatId: null,
+        message: 'Skipped 3 missed occurrences; next run is 2030-01-01T09:15:00.000Z.',
+      },
+      {
+        at: expect.any(String),
+        scheduledPromptId: 'failing-prompt',
+        promptLabel: 'Continue the work',
+        outcome: 'failed',
+        chatId: null,
+        message: 'Prompt failed: Chat is unavailable.',
+      },
+    ]);
+  });
+
+  it('names one-off runs after prompts that claiming and reconciliation removed', async () => {
+    const dir = await tempDir();
+    const store = new ScheduledPromptStore(dir);
+    await store.init();
+    const oneOff = (id, nextRunAt, prompt) => ({
+      ...recurringPrompt(nextRunAt), id, schedule: { type: 'once', nextRunAt }, prompt,
+    });
+    await store.create(oneOff('missed-once', '2030-01-01T06:00:00.000Z', 'Rotate the keys'), 0);
+    await store.create(
+      oneOff('run-once', '2030-01-01T09:00:00.000Z', 'Ship the release\nThen announce it'),
+      store.revision,
+    );
+    const cron = new FakeCron();
+    const runLog = new ScheduledPromptRunLog();
+    const scheduler = new ScheduledPromptScheduler({
+      inspectProject: inspectProjectDirectory,
+      store,
+      runLog,
+      dispatcher: {
+        async dispatch() {
+          // The claimed one-off is already gone from the store when its result is logged.
+          expect(store.get('run-once')).toBeNull();
+          return { outcome: 'sent', chatId: '123', message: 'Prompt sent to chat 123.' };
+        },
+      },
+      chats: { getChat: () => ({}) },
+      agents: agentCapabilities(),
+      preambles: preambleCatalog(),
+      cron,
+    });
+    await scheduler.start(new Date('2030-01-01T08:30:00.000Z'));
+    const occurrence = cron.jobs.find((job) => !job.stopped && job.expression !== '@hourly');
+    const originalNow = Date.now;
+    Date.now = () => Date.parse('2030-01-01T09:00:00.000Z');
+    try {
+      await occurrence.fire();
+    } finally {
+      Date.now = originalNow;
+      scheduler.stop();
+    }
+
+    expect(store.list()).toEqual([]);
+    expect(runLog.list()).toMatchObject([
+      { scheduledPromptId: 'missed-once', promptLabel: 'Rotate the keys', outcome: 'missed' },
+      { scheduledPromptId: 'run-once', promptLabel: 'Ship the release', outcome: 'sent' },
+    ]);
+  });
+
+  it('keeps the label a run was recorded with after its prompt is edited and removed', async () => {
+    const dir = await tempDir();
+    const store = new ScheduledPromptStore(dir);
+    await store.init();
+    const scheduledFor = '2030-01-01T09:00:00.000Z';
+    const prompt = recurringPrompt(scheduledFor);
+    await store.create(prompt, 0);
+    const cron = new FakeCron();
+    const scheduler = new ScheduledPromptScheduler({
+      inspectProject: inspectProjectDirectory,
+      store,
+      runLog: new ScheduledPromptRunLog(),
+      dispatcher: {
+        dispatch: async () => ({ outcome: 'sent', chatId: '123', message: 'Prompt sent to chat 123.' }),
+      },
+      chats: { getChat: () => ({}) },
+      agents: agentCapabilities(),
+      preambles: preambleCatalog(),
+      cron,
+    });
+    await scheduler.start(new Date('2029-12-31T00:00:00.000Z'));
+    const originalNow = Date.now;
+    Date.now = () => Date.parse(scheduledFor);
+    try {
+      await cron.jobs.find((job) => !job.stopped && job.expression !== '@hourly').fire();
+    } finally {
+      Date.now = originalNow;
+    }
+
+    try {
+      const edited = await scheduler.update({
+        id: prompt.id,
+        expectedRevision: store.revision,
+        scheduledPrompt: { ...recurringDefinition('2030-01-01T10:00:00.000Z', 60), prompt: 'Renamed work' },
+      });
+      expect(edited.prompts[0].prompt).toBe('Renamed work');
+      expect(edited.runLog).toMatchObject([
+        { scheduledPromptId: prompt.id, promptLabel: 'Continue the work', outcome: 'sent' },
+      ]);
+
+      const removed = await scheduler.remove({ id: prompt.id, expectedRevision: store.revision });
+      expect(removed.prompts).toEqual([]);
+      expect(removed.runLog).toMatchObject([
+        { scheduledPromptId: prompt.id, promptLabel: 'Continue the work', outcome: 'sent' },
+      ]);
+    } finally {
+      scheduler.stop();
+    }
   });
 
   it('persists an hourly recurring definition and registers its first run', async () => {
@@ -350,7 +613,7 @@ describe('scheduled prompt scheduler', () => {
       runLog: new ScheduledPromptRunLog(),
       dispatcher: {
         async dispatch() {
-          return { message: 'sent' };
+          return { outcome: 'sent', chatId: '123', message: 'sent' };
         },
       },
       chats: {
@@ -389,7 +652,7 @@ describe('scheduled prompt scheduler', () => {
       runLog: new ScheduledPromptRunLog(),
       dispatcher: {
         async dispatch() {
-          return { message: 'sent' };
+          return { outcome: 'sent', chatId: '123', message: 'sent' };
         },
       },
       chats: {
@@ -433,7 +696,7 @@ describe('scheduled prompt scheduler', () => {
       runLog: new ScheduledPromptRunLog(),
       dispatcher: {
         async dispatch() {
-          return { message: 'sent' };
+          return { outcome: 'sent', chatId: '123', message: 'sent' };
         },
       },
       chats: {
@@ -563,7 +826,7 @@ describe('scheduled prompt scheduler', () => {
     const scheduler = new ScheduledPromptScheduler({
       store, cron, runLog: new ScheduledPromptRunLog(), agents: agentCapabilities(),
       preambles: preambleCatalog(), chats: { getChat: () => null },
-      dispatcher: { dispatch: async () => ({ message: 'sent' }) },
+      dispatcher: { dispatch: async () => ({ outcome: 'sent', chatId: '123', message: 'sent' }) },
       inspectProject: async (projectPath) => ({ kind: 'available', effectiveProjectKey: projectPath }),
       retainExecutorReferences: references.retain,
     });
@@ -614,7 +877,7 @@ describe('scheduled prompt scheduler', () => {
       runLog: new ScheduledPromptRunLog(),
       dispatcher: {
         async dispatch() {
-          return { message: 'sent' };
+          return { outcome: 'sent', chatId: '123', message: 'sent' };
         },
       },
       chats: {
@@ -650,7 +913,7 @@ describe('scheduled prompt scheduler', () => {
     scheduler.stop();
   });
 
-  it('rejects an unsafe explicit preamble composition before persistence', async () => {
+  it.each(['conversation', 'literal'])('validates preamble composition only when it will be applied: %s', async (policy) => {
     const dir = await tempDir();
     const store = new ScheduledPromptStore(dir);
     await store.init();
@@ -664,9 +927,9 @@ describe('scheduled prompt scheduler', () => {
       inspectProject: async (projectPath) => ({ kind: 'available', effectiveProjectKey: projectPath }),
       store,
       runLog: new ScheduledPromptRunLog(),
-      dispatcher: { dispatch: async () => ({ message: 'sent' }) },
+      dispatcher: { dispatch: async () => ({ outcome: 'sent', chatId: '123', message: 'sent' }) },
       chats: { getChat: () => null },
-      agents: agentCapabilities(),
+      agents: { ...agentCapabilities(), executionPolicy: () => policy },
       preambles: preambleCatalog(ids.map((id, index) => ({
         id,
         enabled: true,
@@ -681,9 +944,14 @@ describe('scheduled prompt scheduler', () => {
       cron: new FakeCron(),
     });
 
-    await expect(scheduler.create({ expectedRevision: 0, scheduledPrompt: definition }))
-      .rejects.toMatchObject({ code: 'PREAMBLE_SELECTION_COMPOSITION_INVALID', status: 422 });
-    expect(store.list()).toEqual([]);
+    if (policy === 'literal') {
+      await scheduler.create({ expectedRevision: 0, scheduledPrompt: definition });
+      expect(store.list()).toHaveLength(1);
+    } else {
+      await expect(scheduler.create({ expectedRevision: 0, scheduledPrompt: definition }))
+        .rejects.toMatchObject({ code: 'PREAMBLE_SELECTION_COMPOSITION_INVALID', status: 422 });
+      expect(store.list()).toEqual([]);
+    }
   });
 
   it('keeps the current cron handle active when an edit conflicts', async () => {
@@ -698,7 +966,7 @@ describe('scheduled prompt scheduler', () => {
       runLog: new ScheduledPromptRunLog(),
       dispatcher: {
         async dispatch() {
-          return { message: 'sent' };
+          return { outcome: 'sent', chatId: '123', message: 'sent' };
         },
       },
       chats: {
@@ -737,7 +1005,7 @@ describe('scheduled prompt scheduler', () => {
       runLog: new ScheduledPromptRunLog(),
       dispatcher: {
         async dispatch() {
-          return { message: 'sent' };
+          return { outcome: 'sent', chatId: '123', message: 'sent' };
         },
       },
       chats: {
@@ -762,5 +1030,75 @@ describe('scheduled prompt scheduler', () => {
     scheduler.stop();
 
     expect(replacement.stopped).toBe(true);
+  });
+});
+
+
+describe('scheduled prompt enablement', () => {
+  afterEach(() => setSystemTime());
+
+  it('defaults on, persists pauses across restart, and fences stale cron callbacks', async () => {
+    setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+    const { store, cron, scheduler } = await sameChatScheduler();
+    const created = await scheduler.create({ expectedRevision: 0, scheduledPrompt: recurringDefinition('2030-01-01T01:00:00.000Z', 60) });
+    const prompt = created.prompts[0];
+    expect(prompt.enabled).toBe(true);
+    const oldJob = cron.jobs[0];
+    const paused = await scheduler.setEnabled({ expectedRevision: created.revision, id: prompt.id, enabled: false });
+    expect(paused.prompts[0].enabled).toBe(false);
+    expect(oldJob.stopped).toBe(true);
+    setSystemTime(new Date('2030-01-01T01:00:00.000Z'));
+    await oldJob.fire();
+    expect(store.get(prompt.id).schedule.nextRunAt).toBe('2030-01-01T01:00:00.000Z');
+    expect(await store.claimOccurrence(prompt.id, prompt.schedule.nextRunAt)).toBeNull();
+    await store.init();
+    await scheduler.start(new Date('2030-01-02T00:00:00.000Z'));
+    expect((await scheduler.snapshotAfterReconciliation()).prompts[0].enabled).toBe(false);
+    expect((await scheduler.snapshotAfterReconciliation()).runLog).toEqual([]);
+    scheduler.stop();
+  });
+
+  it('resumes the original recurring cadence strictly in the future without catch-up', async () => {
+    setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+    const { store, cron, scheduler } = await sameChatScheduler();
+    await store.create({ ...recurringPrompt('2030-01-01T01:00:00.000Z'), enabled: false }, 0);
+    setSystemTime(new Date('2030-01-01T04:00:30.000Z'));
+    const snapshot = await scheduler.setEnabled({ expectedRevision: 1, id: 'repeat', enabled: true });
+    expect(snapshot.prompts[0]).toMatchObject({ enabled: true, schedule: { nextRunAt: '2030-01-01T05:00:00.000Z' } });
+    expect(snapshot.runLog).toEqual([]);
+    expect(cron.jobs).toHaveLength(1);
+    scheduler.stop();
+  });
+
+  it('retains overdue paused one-offs and expired recurrence until their dates are edited', async () => {
+    setSystemTime(new Date('2030-01-02T00:00:00.000Z'));
+    const { store, scheduler } = await sameChatScheduler();
+    await store.create({ ...recurringPrompt('2030-01-01T01:00:00.000Z'), enabled: false, schedule: { type: 'once', nextRunAt: '2030-01-01T01:00:00.000Z' } }, 0);
+    expect((await scheduler.snapshotAfterReconciliation()).prompts).toHaveLength(1);
+    await expect(scheduler.setEnabled({ expectedRevision: 1, id: 'repeat', enabled: true })).rejects.toThrow('Choose a future run time');
+    await store.replace({ ...recurringPrompt('2030-01-01T01:00:00.000Z'), enabled: false, schedule: { ...recurringPrompt('2030-01-01T01:00:00.000Z').schedule, endAt: '2030-01-01T02:00:00.000Z' } }, 1);
+    await expect(scheduler.setEnabled({ expectedRevision: 2, id: 'repeat', enabled: true })).rejects.toThrow('Update the end date');
+    expect(store.get('repeat').enabled).toBe(false);
+  });
+
+  it('preserves a pause through editing and rejects stale revisions', async () => {
+    setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+    const { store, scheduler } = await sameChatScheduler();
+    await store.create({ ...recurringPrompt('2030-01-01T01:00:00.000Z'), enabled: false }, 0);
+    const edited = await scheduler.update({ expectedRevision: 1, id: 'repeat', scheduledPrompt: recurringDefinition('2030-01-01T02:00:00.000Z') });
+    expect(edited.prompts[0].enabled).toBe(false);
+    await expect(scheduler.setEnabled({ expectedRevision: 1, id: 'repeat', enabled: true })).rejects.toMatchObject({ status: 409 });
+    expect(store.get('repeat').enabled).toBe(false);
+  });
+
+  it('retains a paused state if registration fails when resuming', async () => {
+    setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+    const { store, cron, scheduler } = await sameChatScheduler();
+    const previous = { ...recurringPrompt('2030-01-01T01:00:00.000Z'), enabled: false };
+    await store.create(previous, 0);
+    setSystemTime(new Date('2030-01-01T04:00:30.000Z'));
+    cron.schedule = () => { throw new Error('cron registration failed'); };
+    await expect(scheduler.setEnabled({ expectedRevision: 1, id: 'repeat', enabled: true })).rejects.toThrow('cron registration failed');
+    expect(store.get('repeat')).toEqual(previous);
   });
 });

@@ -2,6 +2,12 @@
 // and frontend -- the server converts provider-specific formats into
 // these shapes, and the frontend renders them directly.
 
+import { isRecord } from './json.js';
+import {
+  commandOutcomeText, isCommandOutputData,
+  parseCommandOutcome, parseCommandOutputContext,
+  type CommandOutcome, type CommandOutputContext,
+} from './command-output.js';
 import {
   asAllowedPrompts,
   asAskUserQuestions,
@@ -55,6 +61,8 @@ export interface ChatProcessingEntry {
 }
 
 export interface ChatMessageMetadata {
+  contentMode?: 'literal';
+  contentFormat?: 'plain' | 'markdown';
   clientRequestId?: string;
   clientMessageId?: string;
   upstreamRequestId?: string;
@@ -104,6 +112,27 @@ export class UserMessage {
 export class AssistantMessage {
   readonly type = 'assistant-message' as const;
   constructor(public timestamp: string, public content: string) {}
+}
+
+export class CommandOutputMessage {
+  readonly type = 'command-output' as const;
+  constructor(
+    public timestamp: string,
+    public commandId: string,
+    public channel: 'stdout' | 'stderr',
+    public format: 'plain' | 'markdown',
+    public content: string,
+    public context: CommandOutputContext,
+    public offset = 0,
+  ) {}
+}
+
+export class CommandResultMessage {
+  readonly type = 'command-result' as const;
+  readonly content: string;
+  constructor(public timestamp: string, public commandId: string, public result: CommandOutcome) {
+    this.content = commandOutcomeText(result);
+  }
 }
 
 export class ThinkingMessage {
@@ -593,6 +622,17 @@ export class AmpTaskListToolUseMessage {
   ) {}
 }
 
+export class PiToolSearchToolUseMessage {
+  readonly type = 'pi-tool-search-tool-use' as const;
+
+  constructor(
+    public timestamp: string,
+    public toolId: string,
+    public query: string,
+    public limit?: number,
+  ) {}
+}
+
 export class ExternalToolUseMessage {
   readonly type = 'external-tool-use' as const;
 
@@ -677,6 +717,8 @@ export class PermissionRequestMessage {
     public timestamp: string,
     public permissionOccurrenceId: string,
     public requestedTool: ToolUseChatMessage,
+    // The provider's own explanation of why the tool call needs approval.
+    public reason?: string,
   ) {}
 }
 
@@ -744,6 +786,7 @@ export class AgentSwitchMessage {
 
 // Union of all explicit tool-use message classes.
 export type ToolUseChatMessage =
+  | PiToolSearchToolUseMessage
   | BashToolUseMessage
   | ExecToolUseMessage
   | WaitToolUseMessage
@@ -785,6 +828,8 @@ export type ToolUseChatMessage =
 export type ChatMessage =
   | UserMessage
   | AssistantMessage
+  | CommandOutputMessage
+  | CommandResultMessage
   | ThinkingMessage
   | ToolUseChatMessage
   | ToolResultMessage
@@ -1092,6 +1137,10 @@ const TOOL_USE_MESSAGE_PARSERS = {
       asOptionalString(data.title),
       asOptionalString(data.status)),
 
+  'pi-tool-search-tool-use': (data) =>
+    new PiToolSearchToolUseMessage(
+      str(data.timestamp), str(data.toolId), str(data.query), asOptionalNumber(data.limit)),
+
   'external-tool-use': (data) =>
     new ExternalToolUseMessage(
       str(data.timestamp), str(data.toolId),
@@ -1124,9 +1173,9 @@ const TOOL_USE_MESSAGE_TYPES = new Set<ToolUseMessageType>(
 
 function parseToolUseMessage(data: Record<string, unknown>): ToolUseChatMessage | null {
   const type = data.type;
-  if (typeof type !== 'string') return null;
+  if (typeof type !== 'string' || !TOOL_USE_MESSAGE_TYPES.has(type as ToolUseMessageType)) return null;
   const parser = TOOL_USE_MESSAGE_PARSERS[type as ToolUseMessageType];
-  return parser?.(data) ?? null;
+  return parser(data);
 }
 
 // Runtime guard for tool-use messages. The parser table is the source of
@@ -1148,7 +1197,8 @@ function parseDurableCliRow(data: Record<string, unknown>): CliRowMessage {
 
 // Constructs a typed ChatMessage class instance from raw data.
 // Returns null for unrecognized message types.
-export function parseChatMessage(data: Record<string, unknown>): ChatMessage | null {
+export function parseChatMessage(data: unknown): ChatMessage | null {
+  if (!isRecord(data)) return null;
   const toolUseMessage = parseToolUseMessage(data);
   if (toolUseMessage) return toolUseMessage;
 
@@ -1170,6 +1220,18 @@ export function parseChatMessage(data: Record<string, unknown>): ChatMessage | n
     }
     case 'assistant-message':
       return new AssistantMessage(str(data.timestamp), str(data.content));
+    case 'command-output': {
+      const context = parseCommandOutputContext(data.context);
+      if (!context || !isCommandOutputData(data)) return null;
+      return new CommandOutputMessage(str(data.timestamp), data.commandId, data.channel,
+        data.format, data.content, context, data.offset);
+    }
+    case 'command-result': {
+      const result = parseCommandOutcome(data.result);
+      return result && typeof data.commandId === 'string' && data.commandId
+        ? new CommandResultMessage(str(data.timestamp), data.commandId, result)
+        : null;
+    }
     case 'thinking':
       return new ThinkingMessage(str(data.timestamp), str(data.content));
 
@@ -1199,6 +1261,7 @@ export function parseChatMessage(data: Record<string, unknown>): ChatMessage | n
         str(data.timestamp),
         permissionOccurrenceId,
         requestedTool,
+        typeof data.reason === 'string' && data.reason ? data.reason : undefined,
       );
     }
     case 'permission-resolved': {

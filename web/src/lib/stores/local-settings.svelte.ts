@@ -1,6 +1,7 @@
 // Reactive local settings store using Svelte 5 runes. Persists
 // browser-only preferences to persisted storage.
 
+import type { ComposerInputMode } from '$lib/chat/composer/markdown-input.js';
 import {
 	getLocalStorageItem,
 	LOCAL_STORAGE_KEYS,
@@ -43,6 +44,12 @@ export const COMPLETION_SOUND_VISIBILITY_VALUES = ['always', 'unfocused'] as con
 export type CompletionSoundVisibility = (typeof COMPLETION_SOUND_VISIBILITY_VALUES)[number];
 export const CHAT_MAX_WIDTH_VALUES = ['none', 'large', 'medium', 'small'] as const;
 export type ChatMaxWidth = (typeof CHAT_MAX_WIDTH_VALUES)[number];
+export const INLINE_IMAGE_THUMBNAIL_SIZE_VALUES = ['small', 'medium', 'large', 'full'] as const;
+export type InlineImageThumbnailSize = (typeof INLINE_IMAGE_THUMBNAIL_SIZE_VALUES)[number];
+export const IMAGE_CACHE_SIZE_MIB_VALUES = [8, 16, 32, 64, 128, 256, 512] as const;
+export type ImageCacheSizeMiB = (typeof IMAGE_CACHE_SIZE_MIB_VALUES)[number];
+export const INLINE_MERMAID_THUMBNAIL_SIZE_VALUES = ['small', 'medium', 'large', 'full'] as const;
+export type InlineMermaidThumbnailSize = (typeof INLINE_MERMAID_THUMBNAIL_SIZE_VALUES)[number];
 export const SIDEBAR_SORT_MODE_VALUES = ['manual', 'recent'] as const;
 export type SidebarSortMode = (typeof SIDEBAR_SORT_MODE_VALUES)[number];
 export const WORKSPACE_WINDOW_TITLEBAR_HEIGHT_DELTA_MIN_PX = -2;
@@ -124,17 +131,16 @@ export const HIDEABLE_TOOL_GROUPS = [
 			'amp-read-thread-tool-use',
 			'external-tool-use',
 			'mcp-tool-use',
+			'pi-tool-search-tool-use',
 		],
 	},
 ] as const;
 export type HideableToolType = (typeof HIDEABLE_TOOL_GROUPS)[number]['toolTypes'][number];
-export const HIDEABLE_TOOL_TYPE_VALUES: readonly HideableToolType[] = HIDEABLE_TOOL_GROUPS.flatMap(
-	(group) => group.toolTypes,
-);
 
 export interface LocalSettingsSnapshot {
 	themePreference: ThemePreference;
 	overlayBackdropEffects: boolean;
+	highlightActiveWindow: boolean;
 	autoExpandTools: boolean;
 	combineToolUseMessages: boolean;
 	alwaysExpandCliMessages: boolean;
@@ -144,10 +150,15 @@ export interface LocalSettingsSnapshot {
 	showQuickCommitTray: boolean;
 	autoScrollToBottom: boolean;
 	sendByShiftEnter: boolean;
+	composerInputMode: ComposerInputMode;
 	steerWithCtrlEnter: boolean;
 	snippetTrigger: string;
 	chatMaxWidth: ChatMaxWidth;
+	inlineImageThumbnailSize: InlineImageThumbnailSize;
+	imageCacheSizeMiB: ImageCacheSizeMiB;
+	inlineMermaidThumbnailSize: InlineMermaidThumbnailSize;
 	workspaceWindowTitlebarHeightDeltaPx: number;
+	fullscreenCoversSidebar: boolean;
 	chatListAutohide: boolean;
 	chatListDock: ChatListDock;
 	sidebarVisible: boolean;
@@ -156,6 +167,7 @@ export interface LocalSettingsSnapshot {
 	sidebarInactivityDuration: SidebarInactivityDuration;
 	sidebarGroupNestedProjectPaths: boolean;
 	sidebarChatItemLayout: ChatItemLayout;
+	sidebarShowProjectPath: boolean;
 	selectedChatBoardId: string | null;
 	chatBoardItemLayout: ChatItemLayout | null;
 	chatBoardActiveColumnByBoardId: Record<string, string>;
@@ -171,9 +183,9 @@ export interface LocalSettingsSnapshot {
 	textEditorOpenPlacement: FileOpenPlacementPreference;
 	imageViewerOpenPlacement: FileOpenPlacementPreference;
 	markdownViewerOpenPlacement: FileOpenPlacementPreference;
-	language: string;
 	hiddenToolTypes: HideableToolType[];
 	globalShortcuts: GlobalShortcutOverrides;
+	browserNotifications: boolean;
 	completionSoundMode: CompletionSoundMode;
 	completionSoundVolume: number;
 	completionSoundVisibility: CompletionSoundVisibility;
@@ -182,6 +194,7 @@ export interface LocalSettingsSnapshot {
 
 type BooleanLocalSettingKey =
 	| 'overlayBackdropEffects'
+	| 'highlightActiveWindow'
 	| 'autoExpandTools'
 	| 'combineToolUseMessages'
 	| 'alwaysExpandCliMessages'
@@ -192,9 +205,11 @@ type BooleanLocalSettingKey =
 	| 'autoScrollToBottom'
 	| 'sendByShiftEnter'
 	| 'steerWithCtrlEnter'
+	| 'fullscreenCoversSidebar'
 	| 'chatListAutohide'
 	| 'sidebarVisible'
 	| 'sidebarGroupNestedProjectPaths'
+	| 'sidebarShowProjectPath'
 	| 'codeEditorWordWrap'
 	| 'codeEditorVimMode'
 	| 'codeEditorLineNumbers';
@@ -202,6 +217,7 @@ type BooleanLocalSettingKey =
 const DEFAULTS: LocalSettingsSnapshot = {
 	themePreference: DEFAULT_THEME_PREFERENCE,
 	overlayBackdropEffects: true,
+	highlightActiveWindow: true,
 	autoExpandTools: false,
 	combineToolUseMessages: true,
 	alwaysExpandCliMessages: false,
@@ -211,10 +227,15 @@ const DEFAULTS: LocalSettingsSnapshot = {
 	showQuickCommitTray: true,
 	autoScrollToBottom: true,
 	sendByShiftEnter: false,
+	composerInputMode: 'formatted',
 	steerWithCtrlEnter: true,
 	snippetTrigger: DEFAULT_SNIPPET_TRIGGER,
 	chatMaxWidth: 'none',
+	inlineImageThumbnailSize: 'medium',
+	imageCacheSizeMiB: 64,
+	inlineMermaidThumbnailSize: 'medium',
 	workspaceWindowTitlebarHeightDeltaPx: 0,
+	fullscreenCoversSidebar: true,
 	chatListAutohide: false,
 	chatListDock: DEFAULT_CHAT_LIST_DOCK,
 	sidebarVisible: true,
@@ -222,7 +243,8 @@ const DEFAULTS: LocalSettingsSnapshot = {
 	sidebarGrouping: 'project-and-activity',
 	sidebarInactivityDuration: '3-days',
 	sidebarGroupNestedProjectPaths: false,
-	sidebarChatItemLayout: 'compact',
+	sidebarChatItemLayout: 'single-line',
+	sidebarShowProjectPath: false,
 	selectedChatBoardId: null,
 	chatBoardItemLayout: null,
 	chatBoardActiveColumnByBoardId: {},
@@ -238,9 +260,9 @@ const DEFAULTS: LocalSettingsSnapshot = {
 	textEditorOpenPlacement: 'same-window',
 	imageViewerOpenPlacement: 'same-window',
 	markdownViewerOpenPlacement: 'same-window',
-	language: 'en',
 	hiddenToolTypes: [],
 	globalShortcuts: {},
+	browserNotifications: false,
 	completionSoundMode: 'off',
 	completionSoundVolume: 0.7,
 	completionSoundVisibility: 'unfocused',
@@ -281,6 +303,26 @@ export function isChatMaxWidth(value: unknown): value is ChatMaxWidth {
 
 function parseChatMaxWidth(value: unknown): ChatMaxWidth {
 	return isChatMaxWidth(value) ? value : DEFAULTS.chatMaxWidth;
+}
+
+export function isImageCacheSizeMiB(value: unknown): value is ImageCacheSizeMiB {
+	return (
+		typeof value === 'number' && IMAGE_CACHE_SIZE_MIB_VALUES.includes(value as ImageCacheSizeMiB)
+	);
+}
+
+export function isInlineImageThumbnailSize(value: unknown): value is InlineImageThumbnailSize {
+	return (
+		typeof value === 'string' &&
+		INLINE_IMAGE_THUMBNAIL_SIZE_VALUES.includes(value as InlineImageThumbnailSize)
+	);
+}
+
+export function isInlineMermaidThumbnailSize(value: unknown): value is InlineMermaidThumbnailSize {
+	return (
+		typeof value === 'string' &&
+		INLINE_MERMAID_THUMBNAIL_SIZE_VALUES.includes(value as InlineMermaidThumbnailSize)
+	);
 }
 
 function parseSidebarWidth(value: unknown): number {
@@ -370,6 +412,10 @@ function normalizeHiddenToolTypes(value: unknown): HideableToolType[] {
 function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 	return {
 		themePreference: parseThemePreference(parsed.themePreference),
+		highlightActiveWindow: parseBoolean(
+			parsed.highlightActiveWindow,
+			DEFAULTS.highlightActiveWindow,
+		),
 		overlayBackdropEffects: parseBoolean(
 			parsed.overlayBackdropEffects,
 			DEFAULTS.overlayBackdropEffects,
@@ -389,11 +435,28 @@ function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 		showQuickCommitTray: parseBoolean(parsed.showQuickCommitTray, DEFAULTS.showQuickCommitTray),
 		autoScrollToBottom: parseBoolean(parsed.autoScrollToBottom, DEFAULTS.autoScrollToBottom),
 		sendByShiftEnter: parseBoolean(parsed.sendByShiftEnter, DEFAULTS.sendByShiftEnter),
+		composerInputMode:
+			parsed.composerInputMode === 'source' || parsed.composerInputMode === 'formatted'
+				? parsed.composerInputMode
+				: DEFAULTS.composerInputMode,
 		steerWithCtrlEnter: parseBoolean(parsed.steerWithCtrlEnter, DEFAULTS.steerWithCtrlEnter),
 		snippetTrigger: normalizeSnippetTrigger(parsed.snippetTrigger),
 		chatMaxWidth: parseChatMaxWidth(parsed.chatMaxWidth),
+		inlineImageThumbnailSize: isInlineImageThumbnailSize(parsed.inlineImageThumbnailSize)
+			? parsed.inlineImageThumbnailSize
+			: DEFAULTS.inlineImageThumbnailSize,
+		imageCacheSizeMiB: isImageCacheSizeMiB(parsed.imageCacheSizeMiB)
+			? parsed.imageCacheSizeMiB
+			: DEFAULTS.imageCacheSizeMiB,
+		inlineMermaidThumbnailSize: isInlineMermaidThumbnailSize(parsed.inlineMermaidThumbnailSize)
+			? parsed.inlineMermaidThumbnailSize
+			: DEFAULTS.inlineMermaidThumbnailSize,
 		workspaceWindowTitlebarHeightDeltaPx: parseWorkspaceWindowTitlebarHeightDeltaPx(
 			parsed.workspaceWindowTitlebarHeightDeltaPx,
+		),
+		fullscreenCoversSidebar: parseBoolean(
+			parsed.fullscreenCoversSidebar,
+			DEFAULTS.fullscreenCoversSidebar,
 		),
 		chatListAutohide: parseBoolean(parsed.chatListAutohide, DEFAULTS.chatListAutohide),
 		chatListDock: normalizeChatListDock(parsed.chatListDock),
@@ -406,6 +469,10 @@ function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 			DEFAULTS.sidebarGroupNestedProjectPaths,
 		),
 		sidebarChatItemLayout: parseSidebarChatItemLayout(parsed.sidebarChatItemLayout),
+		sidebarShowProjectPath: parseBoolean(
+			parsed.sidebarShowProjectPath,
+			DEFAULTS.sidebarShowProjectPath,
+		),
 		selectedChatBoardId: isChatBoardId(parsed.selectedChatBoardId)
 			? parsed.selectedChatBoardId
 			: null,
@@ -443,9 +510,9 @@ function parseFromRaw(parsed: Record<string, unknown>): LocalSettingsSnapshot {
 			parsed.markdownViewerOpenPlacement,
 			DEFAULTS.markdownViewerOpenPlacement,
 		),
-		language: parseString(parsed.language, DEFAULTS.language),
 		hiddenToolTypes: normalizeHiddenToolTypes(parsed.hiddenToolTypes),
 		globalShortcuts: sanitizeGlobalShortcutOverrides(parsed.globalShortcuts),
+		browserNotifications: parseBoolean(parsed.browserNotifications, DEFAULTS.browserNotifications),
 		completionSoundMode: parseCompletionSoundMode(parsed.completionSoundMode),
 		completionSoundVolume: parseCompletionSoundVolume(parsed.completionSoundVolume),
 		completionSoundVisibility: parseCompletionSoundVisibility(parsed.completionSoundVisibility),
@@ -479,6 +546,7 @@ function persistLocalSettings(snapshot: LocalSettingsSnapshot): void {
 export class LocalSettingsStore {
 	themePreference = $state<ThemePreference>(DEFAULTS.themePreference);
 	overlayBackdropEffects = $state(DEFAULTS.overlayBackdropEffects);
+	highlightActiveWindow = $state(DEFAULTS.highlightActiveWindow);
 	autoExpandTools = $state(DEFAULTS.autoExpandTools);
 	combineToolUseMessages = $state(DEFAULTS.combineToolUseMessages);
 	alwaysExpandCliMessages = $state(DEFAULTS.alwaysExpandCliMessages);
@@ -488,10 +556,17 @@ export class LocalSettingsStore {
 	showQuickCommitTray = $state(DEFAULTS.showQuickCommitTray);
 	autoScrollToBottom = $state(DEFAULTS.autoScrollToBottom);
 	sendByShiftEnter = $state(DEFAULTS.sendByShiftEnter);
+	composerInputMode = $state<ComposerInputMode>(DEFAULTS.composerInputMode);
 	steerWithCtrlEnter = $state(DEFAULTS.steerWithCtrlEnter);
 	snippetTrigger = $state(DEFAULTS.snippetTrigger);
 	chatMaxWidth = $state<ChatMaxWidth>(DEFAULTS.chatMaxWidth);
+	inlineImageThumbnailSize = $state<InlineImageThumbnailSize>(DEFAULTS.inlineImageThumbnailSize);
+	imageCacheSizeMiB = $state<ImageCacheSizeMiB>(DEFAULTS.imageCacheSizeMiB);
+	inlineMermaidThumbnailSize = $state<InlineMermaidThumbnailSize>(
+		DEFAULTS.inlineMermaidThumbnailSize,
+	);
 	workspaceWindowTitlebarHeightDeltaPx = $state(DEFAULTS.workspaceWindowTitlebarHeightDeltaPx);
+	fullscreenCoversSidebar = $state(DEFAULTS.fullscreenCoversSidebar);
 	chatListAutohide = $state(DEFAULTS.chatListAutohide);
 	chatListDock = $state<ChatListDock>(DEFAULTS.chatListDock);
 	sidebarVisible = $state(DEFAULTS.sidebarVisible);
@@ -500,6 +575,7 @@ export class LocalSettingsStore {
 	sidebarInactivityDuration = $state<SidebarInactivityDuration>(DEFAULTS.sidebarInactivityDuration);
 	sidebarGroupNestedProjectPaths = $state(DEFAULTS.sidebarGroupNestedProjectPaths);
 	sidebarChatItemLayout = $state<ChatItemLayout>(DEFAULTS.sidebarChatItemLayout);
+	sidebarShowProjectPath = $state(DEFAULTS.sidebarShowProjectPath);
 	selectedChatBoardId = $state<string | null>(DEFAULTS.selectedChatBoardId);
 	chatBoardItemLayout = $state<ChatItemLayout | null>(DEFAULTS.chatBoardItemLayout);
 	chatBoardActiveColumnByBoardId = $state<Record<string, string>>({});
@@ -517,9 +593,9 @@ export class LocalSettingsStore {
 	markdownViewerOpenPlacement = $state<FileOpenPlacementPreference>(
 		DEFAULTS.markdownViewerOpenPlacement,
 	);
-	language = $state(DEFAULTS.language);
 	hiddenToolTypes = $state<HideableToolType[]>(DEFAULTS.hiddenToolTypes);
 	globalShortcuts = $state<GlobalShortcutOverrides>(DEFAULTS.globalShortcuts);
+	browserNotifications = $state(DEFAULTS.browserNotifications);
 	completionSoundMode = $state<CompletionSoundMode>(DEFAULTS.completionSoundMode);
 	completionSoundVolume = $state(DEFAULTS.completionSoundVolume);
 	completionSoundVisibility = $state<CompletionSoundVisibility>(DEFAULTS.completionSoundVisibility);
@@ -603,6 +679,7 @@ export class LocalSettingsStore {
 		return {
 			themePreference: this.themePreference,
 			overlayBackdropEffects: this.overlayBackdropEffects,
+			highlightActiveWindow: this.highlightActiveWindow,
 			autoExpandTools: this.autoExpandTools,
 			combineToolUseMessages: this.combineToolUseMessages,
 			alwaysExpandCliMessages: this.alwaysExpandCliMessages,
@@ -612,10 +689,15 @@ export class LocalSettingsStore {
 			showQuickCommitTray: this.showQuickCommitTray,
 			autoScrollToBottom: this.autoScrollToBottom,
 			sendByShiftEnter: this.sendByShiftEnter,
+			composerInputMode: this.composerInputMode,
 			steerWithCtrlEnter: this.steerWithCtrlEnter,
 			snippetTrigger: this.snippetTrigger,
 			chatMaxWidth: this.chatMaxWidth,
+			inlineImageThumbnailSize: this.inlineImageThumbnailSize,
+			imageCacheSizeMiB: this.imageCacheSizeMiB,
+			inlineMermaidThumbnailSize: this.inlineMermaidThumbnailSize,
 			workspaceWindowTitlebarHeightDeltaPx: this.workspaceWindowTitlebarHeightDeltaPx,
+			fullscreenCoversSidebar: this.fullscreenCoversSidebar,
 			chatListAutohide: this.chatListAutohide,
 			chatListDock: this.chatListDock,
 			sidebarVisible: this.sidebarVisible,
@@ -624,6 +706,7 @@ export class LocalSettingsStore {
 			sidebarInactivityDuration: this.sidebarInactivityDuration,
 			sidebarGroupNestedProjectPaths: this.sidebarGroupNestedProjectPaths,
 			sidebarChatItemLayout: this.sidebarChatItemLayout,
+			sidebarShowProjectPath: this.sidebarShowProjectPath,
 			selectedChatBoardId: this.selectedChatBoardId,
 			chatBoardItemLayout: this.chatBoardItemLayout,
 			chatBoardActiveColumnByBoardId: { ...this.chatBoardActiveColumnByBoardId },
@@ -639,9 +722,9 @@ export class LocalSettingsStore {
 			textEditorOpenPlacement: this.textEditorOpenPlacement,
 			imageViewerOpenPlacement: this.imageViewerOpenPlacement,
 			markdownViewerOpenPlacement: this.markdownViewerOpenPlacement,
-			language: this.language,
 			hiddenToolTypes: this.hiddenToolTypes,
 			globalShortcuts: { ...this.globalShortcuts },
+			browserNotifications: this.browserNotifications,
 			completionSoundMode: this.completionSoundMode,
 			completionSoundVolume: this.completionSoundVolume,
 			completionSoundVisibility: this.completionSoundVisibility,
@@ -652,6 +735,7 @@ export class LocalSettingsStore {
 	#apply(snap: LocalSettingsSnapshot): void {
 		this.themePreference = snap.themePreference;
 		this.overlayBackdropEffects = snap.overlayBackdropEffects;
+		this.highlightActiveWindow = snap.highlightActiveWindow;
 		this.autoExpandTools = snap.autoExpandTools;
 		this.combineToolUseMessages = snap.combineToolUseMessages;
 		this.alwaysExpandCliMessages = snap.alwaysExpandCliMessages;
@@ -661,10 +745,15 @@ export class LocalSettingsStore {
 		this.showQuickCommitTray = snap.showQuickCommitTray;
 		this.autoScrollToBottom = snap.autoScrollToBottom;
 		this.sendByShiftEnter = snap.sendByShiftEnter;
+		this.composerInputMode = snap.composerInputMode;
 		this.steerWithCtrlEnter = snap.steerWithCtrlEnter;
 		this.snippetTrigger = snap.snippetTrigger;
 		this.chatMaxWidth = snap.chatMaxWidth;
+		this.inlineImageThumbnailSize = snap.inlineImageThumbnailSize;
+		this.imageCacheSizeMiB = snap.imageCacheSizeMiB;
+		this.inlineMermaidThumbnailSize = snap.inlineMermaidThumbnailSize;
 		this.workspaceWindowTitlebarHeightDeltaPx = snap.workspaceWindowTitlebarHeightDeltaPx;
+		this.fullscreenCoversSidebar = snap.fullscreenCoversSidebar;
 		this.chatListAutohide = snap.chatListAutohide;
 		this.chatListDock = snap.chatListDock;
 		this.sidebarVisible = snap.sidebarVisible;
@@ -673,6 +762,7 @@ export class LocalSettingsStore {
 		this.sidebarInactivityDuration = snap.sidebarInactivityDuration;
 		this.sidebarGroupNestedProjectPaths = snap.sidebarGroupNestedProjectPaths;
 		this.sidebarChatItemLayout = snap.sidebarChatItemLayout;
+		this.sidebarShowProjectPath = snap.sidebarShowProjectPath;
 		this.selectedChatBoardId = snap.selectedChatBoardId;
 		this.chatBoardItemLayout = snap.chatBoardItemLayout;
 		this.chatBoardActiveColumnByBoardId = { ...snap.chatBoardActiveColumnByBoardId };
@@ -688,9 +778,9 @@ export class LocalSettingsStore {
 		this.textEditorOpenPlacement = snap.textEditorOpenPlacement;
 		this.imageViewerOpenPlacement = snap.imageViewerOpenPlacement;
 		this.markdownViewerOpenPlacement = snap.markdownViewerOpenPlacement;
-		this.language = snap.language;
 		this.hiddenToolTypes = snap.hiddenToolTypes;
 		this.globalShortcuts = { ...snap.globalShortcuts };
+		this.browserNotifications = snap.browserNotifications;
 		this.completionSoundMode = snap.completionSoundMode;
 		this.completionSoundVolume = snap.completionSoundVolume;
 		this.completionSoundVisibility = snap.completionSoundVisibility;

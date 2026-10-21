@@ -1,7 +1,7 @@
 import os from 'node:os';
 import { stat } from 'node:fs/promises';
 import { PERMISSION_MODE_VALUES, THINKING_MODE_VALUES } from '@garcon/common/chat-modes';
-import { CHAT_FILE_ATTACHMENT_MIME_TYPES } from '@garcon/common/attachments';
+import { ANY_FILE_ATTACHMENT_MIME_TYPE } from '@garcon/common/attachments';
 import { CODEX_MODELS } from '@garcon/common/models';
 import { retargetNativeSeedReceipt } from '@garcon/common/transcript-seed';
 import {
@@ -79,8 +79,11 @@ export default class CodexAgentIntegration implements AgentIntegration {
   static readonly integrationId = 'codex';
   static readonly apiVersion = 5 as const;
   readonly descriptor = CODEX_DESCRIPTOR;
+  readonly literalExecution = null;
+  readonly readiness = null;
   readonly attachments = {
-    fileMimeTypes: CHAT_FILE_ATTACHMENT_MIME_TYPES,
+    fileMimeTypes: ANY_FILE_ATTACHMENT_MIME_TYPE,
+    inlineTextMaxBytes: null,
   } as const;
   readonly execution;
   readonly producers;
@@ -409,7 +412,7 @@ async function spawnCodexLoginPty(
     cols: 80,
     rows: 24,
     cwd: options.cwd,
-    env: options.env,
+    env: { ...options.env, GARCON_CONTROLLER_URL: '' },
   });
 }
 

@@ -110,13 +110,13 @@ function createRoutesFixture(overrides = {}) {
     isAgentSessionRunning: mock(() => false),
     getRunningSessions: mock(() => ({ claude: [] })),
     startSession: mock(async () => undefined),
-    modelSupportsImages: mock(async () => true),
+    modelSupportsImages: mock(() => true),
     runSingleQuery: mock(async () => 'title'),
     resolvePermission: mock(() => undefined),
     updateSessionSettings: mock(async () => undefined),
     resendCandidates: mock(() => [{ ordinal: 11, content: 'Try again', attachmentNames: [] }]),
   };
-  const commandLedger = createRouteCommandLedger('chats-messages');
+  const commandLedger = createRouteCommandLedger();
   const chatListProjector = createRouteChatListProjector({
     registry,
     settings,
@@ -436,7 +436,7 @@ describe('GET /api/v1/chats/messages', () => {
     const warnings = [];
     const entry = {
       agentId: 'test-provider',
-      agentSessionId: null,
+      agentSessionId: 'session-1',
       nativeSession: null,
       nativeSeedReceipt: null,
       agentOwnershipEpoch: 'owner-1',

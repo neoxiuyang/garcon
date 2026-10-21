@@ -1,19 +1,20 @@
 import crypto from 'node:crypto';
+import type { AgentIntegration } from '@garcon/server-agent-interface';
 import type {
   AgentHandoffRequest,
 } from '../../../common/chat-command-contracts.js';
 import type { AgentCatalogEntry } from '../../../common/agents.js';
 import type { ApiProviderEndpointResolver } from '../api-providers/endpoint-resolver.js';
 import type { DirectInputPreparationContext } from '../chat-execution/types.js';
-import {
-  type AgentHandoffIntent,
-  type AgentOwnershipJournal,
-  matchesHandoffTarget,
-} from '../chats/agent-ownership-journal.js';
-import type { ChatRegistryEntry, IChatRegistry } from '../chats/store.js';
+import { type AgentOwnershipJournal, matchesHandoffTarget } from '../chats/agent-ownership-journal.js';
+import { type AgentHandoffIntent } from '../chats/agent-ownership-journal-format.js';
+import type { IChatRegistry } from '../chats/store.js';
+import type { ChatRegistryEntry } from '../chats/registry-contracts.js';
 import { DomainError } from '../../common/domain-error.js';
+import { readBefore } from '../../common/interactive-deadline.js';
 import { createLogger } from '../../common/log.js';
 import type { AgentDirectory } from './directory.js';
+import type { AgentModelQuery } from './catalog-service.js';
 import { effectiveExecutorId } from '../../../common/executors.js';
 import type { ProjectInspector } from '../../../common/project-resolution.js';
 import { resolveStartProjectPath } from '../lib/command-project-path.js';
@@ -21,11 +22,11 @@ import type { ResolvedAgentHandoffTarget } from './agent-handoff-types.js';
 import type { TranscriptLedgerService } from '../ledger/service.js';
 import type { LedgerAgentSwitchRow, TranscriptWatermark } from '../ledger/contracts.js';
 import { frozenConversationDrafts } from '../ledger/projection.js';
-import type { CarryOverCompactionInput } from '../chats/carryover-compaction.js';
-import type { CarryOverOutcome } from '../chats/carryover-outcome.js';
-import type { PreparedCarryover } from '../chats/prepared-carryover.js';
+import type { CarryOverCompactionInput } from '../chats/carryover/compaction.js';
+import type { CarryOverOutcome } from '../chats/carryover/outcome.js';
+import type { PreparedCarryover } from '../chats/carryover/prepared-store.js';
 import { OwnershipTransferPendingError } from './ownership-transfer-fence.js';
-import { isThinkingModeSupported } from '../../../common/execution-defaults.js';
+import { isThinkingModeSupported, isPermissionModeSupported } from '../../../common/execution-defaults.js';
 
 const logger = createLogger('agents:handoff');
 const MAX_RECOVERY_RETRY_DELAY_MS = 1_000;
@@ -67,7 +68,7 @@ export class AgentHandoffService {
     readonly inspectProject: ProjectInspector;
     readonly endpointResolver: ApiProviderEndpointResolver;
     readonly catalog: {
-      getAgentCatalogEntry(agentId: string, options?: { executorId?: string | null }): Promise<AgentCatalogEntry | null>;
+      getAgentCatalogEntry(agentId: string, options?: AgentModelQuery): Promise<AgentCatalogEntry | null>;
     };
     readonly ownership: AgentOwnershipJournal;
     readonly ledger: TranscriptLedgerService;
@@ -114,11 +115,16 @@ export class AgentHandoffService {
     this.deps.ledger.deleteChat(chatId);
   }
 
+  // Callers hold the source chat's lock, so its executor checks share the
+  // operation's interactive deadline.
   async resolveTarget(input: {
     readonly chat: ChatRegistryEntry;
     readonly handoff: AgentHandoffRequest;
     readonly permissionFallbackPolicy?: 'require-explicit-bypass';
+    readonly signal?: AbortSignal;
+    readonly deadline: number;
   }): Promise<ResolvedAgentHandoffTarget> {
+    const { deadline } = input;
     if (input.handoff.expectedAgentOwnershipEpoch !== input.chat.agentOwnershipEpoch) {
       throw new DomainError(
         'STALE_CHAT_OWNERSHIP',
@@ -135,9 +141,13 @@ export class AgentHandoffService {
         400,
       );
     }
-    const projectPath = await resolveStartProjectPath(requested.projectPath ?? input.chat.projectPath, this.deps.inspectProject, executorId);
+    const projectPath = await resolveStartProjectPath(
+      requested.projectPath ?? input.chat.projectPath, this.deps.inspectProject, executorId, readBefore(deadline, input.signal),
+    );
     const integration = this.deps.integrations.get(requested.agentId, executorId);
-    const catalog = await this.deps.catalog.getAgentCatalogEntry(requested.agentId, { executorId });
+    const catalog = await this.deps.catalog.getAgentCatalogEntry(requested.agentId, {
+      executorId, ...readBefore(deadline, input.signal),
+    });
     if (!integration || !catalog) {
       throw new DomainError(
         'UNSUPPORTED_AGENT',
@@ -145,6 +155,7 @@ export class AgentHandoffService {
         422,
       );
     }
+    assertHandoffDestination(integration);
     const selection = this.deps.endpointResolver.resolveSelection({
       executorId,
       agentId: requested.agentId,
@@ -184,7 +195,7 @@ export class AgentHandoffService {
           endpointId: selection.endpointId!,
           revision: endpoint.apiProvider.revision,
         },
-      });
+      }, readBefore(deadline, input.signal));
     }
 
     const permissionMode = requested.permissionMode ?? preferredValue(
@@ -195,7 +206,9 @@ export class AgentHandoffService {
       catalog.supportedThinkingModes,
       'none',
     );
-    assertSupported(catalog.supportedPermissionModes, permissionMode, 'permission mode');
+    if (!isPermissionModeSupported(permissionMode, catalog.supportedPermissionModes)) {
+      throwUnsupported(permissionMode, 'permission mode');
+    }
     if (!isThinkingModeSupported(thinkingMode, catalog.supportedThinkingModes)) {
       throwUnsupported(thinkingMode, 'reasoning effort');
     }
@@ -270,6 +283,7 @@ export class AgentHandoffService {
           }
 
           context.assertAdmissionActive();
+          assertHandoffDestination(this.deps.integrations.require(input.target.agentId, input.target.executorId));
           this.deps.ledger.closeProducer(input.chatId);
           producerClosed = true;
           const watermark = this.deps.ledger.highWatermark(input.chatId);
@@ -283,7 +297,7 @@ export class AgentHandoffService {
             const planningController = new AbortController();
             this.#carryoverPreparations.set(input.chatId, planningController);
             try {
-              const messages = await this.deps.ledger.conversationMessages(input.chatId);
+              const messages = await this.deps.ledger.carryoverMessages(input.chatId);
               carryoverOutcome = await this.deps.carryover.planFor({
                 operation: 'agent-switch',
                 chatId: input.chatId,
@@ -304,7 +318,7 @@ export class AgentHandoffService {
           const decide = () => {
             this.#requireUnchangedSource(input.chatId, sourceFence);
             context.assertAdmissionActive();
-            this.deps.integrations.require(input.target.agentId, input.target.executorId);
+            assertHandoffDestination(this.deps.integrations.require(input.target.agentId, input.target.executorId));
             this.deps.endpointResolver.resolveSelection(input.target);
             decisionAttempted = true;
             return this.deps.ownership.decideHandoff({
@@ -593,6 +607,12 @@ export class AgentHandoffService {
   }
 }
 
+function assertHandoffDestination(integration: AgentIntegration): void {
+  if (integration.literalExecution) {
+    throw new DomainError('VALIDATION_FAILED', 'Literal execution agents cannot receive handoffs. Start a new chat instead.', 422);
+  }
+}
+
 function assertMatchingHandoff(intent: AgentHandoffIntent, submittedTargetHash: string): void {
   if (intent.submittedTargetHash === submittedTargetHash) return;
   throw new DomainError(
@@ -726,12 +746,6 @@ function stableStringify(value: unknown): string {
 
 function preferredValue<T extends string>(supported: readonly T[], preferred: T): T {
   return supported.includes(preferred) ? preferred : supported[0] ?? preferred;
-}
-
-function assertSupported(values: readonly string[], value: string, label: string): void {
-  if (!values.includes(value)) {
-    throwUnsupported(value, label);
-  }
 }
 
 function throwUnsupported(value: string, label: string): never {

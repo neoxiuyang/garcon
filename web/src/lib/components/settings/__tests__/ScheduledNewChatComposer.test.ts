@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { NewChatFormState } from '$lib/chat/new-chat/new-chat-form-state.svelte.js';
 import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
 import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
-import type { SessionAgentId } from '$lib/types/app';
+import type { SessionAgentId } from '$lib/chat/sessions/chat-session-types';
 import type { AppShellStore } from '$lib/stores/app-shell.svelte';
 
 vi.mock(
@@ -17,7 +17,7 @@ const ScheduledNewChatComposerTestHost = (await import('./ScheduledNewChatCompos
 function makeStartup(modelSelectionError: string | null = null, executorId = 'local'): NewChatFormState {
 	return {
 		executorId,
-		localMachine: executorId === 'local',
+		isLocalExecutor: executorId === 'local',
 		gitAvailable: true,
 		filesAvailable: true,
 		agentId: 'claude',
@@ -33,7 +33,7 @@ function makeStartup(modelSelectionError: string | null = null, executorId = 'lo
 		gitRepoStatus: 'git',
 		isUpdatingPinnedPath: false,
 		isPinnedPath: false,
-		trimmedPath: '/workspace/project',
+		nonblankPath: '/workspace/project',
 		pinnedProjectPaths: [],
 		chatTags: [],
 		showTagInput: false,
@@ -84,6 +84,7 @@ function makeStartup(modelSelectionError: string | null = null, executorId = 'lo
 
 function renderComposer(
 		overrides: {
+		conversationInput?: boolean;
 		executorId?: string;
 		prompt?: string;
 		promptError?: string | null;
@@ -104,6 +105,7 @@ function renderComposer(
 	} as unknown as RemoteSettingsStore;
 
 	const result = render(ScheduledNewChatComposerTestHost, {
+		conversationInput: overrides.conversationInput,
 		startup,
 		modelCatalog,
 		remoteSettings,
@@ -121,6 +123,11 @@ function renderComposer(
 }
 
 describe('ScheduledNewChatComposer', () => {
+	it('omits preambles but retains template variables for literal input', () => {
+		const { container } = renderComposer({ conversationInput: false });
+		expect(container.querySelector('[data-slot="scheduled-new-chat-preambles"]')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Insert variable' })).toBeTruthy();
+	});
 	it('uses Files capability for remote Tab completion instead of a Local-only guard', async () => {
 		const { startup } = renderComposer({ executorId: '22222222-2222-4222-8222-222222222222' });
 		await fireEvent.keyDown(screen.getByLabelText('Project Path'), { key: 'Tab' });

@@ -1,4 +1,5 @@
 import type { PermissionDecisionPayload } from '@garcon/common/chat-command-contracts';
+import type { CommandWorkingDirectory } from '@garcon/common/command-output';
 import type { ChatMessage, ToolUseChatMessage } from '@garcon/common/chat-types';
 import type { JsonObject } from '@garcon/common/json';
 import type { NativeSeedReceipt } from '@garcon/common/transcript-seed';
@@ -33,6 +34,8 @@ export type AgentPermissionLifecycle =
       readonly permissionOccurrenceId: string;
       readonly requestedTool: ToolUseChatMessage;
       readonly options: readonly AgentPermissionOption[];
+      // The provider's own explanation of why this tool call needs a person's approval.
+      readonly reason?: string;
     }
   | {
       readonly kind: 'resolved';
@@ -79,11 +82,11 @@ export interface AgentRunFailureDetail {
 }
 
 export interface AgentFinalResponse {
-  readonly type: 'text';
+  readonly type: 'text' | 'literal-text';
   readonly text: string;
 }
 
-export type AgentRunEndedEvent =
+export type AgentRunEndedEvent = { readonly workingDirectory?: CommandWorkingDirectory } & (
   | {
       readonly type: 'run-ended';
       readonly runId: string;
@@ -104,7 +107,7 @@ export type AgentRunEndedEvent =
       readonly outcome: 'interrupted';
       readonly error?: never;
       readonly finalResponse?: never;
-    };
+    });
 
 export type AgentProducerEvent =
   | { readonly type: 'rows'; readonly rows: readonly AgentProducedRow[] }
@@ -130,6 +133,9 @@ export interface AgentProducerNotification {
   readonly binding: AgentProducerBinding;
   readonly event: AgentProducerEvent
     | { readonly type: 'started'; readonly runId: string }
+    // The run can take steering input from now on: its provider has started the turn's
+    // input, so a steering target captured now is live.
+    | { readonly type: 'steerable'; readonly runId: string }
     | { readonly type: 'publication-failed'; readonly error: AgentRunFailureDetail }
     // Some of a remote binding's output could not be delivered: the executor dropped
     // it under retention pressure, or the controller could not read it.

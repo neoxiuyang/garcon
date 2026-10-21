@@ -1,5 +1,57 @@
 # Garcon Transcript Ledger V5: Core-Owned Append-Only Authority
 
+Ledger-only Clear amendment: the confirmed, controller-owned `/clear` action is
+an additional explicit view-replacement path. Earlier Reload-only statements
+remain applicable to native-history replacement, not this ledger-only action.
+Admission is limited to literal-execution agents (currently Shell); other or
+unknown execution policies reject the app command without provider dispatch.
+Clear requires exclusive transcript ownership and no queued user/control input.
+The request pins the confirmed view and high watermark; both are checked again
+immediately before cutover. Core closes the old producer, flushes consumed
+preamble-boundary state, and stages only the current session (or an empty view
+when no session exists), with `content_start_ordinal = 1`. The existing atomic
+promotion and replacement fanout invalidate paging, caches, previews and search.
+Failures before promotion retain the old view and reopen its producer.
+Persisted list previews are qualified by transcript view and withheld until
+paced startup repair validates them. Replacement invalidates previews
+synchronously; ordinary list reads remain memory-only.
+Repair yields between bounded per-chat reads and visits the complete startup
+inventory unless shutdown cancels it. An empty preview stores no first-message
+text; display fallbacks are not persisted as transcript content, so the first
+post-Clear input becomes the new preview and derived title. Cold reconstruction
+uses assistant-only history for the last preview, never the first user prompt.
+Repair completion publishes one workspace-wide list invalidation so clients
+that loaded before validation refresh their previews.
+Persisted empty-first-message previews are reconstructed from bounded ledger
+candidates even when their view matches, covering the first-input crash gap.
+Live appends validate cold cached previews through the same bounded repair before
+using the appended suffix. Unavailable previews remain hidden and eligible for
+repair rather than certifying a later input as the first message.
+Clear rechecks pending user/control input under the execution-control lock
+around the final watermark check and synchronous promotion.
+The chat must exist and have no durable pending ownership decision before
+adoption or reservation under the chat mutation lock. Evidence collection reads
+bounded pages of the current binding only, retaining receipts rather than prompt
+or output rows. Failures after promotion, including producer reopening and
+reservation release, report an unknown outcome rather than a definite rejection.
+The client validates the returned chat and replacement view. An uncertain reply
+disarms confirmation and preserves the draft, then checks the current view and
+recovers an observed replacement without resubmitting or retargeting Clear.
+
+Clear never mutates native history, session identity, cwd, settings or provider
+context. It removes the frozen prefix and all visible ledger rows. Inherited
+context not yet sent to an agent is therefore lost; already-established native
+context remains intact. Reload can reconstruct native history but is not an
+undo of Garcon-only rows. Previously published shares and exports are unchanged.
+The replacement session's controller-owned `providerMeta.garconPreambleHistory`
+retains validated ordered preamble sanitation receipts, boundary identities,
+immutable title references and native-occurrence requirements, without source
+text or preamble bodies. Evidence collection reads these alongside later input
+pairs across the current binding. Subsequent session facts do not copy the array;
+the retained session row remains in the binding until replacement. Repeated Clear
+consolidates evidence once; native Reload reconstructs ordinary pairs and drops
+the retained field, preventing double-counting.
+
 Status: revision 41 integrated design. Supersedes
 `AGENT_OWNED_TRANSCRIPT_PROJECTION_DESIGN.md`
 (V4, SHA-256 `12e6efbcbd30419c0b4580d8159f60e2b1948d8dd790857a070dee5b3f6873cf`),
@@ -62,7 +114,7 @@ advisory, and native-history Reload remains exclusively manual. Neither a
 disconnect nor restart initiates native import or transcript replacement.
 Earlier statements about
 unbuffered synchronous publication and object-only capabilities describe the
-controller ledger boundary, not cross-machine delivery.
+controller ledger boundary, not executor-link delivery.
 
 Permission occurrences carry scoped response references. Native closures stay
 on the executor and each response is single-flight. Confirmed success
@@ -1491,7 +1543,29 @@ The guarantee is durable before provider dispatch, not durable at send:
 - A **steer** is appended and committed before delivery to the running
   provider is attempted. A steer initially sends only its own content;
   it is an ordinary prior `user-input` if a later turn performs the
-  fold.
+  fold. A turn whose provider cannot take steering input yet, because it
+  has not started the turn's input, refuses a steer before it is appended.
+- A **pending steer** is a steer the running turn cannot take yet, held as a
+  queue entry of kind `steer` instead of being refused. The browser asks for
+  this; the CLI's `--allow-steer` does not. Pending steers precede future-turn
+  entries and keep their order, and a new steer waits behind earlier ones.
+  While a turn is active and the queue is not paused, the steer at the head is
+  delivered into that turn as soon as its run reports that it can take
+  steering input, and is appended then like any steer. With no turn running,
+  the drain dequeues it as the next turn's ordinary input. A queued message's
+  Steer action can select any queued text message by ID, guarded by its content
+  and queue-order revisions. It consumes only the selected message on delivery;
+  other future-turn entries retain their relative order. When the turn cannot
+  take it yet, or another steer is pending, the selected message becomes a
+  pending steer after the last existing pending steer, or before future-turn
+  entries when no steer is pending. Dragged guidance retains its queue position
+  when newer guidance is added.
+  Repositioning it increments the queue-order revision. Automatic delivery still
+  reserves only the queue head. An agent known to lack steering refuses a pending steer. While the
+  chat's executor has not reported the agent, as before a remote executor
+  first connects, the steer waits instead, and it runs as the next turn if the
+  agent turns out to lack steering. Like the rest of the queue, pending steers
+  are not rows, and restart loses them.
 - A **chat-ID discovery control input** is server-originated rather than a user
   submission. It creates no `user-input` row and does not participate in resend,
   queueing, or command idempotency. Core captures a steering target once and
@@ -1527,6 +1601,15 @@ The guarantee is durable before provider dispatch, not durable at send:
   a still-queued entry only removes it from the queue. Restart
   intentionally loses queued entries and does not reconstruct them or
   mark them.
+- A queued input may carry attachments. Their payloads stay with the
+  process-ephemeral entry and become the `user-input` row's attachments
+  at dequeue; public queue state carries only their names and MIME
+  types. Replacement edits text only, and a queued entry with
+  attachments cannot steer. Enqueue checks attachment support against
+  the chat's current selection, and dequeue checks it again inside the
+  admission block. A rejected check aborts the dequeue uncommitted and
+  pauses the queue on that entry, so the attachments are never dropped
+  or sent to a selection that cannot accept them.
 
 Direct admission and queued dequeue share the selection/admission lock with
 selection Save. A direct input observes either the old selection before Save or
@@ -2000,7 +2083,9 @@ the query request path. Under the per-chat adoption lock, core:
    and prepares one transcript-content-free notice carrying the opaque
    quarantine `artifactId` and `errorCode`.
 2. Calls only the owning integration's explicitly declared
-   `legacyHistoryImport`, when non-null. It never calls or falls back to
+   `legacyHistoryImport`, when non-null and the chat records a native session;
+   a chat that records none, such as a new chat, has no legacy source, so its
+   adoption never waits on the executor. It never calls or falls back to
    `nativeHistoryImport`. A completed empty stream is valid only when the
    supported source is absent or validly contains no importable rows;
    discovery, open, parse, conversion, sanitation, or iteration failure for a
@@ -2264,6 +2349,9 @@ execution remains unavailable until the destination is ready and an explicit
 new dispatch is admitted. Source unavailability does not prevent a ledger-based
 handoff. Prepared carryover reuse is fenced by destination executor and ownership
 epoch as well as the existing request and view identities.
+The matching prepared result is consumed before reading the conversation fold;
+only an unprepared or mismatched start materializes that fold. Cancellation is
+checked before consuming prepared context and after an awaited history read.
 
 Composer executor and agent selections commit through the promptless
 `POST /api/v1/chats/agent-handoff` command, under a transcript-snapshot
@@ -2626,13 +2714,16 @@ relevant-entry definition under the 10.2 obligation.
 | Search maintenance reaches a registered chat without a current view | A non-materializing probe invokes the sole adoption service under pacing. Success enters ordinary derived indexing; failure creates no view and is reported as a per-chat search failure until a later adoption or maintenance retry. |
 | Search query names an unadopted chat while maintenance is incomplete | No ledger access or adoption occurs on the request path. The chat contributes to `unindexedChatCount`, returns no result, and remains visible as incomplete coverage. |
 | Durable carryover migration quarantine | Positively known prior loss: adoption creates a usable first view with no quarantined prefix rows, one durable warning carrying the artifact reference and error code, the current session fact when present, and any successfully imported current-binding rows. The notice survives frozen-projection flows; the quarantine artifact remains available for support. |
+| Steer arrives before the running turn's provider can take steering input | A browser steer, or a queued message's Steer, waits as a pending steer and is appended and delivered once the run reports that it can take steering input, or dequeued as the next turn if none does. Any other steer is refused with `STEER_TURN_UNAVAILABLE` before anything is appended. |
+| Pending steer refused after it was appended | The entry is consumed rather than retried, since delivering it again would duplicate its row; the row remains an ordinary prior input for the next fold. |
+| Pending steer refused before it was appended | The entry returns to the queue, and that turn is not offered pending steers again, since a refusal such as a stale transcript view would repeat. The drain dispatches the entry as the next turn. |
 | Dispatch failure (start or steer rejected/thrown) | Best-effort kill; core appends `run-ended: failed` with optional sanitized error detail for a turn-starting failure; preceding inputs remain eligible for the next scan only if no conversational provider output or non-interrupted `run-ended` intervenes. |
 | Direct resume cannot load or validate its selected native history | The turn fails with `TRANSCRIPT_UNAVAILABLE` without an upstream request or ledger-to-native reconstruction; ordinary V5 history remains readable. |
 | Direct assistant/checkpoint is persisted but its ledger publication is lost | Native resume retains that execution history; the served view does not change automatically. Manual Reload can import it while the session is current; Direct has no drift probe. |
 | Direct Responses checkpoint is unresolved before output | One fallback request uses the bounded native-history projection without `previous_response_id`; unrelated errors, post-output errors, and fallback failure do not retry. |
 | User interrupt | Run marked stopped in memory; `run-ended: interrupted` appended immediately; provider abort best-effort; the interruption row is transparent to the resend scan. |
-| Remote executor link lost; a replacement session resumes within the grace | Runs stay active in the `reconnecting` processing phase. The worker replays events after the controller's last received sequence number, and duplicates are ignored, so each event reaches the sink once. A permission answer during the gap waits for the replacement session, at most 20 seconds, and stays actionable if it could not be sent; Stop is delivered after resume. A turn admitted before the loss continues its setup on the replacement session. |
-| A remote start, resume, or compaction reply is lost with its session | The run stays active and the turn is not reported failed. After resume the worker reports the binding's latest launch and the launches it received, or publishes the outcome of one that settles later. A run it is executing keeps a reachable handle and a Stop pressed during the gap aborts it; a Stop for a launch still in native admission cancels that admission through the worker's relay. A launch it never received is sent again once with the same run ID. A launch it received that left no record, or a relaunch that is lost as well, appends `run-ended: failed` (`origin: 'core'`) with "The executor connection was lost before this turn started. Send it again."; a launch that fails for another reason after the loss reports its own failure. A turn started on the new session settles through its own reply. |
+| Remote executor link lost; a replacement session resumes within the grace | Runs stay active in the `reconnecting` processing phase. The worker replays events after the controller's last received sequence number, and duplicates are ignored, so each event reaches the sink once. A permission answer during the gap waits for the replacement session, at most 20 seconds, and stays actionable if it could not be sent; Stop is delivered after resume. A turn admitted before the loss continues its setup on the replacement session. Interactive operations holding a chat lock, such as settings changes, submits, steering, and a new chat's start, wait for the executor at most 20 seconds from asking for the lock; the start, which holds its lock through setup, fails and is rolled back if it has not dispatched by then. Closing a transcript binding during the gap reaches the worker once a session of the same worker installs, so a native turn it was still running stops. |
+| A remote start, resume, or compaction reply is lost with its session | The run stays active and the turn is not reported failed. After resume the worker reports the binding's latest launch and the launches it received, or publishes the outcome of one that settles later. A run it is executing keeps a reachable handle and a Stop pressed during the gap aborts it; a Stop for a launch still in native admission cancels that admission through the worker's relay. A Stop pressed while the launch call was still live, whose reply is then lost with the session, stops the turn once the binding resumes. A launch it never received is sent again once with the same run ID. A launch it received that left no record, or a relaunch that is lost as well, appends `run-ended: failed` (`origin: 'core'`) with "The executor connection was lost before this turn started. Send it again."; a launch that fails for another reason after the loss reports its own failure. A turn started on the new session settles through its own reply. |
 | A remote launch reply cannot be delivered on a live session | The worker substitutes an unknown outcome and publishes the launch's outcome on its binding, so the run stays active with a reachable handle, or fails with the launch's own failure. |
 | A remote producer event or resume report cannot be read, or a controller consumer throws on an event | The session stays up. An undecodable row batch is logged and recorded as undelivered output; consecutive ones record one notice on the active run, as for dropped rows. Any other unreadable event, such as a permission request or a launch outcome, and an unreadable resume report fail the run with `OUTCOME_UNKNOWN`, and closing the binding stops the native turn. A consumer's exception is logged, and the other consumers still receive the event. |
 | Remote output retained during the gap, or backed up behind a slow link, exceeds the relay budget | The oldest row batches are dropped and one notice on the active run reports undelivered output; manual Reload after the turn recovers it. Session, permission, and run facts are never dropped. |
@@ -2828,7 +2919,13 @@ The catalog cites this revision, but its inventory is not repeated here.
   loses the queue; a paused queued entry blocks reload and in-place
   handoff with guidance; steers and immediate inputs committed before
   dispatch/delivery; the no-redispatch rule for duplicate committed
-  submissions.
+  submissions. A scripted Claude case holds a turn before its input starts
+  and proves that a refused steer leaves no row, that pending steers reach
+  that turn in order once it can take them, and that a queued message
+  steered meanwhile is kept as a pending steer and delivered into the same
+  turn. Unit cases pin steer-entry ordering, delivery only at the head of an
+  unpaused queue, release before and consumption after the row is appended,
+  and dequeue as the next turn when no turn is running.
 - **Chat-ID discovery**: the cleaned assistant remainder and hidden request row
   commit atomically before synchronous delivery capture, including a
   marker-only batch. Reopen preserves the physical row. Page, replay, fanout,
@@ -3095,27 +3192,37 @@ The catalog cites this revision, but its inventory is not repeated here.
   the request never arrived and was sent again, the launch was still running,
   only the reply was lost, or the worker's session could not take the reply,
   settled in both dial directions and through the runtime router, including a
-  Stop during the gap and a turn started while the replay still drains; turns
-  held through a reconnect, a lost binding, Stop, and grace expiry; journaled
-  replies and requests reconciled across a lost session over real links and
-  through a file save; output replayed while a session installs reaching the
-  ledger once; consecutive undecodable row batches recorded as one notice
-  while the session stays up, and through the runtime router during a
-  reconnect; an unreadable publication failure, permission request, launch
-  outcome, or resume report failing only its binding, with the permission
-  request and launch outcome failing the turn and stopping it through the
-  runtime router; a binding closed, failed or by its owner, through a
-  replacement session that is still installing; a consumer that throws,
-  including while a replacement session installs; a pending permission that
-  survives a blip, and an answer held through one, through the runtime router
-  and through the pinned Claude CLI; and the browser's reconnecting indicator.
+  Stop during the gap, a Stop on a live link whose reply is then lost, and a
+  turn started while the replay still drains; turns held through a reconnect,
+  a lost binding, Stop, and grace expiry; a new chat's start that the executor
+  rejoins before, or not by, its interactive deadline, or that meets a silent
+  link; a settings change that gives up at it in time for a Stop queued behind
+  it; a sent call whose session is lost stopping at its dispatch deadline;
+  journaled replies and requests reconciled across a lost session over real
+  links and through a file save; a call whose session retires before it is
+  sent; a binding close held through a reconnect, lost as it is sent, or
+  answered after its reply is lost, and one that never reaches a restarted
+  worker; output replayed while a session installs reaching the ledger once;
+  consecutive undecodable row batches recorded as one notice while the session
+  stays up, and through the runtime router during a reconnect; an unreadable
+  publication failure, permission request, launch outcome, or resume report
+  failing only its binding, with the permission request and launch outcome
+  failing the turn and stopping it through the runtime router; a binding
+  closed, failed or by its owner, through a replacement session that is still
+  installing; a consumer that throws, including while a replacement session
+  installs; a pending permission that survives a blip, and an answer held
+  through one, through the runtime router and through the pinned Claude CLI;
+  and the browser's reconnecting indicator.
 - **Responsiveness**: a 30,000-row Direct chat reloads, forks, and renders a
   handoff artifact in every execution lane while WebSocket pings stay under
   200 ms, which leaves room for shared CI runners. The Claude, Codex, Pi, Amp,
   OpenCode, Factory, Cursor, and Direct long-history loads, Codex's paginated
   history, the Claude session fork, and the shared draft conversion each keep
   their longest event-loop gap under a limit that a single synchronous pass
-  over the same history exceeds.
+  over the same history exceeds. A long transcript export renders on the
+  transcript rendering Worker from stored rows under the same kind of limit, and
+  the Worker client keeps each transfer short even when messages are very
+  large.
 - **Scripted tiers**: the existing real-binary scripted suites (Claude,
   Codex, OpenCode, Pi) are retained and re-anchored on end-state ledger
   assertions through direct V5 assertions. Live credential suites

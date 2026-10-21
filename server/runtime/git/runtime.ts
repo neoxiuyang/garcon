@@ -3,12 +3,14 @@ import { stat } from 'node:fs/promises';
 import type { ExecutionGitService, ExecutionGhService, ExecutorCallOptions } from '@garcon/server-agent-interface';
 import { AgentCallError } from '@garcon/server-agent-interface';
 import type { GitMethod } from '../../../common/git.js';
-import { GIT_MAX_CONCURRENT_QUERIES, isGitMutation, type ExecutionGitRequests, type ExecutionGitResults, type ExecutionGhResults, type GitExecutorScope } from '../../../common/git-execution.js';
+import { GIT_MAX_CONCURRENT_QUERIES, ghOperationTimeoutMs, isGitMutation, type ExecutionGitRequests, type ExecutionGitResults, type ExecutionGhResults, type GitExecutorScope } from '../../../common/git-execution.js';
 import { GitServiceError } from '../../../common/git-error.js';
+import { isGhMutation, type GhRequests, type GhResults } from '../../../common/gh.js';
 import { validateGitRequest, validateGhRequest } from '../../../common/git-request-validation.js';
 import { validateGitResult, validateGhResult } from '../../../common/git-result-validation.js';
 import { isRecord } from '../../../common/json.js';
 import { hasNodeErrorCode } from '../../common/errors.js';
+import { createLogger } from '../../common/log.js';
 import { assertRealWithinBase, resolveRealWithinBase } from '../../common/path-boundary.js';
 import { toNativePath, toExecutorPath } from '../../common/executor-path.js';
 import { createGitOperations } from './git-service.js';
@@ -19,7 +21,8 @@ import { readOnlyGitOptions, resolvePathWithinProject, runGit } from './run.js';
 import { classifyGitError } from './git-error-classifier.js';
 import { gitServiceError } from './service-errors.js';
 import { notRepositoryQuickSummary } from './quick-summary.js';
-import { notRepositoryFingerprint, notRepositorySnapshot } from './diff-engine.js';
+import { notRepositorySnapshot } from './diff-engine.js';
+import { notRepositoryFingerprint } from './working-tree-observation.js';
 import type { GitCommandTrace, GitReviewRouteMetrics, GitOperationOptions } from './types.js';
 import type { GitReviewDocumentRegistry } from './review-document-registry.js';
 
@@ -29,7 +32,38 @@ interface GitExecutorOptions extends GitExecutorScope {
   assertAvailable(options?: ExecutorCallOptions): void;
 }
 
+const logger = createLogger('git:runtime');
 const processAdmission = { reads: 0, mutations: 0 };
+
+interface AdmittedGitOperation {
+  readonly id: number;
+  readonly method: string;
+  readonly startedAt: number;
+  readonly signal: AbortSignal;
+}
+
+// Admitted operations are tracked process-wide so a refusal can report what holds the capacity.
+const admittedOperations = new Set<AdmittedGitOperation>();
+let admissionSequence = 0;
+let lastRefusalHolders = new Set<number>();
+
+function reportAdmissionRefusal(method: string): void {
+  const holders = [...admittedOperations];
+  // Repeated refusals against the same holders are reported once.
+  if (holders.length === lastRefusalHolders.size && holders.every(({ id }) => lastRefusalHolders.has(id))) return;
+  lastRefusalHolders = new Set(holders.map(({ id }) => id));
+  const now = performance.now();
+  logger.warn('Git operation capacity is exhausted', {
+    method,
+    reads: processAdmission.reads,
+    mutations: processAdmission.mutations,
+    admitted: holders.map((operation) => ({
+      method: operation.method,
+      ageMs: Math.round(now - operation.startedAt),
+      aborted: operation.signal.aborted,
+    })),
+  });
+}
 
 export class GitRuntime {
   readonly git: ExecutionGitService;
@@ -48,6 +82,9 @@ export class GitRuntime {
       getStatus: (options) => this.#ghCall('getStatus', {}, options),
       listPullRequests: (request, options) => this.#ghCall('listPullRequests', request, options),
       getPullRequest: (request, options) => this.#ghCall('getPullRequest', request, options),
+      getPullRequestReviewTarget: (request, options) => this.#ghCall('getPullRequestReviewTarget', request, options),
+      createPullRequestComment: (request, options) => this.#ghCall('createPullRequestComment', request, options),
+      minimizePullRequestComment: (request, options) => this.#ghCall('minimizePullRequestComment', request, options),
     };
   }
 
@@ -98,15 +135,21 @@ export class GitRuntime {
     return project;
   }
 
-  async #admit<T>(mutation: boolean, options: ExecutorCallOptions | undefined, operation: (options: ExecutorCallOptions) => Promise<T>): Promise<T> {
+  async #admit<T>(method: string, mutation: boolean, options: ExecutorCallOptions | undefined, operation: (options: ExecutorCallOptions) => Promise<T>): Promise<T> {
     this.#available(options);
-    if (mutation ? this.#mutations >= 8 || processAdmission.mutations >= 16 : this.#reads >= GIT_MAX_CONCURRENT_QUERIES || processAdmission.reads >= GIT_MAX_CONCURRENT_QUERIES) throw new GitServiceError('GIT_SERVICE_BUSY', 'Git operation capacity is exhausted');
+    if (mutation ? this.#mutations >= 8 || processAdmission.mutations >= 16 : this.#reads >= GIT_MAX_CONCURRENT_QUERIES || processAdmission.reads >= GIT_MAX_CONCURRENT_QUERIES) {
+      reportAdmissionRefusal(method);
+      throw new GitServiceError('GIT_SERVICE_BUSY', 'Git operation capacity is exhausted');
+    }
     if (mutation) { this.#mutations++; processAdmission.mutations++; } else { this.#reads++; processAdmission.reads++; }
     const signal = options?.signal ? AbortSignal.any([options.signal, this.#abort.signal]) : this.#abort.signal;
+    const admitted = { id: ++admissionSequence, method, startedAt: performance.now(), signal };
+    admittedOperations.add(admitted);
     try {
       const callOptions = { ...options, signal };
       return await withGitOperation(toNativePath(this.configuration.projectBasePath), { ...callOptions, mutation }, (signal) => operation({ ...callOptions, signal }));
     } finally {
+      admittedOperations.delete(admitted);
       if (mutation) { this.#mutations--; processAdmission.mutations--; } else { this.#reads--; processAdmission.reads--; }
     }
   }
@@ -114,7 +157,7 @@ export class GitRuntime {
   async #run<K extends GitMethod>(method: K, request: ExecutionGitRequests[K], options?: ExecutorCallOptions): Promise<ExecutionGitResults[K]> {
     validateGitRequest(method, request);
     try {
-      return await this.#admit(isGitMutation(method), options, async (callOptions) => {
+      return await this.#admit(method, isGitMutation(method), options, async (callOptions) => {
         const projectPath = await this.#repository(request.projectPath, callOptions);
         const execute = async () => {
           this.#available(callOptions);
@@ -187,22 +230,37 @@ export class GitRuntime {
     }
   }
 
-  async #ghCall<K extends keyof ExecutionGhResults>(method: K, request: { projectPath?: string; number?: number }, options?: ExecutorCallOptions): Promise<ExecutionGhResults[K]> {
+  async #ghCall<K extends keyof GhRequests>(method: K, request: GhRequests[K], options?: ExecutorCallOptions): Promise<ExecutionGhResults[K]> {
     validateGhRequest(method, request);
+    const mutation = isGhMutation(method);
     try {
-      const payload = await this.#admit(false, options, async (callOptions) => {
+      const timeoutMs = Math.max(1, Math.min(options?.timeoutMs ?? ghOperationTimeoutMs(method), ghOperationTimeoutMs(method)));
+      const payload = await this.#admit(`gh.${method}`, mutation, { ...options, timeoutMs }, async (callOptions) => {
         if (method === 'getStatus') return this.#gh.getStatus(callOptions.signal);
-        if (typeof request.projectPath !== 'string' || !request.projectPath || request.projectPath.length > 4096 || request.projectPath.includes('\0')) throw new GitServiceError('GIT_INVALID_INPUT', 'Invalid GitHub project');
-        const projectPath = await this.#repository(request.projectPath, callOptions);
+        const input = request as Exclude<GhRequests[keyof GhRequests], Record<string, never>>;
+        const projectPath = await this.#repository(input.projectPath, callOptions);
         this.#available(callOptions);
-        if (method === 'listPullRequests') return this.#gh.listPullRequests({ projectPath, signal: callOptions.signal });
-        if (!Number.isSafeInteger(request.number) || request.number! <= 0) throw new GitServiceError('GIT_INVALID_INPUT', 'Invalid pull request number');
-        return this.#gh.getPullRequest({ projectPath, number: request.number!, signal: callOptions.signal });
+        return this.#ghOperation(method, { ...input, projectPath }, callOptions.signal);
       });
       const result = { ...payload, executorId: this.configuration.executorId, instanceId: this.configuration.instanceId };
-      validateGhResult(method, result, this.configuration);
-      return result;
+      try { validateGhResult(method, result, this.configuration); }
+      catch (error) {
+        if (mutation) throw new GitServiceError('GIT_MUTATION_OUTCOME_UNKNOWN', 'GitHub change could not be confirmed. Check the pull request before trying again.');
+        throw error;
+      }
+      return result as ExecutionGhResults[K];
     } catch (error) { throw gitServiceError(error, 'gh'); }
+  }
+
+  #ghOperation(method: keyof GhRequests, request: GhRequests[keyof GhRequests], signal?: AbortSignal): Promise<GhResults[keyof GhResults]> {
+    switch (method) {
+      case 'getStatus': return this.#gh.getStatus(signal);
+      case 'listPullRequests': return this.#gh.listPullRequests({ ...request as GhRequests['listPullRequests'], signal });
+      case 'getPullRequest': return this.#gh.getPullRequest({ ...request as GhRequests['getPullRequest'], signal });
+      case 'getPullRequestReviewTarget': return this.#gh.getPullRequestReviewTarget({ ...request as GhRequests['getPullRequestReviewTarget'], signal });
+      case 'createPullRequestComment': return this.#gh.createPullRequestComment({ ...request as GhRequests['createPullRequestComment'], signal });
+      case 'minimizePullRequestComment': return this.#gh.minimizePullRequestComment({ ...request as GhRequests['minimizePullRequestComment'], signal });
+    }
   }
 
   #gitService(): ExecutionGitService {

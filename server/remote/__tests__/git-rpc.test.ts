@@ -8,6 +8,29 @@ import type { RemoteSessions } from '../client/executor-client.js';
 import { GIT_MAX_RESULT_BYTES } from '../../../common/git-execution.js';
 
 for (const dialer of ['controller', 'worker'] as const) {
+  test(`incomplete review summaries fail at the remote boundary with ${dialer} dialing`, async () => {
+    const fixture = await gitRpcFixture(dialer);
+    const local = await fixture.local.getGitService();
+    const request = { projectPath: fixture.projectPath, mode: 'working' as const, context: 3 };
+    await fs.writeFile(path.join(fixture.projectPath, 'example.txt'), 'changed\n');
+    const snapshot = await local.getWorkbenchSnapshot(request);
+    if (snapshot.status !== 'ready') throw new Error('Expected snapshot');
+    const queried = spyOn(local, 'getWorkbenchSnapshot');
+    try {
+      const git = await fixture.executor.getGitService();
+      for (const field of ['indexStatus', 'workTreeStatus', 'isGenerated']) {
+        const invalid = structuredClone(snapshot);
+        Reflect.deleteProperty(invalid.reviewSummary.files[0]!, field);
+        queried.mockResolvedValue(invalid);
+        await expect(git.getWorkbenchSnapshot(request)).rejects.toMatchObject({ code: 'GIT_INVALID_RESULT' });
+      }
+      expect(fixture.executor.availability).toBe('ready');
+    } finally {
+      queried.mockRestore();
+      await fixture.dispose();
+    }
+  });
+
   test(`Git and gh read deadlines stay typed while mutations remain uncertain with ${dialer} dialing`, async () => {
     const fixture = await gitRpcFixture(dialer);
     const localGit = await fixture.local.getGitService();
@@ -78,8 +101,11 @@ for (const dialer of ['controller', 'worker'] as const) {
       await git.checkout({ ...request, ref: 'main' });
       await fs.writeFile(path.join(projectPath, 'example.txt'), 'stash\n');
       await git.createStash({ ...request, message: 'synthetic stash' });
-      expect((await git.getStashes(request)).stashes.length).toBe(1);
-      await git.popStash({ ...request, stashRef: 'stash@{0}' });
+      const [stash] = (await git.getStashes(request)).stashes;
+      expect(stash).toMatchObject({ index: 0, ref: 'stash@{0}', message: 'On main: synthetic stash' });
+      await expect(git.dropStash({ ...request, stashRef: stash!.ref, expectedHash: '0'.repeat(40) }))
+        .rejects.toMatchObject({ code: 'GIT_STALE_STASH', status: 409 });
+      await git.popStash({ ...request, stashRef: stash!.ref, expectedHash: stash!.hash });
       await git.discard({ ...request, file: 'example.txt' });
       const destination = path.join(root, 'linked');
       await git.createWorktree({ ...request, worktreePath: destination, branch: 'linked' });
@@ -118,7 +144,7 @@ test('lost mutation confirmation never replays a completed commit', async () => 
 
 test('invalid Git requests never acquire a remote session', async () => {
   const untouched = () => { throw new Error('Unexpected session access'); };
-  const services = new RemoteGitServices({ latest: untouched, acquire: untouched, call: untouched } satisfies RemoteSessions);
+  const services = new RemoteGitServices({ latest: untouched, acquire: untouched, send: untouched, call: untouched } satisfies RemoteSessions);
   await expect(services.git.stagePaths({ projectPath: '/repo', paths: ['x'.repeat(300_000)], mode: 'stage' }))
     .rejects.toMatchObject({ code: 'GIT_INVALID_INPUT' });
   await expect(services.gh.getPullRequest({ projectPath: '/repo', number: -1 }))

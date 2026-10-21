@@ -1,4 +1,4 @@
-import type { AgentEndpointSelection } from '@garcon/common/agent-execution';
+import type { AgentAttachment, AgentEndpointSelection } from '@garcon/common/agent-execution';
 import type { AgentSettingsEnvelope } from '@garcon/common/agent-integration';
 import type { ApiProtocol } from '@garcon/common/api-providers';
 import {
@@ -10,10 +10,11 @@ import {
 import type { JsonObject } from '@garcon/common/json';
 import type { NativeSeedReceipt } from '@garcon/common/transcript-seed';
 import type { AgentCommandImage } from '@garcon/common/ws-requests';
-import type { AgentNativeSessionRef } from '@garcon/server-agent-interface';
-import type { CarryOverSegmentRef } from '../chats/store.js';
+import type { AgentExecutionContextV5, AgentNativeSessionRef, AgentResourceScope } from '@garcon/server-agent-interface';
+import type { CarryOverSegmentRef } from '../chats/registry-contracts.js';
 import type { TurnCommandType } from '../lib/turn-identity.js';
 import type { ChatPreambleSelection, PendingPreambleBoundary } from '@garcon/common/preambles';
+import type { TranscriptViewId } from '../ledger/contracts.js';
 
 export type { AgentCommandImage, PermissionMode, ThinkingMode };
 export type AgentName = string;
@@ -35,6 +36,18 @@ export interface AgentExecutionAdmission {
   markStarted(): Promise<void>;
 }
 
+export type PreparedAgentPrompt =
+  | { readonly dispatch: false }
+  | {
+      readonly dispatch: true;
+      readonly prompt: string;
+      readonly outboundPrompt: string;
+      readonly attachments: AgentAttachment[];
+      readonly excludedOrdinals: ReadonlySet<number>;
+      readonly viewId: TranscriptViewId;
+      readonly submission?: AgentExecutionContextV5['submission'];
+    };
+
 export function assertExecutionAdmissionOpen(
   request: { executionAdmission?: AgentExecutionAdmission },
 ): void {
@@ -51,27 +64,19 @@ export interface AgentSessionSettingsPatch {
   modelProtocol?: ApiProtocol | null;
 }
 
-export class UnsupportedAgentSettingError extends Error {
-  constructor(
-    readonly agentId: string,
-    readonly setting: keyof AgentSessionSettingsPatch,
-  ) {
-    super(`${agentId} does not support live setting: ${setting}`);
-    this.name = 'UnsupportedAgentSettingError';
-  }
-}
-
 export interface StartedAgentSession {
   agentSessionId: string;
   nativeSession: AgentNativeSessionRef | null;
   nativeSeedReceipt: NativeSeedReceipt | null;
 }
 
-// Deliberate mirror of AgentForkOutcome: server core types depend only on
-// common, never on the interface package; the runtime router is the sole
-// translation point between the two shapes.
+export interface NativeForkCleanup {
+  readonly scope: AgentResourceScope;
+  readonly session: StartedAgentSession;
+}
+
 export type ForkedAgentSessionOutcome =
-  | { readonly kind: 'materialized'; readonly session: StartedAgentSession }
+  | { readonly kind: 'materialized'; readonly session: StartedAgentSession; readonly cleanup: NativeForkCleanup }
   | { readonly kind: 'unmaterialized' };
 
 export interface PrepareProjectPathUpdateRequest {
@@ -163,6 +168,24 @@ export type RunAgentTurnOptions = Omit<RunAgentTurnRequest, 'chatId' | 'command'
   executionAdmission?: AgentExecutionAdmission;
   integrationEndpoint?: AgentEndpointSelection | null;
 };
+
+export interface StartSessionOptions {
+  onContextPreparation?: (phase: 'compacting-context' | 'starting-agent') => void;
+  images?: AgentCommandImage[];
+  model?: string;
+  permissionMode?: PermissionMode;
+  thinkingMode?: ThinkingMode;
+  agentSettings?: AgentSettingsEnvelope;
+  projectPath?: string;
+  clientRequestId?: string;
+  clientMessageId?: string;
+  turnId?: string;
+  commandType?: AgentExecutionCommandType;
+  executionAdmission?: AgentExecutionAdmission;
+  apiProviderId?: string | null;
+  modelEndpointId?: string | null;
+  dispatchDeadline?: number;
+}
 
 export interface AgentSteerOptions {
   readonly clientRequestId: string;

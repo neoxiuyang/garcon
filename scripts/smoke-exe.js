@@ -2,12 +2,15 @@
 
 import path from 'node:path';
 import os from 'node:os';
+import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { PI_DISCOVERY_MODELS, preparePiModelDiscoveryFixture } from '../server-agents/pi/src/agents/pi/__tests__/model-discovery-fixture.js';
 
 const SERVER_READY_PATTERN = /Started at (http:\/\/[^\s]+)/;
 const STARTUP_TIMEOUT_MS = 45000;
 const SHUTDOWN_TIMEOUT_MS = 15000;
 const SMOKE_CHAT_ID = '1767225600000000';
+const basePath = Bun.argv.find(argument => argument.startsWith('--base-path='))?.slice('--base-path='.length) ?? '';
 const EXPECTED_BUNDLED_PREAMBLES = [
   ['5c3a9b1c-f675-4bca-9a8f-239cd4c38b87', 'Garcon: Chat identity'],
   ['36edcbed-0d64-4d8e-b3df-3f1b1f8602b9', 'Garcon: Inter-chat messages'],
@@ -24,6 +27,10 @@ const SMOKE_ISOLATION_ENV_KEYS = new Set([
   'GARCON_WORKSPACE',
   'GARCON_PORT',
   'GARCON_BIND_ADDRESS',
+  'GARCON_PUBLIC_URL',
+  'GARCON_BASE_PATH',
+  'GARCON_CONTROLLER_URL',
+  'GARCON_EXECUTOR_ADVERTISE_URL',
   'GARCON_PROJECT_BASE_DIR',
   'GARCON_DISABLE_AUTH',
   'GARCON_AGENT_EXECUTOR_CONFIG',
@@ -40,11 +47,15 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isolatedServerEnvironment() {
+function isolatedServerEnvironment(piAgentDir) {
   const environment = { ...process.env };
   for (const key of Object.keys(environment)) {
     if (SMOKE_ISOLATION_ENV_KEYS.has(key.toUpperCase())) delete environment[key];
   }
+  environment.PI_CODING_AGENT_DIR = piAgentDir;
+  environment.PI_OFFLINE = '1';
+  environment.PI_TELEMETRY = '0';
+  environment.GARCON_PI_BINARY = path.resolve(import.meta.dir, '../server-agents/pi/node_modules/.bin/pi');
   return environment;
 }
 
@@ -95,10 +106,11 @@ async function waitForServerUrl(processHandle) {
     throw new Error(`Executable exited early with code ${code}. Captured output:\n${output}`);
   });
 
-  const url = await Promise.race([startedPromise, timeoutPromise, exitPromise]);
+  const url = new URL(await Promise.race([startedPromise, timeoutPromise, exitPromise]));
+  url.hostname = '127.0.0.1';
   await Promise.race([stdoutPump, delay(50)]);
   await Promise.race([stderrPump, delay(50)]);
-  return { url, getOutput: () => output };
+  return { url: url.href.replace(/\/$/, ''), getOutput: () => output };
 }
 
 async function stopProcess(processHandle) {
@@ -140,12 +152,22 @@ async function assertBundledPreambles(url, apiFetch) {
   }
 }
 
-async function assertCompiledExecutor(url, executablePath, workspaceDir, apiFetch) {
+async function assertPiModelDiscovery(url, apiFetch, executorId = '') {
+  const query = new URLSearchParams({ agent: 'pi', ...(executorId ? { executorId } : {}) });
+  const response = await apiFetch(`${url}/api/v1/models?${query}`);
+  const body = await response.json();
+  const models = body.catalog?.agents?.find((agent) => agent.id === 'pi')?.models ?? [];
+  if (!response.ok || PI_DISCOVERY_MODELS.some((value) => !models.some((model) => model.value === value))) {
+    throw new Error(`Compiled Pi SDK extension discovery failed: ${JSON.stringify(body)}`);
+  }
+}
+
+async function assertCompiledExecutor(url, executablePath, workspaceDir, apiFetch, piAgentDir) {
   const response = await apiFetch(`${url}/api/v1/executors`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      label: 'Compiled Worker', direction: 'executor-connects', allowInsecureDevelopment: true,
+      label: 'Compiled Worker', direction: 'executor-connects', noTls: true,
     }),
   });
   if (!response.ok) throw new Error(`Unable to configure compiled worker: ${response.status}`);
@@ -156,11 +178,11 @@ async function assertCompiledExecutor(url, executablePath, workspaceDir, apiFetc
   connection.hostname = '127.0.0.1';
   const worker = Bun.spawn({
     cmd: [
-      executablePath, 'executor', '--connect', connection.href,
-      '--allow-insecure-development', '--config-dir', path.join(workspaceDir, 'worker'),
+      executablePath, 'executor',
+      '--no-tls', '--config-dir', path.join(workspaceDir, 'worker'),
       '--project-base-dir', workspaceDir,
     ],
-    env: isolatedServerEnvironment(),
+    env: { ...isolatedServerEnvironment(piAgentDir), GARCON_CONTROLLER_URL: connection.href },
     stdout: 'ignore',
     stderr: 'pipe',
   });
@@ -174,13 +196,14 @@ async function assertCompiledExecutor(url, executablePath, workspaceDir, apiFetc
       if (Date.now() >= deadline) throw new Error('Compiled worker did not become ready');
       await delay(50);
     }
-    const inspectionUrl = new URL('/api/v1/chats/validate-start', url);
+    const inspectionUrl = new URL(`${url}/api/v1/chats/validate-start`);
     inspectionUrl.searchParams.set('executorId', configured.id);
     inspectionUrl.searchParams.set('path', workspaceDir);
     const inspection = await apiFetch(inspectionUrl);
     if (!inspection.ok || !(await inspection.json()).valid) {
       throw new Error('Compiled worker project inspection failed');
     }
+    await assertPiModelDiscovery(url, apiFetch, configured.id);
     const terminalsUrl = `${url}/api/v1/terminals`;
     const inventory = await apiFetch(`${terminalsUrl}?executorId=${configured.id}`).then(result => result.json());
     const created = await apiFetch(terminalsUrl, {
@@ -237,6 +260,19 @@ async function assertCompiledTokenFitting(url, chatId, getServerOutput, apiFetch
   if (!response.ok || !body.includes('embeddedworkertoken')) {
     throw new Error(
       `Compiled token fitting failed with ${response.status}: ${body || '<empty>'}. `
+        + `Captured output:\n${getServerOutput()}`,
+    );
+  }
+}
+
+// Transcript export renders on the embedded transcript-rendering Worker.
+async function assertCompiledTranscriptRendering(url, chatId, getServerOutput, apiFetch) {
+  const query = new URLSearchParams({ chatId, format: 'xml' });
+  const response = await apiFetch(`${url}/api/v1/chats/export?${query}`);
+  const body = await response.text();
+  if (!response.ok || !body.includes('embeddedworkertoken')) {
+    throw new Error(
+      `Compiled transcript rendering failed with ${response.status}: ${body || '<empty>'}. `
         + `Captured output:\n${getServerOutput()}`,
     );
   }
@@ -303,10 +339,14 @@ async function run() {
 
   const workspaceDir = await mkdtemp(path.join(os.tmpdir(), 'garcon-exe-smoke-'));
   const configDir = path.join(workspaceDir, 'config');
+  const piAgentDir = await preparePiModelDiscoveryFixture(workspaceDir);
   const credentials = { username: 'smoke', password: crypto.randomUUID() };
   await mkdir(configDir, { mode: 0o700 });
   await writeFile(path.join(configDir, 'auth.json'), JSON.stringify({
     username: credentials.username,
+    ownerKey: credentials.username,
+    credentialRevision: 1,
+    jwtSecret: randomBytes(32).toString('hex'),
     passwordHash: await Bun.password.hash(credentials.password, { algorithm: 'bcrypt', cost: 12 }),
   }), { mode: 0o600 });
   const spawnServer = () => Bun.spawn({
@@ -314,6 +354,8 @@ async function run() {
       executablePath,
       '--port',
       '0',
+      '--base-path',
+      basePath,
       '--bind-address',
       '0.0.0.0',
       '--config-dir',
@@ -323,7 +365,7 @@ async function run() {
       '--project-base-dir',
       workspaceDir,
     ],
-    env: isolatedServerEnvironment(),
+    env: isolatedServerEnvironment(piAgentDir),
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -338,7 +380,8 @@ async function run() {
       throw new Error('Default-off executable unexpectedly created a transcript search database.');
     }
     await assertBundledPreambles(started.url, apiFetch);
-    await assertCompiledExecutor(started.url, executablePath, workspaceDir, apiFetch);
+    await assertPiModelDiscovery(started.url, apiFetch);
+    await assertCompiledExecutor(started.url, executablePath, workspaceDir, apiFetch, piAgentDir);
     await stopProcess(child);
 
     await writeFile(
@@ -417,6 +460,7 @@ async function run() {
       apiFetch,
     );
     await assertCompiledTokenFitting(started.url, SMOKE_CHAT_ID, started.getOutput, apiFetch);
+    await assertCompiledTranscriptRendering(started.url, SMOKE_CHAT_ID, started.getOutput, apiFetch);
     await stopProcess(child);
 
     child = spawnServer();

@@ -899,7 +899,8 @@ describe('garcon-cli', () => {
       expect(detached.stdout).toBe(
         `chat id: ${handle.chatId}\nturn id: ${handle.turnId}\n`,
       );
-      expect(detached.stderr).toContain('no Garcon agent was stopped');
+      expect(detached.stderr).toContain('any accepted work may continue without this CLI');
+      expect(detached.stderr).toContain('no Stop was sent');
 
       held.releaseEcho();
       const waited = await runCli(controlArguments(fixture, [
@@ -1030,8 +1031,8 @@ describe('garcon-cli', () => {
       expect(unauthenticated.status).toBe(401);
       expect(await unauthenticated.json()).toEqual({
         success: false,
-        error: 'Access denied. No token provided.',
-        errorCode: 'VALIDATION_FAILED',
+        error: 'Invalid token',
+        errorCode: 'AUTH_SESSION_INVALID',
         retryable: false,
       });
 

@@ -78,6 +78,52 @@ async function runningTurn(dialer: 'controller' | 'worker') {
 }
 
 for (const dialer of ['controller', 'worker'] as const) {
+  test(`completion preserves the executor's Windows cwd (${dialer} dials)`, async () => {
+    const { fixture, integration, request, publish } = await runningTurn(dialer);
+    try {
+      const terminals: AgentProducerNotification['event'][] = [];
+      integration.producers.subscribe(({ event }) => {
+        if (event.type === 'run-ended' || event.type === 'publication-failed') terminals.push(event);
+      });
+      const terminal = {
+        type: 'run-ended', runId: request.runId, outcome: 'finished',
+        workingDirectory: { kind: 'reported', path: 'C:/workspace' },
+      } as const;
+      publish(terminal);
+      await integration.execution.runningSessions();
+      expect(terminals).toEqual([terminal]);
+    } finally { await fixture.dispose(); }
+  });
+
+  test(`malformed and inherited message types remain publication gaps (${dialer} dials)`, async () => {
+    const { fixture, integration, publish } = await runningTurn(dialer);
+    try {
+      const delivered = deliveries(integration);
+      const messages = [null, 42, [], ...['constructor', 'toString', '__proto__', 'unknown-type'].map(type => ({ type }))];
+      for (const [index, message] of messages.entries()) {
+        publish({ type: 'rows', rows: [{ message }] } as unknown as AgentRuntimeEvent);
+        publish(row(`valid-${index}`));
+      }
+      await integration.execution.runningSessions();
+      expect(delivered).toEqual(messages.flatMap((_message, index) => ['publication-gap', `rows:valid-${index}`]));
+      expect(fixture.executor.availability).toBe('ready');
+    } finally { await fixture.dispose(); }
+  });
+
+  test(`a steerable run reaches the controller with its run ID (${dialer} dials)`, async () => {
+    const { fixture, integration, request, publish } = await runningTurn(dialer);
+    try {
+      const steerable: string[] = [];
+      integration.producers.subscribe(({ event }) => {
+        if (event.type === 'steerable') steerable.push(event.runId);
+      });
+      publish({ type: 'steerable' });
+      await integration.execution.runningSessions();
+
+      expect(steerable).toEqual([request.runId]);
+    } finally { await fixture.dispose(); }
+  });
+
   test(`row batches the controller cannot decode arrive as one loss per run of them and keep the session (${dialer} dials)`, async () => {
     const { fixture, integration, request, publish, log } = await runningTurn(dialer);
     try {

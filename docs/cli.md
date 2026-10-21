@@ -15,6 +15,8 @@ Common options and environment variables:
 
 - `GARCON_PORT` / `--port`: listen port. Use `0` for a random port.
 - `GARCON_BIND_ADDRESS` / `--bind-address`: server bind address.
+- `GARCON_BASE_PATH` / `--base-path`: URL mount for the webapp, API, and WebSockets. Defaults to the origin root; requires a restart, not a rebuild.
+- `GARCON_PUBLIC_URL` / `--public-url`: external HTTP(S) base URL for executor onboarding and shared-page metadata. Its pathname must match the configured base path.
 - `GARCON_CONFIG_DIR` / `--config-dir`: base config directory. Defaults to `~/.garcon`.
 - `GARCON_WORKSPACE` / `--workspace`: named workspace under the config directory.
 - `GARCON_WORKSPACE_DIR` / `--workspace-dir`: explicit workspace directory.
@@ -31,24 +33,101 @@ Run `bun run help` for the complete server option list.
 
 Explicit flags take precedence over environment variables; nonempty environment values take precedence over defaults. The controller, executor, and CLI share `--config-dir` / `GARCON_CONFIG_DIR`, defaulting to `~/.garcon`. Relative roots are resolved from the process's working directory. Workspace options configure controller storage only, not CLI discovery or executor storage.
 
-## Executor Connections
+## Path-Prefix Deployments
 
-Add executors from the Executors dialog. For an executor that connects to the controller, pass the complete generated URL as one quoted argument:
+One prebuilt application works at `/`, `/garcon/`, or a nested mount such as
+`/tools/garcon/`. Configure the controller at startup:
 
 ```bash
-bun server/main.ts executor --connect 'wss://controller.example.com/executor/NODE_ID#secret=SECRET' \
+bun run start --base-path /tools/garcon \
+  --public-url https://garcon.example.com/tools/garcon/
+```
+
+The prefix must start with `/` and contain only unescaped letters, digits, dots,
+hyphens, underscores, tildes, and `/` separators. Empty and dot segments are
+rejected. A single trailing slash is normalized; `/` selects the root mount.
+The bare mount redirects to its trailing-slash URL, preserving the query.
+Requests outside the configured mount return 404.
+
+Serve the production build through Garcon, not `vite preview` or a generic static
+server: Garcon supplies the runtime mount in the HTML bootstrap. Hashed assets
+are served unchanged.
+
+Reverse proxies must preserve the prefix and support WebSocket upgrades. For
+example, an nginx `location /tools/garcon/` with `proxy_pass http://127.0.0.1:8080`
+(no trailing slash) forwards the original path. Do not strip the prefix or
+rewrite response bodies. Forwarded headers never determine the mount. Configure
+the external scheme and host with `--public-url` when TLS terminates upstream.
+
+Controller CLI discovery includes the mount automatically. The executor's private
+CLI gateway and independent listener remain unchanged. Deployments assume one
+Garcon instance per server/origin; URL prefixes do not isolate browser storage.
+When moving an existing installation to a different prefix, close its tabs and
+clear its old service-worker registration/site data before reopening it. This
+also clears browser-local preferences and drafts, but not server-side chats.
+
+## Executor Connections
+
+Set `--base-path /garcon` with `--public-url https://controller.example.com/garcon/` (or the corresponding environment variables)
+on a proxied controller. The flag wins; the base path is retained when generating
+`wss://controller.example.com/garcon/executor/<id>`. Without configuration, the
+authenticated management request's validated `Host` and actual HTTP(S) scheme
+provide a best-effort suggestion. Forwarded headers are not used. This cannot
+infer external TLS termination or proxy path rewriting: configure those explicitly.
+An executor's manually saved full URL overrides the generated default. No example
+URL is generated, and Copy is disabled for unusable addresses or WS without the
+explicit no-TLS opt-in. Changing the public base does not rotate executor secrets.
+TLS-policy edits preserve the inherited public URL. In connection PATCH requests,
+omit `connectionUrl` to retain the current address and secret; an explicit URL
+sets an override. Changing direction requires an explicit URL.
+
+Add executors from the Executors dialog or the CLI management commands below.
+For an executor that connects to the
+controller, supply the complete generated URL through `GARCON_CONTROLLER_URL`.
+Use a private service environment file or secret manager, not a literal assignment
+in shell history. For example, read a mode-0600 file into the environment:
+
+```bash
+GARCON_CONTROLLER_URL="$(cat /private/controller-connection-url)" \
+bun server/main.ts executor \
   --config-dir "$HOME/.garcon" --project-base-dir /path/to/repos
 ```
 
-For a controller that connects to a worker, start its listener and paste the printed connection URL into the dialog:
+The value is a `wss://...#secret=...` URL. `--connect` is no longer accepted.
+The worker consumes the variable before runtime startup and excludes its value
+from provider and PTY child environments. PTYs explicitly receive an empty
+variable because their native launcher inherits variables omitted from its
+environment overrides. The initial environment can still be inspected by
+privileged processes or retained by diagnostics.
+
+For a controller that connects to a worker, start a TLS listener:
 
 ```bash
 bun server/main.ts executor --listen 19781 --bind-address 0.0.0.0 \
-  --allow-insecure-development --config-dir "$HOME/.garcon" \
+  --tls-cert /private/fullchain.pem --tls-private-key /private/key.pem \
+  --config-dir "$HOME/.garcon" \
   --project-base-dir /path/to/repos
 ```
 
-Replace `0.0.0.0` in the printed URL with a reachable hostname or IP. `--advertise-url wss://worker.example.com/executor` advertises an external TLS proxy; it does not enable TLS on the listener. Keep raw listeners on trusted private networks or behind access-controlled proxies.
+Alternatively, use `--no-tls` instead of both TLS flags behind an access-controlled
+TLS proxy, or on a trusted private network. Never combine the modes. Incomplete,
+unreadable, invalid, or mismatched certificate/key pairs fail startup. Certificates
+are loaded at startup; restart the worker to load renewed files.
+
+`--advertise-url wss://worker.example.com/executor` sets the complete public endpoint;
+it overrides `GARCON_EXECUTOR_ADVERTISE_URL` and does not change listener TLS.
+Proxy paths and queries are preserved. Routine startup output contains no secret.
+Reveal the existing listener credential explicitly, then paste it into the editor:
+
+```bash
+bun server/main.ts executor connection-url --config-dir "$HOME/.garcon" \
+  --advertise-url wss://worker.example.com/executor
+```
+
+This command neither starts a worker nor creates or rotates a credential. Its
+stdout is sensitive. Replace wildcard bind addresses with a reachable hostname.
+A `ws:` reveal URL requires `--no-tls`; a dialing worker likewise needs `--no-tls`
+for a `ws:` controller URL, and rejects that flag with a `wss:` controller URL.
 
 One controller and one executor may run simultaneously under the same config root. Each role holds its own lease; two controllers or two workers cannot share the same role's storage. Controller workspace data and worker data stay separate, so switching roles does not overwrite either. Worker credentials and provider data live under `<config-dir>/executor`; this directory is reserved for executor storage, not a controller workspace. Use separate roots for independent workers. Existing default worker storage is unchanged. Replace an old `--workspace-dir /root/executor` with `--config-dir /root`, not `--config-dir /root/executor`. For a custom data directory, move its contents under the new root's `executor` directory while the worker is stopped.
 
@@ -60,13 +139,150 @@ GARCON_CONFIG_DIR="$HOME/.garcon" bun cli/main.ts list agents
 bun cli/main.ts --config-dir "$HOME/.garcon" --runtime executor list agents
 ```
 
+**Allow executor management via CLI** is a separate, default-off grant. It is
+effective only while workspace CLI access is also enabled. It trusts the worker
+OS account with executor configuration, connection credentials, access grants,
+and assignment of existing provider profiles to Local or other executors.
+Disabling either grant cancels the old CLI authorization lease without stopping
+the worker or its running agents. Provider credentials already disclosed to a
+worker cannot be recalled by revoking an assignment.
+
 Worker-launched terminals and provider subprocesses inherit the config root and `GARCON_RUNTIME=executor`. Ordinary shells default to automatic selection, described below. Access grants are workspace-wide, including permission decisions and agent execution on other hosts. Provider sandboxes may independently block loopback HTTP.
 
-Every executor connection requires [Noise NNpsk0 encryption](https://github.com/cfal/noise-ws/tree/536eb503e81a1f9d90436006d3821e2080630488), on both `ws:` and `wss:`. Each physical reconnect negotiates fresh keys before the existing authenticated Garcon session resumes. There is no plaintext fallback. Upgrade the controller and all workers together. The pinned library is new and unaudited; vector, interoperability, and integration tests are not a security audit. Bun 1.4.2 or later is required.
+Every executor connection requires [Noise NNpsk0 encryption](https://github.com/cfal/noise-ws/tree/6cf4a4b2ab25d300316a21c23cbcef1bb3558556), on both `ws:` and `wss:`. Each physical reconnect negotiates fresh keys before the existing authenticated Garcon session resumes. There is no plaintext fallback. Upgrade the controller and all workers together. The pinned library is new and unaudited; vector, interoperability, and integration tests are not a security audit. Bun 1.4.2 or later is required.
 
-WSS certificate verification is enabled by default. **Allow unverified TLS certificates** in an outbound executor's editor, or `--allow-unverified-tls` on a dialing worker, explicitly disables only outer certificate verification. Noise still requires the shared secret. Optional certificate pinning is deferred pending [Bun issue 43635](https://github.com/oven-sh/bun/issues/43635). Non-TLS connections require the separate **Allow connection without TLS** checkbox or `--allow-insecure-development` flag. HTTP metadata and traffic timing remain visible without outer TLS; Noise protects the execution payload, not the browser UI or other HTTP routes.
+Remote executors use two sockets to the identical configured URL: primary control
+and subordinate bulk traffic. Proxies must allow both concurrent upgrades. Bulk
+loss does not stop native turns or mark a healthy primary offline. The executor
+list's `BULK` column and detail panel report bulk separately. Files content, most
+Git operations, history import, and large CLI operations wait up to 20 seconds
+for bulk within their existing deadline; they never fall back to Local or primary.
+CLI context, turn receipts, Stop, and permission decisions stay on primary with
+a 64 KiB encoded RPC cap. Oversized successful receipt output is shortened to
+its tail with a notice and `completeness: best-effort`; the terminal outcome and
+retained transcript stay intact. Other forwarded operations retain their 1 MiB request
+and 8 MiB reply limits. An undeliverable mutation reply remains an unknown
+outcome, not permission to retry. See [Executor Transport](./executor/transport.md).
 
-Connection URLs are credentials. Their `#secret` fragment is removed before dialing the execution endpoint, never sent in the upgrade's HTTP headers, query, or WebSocket subprotocol. The authenticated management API still carries full descriptors; protect browser-to-controller access with HTTPS or a trusted private network. Keep the URL private: clipboard contents, shell history, process arguments, and captured onboarding output can expose it locally. Stored listener credentials and controller executor configuration require private file permissions. Use an independent random 32-byte secret for every executor; human-chosen passwords are not supported. Disable a compromised executor immediately, replace its credential on both endpoints, then re-enable it. Routine connection diagnostics and executor-list responses omit credentials.
+WSS certificate verification is enabled by default. **Allow unverified TLS certificates** in an outbound executor's editor, or `--allow-unverified-tls` on a dialing worker, explicitly disables only outer certificate verification. Noise still requires the shared secret. Optional certificate pinning is deferred pending [Bun issue 43635](https://github.com/oven-sh/bun/issues/43635). Non-TLS connections require the separate **Allow connection without TLS** checkbox or `--no-tls` flag. HTTP metadata and traffic timing remain visible without outer TLS; Noise protects the execution payload, not the browser UI or other HTTP routes.
+
+Upgrade controller and workers together. Executor configuration and management
+payloads now use `noTls`, replacing `allowInsecureDevelopment`; stored executor
+entries must use the new field before startup. The old startup flags are rejected,
+not treated as aliases. General controller HTTP TLS configuration is unchanged.
+
+Connection URLs are credentials. Their `#secret` fragment is removed before dialing the execution endpoint, never sent in the upgrade's HTTP headers, query, or WebSocket subprotocol. The authenticated management API still carries full descriptors; protect browser-to-controller access with HTTPS or a trusted private network. Keep the URL private: clipboard contents, shell history, process arguments, and captured onboarding output can expose it locally. Stored listener credentials and controller executor configuration require private file permissions. Use an independent random 32-byte secret for every executor; human-chosen passwords are not supported. For compromise, contain network access and revoke workspace CLI access first. Disabling an executor or changing its connection requires idle work; stop native work when necessary, then disable it and replace its credential on both endpoints before reconnecting. See [credential revocation](./security.md#connection-credentials-and-revocation). Routine connection diagnostics and executor-list responses omit credentials.
+
+## Executor Management
+
+`garcon-cli executor` configures the running controller. It does not install or
+start worker processes; `garcon executor` with `GARCON_CONTROLLER_URL` or
+`--listen` still does that.
+Every command works through direct controller HTTP and an authorized executor
+gateway. Keep the same explicit `--config-dir` and `--runtime` selectors when
+following up on a mutation.
+
+```bash
+bun cli/main.ts executor list --json
+bun cli/main.ts executor create --label 'Build executor' --direction executor-connects \
+  --advertise-url 'wss://controller.example.com/executor/{executorId}' --json
+bun cli/main.ts executor connection <executor-id> --output ./worker-connection.txt
+bun cli/main.ts executor create --label 'Listening worker' --direction controller-connects \
+  --connection-url - < ./listener-connection.txt
+bun cli/main.ts executor update <executor-id> --allow-controller-cli true --allow-executor-management true
+bun cli/main.ts executor wait <executor-id> --ready --timeout 60 --json
+bun cli/main.ts executor providers --json
+bun cli/main.ts executor assign-provider <executor-id> --provider existing-profile
+bun cli/main.ts executor unassign-provider <executor-id> --provider existing-profile
+bun cli/main.ts executor disable <executor-id>
+bun cli/main.ts executor enable <executor-id>
+bun cli/main.ts executor delete <executor-id>
+```
+
+Executor IDs are UUIDs; labels are not selectors. New labels and renames must be
+unique, ignoring case and surrounding whitespace, including disabled executors;
+`Local` is reserved. Existing duplicates remain readable and can be renamed.
+`show`, `wait`, and provider
+assignments also accept `local`. Provider assignment uses an exact existing
+profile ID; it does not create profiles, accept API keys, or change native login.
+The `providers` management listing shows all existing profiles and their assigned
+executor IDs, unlike the executor-scoped execution catalog from `list providers`.
+
+Inbound creation inherits the controller's public URL by default. An optional
+`--advertise-url` supplies a reachable, secret-free per-executor override; the
+literal `{executorId}` is expanded atomically before saving, preserving arbitrary
+proxy paths and query strings. Generated URLs are not saved. Direct HTTP requests
+can fall back to their Host as a suggestion, which may be loopback for a local CLI.
+Forwarded CLI requests have no public Host: without an explicit override they
+require `GARCON_PUBLIC_URL` / `--public-url` on the controller, for both creation
+and `connection` reveal. Otherwise they fail with a configuration error rather
+than returning a synthetic address. Outbound creation takes the listening worker's
+full credential URL. The CLI prints only the new ID; the authenticated create
+API response also contains the sensitive connection descriptor used by browser
+onboarding. Saving configuration does not claim the worker is ready; use the
+bounded readiness wait separately. That wait retries transient read failures
+within its original timeout, but stops on lost authority, a changed controller,
+malformed replies, or a missing or disabled executor.
+
+`update` accepts a label or either access grant. Connection edits require a full
+`--connection-url`, `--direction`, and explicit `--no-tls
+true|false`. `--allow-unverified-tls true|false` applies only to outbound TLS.
+Neither TLS opt-out disables Noise authentication. Changing an active executor's
+connector or deleting it can fail with an in-use conflict; no command force-stops
+work. Deletion leaves saved references unavailable and does not delete worker data.
+
+Connection URLs are secrets. `connection` explicitly reveals one; `--output`
+writes a new private file atomically and refuses overwrite. `--connection-url -`
+accepts one bounded UTF-8 URL from stdin so it need not appear in process arguments.
+Avoid recording reveal output in agent transcripts. Ordinary list/create/update
+output omits credentials. Provider assignment may disclose a profile's credentials
+to subsequent execution on the target; removing it does not recall disclosed keys.
+
+Remote callers need ordinary workspace CLI access for redacted executor listing,
+and the separate management grant for administrative operations and the global
+provider assignment list. A caller may rename its own executor, but must use the
+controller or another authorized executor to change its own grants/connection,
+disable it, or delete it. New workers cannot bootstrap their own grants.
+
+Mutation requests are not retried automatically. A timeout, interrupted CLI,
+invalid reply, or server error after dispatch can mean the save succeeded.
+Definitive validation and pre-dispatch rejections retain their original errors.
+Inspect executors/provider assignments
+before retrying, especially creation, which generates a new UUID for each request.
+`--json` emits one JSON result; diagnostics go to stderr. Ctrl-C exits 130 without
+claiming rollback. An offline target remains configurable through a healthy origin.
+
+## Execution Targets
+
+`--executor local|<uuid>` selects where a new chat runs. It also scopes `list`
+catalogs (except workspace-wide preambles) and `lookup-native-session`. Omission
+preserves the authenticated origin's default: Local through the controller,
+or the originating executor through its gateway. Selection requires ordinary
+workspace CLI access, not the administrative management grant.
+
+```bash
+bun cli/main.ts executor list --json
+bun cli/main.ts list models --executor <executor-id> --agent codex --json
+bun cli/main.ts start-async --executor <executor-id> --cwd /srv/project \
+  --agent codex --model <model-id> 'Review the changes'
+bun cli/main.ts --runtime executor start --executor local --cwd /srv/controller-project \
+  --agent codex --model <model-id> 'Review the controller project'
+bun cli/main.ts lookup-native-session <native-session-id> --executor <executor-id>
+```
+
+`--runtime` selects the authenticated origin; `--executor` never changes that
+connection or its authority. Model/provider resolution and chat creation use the
+same selected target. Unknown or unavailable targets fail without falling back
+to another executor.
+
+Cross-executor starts require an explicit absolute `--cwd` on the target executor.
+The CLI sends it unchanged, including Windows drive/UNC paths; it does not expand
+`~`, normalize remote paths, or check them against the CLI's own filesystem.
+The target validates its own filesystem boundary. Same-origin starts retain local
+directory validation and canonicalization, including when `--executor` is explicit.
+
+`resume`, `resume-async`, `fork`, and all other existing-chat commands retain the
+chat's saved executor and reject `--executor`. Target selection does not move chats.
 
 ## Tickets
 
@@ -86,13 +302,15 @@ bun cli/main.ts ticket close G-42 --expected-revision 3 --resolution done --comm
 
 `project` is an arbitrary, editable string, not a directory capability. New creates resolve an omitted project from `--cwd` or the process directory. Normal Git worktrees share the primary repository path; non-Git contexts use their canonical folder. If Git fails or cannot identify the primary checkout, the default is the canonical `--cwd` or process directory. An explicit `--project` bypasses filesystem lookup. Lists default to all projects and nonclosed tickets, not the process directory. Use `--include-closed` or an explicit `--status closed` to include closed work.
 
-Priorities are `0` Urgent, `1` High, `2` Normal (default), and `3` Low. Create accepts repeatable `--label`, `--assignee chat:<id>|user:<username>|unassigned`, and `--parent-id G-n`. User assignment is limited to the current authenticated user. Update accepts a JSON patch containing title, description, project, nonclosed status, priority, labels, assignee, or parentId; use JSON null to clear assignee/parent. Only `close` and `reopen` transition into/out of Closed.
+Priorities are `0` Urgent, `1` High, `2` Normal (default), and `3` Low. Create accepts repeatable `--label`, `--assignee chat:<id>|user:<ownerKey>|unassigned`, and `--parent-id G-n`. User assignment is limited to the current authenticated account's immutable owner key, initially its original username. Renaming the login does not change selectors. Structured owners use `{ "kind": "user", "ownerKey": "original-name" }`; actor usernames are historical labels. Update accepts a JSON patch containing title, description, project, nonclosed status, priority, labels, assignee, or parentId; use JSON null to clear assignee/parent. Only `close` and `reopen` transition into/out of Closed.
 
 Read the current revision before a field or workflow mutation. Comment append does not need a ticket revision and does not advance it. Claim atomically assigns the caller (or declared chat) and moves Open to In progress; release removes only that caller's assignment. Neither is an access-control lock. `--from-chat` records declared provenance alongside the actual HTTP principal; it cannot grant permission to edit a chat-authored comment.
 
 Agent ticket commands produce one concise transcript notice per command, with clickable ticket IDs in the workspace. Relationship notices name both tickets and the link kind; list notices include supplied filters as literal values. Each notice keeps its own source address, including when an assistant message contains multiple commands. Native `garcon-ticket-*-result` envelopes carry JSON `{data, context?}` on success or `{errorCode, message, context?}` on failure. Optional context contains only list filters or relationship kind/target, so native history reload can reconstruct the same notices without copying ticket descriptions or comment bodies.
 
-Malformed ticket commands remain visible and are not executed. When agent ticket commands are enabled, Garcon also sends one best-effort `<garcon-command-rejected>` reply per affected assistant message, containing the detected edge failures and correction guidance. For JSON bodies, serialize JSON first, then XML-escape `&`, `<`, and `>` once, leaving the outer tags unchanged. Retry only rejected candidates: other valid commands in the same message may already have executed. Rejection feedback is server control, not a user message; native reload reconstructs notices without replaying commands or feedback.
+Malformed ticket commands remain visible and are not executed. When agent ticket commands are enabled, Garcon also sends one best-effort `<garcon-command-rejected>` reply per affected assistant message, containing the detected edge failures and correction guidance. For JSON bodies, serialize JSON first, then XML-escape `&`, `<`, and `>` once, leaving the outer tags unchanged. Retry only rejected candidates: other valid commands in the same message may already have executed.
+
+Ticket results and rejection feedback queue as hidden server control input for a subsequent turn, respecting queue pauses. They never steer the active turn: a provider can acknowledge a late steer without sampling it. Neither creates a user message. Pending feedback is process-ephemeral and is lost on server restart; native reload reconstructs notices without replaying commands or feedback.
 
 Additional mutations:
 
@@ -122,6 +340,11 @@ Every mutation prints its generated request ID, expected store ID, and resolved 
 `--stdin` supplies create descriptions, comment bodies, or closing comments as strict UTF-8 up to 48 KiB; it is mutually exclusive with the corresponding inline flag. Encoded requests must fit 64 KiB, so escape-heavy text may require a smaller body. `--json` emits only the typed response on stdout; progress/retry hints stay on stderr. Human output renders terminal control sequences visibly; JSON remains lossless while escaping terminal controls. Exit 0 means confirmed success, 2 means invalid CLI input, and 3 means a domain/transport failure. An interrupted command exits 130 and may already have committed.
 
 ## Start And Resume
+
+Human metadata, transcript displays, and diagnostics render terminal control
+characters visibly. JSON and exported documents remain lossless. Final assistant
+responses escape controls when stdout is a terminal; piped final responses retain
+the original text.
 
 Start a visible chat and wait for its accepted turn:
 
@@ -177,6 +400,12 @@ handle immediately should use `start-async --json` or `resume-async --json`,
 then pass the returned chat and turn IDs to `wait --json`.
 
 New chats created through the CLI receive the `cli` tag. Add repeatable tags with `--tag review --tag delegated`. `--title` sets the chat title.
+
+New chat-title writes are limited to 4 KiB of UTF-8 after trimming, including
+renames and `--title`. Existing oversized stored titles are preserved until an
+explicit bounded rename; they can still cause oversized gateway reads until
+repaired. Fork-derived titles reserve room for their numeric suffix. Generated
+titles retain their stricter 120-character bound.
 
 Use `--parent <chat-id>` when the new chat is delegated from an existing chat,
 for example when one agent starts another for review. Garcon records an immutable
@@ -244,6 +473,16 @@ names the generated target chat ID to inspect first.
 
 ## Discover Exact Selections
 
+For [Shell command chats](./shell.md), `list models --agent shell` lists shell
+execution variants and `--model sh|bash|zsh|fish` selects one. No provider,
+endpoint, permission, or reasoning selection is needed. Start/resume preserve
+literal source and return inert stdout, including an empty silent-success result.
+
+Agent catalog entries and `list agents --json` always include `executionPolicy`
+(`conversation` or `literal`) and `selectionLabel`. `list models --json` includes
+that label too; the plain listing uses it as the selection column heading.
+Incomplete execution metadata is rejected rather than assumed conversational.
+
 Query the running server rather than guessing provider, model, permission, or effort values:
 
 ```bash
@@ -288,7 +527,11 @@ Restart, replay, shares, and frozen forks preserve CLI presentation. Explicit na
 
 ## Search And Chat History
 
-List the complete chat metadata snapshot, optionally using the same filter language as the sidebar:
+List the complete chat metadata snapshot, optionally using the same filter language as the sidebar.
+
+Chat and search summaries include an explicit `executorId` (`local` for legacy
+Local bindings). Human lists, search hits, and status show the executor separately
+from the project path, since identical paths can refer to different hosts.
 
 ```bash
 bun cli/main.ts --runtime controller chats --json
@@ -333,9 +576,34 @@ index phase, chat coverage, queued and active indexing work, backlog and resync
 progress, the last error code, and query admission/execution/total latency
 statistics. JSON status is the validated server status document.
 
-Search is lexical. Quoted phrases require adjacent words in one indexed entry.
-Unquoted terms are ANDed at chat scope and can occur in different messages;
-terms of at least three code points use prefix matching. The plain result shows
+Search is lexical for ordinary words. Quoted word phrases require adjacent words
+in one indexed entry. Terms containing punctuation, such as `#731`, `ABC-123`,
+`file_name`, or `/workspace/src/index.ts`, instead match their literal spelling,
+case-insensitively, with punctuation preserved and no word-prefix expansion.
+Identifier word edges are exact: `#731` does not match `731` or `#7310`.
+Quoting an identifier preserves the same literal behavior; quoted phrases with
+punctuation preserve that punctuation too. Whitespace is normalized to spaces.
+Prose punctuation is significant too: `TypeError:` requires the colon, and
+straight and curly apostrophes are distinct. Literal spelling does not fold
+accents or composed/decomposed Unicode forms.
+Case-insensitive matching retains the index's existing Unicode tokenizer and
+case-folding limits; some newer Unicode case pairs are not equivalent in the index.
+Its tokenizer also treats some newer symbols and private-use glyphs as word
+characters. An identifier directly followed by one of those characters may not
+be found on its own, even when that character looks like punctuation or an emoji.
+Literal queries retain exact FTS candidates rather than broad prefix candidates.
+There is no wildcard syntax: `*` is literal punctuation. Prefix matches are
+displayed as `prefix("word")`, not as query syntax. Use double quotes for phrases
+containing apostrophes; single quotes delimit phrases and cannot enclose an
+apostrophe.
+Whitespace outside quotes separates terms, including Unicode whitespace.
+An opening quote directly after `:` stays in the same term, as in `key:"value"`.
+Other double quotes start a separate phrase, and a closing quote ends its term:
+`class="banner"` and `"type":"tool_use"` therefore compile to separate terms.
+Enclose a whole fragment in single quotes, such as `'class="banner"'` or
+`'"type":"tool_use"'`, to require its literal spelling within one entry.
+Terms are ANDed at chat scope and can occur in different messages; ordinary
+unquoted words of at least three code points use prefix matching. The plain result shows
 the interpreted query, labels chat activity separately from snippet timestamps,
 and prints an exact follow-up `read` command carrying the resolved workspace,
 config directory, optional server assertion, and any category includes needed to
@@ -358,8 +626,10 @@ includes up to 20 typed chat details with the affected chat ID, failure stage,
 error code, indexed frontier where available, and recovery classification; an
 omitted count preserves the total when more failures exist. Likewise,
 `resultsTruncated` means index row sampling can make matches and `page.total`
-incomplete; narrow the metadata filter or quote a phrase before drawing a
-negative conclusion. Tool inputs and results are indexed with size bounds, so a
+incomplete; narrow the metadata filter or include nearby words in a quoted phrase
+before drawing a negative conclusion. Literal verification uses the same bounded FTS candidate
+sample, so punctuation-only differences do not bypass the sampling ceiling.
+Tool inputs and results are indexed with size bounds, so a
 missing path match is not proof that the path was never used.
 If a transcript view changes after the index page is selected, the response
 reports how many stale hits were removed. The CLI warns for any positive count,
@@ -432,6 +702,13 @@ transcript. `--messages` accepts 0 through 200; zero skips transcript loading.
 JSON is the stable machine-readable interface; plain text redacts image bodies
 and truncates long messages.
 
+When the provider supplies an explanation, status includes `permission reason:`;
+the browser permission card and transcript also retain it. Claude Code can
+request human approval for ambiguous destructive `rm` or `rmdir` targets even
+in `bypassPermissions`. Garcon preserves that safety check rather than
+automatically approving it. A prompt alone does not imply that the saved
+permission mode changed after a restart.
+
 Status is a one-shot, non-transactional observation. Use `wait` with the exact accepted chat and turn IDs when completion identity matters.
 
 Submit an exact pending permission decision using every fence shown by status:
@@ -489,6 +766,14 @@ archive are mutually exclusive order groups. `set-tags` replaces the complete
 normalized set, including the `cli` tag; `--clear` is the explicit empty set.
 Each command supports `--json` and reports whether authoritative state changed.
 Concurrent metadata writers use last-writer-wins semantics.
+Lost or malformed mutation confirmations and ambiguous server errors report an
+unknown outcome, not proof that the request never arrived. Inspect the current
+value before retrying; metadata and search-maintenance mutations are not retried
+automatically. Structured validation and pre-dispatch rejections remain definitive.
+The CLI reconciles any earlier uncertain tag save with `GET chats/tags`, then
+uses the atomic desired-set `PUT chats/tags`. Browser `PATCH chats/tags` retains
+its compare-and-set baseline. Upgrade controller and workers together for this
+forwarded API change (executor protocol revision 12).
 
 ## Export
 
@@ -518,6 +803,12 @@ Markdown is intended for human and agent reading. XML uses explicit typed elemen
 User and assistant messages, compaction summaries, and carryover-quarantine disclosures cannot be excluded. Exclusions apply to top-level entries; excluding tool calls does not remove a requested tool embedded in a retained permission entry.
 
 Export reads Garcon's authoritative ledger through the running authenticated server. Session-native references and provider-private metadata do not enter the normalized fold. Sharing remains separate: Share publishes a persisted public snapshot, while export reads the current private ledger without changing a share.
+
+Exports, shares, and handoff artifacts share a limit of four in-flight transcript
+snapshots per controller. Admission happens before reading the snapshot and is
+held through rendering. Excess requests fail with retryable HTTP 503
+`TRANSCRIPT_WORK_BUSY`; they are not queued or retried automatically. Each
+transcript Worker also admits at most eight waiting jobs behind its active job.
 
 ## Handoff Artifacts
 

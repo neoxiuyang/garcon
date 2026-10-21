@@ -10,14 +10,16 @@ import {
 import type { PortableSingletonKind, WorkspaceWindowId } from '$lib/workspace/surface-types';
 import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy';
 import { workspaceSplitAdmissions } from '$lib/workspace/__tests__/workspace-geometry-test-fixtures';
-import { windowNodeById } from '$lib/workspace/window-tree';
+import { collectWindowNodes, windowNodeById } from '$lib/workspace/window-tree';
 import type { ChatListDock } from '$lib/layout/desktop-layout.js';
 import type {
 	SidebarChatGrouping,
 	SidebarInactivityDuration,
 } from '$lib/stores/local-settings.svelte';
+import type { WorkspaceCoordinator } from '$lib/workspace/workspace-coordinator.svelte';
 
 export class AppShellLocalSettingsState {
+	fullscreenCoversSidebar = $state(true);
 	chatListAutohide = $state(false);
 	chatListDock = $state<ChatListDock>('left');
 	sidebarWidth = $state(320);
@@ -29,7 +31,10 @@ export class AppShellLocalSettingsState {
 	set(): void {}
 }
 
-export class AppShellBreakpointWorkspace {
+export class AppShellBreakpointWorkspace implements Pick<
+	WorkspaceCoordinator,
+	'focusChat' | 'focusMobileSingleton' | 'focusMostRecentTerminalOrCreate'
+> {
 	readonly layout = new WorkspaceLayoutStore(canonicalWorkspaceSnapshot());
 	isMobile = $state(false);
 	// Mirrors the app-shell drawer state reactively so tests can flip it.
@@ -42,6 +47,10 @@ export class AppShellBreakpointWorkspace {
 
 	get currentWindowId(): WorkspaceWindowId {
 		return CANONICAL_WINDOW_ID;
+	}
+
+	get windowCount(): number {
+		return collectWindowNodes(this.layout.snapshot.desktopRoot).length;
 	}
 
 	get focusedChatId(): string | null {
@@ -71,6 +80,16 @@ export class AppShellBreakpointWorkspace {
 		this.isMobile = false;
 	}
 
+	async toggleWindowFullscreen(
+		windowId: WorkspaceWindowId = this.layout.snapshot.fullscreenWindowId ?? this.currentWindowId,
+	): Promise<void> {
+		if (this.layout.snapshot.fullscreenWindowId === windowId) {
+			await this.exitWindowFullscreen(windowId);
+		} else {
+			await this.enterWindowFullscreen(windowId);
+		}
+	}
+
 	async enterWindowFullscreen(windowId: WorkspaceWindowId): Promise<void> {
 		const next = reduceWorkspaceLayout(this.layout.snapshot, [
 			{ type: 'set-fullscreen-window', windowId },
@@ -98,9 +117,10 @@ export class AppShellBreakpointWorkspace {
 	clearDeletedChat(): Promise<void> {
 		return Promise.resolve();
 	}
-	focusMobileSingleton(kind: PortableSingletonKind): void {
+	async focusMobileSingleton(kind: PortableSingletonKind): Promise<void> {
 		this.focusedMobileSingletons.push(kind);
 	}
+	async focusChat(): Promise<void> {}
 	openSingletonInNewWindow(kind: PortableSingletonKind): Promise<string> {
 		this.openedSingletons.push(kind);
 		return Promise.resolve(`singleton:${kind}`);

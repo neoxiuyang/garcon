@@ -5,28 +5,27 @@ import path from 'path';
 import { rm } from 'node:fs/promises';
 import { cliRuntimeFile } from '@garcon/common/cli-runtime-paths';
 import { getConfigDir, initializeServerConfig } from './config.js';
-import { wrapRoutes, serverShuttingDownResponse, unhandledRouteErrorResponse } from './lib/http-route.js';
+import { wrapRoutes, unhandledRouteErrorResponse } from './lib/http-route.js';
 import { ControllerCliDispatcher } from './executors/cli-dispatcher.js';
-import { verifyAuthTokenClaims } from './auth/token.js';
-import {
-  getWebSocketAuthToken,
-  webSocketUpgradeHeaders,
-} from './lib/websocket-auth.js';
-import { init as initAuthStore } from './auth/store.js';
-import { forkChatFileCopy } from './chats/fork-chat.js';
+import { createWebSocketUpgradeHandler } from './ws/upgrade.js';
+import { getAuthStore, init as initAuthStore } from './auth/store.js';
+import { isCurrentBrowserPrincipal } from './auth/token.js';
+import { AUTH_REVOKED_CLOSE_CODE, AUTH_REVOKED_CLOSE_REASON,
+  AUTH_UNAVAILABLE_CLOSE_CODE, AUTH_UNAVAILABLE_CLOSE_REASON } from '../../common/ws-auth.js';
+import { createForkedChat } from './chats/fork-chat.js';
 import { wireSearchSourceAvailability, wireServerEvents, type ServerEventWiring } from './server-event-wiring.js';
 import { startExecutionControlPlane } from './execution-control-plane.js';
 
 import { ChatRegistry } from './chats/store.js';
 import { ChatIdAllocator } from './chats/chat-id-allocator.js';
-import { migrateWorkspaceChatIds } from './chats/chat-id-migration.js';
+import { migrateWorkspaceChatIds } from './migrations/chat-id-migration.js';
 import { InMemoryLastSelectedChatState } from './chats/last-selected-chat-state.js';
 import { RecentTitleIconStore } from './chats/recent-title-icons.js';
-import { ShareStore } from './chats/share-store.js';
+import { ShareStore } from './chats/shares/store.js';
 import { SettingsStore } from './settings/store.js';
 import { ChatExecutionCoordinator } from './chat-execution/chat-execution-coordinator.js';
 import { InMemoryChatExecutionControlRepository } from './chat-execution/chat-execution-control-repository.js';
-import { queueDrainOptions } from './chats/chat-execution-options.js';
+import { queueDrainOptions, queuedAttachmentAdmission } from './chats/chat-execution-options.js';
 import { TerminalController } from './terminals/controller.js';
 import { TerminalStreamHandler } from './ws/terminal-stream.js';
 import { PrimaryWsHandler } from './ws/primary.js';
@@ -38,19 +37,21 @@ import { ChatRowService } from './chats/chat-row-service.js';
 import { TranscriptExportService } from './chats/transcript-export/service.js';
 import { HandoffArtifactService } from './chats/handoff-artifact/service.js';
 import { TokenFittingWorker } from './chats/token-fitting/client.js';
+import { TranscriptRenderingWorker } from './chats/transcript-rendering/client.js';
 import { TranscriptSearchController } from './chats/search/controller.js';
 import { TranscriptSearchSettingsCoordinator } from './chats/search/settings-coordinator.js';
 import { AgentRegistry, createForkNativeHistoryReader } from './agents/index.js';
 import {
   CARRYOVER_COMPACTION_STARTED_NOTICE,
   CarryOverCompactionService,
-} from './chats/carryover-compaction.js';
-import { PreparedCarryoverStore } from './chats/prepared-carryover.js';
+} from './chats/carryover/compaction.js';
+import { PreparedCarryoverStore } from './chats/carryover/prepared-store.js';
 import { AgentCommandComposition } from './chats/agent-command-composition.js';
 import { AgentStartSelectionService } from './agents/agent-start-selection-service.js';
 import { defaultAgentIntegrations } from '../runtime/agents/default-agent-integrations.js';
 import { ExecutorManager } from './executors/manager.js';
 import { createNoiseServer } from '@cfal/noise-ws';
+import { EXECUTOR_PENDING_SOCKET_LIMIT, EXECUTOR_SOCKET_LIMIT } from '../remote/transport/socket-admission.js';
 import { createServerSocketHandlers, type WsConnectionData } from './ws/server-sockets.js';
 import { PrimarySocketDelivery } from './ws/primary-delivery.js';
 import { AgentDirectory } from './agents/directory.js';
@@ -60,7 +61,7 @@ import {
   migrateAgentIntegrationCoreRecords,
   refreshAgentExecutionModeCoreRecords,
   refreshAgentIntegrationCoreRecords,
-} from './agents/core-record-migration.js';
+} from './migrations/core-record-migration.js';
 import { ApiProviderStore } from './api-providers/store.js';
 import { ApiProviderAssignmentStore } from './api-providers/assignments.js';
 import { ApiProviderEndpointResolver } from './api-providers/endpoint-resolver.js';
@@ -69,6 +70,7 @@ import { createApiProviderPolicy } from './api-providers/composition.js';
 import { AgentCallError } from '@garcon/server-agent-interface';
 import { CommandLedger } from './commands/command-ledger.js';
 import { ChatCommandService } from './commands/chat-command-service.js';
+import { queuedSteerContentResolver } from './commands/steer-file-context.js';
 import { KeyedPromiseLock } from '../common/keyed-lock.js';
 import { ChatHandler } from './ws/chat.js';
 import { TelegramNotifier } from './notifications/telegram.js';
@@ -77,6 +79,7 @@ import { AttentionTracker } from './notifications/attention-tracker.js';
 import {
   abortRunningSessionsWithTimeout,
   shutdownExitCode,
+  settleShutdownCleanups,
   waitForShutdownPhasesWithTimeout,
 } from './lib/shutdown.js';
 import { WebSocketAdmissionController } from '../common/websocket-capacity.js';
@@ -89,22 +92,25 @@ import { ScheduledPromptDispatcher } from './scheduled-prompts/dispatcher.js';
 import { ScheduledPromptScheduler } from './scheduled-prompts/scheduler.js';
 import { ChatListProjector } from './chats/chat-list-projector.js';
 import { ProjectAdmission } from './projects/project-admission.js';
+import { WorkingDirectorySettler } from './projects/working-directory-settlement.js';
 import { AgentOwnershipJournal } from './chats/agent-ownership-journal.js';
-import { CarryOverGarbageCollector } from './chats/carryover-garbage-collector.js';
-import { CarryOverTranscriptStore } from './chats/carryover-transcript-store.js';
+import { CarryOverGarbageCollector } from './chats/carryover/garbage-collector.js';
+import { CarryOverTranscriptStore } from './chats/carryover/transcript-store.js';
 import {
   finalizeCarryOverMigrationValidation,
   migrateLegacyCarryOverWorkspace,
-} from './chats/chat-carryover-migration.js';
+} from './migrations/carryover/chat-carryover-migration.js';
 import {
   resumeInterruptedCarryOverRollback,
   rollbackLegacyCarryOverMigration,
-} from './chats/chat-carryover-rollback.js';
+} from './migrations/carryover/chat-carryover-rollback.js';
 import { AgentHandoffService } from './agents/agent-handoff-service.js';
 import { initializeSnippetAndPreambleServices } from './snippets/setup.js';
-import { initializeChatPreambleSelectionService } from './preambles/setup.js';
+import { ChatPreambleSelectionService } from './preambles/chat-selection-service.js';
+import { createCarriedContext } from './chats/carryover/context.js';
 import { initializeChatBoardRuntime } from './chat-boards/setup.js';
 import { initializeTickets } from './tickets/setup.js';
+import { initializePullRequestReviews } from './pull-request-reviews/setup.js';
 import { createTicketProjectResolver } from './tickets/project-default.js';
 import {
   TranscriptAdoptionService,
@@ -117,7 +123,8 @@ import {
 } from './ledger/index.js';
 
 import createAllRoutes from './routes/index.js';
-import { ModelCatalogResponseCache } from './routes/model-catalog-cache.js';
+import { TranscriptClearService } from './ledger/clear.js';
+import { ModelCatalogResponseCache } from './agents/model-catalog-cache.js';
 import { createLogger } from '../common/log.js';
 import { errorMessage } from '../common/errors.js';
 import type { WorkspaceLease } from '../common/workspace-lease.js';
@@ -134,11 +141,7 @@ import {
   WorkspaceMigrationRunner,
 } from './migrations/index.js';
 import { runCarryOverMigrationAtStartup } from './migrations/startup-progress.js';
-import { removeLegacyForkOrdinals } from './chats/fork-ordinal-migration.js';
-import {
-  LOCAL_SERVER_PRINCIPAL,
-  type ServerPrincipal,
-} from './lib/http-route-types.js';
+import { removeLegacyForkOrdinals } from './migrations/fork-ordinal-migration.js';
 
 const logger = createLogger('server');
 type ServeOptionsWithConnectionLimit = Parameters<
@@ -280,7 +283,7 @@ export async function startServer(): Promise<void> {
       path.join(workspaceDir, 'transcript-ledgers'),
     );
     transcriptStore.removeUnregisteredChatDirectories(
-      new Set(chatRegistry.listChatIds()),
+      chatRegistry.loadedFromDisk ? new Set(chatRegistry.listChatIds()) : null,
     );
     const transcriptLedger = new TranscriptLedgerService(transcriptStore, {
       serverInstanceId: runtimeState.identity.instanceId,
@@ -331,7 +334,7 @@ export async function startServer(): Promise<void> {
     if (workspaceMigrations.initialVersion >= 5) {
       await finalizeCarryOverMigrationValidation(workspaceDir);
     }
-    const apiProviders = providerPolicy.service(() => [chatRegistry, agentOwnership, scheduledPromptStore, settings]);
+    const apiProviders = providerPolicy.service(() => [chatRegistry, agentOwnership, scheduledPromptStore, pullRequestReviews, settings]);
     const modelCatalogResponseCache = new ModelCatalogResponseCache();
     executors.onAvailabilityChanged((executorId) => modelCatalogResponseCache.clear(executorId));
     executors.onChanged(() => {
@@ -402,7 +405,7 @@ export async function startServer(): Promise<void> {
       },
       onInvalidated: (revision) => eventWiring?.broadcastTicketsInvalidated(revision),
     });
-    const chatPreambleSelection = initializeChatPreambleSelectionService({
+    const chatPreambleSelection = new ChatPreambleSelectionService({
       preambles,
       registry: chatRegistry,
       adoption: transcriptAdoption,
@@ -415,6 +418,24 @@ export async function startServer(): Promise<void> {
 
     agentRegistry = new AgentRegistry({
       onSettingsCommitted: (chatId) => eventWiring?.notifyChatSettingsUpdated(chatId),
+      settingsExecution: {
+        reserveTranscriptSnapshot: (chatId) => {
+          if (!queue) throw new Error('Chat execution coordinator is not initialized');
+          return queue.reserveTranscriptSnapshot(chatId);
+        },
+        releaseTranscriptSnapshot: (reservation) => {
+          if (!queue) throw new Error('Chat execution coordinator is not initialized');
+          return queue.releaseTranscriptSnapshot(reservation);
+        },
+        readChatExecutionControl: (chatId) => {
+          if (!queue) throw new Error('Chat execution coordinator is not initialized');
+          return queue.readChatExecutionControl(chatId);
+        },
+        withChatExecutionControl: (chatId, operation) => {
+          if (!queue) throw new Error('Chat execution coordinator is not initialized');
+          return queue.withChatExecutionControl(chatId, operation);
+        },
+      },
       resolveFileMentions,
       registry: chatRegistry,
       integrations: integrationRegistry,
@@ -424,30 +445,7 @@ export async function startServer(): Promise<void> {
         entry.carryOverSegments ?? [],
         entry.carryOverMigrationQuarantine ?? null,
       ),
-      async createCarriedContext(input) {
-        const prepared = preparedCarryover.take({
-          chatId: input.chatId,
-          transcriptViewId: input.transcriptViewId,
-          targetAgentId: input.entry.agentId,
-          targetExecutorId: effectiveExecutorId(input.entry.executorId),
-          targetOwnershipEpoch: input.entry.agentOwnershipEpoch,
-          clientRequestId: input.clientRequestId,
-        });
-        if (prepared) return prepared;
-        if (!carryOverCompaction) throw new Error('Carryover compaction is not initialized');
-        return carryOverCompaction.planFor({
-          operation: 'fresh-start',
-          onCompactionStarted: input.onCompactionStarted,
-          chatId: input.chatId,
-          messages: input.messages,
-          destination: {
-            agentId: input.entry.agentId,
-            model: input.entry.model ?? '',
-            prompt: input.destinationPrompt,
-          },
-          signal: input.signal,
-        });
-      },
+      createCarriedContext: (input) => createCarriedContext(input, preparedCarryover, carryOverCompaction),
       onCarryOverChanged(chatId) {
         eventWiring?.notifyTranscriptCompositionChanged(chatId);
       },
@@ -469,6 +467,7 @@ export async function startServer(): Promise<void> {
 
     const transientFeeds = new ChatTransientFeedStore(runtimeState.identity.instanceId);
     const tokenFitting = new TokenFittingWorker();
+    const transcriptRendering = new TranscriptRenderingWorker();
     carryOverCompaction = new CarryOverCompactionService({
       agents: agentRegistry,
       fitting: tokenFitting,
@@ -533,13 +532,12 @@ export async function startServer(): Promise<void> {
       logger.warn('Pending agent handoff recovery failed:', errorMessage(error));
     });
 
-    const shareStore = new ShareStore(workspaceDir);
+    const shareStore = new ShareStore(workspaceDir, { rendering: transcriptRendering });
     await shareStore.init();
 
-    const commandLedger = new CommandLedger(workspaceDir);
+    const commandLedger = new CommandLedger();
     const projectAdmission = new ProjectAdmission(chatRegistry, inspectProject);
     queue = new ChatExecutionCoordinator(
-      workspaceDir,
       agentRegistry,
       agentRegistry,
       (chatId) => queueDrainOptions(chatId, chatRegistry),
@@ -547,14 +545,19 @@ export async function startServer(): Promise<void> {
       new InMemoryChatExecutionControlRepository(runtimeState.identity.instanceId),
       {
         projectAdmission,
+        executionPolicy: (chatId) => agentRegistry.chatExecutionPolicy(chatId),
+        workingDirectorySettlement: new WorkingDirectorySettler({ registry: chatRegistry, ledger: transcriptLedger, inspect: inspectProject, lock: chatMutationLock }),
+        attachmentAdmission: queuedAttachmentAdmission(chatRegistry, agentRegistry),
         canDispatch: (chatId) => executors.isReady(effectiveExecutorId(chatRegistry.getChat(chatId)?.executorId)),
         unsettledQueueReceiptKeys: (chatId) => commandLedger.unsettledQueueReceiptKeys(chatId),
         appendControlReceipt: agentCommands.appendControlReceipt,
         isControlInputViewCurrent: (chatId, viewId) => chatRegistry.getChat(chatId) !== null
           && transcriptLedger.existingCurrentView(chatId)?.viewId === viewId,
         selectionAdmissionLock,
+        resolveSteerContent: queuedSteerContentResolver({ resolve: resolveFileMentions }, chatRegistry),
       },
     );
+    transcriptLedger.subscribeRunEndedCommitted((chatId, runId) => queue.markRunTerminalCommitted(chatId, runId));
     executionQueries = queue;
     const transcriptReload = new TranscriptReloadService({
       ledger: transcriptLedger,
@@ -567,6 +570,16 @@ export async function startServer(): Promise<void> {
         entry.carryOverSegments ?? [],
         entry.carryOverMigrationQuarantine,
       ),
+      chatMutationLock,
+    });
+    const transcriptClear = new TranscriptClearService({
+      ledger: transcriptLedger,
+      ownership: agentOwnership,
+      integrations: directory,
+      adoption: transcriptAdoption,
+      registry: chatRegistry,
+      execution: queue,
+      reopenProducer: (chatId) => agentRegistry.reopenTranscriptProducer(chatId),
       chatMutationLock,
     });
     const chatRows = new ChatRowService({
@@ -600,6 +613,7 @@ export async function startServer(): Promise<void> {
     const transcriptExport = new TranscriptExportService({
       summaries: chatListProjector,
       transcripts: transcriptReader,
+      rendering: transcriptRendering,
     });
     const handoffArtifact = new HandoffArtifactService({
       summaries: chatListProjector,
@@ -616,7 +630,7 @@ export async function startServer(): Promise<void> {
       agents: agentRegistry,
       fileMentions: { resolve: resolveFileMentions },
       inspectProject,
-      forkChatFileCopy,
+      createForkedChat,
       readForkedNativeHistory: createForkNativeHistoryReader({
         integrations: directory,
         carryOver,
@@ -641,6 +655,26 @@ export async function startServer(): Promise<void> {
       chats: chatRegistry,
       agents: agentRegistry,
       preambles,
+    });
+
+    const pullRequestReviews = initializePullRequestReviews(workspaceDir, {
+      executors,
+      agents: agentRegistry,
+      chats: chatRegistry,
+      commands: chatCommands,
+      chatIds,
+      turns: commandLedger,
+      chatNames: settings,
+      retainExecutorReferences,
+      retainProviderReferences,
+      archiveChat: (chatId) => chatMutationLock.runExclusive(`chat:${chatId}`, async () => {
+        if (!settings.isArchived(chatId)) await settings.setArchived(chatId, true, (id) => chatRegistry.hasChat(id));
+      }),
+      onInvalidated: (revision) => eventWiring?.broadcastPullRequestReviewsInvalidated(revision),
+    });
+    agentRegistry.onTranscriptCommitted((event) => {
+      try { pullRequestReviews.service.handleTranscriptCommit(event); }
+      catch { /* Reviews are unavailable while their storage is. */ }
     });
 
     agentCommands.initialize({
@@ -692,7 +726,7 @@ export async function startServer(): Promise<void> {
         queue,
         processing: chatProcessingActivity,
         metadata,
-        currentTranscriptMessages: (chatId) => transcriptLedger.conversationMessages(chatId),
+        currentTranscriptMessagePages: (chatId) => transcriptLedger.conversationMessagePages(chatId),
         transientFeeds,
         commandLedger,
         shareStore,
@@ -702,9 +736,13 @@ export async function startServer(): Promise<void> {
         snippets,
         preambles,
         chatBoards: chatBoardRuntime.chatBoards,
+        pullRequestReviews,
         searchIndex: chatSearch,
       }),
-      startScheduledPrompts: () => scheduledPrompts.start(),
+      startDispatchers: async () => {
+        await scheduledPrompts.start();
+        pullRequestReviews.start();
+      },
     });
     unsubscribeSearchStatus = chatSearch.onStatusChanged((status) => {
       eventWiring?.broadcastTranscriptSearchStatus(status);
@@ -749,6 +787,7 @@ export async function startServer(): Promise<void> {
       modelCatalogResponseCache,
       lastSelectedChat,
       scheduledPrompts,
+      pullRequestReviews,
       snippets,
       preambles,
       chatPreambleSelection,
@@ -763,6 +802,7 @@ export async function startServer(): Promise<void> {
       transientFeeds,
       chatRows,
       transcriptExport,
+      transcriptClear,
       handoffArtifact,
     });
 
@@ -788,7 +828,10 @@ export async function startServer(): Promise<void> {
     const listenPort = config.port;
     const bindAddress = config.bindAddress;
     const authDisabled = config.authDisabled;
-    const executionSockets = createNoiseServer({ maxConnections: 64, maxPendingHandshakes: 16 });
+    // Each executor's link holds a few sockets and makes room by closing its oldest
+    // unfinished handshake, so a pending limit below the total would let unfinished
+    // handshakes on some executors' endpoints turn away every other executor.
+    const executionSockets = createNoiseServer({ maxConnections: EXECUTOR_SOCKET_LIMIT, maxPendingHandshakes: EXECUTOR_PENDING_SOCKET_LIMIT });
     let shuttingDown = false;
     executors.setCliDispatcher(new ControllerCliDispatcher({ routes, serverInstanceId: runtimeState.identity.instanceId,
       workspaceName: config.workspaceName, isShuttingDown: () => shuttingDown }));
@@ -799,82 +842,29 @@ export async function startServer(): Promise<void> {
       idleTimeout: config.httpIdleTimeoutSeconds,
       maxConnections: config.maxConnections,
       maxRequestBodySize: config.maxRequestBodySize,
-      routes: wrapRoutes(routes, { localCapability: runtimeState.localCapability, serverInstanceId: runtimeState.identity.instanceId, isShuttingDown: () => shuttingDown }),
+      routes: wrapRoutes(routes, { basePath: config.basePath, localCapability: runtimeState.localCapability, serverInstanceId: runtimeState.identity.instanceId, isShuttingDown: () => shuttingDown }),
       error: unhandledRouteErrorResponse,
-      async fetch(request, server) {
-        if (shuttingDown) return serverShuttingDownResponse();
-        const url = new URL(request.url);
-
-        if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-          const executorMatch = /^\/executor\/([0-9a-f-]+)$/u.exec(url.pathname);
-          if (executorMatch) {
-            const link = executors.inboundLink(executorMatch[1]!);
-            if (!link) return new Response('Executor is unavailable', { status: 404 });
-            return link.upgrade(request, server, executionSockets);
-          }
-          if (url.pathname !== '/ws') {
-            return new Response('Not found', { status: 404 });
-          }
-
-          const token = getWebSocketAuthToken(request);
-          const claims = authDisabled
-            ? null
-            : await verifyAuthTokenClaims(token);
-          if (shuttingDown) return serverShuttingDownResponse();
-          const principal: ServerPrincipal | null = authDisabled
-            ? LOCAL_SERVER_PRINCIPAL
-            : claims
-              ? {
-                  mode: 'authenticated',
-                  key: claims.username,
-                  username: claims.username,
-                  expiresAtMs: claims.expiresAtMs,
-                }
-              : null;
-          if (!principal) {
-            return new Response('Unauthorized', { status: 401 });
-          }
-
-          const connectionId = crypto.randomUUID();
-          const admission = wsAdmission.tryReserve(connectionId);
-          if (!admission.ok)
-            return new Response(admission.reason, { status: 503 });
-
-          const upgradeOptions: {
-            data: WsConnectionData;
-            headers?: HeadersInit;
-          } = {
-            data: {
-              kind: 'primary',
-              connectionId,
-              principal,
-            },
-          };
-          const headers = webSocketUpgradeHeaders(request);
-          if (headers) upgradeOptions.headers = headers;
-
-          let upgraded: boolean;
-          try {
-            upgraded = server.upgrade(request, upgradeOptions);
-          } catch (error) {
-            wsAdmission.release(connectionId);
-            throw error;
-          }
-          if (!upgraded) {
-            wsAdmission.release(connectionId);
-            return new Response('WebSocket upgrade failed', { status: 400 });
-          }
-          return;
-        }
-
-        return new Response('Not found', { status: 404 });
-      },
+      fetch: createWebSocketUpgradeHandler({ basePath: config.basePath, executors, executionSockets, wsAdmission, authDisabled, isShuttingDown: () => shuttingDown }),
       websocket: createServerSocketHandlers({ primary: primaryWs, admission: wsAdmission, config, logger, execution: executionSockets.websocket, delivery: primaryDelivery }),
     } satisfies ServeOptionsWithConnectionLimit;
 
+    const stopObservingAuth = getAuthStore().onChange(change => {
+      const unavailable = change === 'storage-unavailable';
+      const code = unavailable ? AUTH_UNAVAILABLE_CLOSE_CODE : AUTH_REVOKED_CLOSE_CODE;
+      const reason = unavailable ? AUTH_UNAVAILABLE_CLOSE_REASON : AUTH_REVOKED_CLOSE_REASON;
+      const retired = primaryDelivery.retireWhere(
+        principal => principal.mode === 'authenticated' && !isCurrentBrowserPrincipal(principal),
+        code, reason, peer => {
+          try { primaryWs.close(peer, code, reason); }
+          finally { wsAdmission.release(peer.data.connectionId); }
+        },
+      );
+      logger.info(`Browser credential authority retired: ${retired} peers (${change}).`);
+    });
+
     const server = Bun.serve<WsConnectionData>(serveOptions);
     const actualPort = server.port ?? listenPort;
-    const runtimeBaseUrl = advertisedServerUrl(bindAddress, actualPort);
+    const runtimeBaseUrl = advertisedServerUrl(bindAddress, actualPort) + config.basePath;
     let runtimeFilePath: string;
     try {
       const publishedRuntime = await publishServerRuntime(runtimeState, runtimeBaseUrl, config.configDir);
@@ -889,28 +879,44 @@ export async function startServer(): Promise<void> {
 
     // Graceful shutdown: flush pending writes and clean up timers.
     // Browser heartbeats and executor links both treat a long stall as a lost peer.
-    const stopStallMonitor = monitorEventLoopStalls((stallMs) => logger.warn('Event loop stalled', { stallMs }));
+    const stopStallMonitor = monitorEventLoopStalls(({ stallMs, activities, heapUsedMb }) => {
+      logger.warn('Event loop stalled', { stallMs, heapUsedMb, activities: [...activities] });
+    });
     const stopSlowStepReports = reportSlowSteps((operation, stepMs) => {
       logger.warn('Slow step', { operation, stepMs: Math.round(stepMs) });
     });
     const shutdown = async () => {
       if (shuttingDown) return;
       shuttingDown = true;
-      stopStallMonitor();
-      stopSlowStepReports();
-      primaryDelivery.close();
-      agentCommands.shutdown();
-      carryOverGarbageCollector.shutdown();
-      const metadataClosed = metadata.close();
       logger.info('server: shutting down...');
-      const reservedChatIds = queue.beginShutdown();
-      executors.quiesce();
-      stopObservingProviders();
-      handoffs.shutdown();
       let abortTimedOut = false;
       let cleanupFailed = false;
+      const reportCleanupError = (error: unknown) => {
+        cleanupFailed = true;
+        logger.warn('server: shutdown cleanup error:', errorMessage(error));
+      };
+      let metadataClosed: Promise<void> = Promise.resolve();
+      let reservedChatIds: string[] = [];
+      // Quiescing stays synchronous so no producer can enter between admission fences.
+      for (const prepare of [
+        stopStallMonitor,
+        stopSlowStepReports,
+        stopObservingAuth,
+        () => primaryDelivery.close(),
+        () => agentCommands.shutdown(),
+        () => carryOverGarbageCollector.shutdown(),
+        () => { metadataClosed = metadata.close().catch(reportCleanupError); },
+        () => { reservedChatIds = queue.beginShutdown(); },
+        () => executors.quiesce(),
+        stopObservingProviders,
+        () => handoffs.shutdown(),
+        () => transcriptReader.close(),
+        () => scheduledPrompts.stop(),
+        () => pullRequestReviews.stop(),
+      ]) {
+        try { prepare(); } catch (error) { reportCleanupError(error); }
+      }
       try {
-        scheduledPrompts.stop();
         const abortResult = await abortRunningSessionsWithTimeout({
           runningSessions: agentRegistry.getRunningSessions(),
           additionalChatIds: reservedChatIds,
@@ -941,34 +947,30 @@ export async function startServer(): Promise<void> {
           cleanupFailed = true;
           logger.warn('server: shutdown background-task error:', errorMessage(backgroundError));
         }
-        unsubscribeSearchStatus();
-        unsubscribeSearchAvailability();
-        await chatSearch.close();
-        tokenFitting.close();
-        await executors.dispose();
-        transcriptLedger.close();
-        terminalManager.shutdown();
-        await metadataClosed;
-        await metadata.flush();
-        await chatRegistry.flush();
       } catch (err) {
-        cleanupFailed = true;
-        logger.warn('server: shutdown cleanup error:', errorMessage(err));
+        reportCleanupError(err);
       } finally {
-        executionSockets.close();
-        await server.stop(true);
-        tickets.close();
-        try {
-          await removeServerRuntime(runtimeFilePath, runtimeState.identity.instanceId);
-        } catch (err) {
-          cleanupFailed = true;
-          logger.warn('server: runtime descriptor cleanup error:', errorMessage(err));
-        }
-        try {
-          await workspaceLease?.release();
-        } catch (err) {
-          cleanupFailed = true;
-          logger.warn('server: workspace lease release error:', errorMessage(err));
+        const cleanupErrors = await settleShutdownCleanups([
+          unsubscribeSearchStatus,
+          unsubscribeSearchAvailability,
+          () => chatSearch.close(),
+          () => tokenFitting.close(),
+          () => transcriptRendering.close(),
+          () => executors.dispose(),
+          () => transcriptLedger.close(),
+          () => terminalManager.shutdown(),
+          () => metadataClosed,
+          () => metadata.flush(),
+          () => chatRegistry.flush(),
+          () => executionSockets.close(),
+          () => server.stop(true),
+          () => tickets.close(),
+          () => pullRequestReviews.close(),
+          () => removeServerRuntime(runtimeFilePath, runtimeState.identity.instanceId),
+          () => workspaceLease?.release(),
+        ]);
+        for (const err of cleanupErrors) {
+          reportCleanupError(err);
         }
         workspaceLease = null;
       }
@@ -977,8 +979,8 @@ export async function startServer(): Promise<void> {
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
 
-    logServerReady(logger, { bindAddress, port: actualPort, authDisabled });
-    void metadata.repair().catch((error) => logger.warn('Metadata repair failed:', errorMessage(error)));
+    logServerReady(logger, { bindAddress, port: actualPort, authDisabled, basePath: config.basePath });
+    void eventWiring.repairChatMetadata().catch((error) => logger.warn('Metadata repair failed:', errorMessage(error)));
   } catch (error) {
     await workspaceLease?.release().catch((releaseError) => {
       logger.warn('Failed to release workspace lease:', errorMessage(releaseError));

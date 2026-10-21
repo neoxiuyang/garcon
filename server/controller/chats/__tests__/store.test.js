@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { ChatRegistry } from '../store.ts';
+import { withFailingDirectorySync } from '../../../common/__tests__/atomic-write-failure.ts';
 
 const CHAT_ID = '1783725900000200';
 const SECOND_CHAT_ID = '1783725900000201';
@@ -71,6 +72,30 @@ async function writeRegistry(sessions, version = 5) {
 
 describe('ChatRegistry phased updates', () => {
   const SELECTION_ID = '3502b645-222b-49d2-ac39-1c91f9fb1174';
+
+  it('does not publish an observed cwd whose directory sync is unconfirmed', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'garcon-cwd-unknown-'));
+    const registry = new ChatRegistry(directory);
+    try {
+      await registry.init();
+      registry.addChat(newChat());
+      await registry.flush();
+      const updated = mock();
+      registry.onChatProjectPathUpdated(updated);
+      const result = await withFailingDirectorySync(directory, () => registry.updateObservedProjectPath(CHAT_ID, {
+        chatId: CHAT_ID, projectPath: '/repo/next', effectiveProjectKey: '/repo/next', previousProjectPath: '/repo',
+      }));
+      expect(result.durability).toBe('unknown');
+      expect(registry.getChat(CHAT_ID).projectPath).toBe('/repo');
+      expect(registry.chatMutationDurability(CHAT_ID)).toBe('unknown');
+      expect(updated).not.toHaveBeenCalled();
+      const stored = JSON.parse(await fs.readFile(path.join(directory, 'chats.json'), 'utf8'));
+      expect(stored.sessions[CHAT_ID].projectPath).toBe('/repo/next');
+    } finally {
+      await registry.flush();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
 
   it('rolls a rejected selection patch back even after an unrelated concurrent mutation', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'garcon-chats-phased-'));
@@ -146,6 +171,27 @@ describe('ChatRegistry', () => {
   afterEach(async () => {
     await registry?.flush().catch(() => undefined);
     await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  it.each([null, [], 1, { version: 5 }, { version: 5, sessions: null }, { version: 5, sessions: [] }].map((value) => [value]))(
+    'rejects malformed registry containers without modifying their bytes: %j', async (value) => {
+      const raw = JSON.stringify(value);
+      const file = path.join(tempDir, 'chats.json');
+      await fs.writeFile(file, raw);
+      registry = new ChatRegistry(tempDir);
+      await expect(registry.init()).rejects.toThrow('Invalid chats.json');
+      expect(registry.loadedFromDisk).toBe(false);
+      expect(await fs.readFile(file, 'utf8')).toBe(raw);
+    },
+  );
+
+  it('distinguishes a fresh registry from an authoritative empty registry', async () => {
+    expect(registry.loadedFromDisk).toBe(false);
+    await writeRegistry({});
+    registry = new ChatRegistry(tempDir);
+    await registry.init();
+    expect(registry.loadedFromDisk).toBe(true);
+    expect(registry.listChatIds()).toEqual([]);
   });
 
   it('hands out deep copies that cannot mutate registry state', () => {
@@ -843,6 +889,15 @@ describe('ChatRegistry', () => {
     });
     registry = new ChatRegistry(tempDir);
     await expect(registry.init()).rejects.toThrow('Invalid preamble selection');
+  });
+
+  it('names a registry that is not JSON without echoing it', async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'garcon-chat-registry-unparsable-'));
+    await fs.writeFile(path.join(tempDir, 'chats.json'), '{"sessions": SYNTHETIC_SENTINEL}');
+
+    const failure = await new ChatRegistry(tempDir).init().catch((error) => error);
+
+    expect(failure.message).toBe('chats.json is not valid JSON');
   });
 
   it('binds a selection-change boundary to both the ownership epoch and selection revision', async () => {

@@ -45,15 +45,16 @@ mock.module('../../chats/title-generator.js', () => ({
 }));
 
 mock.module('../../chats/fork-chat.js', () => ({
-  forkChatFileCopy: mock(() => Promise.resolve({})),
+  createForkedChat: mock(() => Promise.resolve({})),
 }));
 
 import createChatRoutes from '../chats.js';
 import { parseJsonBody } from '../../../common/http-body.js';
-import { forkChatFileCopy } from '../../chats/fork-chat.js';
+import { createForkedChat } from '../../chats/fork-chat.js';
 import { CommandValidationError } from '../../lib/command-validation-error.js';
 import { ModelSelectionError } from '../../api-providers/endpoint-resolver.js';
-import { DomainError, SteerDeliveryError, TRANSCRIPT_TEMPORARILY_UNAVAILABLE_MESSAGE } from '../../../common/domain-error.js';
+import { DomainError, TRANSCRIPT_TEMPORARILY_UNAVAILABLE_MESSAGE } from '../../../common/domain-error.js';
+import { SteerDeliveryError } from '../../chat-execution/steering-errors.js';
 import { QueueEntrySteerError } from '../../chat-execution/queue-steer-error.js';
 import {
   QueueEntryMutationError,
@@ -68,10 +69,11 @@ import {
 const CHAT_ID = '1783725900000700';
 const TARGET_CHAT_ID = '1783725900000701';
 
-function queueEntry(id, content = 'queued', status = 'queued', revision = 1) {
+function queueEntry(id, content = 'queued', status = 'queued', revision = 1, images = []) {
   return {
     id,
     content,
+    images,
     status,
     revision,
     createdAt: '2026-05-14T00:00:00.000Z',
@@ -286,6 +288,7 @@ function createRouteAgent(sessionOverrides = {}) {
     }),
     captureSteerTarget: mock(() => ({
       attempt: {},
+      providerTarget: {},
       identity: { turnId: 'turn-active' },
     })),
     deliverAcceptedSteer: mock(async (input) => {
@@ -302,6 +305,14 @@ function createRouteAgent(sessionOverrides = {}) {
       };
     }),
     recoverQueueEntrySteer: mock((chatId) => queue.readChatExecutionControl(chatId)),
+    enqueueAcceptedSteer: mock(async (input) => {
+      await input.settlement.settleQueueMutation(input.command, input.command.entryId);
+      return {
+        entryId: input.command.entryId,
+        control: storedQueue([{ ...queueEntry(input.command.entryId, input.content), kind: 'steer' }]),
+        duplicate: false,
+      };
+    }),
     deleteChatQueueFile: mock(() => Promise.resolve(undefined)),
     submit: mock(() => Promise.resolve(undefined)),
     registerPendingUserInput: mock(() => Promise.resolve(undefined)),
@@ -409,13 +420,14 @@ function createRouteAgent(sessionOverrides = {}) {
     supportsFork: mock(() => true),
     supportsForkAtMessage: mock(() => true),
     supportsForkWhileRunning: mock(() => false),
+    steeringSupport: mock(() => 'supported'),
     supportsUpdateProjectPath: mock(() => true),
     supportsImages: mock(() => true),
     isAgentSessionRunning: mock(() => false),
     currentTranscriptViewId: mock(() => Promise.resolve('view-current')),
     getRunningSessions: mock(() => ({ claude: [{ id: CHAT_ID }] })),
     startSession: mock(() => Promise.resolve(undefined)),
-    modelSupportsImages: mock(() => Promise.resolve(true)),
+    modelSupportsImages: mock(() => true),
     getAgentCatalogEntry: mock(() => Promise.resolve({
       supportedPermissionModes: ['default', 'acceptEdits', 'manualBypass', 'bypassPermissions', 'plan'],
       supportedThinkingModes: ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
@@ -434,7 +446,7 @@ function createRouteAgent(sessionOverrides = {}) {
     publishSessionFact: mock(() => undefined),
     updateSessionSettings: mock((chatId, patch) => Promise.resolve(registry.updateChat(chatId, patch))),
   };
-  const commandLedger = createRouteCommandLedger('chats-command-routes');
+  const commandLedger = createRouteCommandLedger();
   const chatListProjector = createRouteChatListProjector({
     registry,
     settings,
@@ -458,8 +470,8 @@ function createRouteAgent(sessionOverrides = {}) {
       agents,
       commandLedger,
       chatListProjector,
-      forkChatFileCopy: async (args) => {
-        await forkChatFileCopy(args);
+      createForkedChat: async (args) => {
+        await createForkedChat(args);
         const { sourceSession, targetChatId } = args;
         registry.addChat({
           ...sourceSession,
@@ -501,7 +513,7 @@ function createRouteAgent(sessionOverrides = {}) {
   };
 }
 
-async function callJson(handler, body, method = 'POST', server) {
+async function callJson(handler, body, method = 'POST', server, pathname = '/api/v1/chats/run') {
   const inputBody = body && typeof body === 'object' && 'chatId' in body
     ? {
         ...body,
@@ -516,7 +528,7 @@ async function callJson(handler, body, method = 'POST', server) {
     : body;
   const requestBody = inputBody;
   parseJsonBody.mockResolvedValueOnce(requestBody);
-  const request = new Request('http://localhost/test', { method });
+  const request = new Request(`http://localhost${pathname}`, { method });
   const response = await handler(request, new URL(request.url), server);
   return { request, response, body: await response.json() };
 }
@@ -542,7 +554,7 @@ describe('REST chat command routes', () => {
     await fs.mkdir(testBasePath, { recursive: true });
     await fs.mkdir(workspaceDir, { recursive: true });
     parseJsonBody.mockClear();
-    forkChatFileCopy.mockClear();
+    createForkedChat.mockClear();
     routeLogger.debug.mockClear();
     routeLogger.info.mockClear();
     routeLogger.warn.mockClear();
@@ -556,6 +568,16 @@ describe('REST chat command routes', () => {
 
   it('does not expose a goal-control endpoint', () => {
     expect(createRouteAgent().routes['/api/v1/chats/goal-control']).toBeUndefined();
+  });
+
+  it('returns a receipt Location under the incoming HTTP mount', async () => {
+    const agent = createRouteAgent();
+    const { response, body } = await callJson(agent.routes['/api/v1/chats/run'].POST,
+      agentRunBody(), 'POST', undefined, '/tools/garcon/api/v1/chats/run');
+    expect(response.status).toBe(202);
+    expect(response.headers.get('Location')).toBe(
+      `/tools/garcon/api/v1/chats/turn-receipt?chatId=${CHAT_ID}&turnId=${body.turnId}`,
+    );
   });
 
   it('POST /run returns before agent completion and persists before running', async () => {
@@ -693,9 +715,8 @@ describe('REST chat command routes', () => {
       agent.routes['/api/v1/chats/run'].POST,
       agentRunBody({
         images: [{
-          data: `data:application/octet-stream;base64,${Buffer.from('bad').toString('base64')}`,
-          name: 'bad.bin',
-          mimeType: 'application/octet-stream',
+          data: `data:not a mime;base64,${Buffer.from('bad').toString('base64')}`,
+          name: 'bad',
         }],
       }),
     );
@@ -849,8 +870,8 @@ describe('REST chat command routes', () => {
       id: TARGET_CHAT_ID,
       orderGroup: 'normal',
     });
-    expect(forkChatFileCopy).toHaveBeenCalledTimes(1);
-    expect(forkChatFileCopy.mock.calls[0][0].signal).toBeInstanceOf(AbortSignal);
+    expect(createForkedChat).toHaveBeenCalledTimes(1);
+    expect(createForkedChat.mock.calls[0][0].signal).toBeInstanceOf(AbortSignal);
     expect(server.timeout).toHaveBeenCalledWith(request, 0);
     expect(agent.queue.registerPendingUserInput).toHaveBeenCalledWith(
       TARGET_CHAT_ID,
@@ -878,7 +899,7 @@ describe('REST chat command routes', () => {
 
     expect(response.status).toBe(202);
     expect(body.chatId).toBe(TARGET_CHAT_ID);
-    expect(forkChatFileCopy).toHaveBeenCalledOnce();
+    expect(createForkedChat).toHaveBeenCalledOnce();
     expect(agent.queue.registerPendingUserInput).toHaveBeenCalledOnce();
   });
 
@@ -898,7 +919,7 @@ describe('REST chat command routes', () => {
     });
 
     expect(accepted.response.status).toBe(202);
-    expect(forkChatFileCopy).toHaveBeenCalledWith(
+    expect(createForkedChat).toHaveBeenCalledWith(
       expect.objectContaining({ allowHandoffFork: true }),
     );
 
@@ -914,7 +935,7 @@ describe('REST chat command routes', () => {
   it('POST /fork disables the Bun idle timeout and preserves retryable refusals', async () => {
     const agent = createRouteAgent();
     const server = { timeout: mock(() => undefined) };
-    forkChatFileCopy.mockRejectedValueOnce(new CommandValidationError(
+    createForkedChat.mockRejectedValueOnce(new CommandValidationError(
       'TRANSCRIPT_NOT_YET_PERSISTED',
       "This chat's transcript hasn't been written yet. Try the fork again in a moment.",
       409,
@@ -933,7 +954,7 @@ describe('REST chat command routes', () => {
       errorCode: 'TRANSCRIPT_NOT_YET_PERSISTED',
       retryable: true,
     });
-    expect(forkChatFileCopy.mock.calls.at(-1)[0].signal).toBe(request.signal);
+    expect(createForkedChat.mock.calls.at(-1)[0].signal).toBe(request.signal);
     expect(server.timeout).toHaveBeenCalledWith(request, 0);
   });
 
@@ -947,7 +968,7 @@ describe('REST chat command routes', () => {
     });
 
     expect(accepted.response.status).toBe(200);
-    expect(forkChatFileCopy.mock.calls.at(-1)[0]).toMatchObject({ allowHandoffFork: true });
+    expect(createForkedChat.mock.calls.at(-1)[0]).toMatchObject({ allowHandoffFork: true });
 
     const rejected = await callJson(agent.routes['/api/v1/chats/fork'].POST, {
       sourceChatId: CHAT_ID,
@@ -988,6 +1009,33 @@ describe('REST chat command routes', () => {
         key: `queue-entry-create:${CHAT_ID}:req-queue-1`,
       }),
     );
+  });
+
+  it('POST /queue/entries validates attachments with the direct-send rules', async () => {
+    const agent = createRouteAgent();
+    const handler = agent.routes['/api/v1/chats/queue/entries'].POST;
+
+    const invalid = await callJson(handler, {
+      clientRequestId: 'req-queue-invalid-image',
+      chatId: CHAT_ID,
+      content: '',
+      images: [{ data: 'not-a-data-url', name: 'screen.png', mimeType: 'image/png' }],
+    });
+    expect(invalid.response.status).toBe(400);
+    expect(invalid.body.errorCode).toBe('VALIDATION_FAILED');
+    expect(agent.queue.enqueueAccepted).not.toHaveBeenCalled();
+
+    const accepted = await callJson(handler, {
+      clientRequestId: 'req-queue-image',
+      chatId: CHAT_ID,
+      content: '',
+      images: [{ data: 'data:image/png;base64,iVBORw0K', name: 'screen.png' }],
+    });
+    expect(accepted.response.status).toBe(202);
+    expect(agent.queue.enqueueAccepted).toHaveBeenCalledWith(expect.objectContaining({
+      content: '',
+      images: [{ data: 'data:image/png;base64,iVBORw0K', name: 'screen.png', mimeType: 'image/png' }],
+    }));
   });
 
   it('PUT and DELETE /queue/entries mutate the entry by stable ID', async () => {
@@ -1157,6 +1205,31 @@ describe('REST chat command routes', () => {
 	    expect(agent.queue.deliverAcceptedSteer).toHaveBeenCalledOnce();
 	    expect(agent.routes['/api/v1/chats/active-input']).toBeUndefined();
 	  });
+
+  it('POST /steer queues a steer the active turn cannot take yet', async () => {
+    const agent = createRouteAgent();
+    agent.queue.captureSteerTarget.mockImplementation(() => ({
+      attempt: {},
+      providerTarget: null,
+      identity: { turnId: 'turn-active' },
+    }));
+    const result = await callJson(agent.routes['/api/v1/chats/steer'].POST, {
+      clientRequestId: 'req-steer-queued',
+      clientMessageId: 'message-steer-queued',
+      chatId: CHAT_ID,
+      content: 'focus here once started',
+      whenTurnUnavailable: 'queue',
+    });
+
+    expect(result.response.status).toBe(202);
+    expect(result.body).toMatchObject({
+      commandType: 'steer',
+      chatId: CHAT_ID,
+      delivery: 'queued',
+      control: { queue: { entries: [{ content: 'focus here once started', kind: 'steer' }] } },
+    });
+    expect(agent.queue.deliverAcceptedSteer).not.toHaveBeenCalled();
+  });
 
   it('POST /queue/entries/steer consumes the authoritative queue head idempotently', async () => {
     const agent = createRouteAgent();
@@ -1509,7 +1582,7 @@ describe('REST chat command routes', () => {
       allow: true,
       alwaysAllow: false,
       response: { outcome: { outcome: 'accepted' } },
-    }, decision.control);
+    }, decision.control, expect.any(Number));
   });
 
   it('POST /stop deduplicates pause-and-stop requests', async () => {
@@ -1581,6 +1654,7 @@ describe('REST chat command routes', () => {
         agentSettingsPatch: {},
       }),
       'source-epoch',
+      expect.any(AbortSignal),
     );
   });
 
@@ -1600,7 +1674,7 @@ describe('REST chat command routes', () => {
     expect(body.permissionMode).toBe('manualBypass');
     expect(agent.agents.updateSessionSettings).toHaveBeenCalledWith(CHAT_ID, {
       permissionMode: 'manualBypass',
-    }, undefined);
+    }, undefined, expect.any(AbortSignal));
   });
 
   it('PATCH /execution-settings returns 400 when chatId is missing', async () => {
@@ -1650,6 +1724,7 @@ describe('REST chat command routes', () => {
         modelEndpointId: 'endpoint',
       }),
       'source-epoch',
+      expect.any(AbortSignal),
     );
     expect(agent.registry.updateChat).toHaveBeenCalledWith(
       CHAT_ID,

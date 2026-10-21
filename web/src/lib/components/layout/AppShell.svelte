@@ -1,8 +1,11 @@
 <script lang="ts">
+	import { ArchiveUndoController } from '$lib/chat/actions/archive-undo-controller.js';
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { Dialog as DialogPrimitive } from 'bits-ui';
 	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { appPathname } from '$lib/deployment/paths';
 	import { page } from '$app/state';
 	import { gotoChat } from '$lib/chat/actions/chat-navigation.js';
 	import Sidebar from '../sidebar/Sidebar.svelte';
@@ -11,7 +14,7 @@
 	import WorkspaceRoot from '$lib/components/workspace/WorkspaceRoot.svelte';
 	import NotificationHost from '$lib/components/shared/NotificationHost.svelte';
 	import type { MobileWorkspaceTabId } from '$lib/components/workspace/mobile-workspace-tabs';
-	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types';
 	import {
 		chatListDividerEdge,
 		HOVER_CAPABLE_MEDIA_QUERY,
@@ -25,6 +28,7 @@
 	const lazySnippets = () => import('../snippets/SnippetsDialog.svelte');
 	const lazyOnboardingWizard = () => import('../onboarding/OnboardingWizard.svelte');
 	import {
+		getWorkbenchCommands,
 		getNavigation,
 		getChatSessions,
 		getAppShell,
@@ -39,24 +43,29 @@
 		getSingletonSurfaces,
 		getTransientLayers,
 		setChatDrafts,
+		setNewChatPromptDrafts,
 	} from '$lib/context';
 	import * as m from '$lib/paraglide/messages.js';
 	import { WsConnectionNotificationPresenter } from '$lib/ws/connection-notifications';
 	import { restoreChatIdForBareRoute, selectedChatIdFromRoute } from './app-shell-route';
 	import { selectedTicketFromUrl } from '$lib/tickets/catalog/ticket-deep-link.js';
 	import { resolveAdjacentChatId, shouldSynchronizeFocusedChat } from './app-shell-chat-navigation';
-	import NewChatDialog from '../chat/NewChatDialog.svelte';
+	import NewChatDialog from '../chat/new-chat/NewChatDialog.svelte';
 	import FileDirtyUnloadGuard from '../files/FileDirtyUnloadGuard.svelte';
 	import WorkspaceCloseGuard from '$lib/components/workspace/WorkspaceCloseGuard.svelte';
-	import { computeMobileViewportMetrics } from './mobile-viewport';
+	import { bindMobileViewport } from './mobile-viewport-binding';
 	import { ChatActionController } from '$lib/components/chat/chat-action-controller.svelte';
 	import { ChatActionDialogsState } from '$lib/components/chat/chat-action-dialogs-state.svelte';
 	import ChatActionDialogs from '$lib/components/chat/ChatActionDialogs.svelte';
 	import HandoffForkDialog from '$lib/components/chat/HandoffForkDialog.svelte';
 	import ChatProjectPathDialog from '$lib/components/chat/ChatProjectPathDialog.svelte';
+	import {
+		executorPinnedProjectPaths,
+		togglePinnedProjectPathOptimistically,
+	} from '$lib/project-paths/pinned-project-path-settings.js';
 	import ShareChatDialog from '$lib/components/chat/ShareChatDialog.svelte';
 	import SidebarTagDialog from '$lib/components/sidebar/SidebarTagDialog.svelte';
-	import SidebarSearchDialogs from '$lib/components/sidebar/SidebarSearchDialogs.svelte';
+	import SidebarSearchDialogs from '$lib/components/sidebar/search/SidebarSearchDialogs.svelte';
 	import type {
 		SearchResultNavigationPort,
 		SearchResultSelection,
@@ -65,11 +74,13 @@
 	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
 	import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy.js';
 	import { ChatDraftStore } from '$lib/chat/composer/chat-draft-store.svelte.js';
+	import { NewChatPromptDraftStore } from '$lib/chat/new-chat/new-chat-prompt-draft.js';
 	import { AppShellChatNavigationController } from './app-shell-chat-navigation-controller.svelte.js';
 	import { ChatListAutohideState } from './chat-list-autohide-state.svelte.js';
 	import { transientLayerAttachment } from '$lib/workspace/transient-layer-action.js';
 	import { allocateTransientLayerId } from '$lib/workspace/transient-layer-id.js';
 
+	const commandRegistry = getWorkbenchCommands();
 	const navigation = getNavigation();
 	const sessions = getChatSessions();
 	const appShell = getAppShell();
@@ -88,6 +99,7 @@
 	const hoverCapability = new MediaQuery(HOVER_CAPABLE_MEDIA_QUERY);
 	const chatDrafts = new ChatDraftStore();
 	setChatDrafts(chatDrafts);
+	setNewChatPromptDrafts(new NewChatPromptDraftStore());
 	const wsConnectionNotifications = new WsConnectionNotificationPresenter({
 		notifications,
 	});
@@ -118,6 +130,8 @@
 		},
 		restoreFocus: restoreMobileSidebarFocus,
 	});
+	const archiveUndo = new ArchiveUndoController(sessions, notifications);
+	$effect(() => archiveUndo.reconcile());
 	const chatActionController = new ChatActionController({
 		get chats() {
 			return sessions.orderedChats;
@@ -131,8 +145,8 @@
 		projectPathRevision: (chatId) => sessions.projectPathRevision(chatId),
 		onQuietRefresh: quietRefresh,
 		isArchiveMutationPending: (chatId) => sessions.isArchiveMutationPending(chatId),
-		startArchivingChats: (chatIds) => sessions.startArchivingChats(chatIds),
-		startUnarchivingChats: (chatIds) => sessions.startUnarchivingChats(chatIds),
+		startArchivingChats: (chatIds) => archiveUndo.startArchivingChats(chatIds),
+		startUnarchivingChats: (chatIds) => archiveUndo.startUnarchivingChats(chatIds),
 		onSelectChat: handleChatSelect,
 		onNewChat: handleNewChat,
 		onDeleteChat: handleChatDelete,
@@ -161,8 +175,6 @@
 	const mobileBreakpointMatches = $derived(
 		viewportWidth === undefined ? undefined : viewportWidth <= 768,
 	);
-	let mobileAppHeight = $state<number | null>(null);
-	let mobileViewportBaselineHeight = $state<number | null>(null);
 	let mobileKeyboardVisible = $state(false);
 	let reloadSelectedChatFn = $state<((chatId: string) => Promise<void>) | null>(null);
 	let searchResultNavigation: SearchResultNavigationPort | null = null;
@@ -173,9 +185,14 @@
 	const newWindowEdges = $derived<WorkspaceSplitAdmissions>(
 		workspace.resolveSplitAdmissions(workspace.currentWindowId),
 	);
-	const hideLeftSidebar = $derived(workspaceFullscreen);
+	const hideChatList = $derived(
+		workspaceFullscreen &&
+			(localSettings.fullscreenCoversSidebar ||
+				localSettings.chatListAutohide ||
+				workspace.windowCount === 1),
+	);
 	const chatListAutohideActive = $derived(
-		!isMobile && !hideLeftSidebar && localSettings.chatListAutohide && hoverCapability.current,
+		!isMobile && !hideChatList && localSettings.chatListAutohide && hoverCapability.current,
 	);
 	const chatListAutohide = new ChatListAutohideState({
 		get active() {
@@ -211,10 +228,7 @@
 					mobileActiveDescriptor.kind === 'git-compare')),
 	);
 	let notificationDesktopInlineStartPx = $derived(
-		!isMobile &&
-			!hideLeftSidebar &&
-			!chatListAutohideActive &&
-			localSettings.chatListDock === 'left'
+		!isMobile && !hideChatList && !chatListAutohideActive && localSettings.chatListDock === 'left'
 			? localSettings.sidebarWidth + 16
 			: 16,
 	);
@@ -239,7 +253,7 @@
 		showChatInCurrentWindow: (chatId) => workspace.showChatInCurrentWindow(chatId),
 		setSelectedChatId: (chatId) => sessions.setSelectedChatId(chatId),
 		navigateToChat: gotoChat,
-		navigateToBareRoute: () => goto('/'),
+		navigateToBareRoute: () => goto(resolve('/')),
 		requestComposerFocus: () => appShell.requestComposerFocus(),
 		requestSidebarRecenter: () => appShell.requestSidebarRecenterToSelected(),
 		reportOpenError: (error) => {
@@ -279,7 +293,7 @@
 	$effect(() => {
 		if (routeTicketId) return;
 		const chatId = page.params.id as string | undefined;
-		const selectedChatId = selectedChatIdFromRoute(page.url.pathname, chatId);
+		const selectedChatId = selectedChatIdFromRoute(appPathname(page.url.pathname), chatId);
 		if (selectedChatId === undefined) return;
 		untrack(() => chatNavigation.handleRouteChat(selectedChatId));
 	});
@@ -288,7 +302,7 @@
 		if (routeTicketId) return;
 		const lastSelectedChatId = sessions.lastSelectedChatId;
 		const target = restoreChatIdForBareRoute({
-			pathname: page.url.pathname,
+			pathname: appPathname(page.url.pathname),
 			routeChatId: page.params.id as string | undefined,
 			isLoadingChats: sessions.isLoadingChats,
 			lastSelectedChatId,
@@ -359,50 +373,15 @@
 		if (isMobile && !appShell.sidebarOpen) sidebarSearch.resetDialogs();
 	});
 
-	// Tracks virtual keyboard height via visualViewport for mobile layout.
 	$effect(() => {
-		if (typeof window === 'undefined' || !window.visualViewport) return;
-		const vv = window.visualViewport;
-		let frameId: number | null = null;
-
-		function applyViewportMetrics() {
-			frameId = null;
-			const metrics = computeMobileViewportMetrics({
-				visualViewportHeight: vv.height,
-				visualViewportOffsetTop: vv.offsetTop,
-				windowInnerHeight: window.innerHeight,
-				baselineAppHeight: mobileViewportBaselineHeight,
-				previousAppHeight: mobileAppHeight,
-			});
-			mobileAppHeight = metrics.appHeight;
+		const unbindViewport = bindMobileViewport((metrics) => {
 			mobileKeyboardVisible = metrics.keyboardVisible;
-			if (!metrics.keyboardVisible) {
-				mobileViewportBaselineHeight = metrics.appHeight;
-			}
 			appShell.keyboardHeight = metrics.keyboardHeight;
-			document.documentElement.style.setProperty('--app-height', `${metrics.appHeight}px`);
-			document.documentElement.style.setProperty(
-				'--app-viewport-offset-top',
-				`${metrics.viewportOffsetTop}px`,
-			);
-			document.documentElement.style.setProperty(
-				'--app-viewport-center-y',
-				`${metrics.viewportCenterY}px`,
-			);
-		}
-
-		function scheduleViewportMetrics() {
-			if (frameId !== null) return;
-			frameId = requestAnimationFrame(applyViewportMetrics);
-		}
-
-		scheduleViewportMetrics();
-		vv.addEventListener('resize', scheduleViewportMetrics);
-		vv.addEventListener('scroll', scheduleViewportMetrics);
+		});
+		if (!unbindViewport) return;
 		return () => {
-			if (frameId !== null) cancelAnimationFrame(frameId);
-			vv.removeEventListener('resize', scheduleViewportMetrics);
-			vv.removeEventListener('scroll', scheduleViewportMetrics);
+			unbindViewport();
+			appShell.keyboardHeight = 0;
 		};
 	});
 
@@ -524,18 +503,19 @@
 		await quietRefresh();
 	}
 
-	function handleMobileTabChange(tab: MobileWorkspaceTabId) {
-		if (tab === 'chat') {
-			void workspace.focusChat();
-			return;
+	async function handleMobileTabChange(tab: MobileWorkspaceTabId): Promise<void> {
+		try {
+			if (tab === 'chat') {
+				await workspace.focusChat();
+			} else if (tab === 'terminal') {
+				await workspace.focusMostRecentTerminalOrCreate();
+			} else {
+				await workspace.focusMobileSingleton(tab);
+			}
+		} catch (error) {
+			const fallback = tab === 'terminal' ? m.terminal_create_failed() : m.workspace_open_failed();
+			notifications.error(error instanceof Error ? error.message : fallback);
 		}
-		if (tab !== 'terminal') {
-			void workspace.focusMobileSingleton(tab);
-			return;
-		}
-		void workspace.focusMostRecentTerminalOrCreate().catch((error) => {
-			notifications.error(error instanceof Error ? error.message : m.terminal_create_failed());
-		});
 	}
 
 	function toggleMobileSidebar() {
@@ -645,8 +625,21 @@
 		};
 	});
 
+	onMount(() =>
+		commandRegistry.registerChatNavigation({
+			get recentChats() {
+				return sessions.recentChats;
+			},
+			hasChat: (id) => sessions.hasChat(id),
+			open: (id) => chatNavigation.showChatInCurrentWindow(id, { navigate: true }),
+		}),
+	);
 	onMount(() => chatDrafts.mountPersistenceLifecycle());
-	onDestroy(() => chatDrafts.destroy());
+	onDestroy(() => {
+		archiveUndo.destroy();
+		chatNavigation.destroy();
+		chatDrafts.destroy();
+	});
 
 	function handleChatListAutohideChange(enabled: boolean): void {
 		if (enabled) chatListAutohide.reveal();
@@ -709,8 +702,8 @@
 		onToggleArchive={(id) => chatActionController.toggleArchive(id)}
 		isArchiveMutationPending={(id) => sessions.isArchiveMutationPending(id)}
 		isChatOptimisticallyArchived={(id) => sessions.isChatOptimisticallyArchived(id)}
-		startArchivingChats={(chatIds) => sessions.startArchivingChats(chatIds)}
-		startUnarchivingChats={(chatIds) => sessions.startUnarchivingChats(chatIds)}
+		startArchivingChats={(chatIds) => archiveUndo.startArchivingChats(chatIds)}
+		startUnarchivingChats={(chatIds) => archiveUndo.startUnarchivingChats(chatIds)}
 		onShowDetails={requestDetailsChat}
 		onForkChat={(id) => chatActionController.forkChat(id)}
 		onShareChat={requestShareChat}
@@ -728,7 +721,7 @@
 
 {#snippet desktopChatList(dock: ChatListDock)}
 	{@const dividerEdge = chatListDividerEdge(dock)}
-	{@const panelHidden = hideLeftSidebar || chatListAutohide.collapsed}
+	{@const panelHidden = hideChatList || chatListAutohide.collapsed}
 	<div
 		data-workspace-chat-list
 		onfocusin={handleDesktopChatListFocus}
@@ -737,16 +730,16 @@
 		onkeydown={handleDesktopChatListKeydown}
 		class={[
 			'relative z-50 h-full shrink-0',
-			chatListAutohide.active && !hideLeftSidebar ? 'overflow-visible' : 'overflow-hidden',
+			chatListAutohide.active && !hideChatList ? 'overflow-visible' : 'overflow-hidden',
 		]}
 		class:order-first={dock === 'left'}
 		class:order-last={dock === 'right'}
-		class:pointer-events-none={hideLeftSidebar}
-		style:width={hideLeftSidebar || chatListAutohide.active
+		class:pointer-events-none={hideChatList}
+		style:width={hideChatList || chatListAutohide.active
 			? '0px'
 			: `${localSettings.sidebarWidth}px`}
-		aria-hidden={hideLeftSidebar}
-		inert={hideLeftSidebar}
+		aria-hidden={hideChatList}
+		inert={hideChatList}
 	>
 		{#if chatListAutohide.active}
 			<button
@@ -776,15 +769,15 @@
 			]}
 			class:start-0={chatListAutohide.active && dock === 'left'}
 			class:end-0={chatListAutohide.active && dock === 'right'}
-			class:border-s={dividerEdge === 'start' && !hideLeftSidebar}
-			class:border-e={dividerEdge === 'end' && !hideLeftSidebar}
+			class:border-s={dividerEdge === 'start' && !hideChatList}
+			class:border-e={dividerEdge === 'end' && !hideChatList}
 			style:width={chatListAutohide.active ? `${localSettings.sidebarWidth}px` : undefined}
 			tabindex="-1"
 			aria-hidden={panelHidden}
 			inert={panelHidden}
 		>
 			{@render sidebarContent(false, handleChatSelect)}
-			{#if !hideLeftSidebar}
+			{#if !hideChatList}
 				<ResizeHandle
 					edge={dividerEdge}
 					width={localSettings.sidebarWidth}
@@ -883,6 +876,15 @@
 <ChatProjectPathDialog
 	projectPathDialog={chatActionDialogs.chatProjectPathDialog}
 	projectBasePath={appShell.projectBasePath}
+	pinnedProjectPaths={executorPinnedProjectPaths(
+		remoteSettings.snapshot,
+		chatActionDialogs.chatProjectPathDialog?.executorId ?? 'local',
+	)}
+	onTogglePinnedProjectPath={async (path) => {
+		await togglePinnedProjectPathOptimistically(remoteSettings, path, {
+			executorId: chatActionDialogs.chatProjectPathDialog?.executorId ?? 'local',
+		});
+	}}
 	{isMobile}
 	onClose={() => chatActionDialogs.closeProjectPathDialog()}
 	onConfirm={(target, projectPath) => chatActionController.updateProjectPath(target, projectPath)}

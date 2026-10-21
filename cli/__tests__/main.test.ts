@@ -177,6 +177,8 @@ function startModelCatalogResponse(): Response {
       agents: [{
         id: 'codex',
         label: 'Codex',
+        executionPolicy: 'conversation',
+        selectionLabel: 'Model', inputFormatByModel: {},
         kind: 'agent',
         supportsFork: true,
         supportsForkAtMessage: true,
@@ -417,7 +419,7 @@ describe('main', () => {
     expect(exitCode).toBe(3);
     expect(capture.stdout.join('')).toBe('');
     expect(capture.stderr.join('')).toContain(
-      'native session lookup: request could not reach the Garcon server',
+      'native session lookup: no confirmed response from the Garcon server',
     );
     expect(capture.stderr).toHaveLength(1);
   });
@@ -642,7 +644,7 @@ describe('main', () => {
 
     await expect(result).resolves.toBe(130);
     expect(capture.diagnostics).toEqual([
-      'terminal interrupted; no Garcon agent was stopped',
+      'terminal interrupted; the command may have reached Garcon; any accepted work may continue without this CLI. Inspect the chat before retrying; no Stop was sent.',
     ]);
   });
 
@@ -696,13 +698,85 @@ describe('main', () => {
         if (exitCode !== 130 && attempt < 3) continue;
         expect(exitCode).toBe(130);
         expect(await new Response(child.stderr).text()).toContain(
-          'terminal interrupted; no Garcon agent was stopped',
+          'any accepted work may continue without this CLI',
         );
         return;
       } finally {
         child.stdin.end();
         if (child.exitCode === null) child.kill('SIGKILL');
       }
+    }
+  });
+
+  test.each(['/remote-only/../project', 'C:\\Remote\\project', '\\\\server\\share\\project'])('cross-executor starts preserve the target path: %s', async (cwd) => {
+    const executorId = '11111111-1111-4111-8111-111111111111';
+    const capture = capturedOutput();
+    let submitted: Record<string, unknown> | undefined;
+    let catalogTarget: string | null = null;
+    const exitCode = await main(['start-async', '--executor', executorId, '--cwd', cwd,
+      '--agent', 'codex', '--model', 'gpt-5.4', 'Synthetic'], {
+      discoverRuntime: stubDiscovery, output: capture.output,
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/api/v1/models') {
+          catalogTarget = url.searchParams.get('executorId');
+          return startModelCatalogResponse();
+        }
+        if (url.pathname === '/api/v1/app/settings') return remoteSettingsResponse();
+        if (url.pathname === '/api/v1/chats/start') {
+          submitted = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return Response.json({ success: true, commandType: 'chat-start', clientRequestId: submitted.clientRequestId,
+            chatId: submitted.chatId, turnId: 'synthetic-turn', status: 'accepted', acceptedAt: TS, parentChat: null, chat: null });
+        }
+        throw new Error(`Unexpected request: ${url.pathname}`);
+      },
+    });
+    expect(exitCode, capture.diagnostics.join('\n')).toBe(0);
+    expect(catalogTarget).toBe(executorId);
+    expect(submitted).toMatchObject({ executorId, projectPath: cwd });
+  });
+
+  test.each([undefined, '.', '../project', '~/project', 'C:relative', '\\relative'])('cross-executor starts reject missing or relative cwd before submission: %s', async (cwd) => {
+    const capture = capturedOutput();
+    let requests = 0;
+    const exitCode = await main(['start', '--executor', '11111111-1111-4111-8111-111111111111',
+      ...(cwd === undefined ? [] : ['--cwd', cwd]), '--agent', 'codex', '--model', 'gpt-5.4', 'Synthetic'], {
+      discoverRuntime: stubDiscovery, output: capture.output,
+      fetch: async () => { requests++; throw new Error('Unexpected request'); },
+    });
+    expect(exitCode).toBe(2);
+    expect(requests).toBe(0);
+    expect(capture.diagnostics[0]).toContain('explicit absolute --cwd');
+  });
+
+  test('same-origin explicit starts retain local directory validation', async () => {
+    const capture = capturedOutput();
+    const exitCode = await main(['start', '--executor', 'local', '--cwd', import.meta.filename,
+      '--agent', 'codex', '--model', 'gpt-5.4', 'Synthetic'], { discoverRuntime: stubDiscovery, output: capture.output });
+    expect(exitCode).toBe(2);
+    expect(capture.diagnostics[0]).toContain('existing directory');
+  });
+
+  test('explicit catalogs and native lookups select a target without changing their origin', async () => {
+    const executorId = '11111111-1111-4111-8111-111111111111';
+    for (const args of [['list', 'agents', '--json'], ['lookup-native-session', 'synthetic-session']]) {
+      const capture = capturedOutput();
+      let target: unknown;
+      const exitCode = await main([...args, '--executor', executorId], {
+        discoverRuntime: stubDiscovery, output: capture.output,
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          expect(url.origin).toBe('http://127.0.0.1:8080');
+          if (args[0] === 'list') {
+            target = url.searchParams.get('executorId');
+            return startModelCatalogResponse();
+          }
+          target = JSON.parse(String(init?.body)).executorId;
+          return Response.json({ chatId: CHAT_ID });
+        },
+      });
+      expect(exitCode, capture.diagnostics.join('\n')).toBe(0);
+      expect(target).toBe(executorId);
     }
   });
 
@@ -767,6 +841,36 @@ describe('main', () => {
       parentChat: { chatId: '1785337200123455', relation: 'delegation' },
       titleUpdate: { status: 'succeeded', title: 'Async review', changed: true },
     }, null, 2)}\n`);
+  });
+
+  test.each(['start', 'resume'] as const)('interruption after %s acceptance detaches without Stop or resubmission', async (kind) => {
+    const capture = capturedStreams();
+    const abort = new AbortController();
+    const mutations: string[] = [];
+    const args = kind === 'start' ? ['start', '--agent', 'codex', '--model', 'gpt-5.4'] : ['resume', CHAT_ID];
+    const exitCode = await main([...args, 'Synthetic task'], {
+      discoverRuntime: stubDiscovery, output: capture.output, signal: abort.signal,
+      fetch: async (input, init) => {
+        const pathname = new URL(String(input)).pathname;
+        if (pathname === '/api/v1/models') return startModelCatalogResponse();
+        if (pathname === '/api/v1/app/settings') return remoteSettingsResponse();
+        if (pathname === '/api/v1/chats/snapshot') return controlSnapshotResponse();
+        if (pathname === '/api/v1/chats/turn-receipt') {
+          expect(capture.stdout.join('')).toContain('turn id: turn-accepted');
+          abort.abort(new Error('Synthetic interruption after acceptance'));
+          throw abort.signal.reason;
+        }
+        mutations.push(pathname);
+        const request = JSON.parse(String(init?.body));
+        return Response.json({ success: true, commandType: kind === 'start' ? 'chat-start' : 'agent-run',
+          clientRequestId: request.clientRequestId, chatId: request.chatId, turnId: 'turn-accepted',
+          status: 'accepted', acceptedAt: TS, parentChat: null, chat: null });
+      },
+    });
+    expect(exitCode).toBe(130);
+    expect(mutations).toEqual([kind === 'start' ? '/api/v1/chats/start' : '/api/v1/chats/run']);
+    expect(capture.stderr.join('')).toContain('any accepted work may continue without this CLI');
+    expect(capture.stderr.join('')).toContain('no Stop was sent');
   });
 
   test('prints synchronous start JSON as the async envelope plus its terminal receipt', async () => {

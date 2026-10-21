@@ -22,18 +22,23 @@ import { createRuntimeRoutes } from './runtime.js';
 import { createAgentTurnReceiptRoutes } from './agent-turn-receipt.js';
 import { createChatSnapshotRoutes } from './chat-snapshot.js';
 import { createChatRowRoutes } from './chat-rows.js';
+import { createChatClearRoutes } from './chat-clear.js';
+import type { TranscriptClearService } from '../ledger/clear.js';
 import { createChatExportRoutes } from './chat-export.js';
 import { createChatHandoffArtifactRoutes } from './chat-handoff-artifact.js';
 import { createNativeSessionLookupRoutes } from './native-session-lookup.js';
 import { createProjectResolutionRoutes } from './project-resolution.js';
 import { createChatBoardRoutes } from './chat-boards.js';
 import { createTicketRoutes } from './tickets.js';
+import createPullRequestReviewRoutes from './pull-request-reviews.js';
 import { createChatTicketSourceRoutes } from './chat-ticket-source.js';
 import type { TicketSourceReader } from '../chats/chat-message-reader.js';
 import type { TicketRuntime } from '../tickets/setup.js';
+import type { PullRequestReviewsRuntime } from '../pull-request-reviews/setup.js';
 import { createChatTagRoutes } from './chat-tags.js';
 import type { ServerRuntimeState } from '../../common/server-runtime.js';
 import type { RouteMap } from '../lib/http-route-types.js';
+import { composeRoutes } from '../lib/compose-routes.js';
 import type { IChatRegistry } from '../chats/store.js';
 import type { SettingsStore } from '../settings/store.js';
 import type { ChatExecutionService } from '../chat-execution/chat-execution-coordinator.js';
@@ -43,11 +48,11 @@ import type { ShareTranscriptSnapshotPort } from './shares.js';
 import type { AgentRegistry } from '../agents/registry.js';
 import type { TelegramNotifier } from '../notifications/telegram.js';
 import type { TelegramSettingsStore } from '../notifications/telegram-settings-store.js';
-import type { IShareStore } from '../chats/share-store.js';
+import type { IShareStore } from '../chats/shares/store.js';
 import type { ApiProviderService } from '../api-providers/service.js';
 import type { ChatCommandService } from '../commands/chat-command-service.js';
 import type { SnippetService } from '../snippets/service.js';
-import type { ModelCatalogResponseCache } from './model-catalog-cache.js';
+import type { ModelCatalogResponseCache } from '../agents/model-catalog-cache.js';
 import type { LastSelectedChatState } from '../chats/last-selected-chat-state.js';
 import type { ScheduledPromptScheduler } from '../scheduled-prompts/scheduler.js';
 import type { ChatListProjector } from '../chats/chat-list-projector.js';
@@ -92,6 +97,7 @@ export default function createAllRoutes(workspaceDir: string, {
   modelCatalogResponseCache,
   lastSelectedChat,
   scheduledPrompts,
+  pullRequestReviews,
   snippets,
   preambles,
   chatPreambleSelection,
@@ -109,6 +115,7 @@ export default function createAllRoutes(workspaceDir: string, {
   transientFeeds,
   chatRows,
   transcriptExport,
+  transcriptClear,
   handoffArtifact,
   executors,
   projectBasePath,
@@ -132,6 +139,7 @@ export default function createAllRoutes(workspaceDir: string, {
   modelCatalogResponseCache: ModelCatalogResponseCache;
   lastSelectedChat: LastSelectedChatState;
   scheduledPrompts: ScheduledPromptScheduler;
+  pullRequestReviews: PullRequestReviewsRuntime;
   snippets: SnippetService;
   preambles: PreambleService;
   chatPreambleSelection: ChatPreambleSelectionService;
@@ -149,6 +157,7 @@ export default function createAllRoutes(workspaceDir: string, {
   transientFeeds: ChatTransientFeedStore;
   chatRows: ChatRowService;
   transcriptExport: TranscriptExportService;
+  transcriptClear: TranscriptClearService;
   handoffArtifact: HandoffArtifactService;
   executors: ExecutorManager;
   projectBasePath: string;
@@ -157,26 +166,27 @@ export default function createAllRoutes(workspaceDir: string, {
   const inspectProject = executors.inspectProject;
   const httpIdleSeconds = getHttpIdleTimeoutSeconds();
   const gitBudget = httpIdleSeconds > 0 ? Math.max(1000, httpIdleSeconds * 1000 - 2000) : GH_DETAIL_TIMEOUT_MS;
-  return {
-    ...createExecutorRoutes(executors),
-    ...createRuntimeRoutes(runtimeState, workspaceName),
-    ...createAgentTurnReceiptRoutes(commandLedger),
-    ...createChatSnapshotRoutes({
+  return composeRoutes(
+    createExecutorRoutes(executors),
+    createRuntimeRoutes(runtimeState, workspaceName),
+    createAgentTurnReceiptRoutes(commandLedger),
+    createChatSnapshotRoutes({
       summaries: chatListProjector,
       execution: queue,
       chatViews,
       transientFeeds,
     }),
-    ...createChatRowRoutes(chatRows),
-    ...createChatExportRoutes(transcriptExport),
-    ...createChatHandoffArtifactRoutes(handoffArtifact),
-    ...createNativeSessionLookupRoutes(registry, agents),
-    ...createProjectResolutionRoutes({ registry, inspect: inspectProject }),
-    ...createStaticRoutes(settings),
-    ...authRoutes,
-    ...createAgentRoutes({ agents, apiProviders }),
-    ...createApiProviderRoutes(apiProviders, modelCatalogResponseCache),
-    ...createChatRoutes({
+    createChatRowRoutes(chatRows),
+    createChatExportRoutes(transcriptExport),
+    createChatClearRoutes(transcriptClear),
+    createChatHandoffArtifactRoutes(handoffArtifact),
+    createNativeSessionLookupRoutes(registry, agents),
+    createProjectResolutionRoutes({ registry, inspect: inspectProject }),
+    createStaticRoutes(settings),
+    authRoutes,
+    createAgentRoutes({ agents, apiProviders }),
+    createApiProviderRoutes(apiProviders, modelCatalogResponseCache),
+    createChatRoutes({
       registry,
       settings,
       recentTitleIcons,
@@ -193,17 +203,17 @@ export default function createAllRoutes(workspaceDir: string, {
       chatMutationLock,
       projects: (executorId) => executors.projectService(executorId),
     }),
-    ...createChatTagRoutes(chatTags),
-    ...createChatBoardRoutes(chatBoards),
-    ...createTicketRoutes(tickets, resolveTicketProject),
-    ...createChatTicketSourceRoutes(registry, ticketSources),
-    ...createShareRoutes(shareStore, registry, settings, metadata, shareSnapshots),
-    ...createFilesRoutes(registry, { files: (executorId) => executors.requireExecutor(executorId).getFilesService(), inspectProject }),
-    ...createTerminalRoutes(terminals),
-    ...createGitRoutes(agents, settings, (executorId) => executors.requireExecutor(executorId).getGitService(), Math.min(GIT_OPERATION_TIMEOUT_MS, gitBudget)),
-    ...createGhRoutes((executorId) => executors.requireExecutor(executorId).getGhService(), Math.min(GH_DETAIL_TIMEOUT_MS, gitBudget)),
-    ...createCommandsRoutes({ registry, agents, inspectProject }),
-    ...createWorkspaceRoutes(
+    createChatTagRoutes(chatTags),
+    createChatBoardRoutes(chatBoards),
+    createTicketRoutes(tickets, resolveTicketProject),
+    createChatTicketSourceRoutes(registry, ticketSources),
+    createShareRoutes(shareStore, registry, settings, metadata, shareSnapshots),
+    createFilesRoutes(registry, { files: (executorId) => executors.requireExecutor(executorId).getFilesService(), inspectProject }),
+    createTerminalRoutes(terminals),
+    createGitRoutes(agents, settings, (executorId) => executors.requireExecutor(executorId).getGitService(), Math.min(GIT_OPERATION_TIMEOUT_MS, gitBudget)),
+    createGhRoutes((executorId) => executors.requireExecutor(executorId).getGhService(), Math.min(GH_DETAIL_TIMEOUT_MS, gitBudget)),
+    createCommandsRoutes({ registry, agents, inspectProject }),
+    createWorkspaceRoutes(
       settings,
       agents,
       telegramNotifier,
@@ -212,19 +222,20 @@ export default function createAllRoutes(workspaceDir: string, {
       registry,
       transcriptSearchSettings,
     ),
-    ...createModelsRoutes({
+    createModelsRoutes({
       modelCatalog: { agents, apiProviders },
       responseCache: modelCatalogResponseCache,
     }),
-    ...createScheduledPromptRoutes(scheduledPrompts),
-    ...createSnippetRoutes(snippets),
-    ...createCanvasRoutes(canvases),
-    ...createPreambleRoutes(preambles),
-    ...createChatPreambleRoutes({
+    createScheduledPromptRoutes(scheduledPrompts),
+    createPullRequestReviewRoutes(pullRequestReviews),
+    createSnippetRoutes(snippets),
+    createCanvasRoutes(canvases),
+    createPreambleRoutes(preambles),
+    createChatPreambleRoutes({
       selection: chatPreambleSelection,
       preambles,
       projectPaths: new PreambleProjectPathService(inspectProject),
     }),
-    ...createPromptRefinementRoutes({ settings, agents }),
-  };
+    createPromptRefinementRoutes({ settings, agents }),
+  );
 }

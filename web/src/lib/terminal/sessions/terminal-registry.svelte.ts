@@ -8,8 +8,8 @@ import { ApiError } from '$lib/api/client.js';
 import type { TerminalRuntimeOptions } from '$lib/terminal/runtime/terminal-runtime.svelte.js';
 import { TerminalTransport } from '$lib/ws/terminal-transport.svelte.js';
 import type { TerminalMetadata, TerminalStreamServerMessage } from '$shared/terminal';
-import { TerminalThemeStore } from '$lib/terminal/runtime/terminal-theme.svelte.js';
-import type { TerminalThemePresentation } from '$lib/terminal/runtime/terminal-theme.svelte.js';
+import { TerminalThemeStore } from '$lib/terminal/runtime/terminal-theme.js';
+import type { TerminalThemePresentation } from '$lib/terminal/runtime/terminal-theme.js';
 import { isAbortError } from '$lib/utils/is-abort-error.js';
 import { ModuleImportError } from '$lib/utils/module-import-error.js';
 import * as m from '$lib/paraglide/messages.js';
@@ -125,8 +125,8 @@ export class TerminalRegistry {
 			onReady: () => this.#restoreAttachments(),
 			onDisconnected: () => this.#markDisconnected(),
 		});
-		this.#stopExecutors = deps.executors?.onChanged(() => this.#nodesChanged()) ?? (() => {});
-		this.#nodesChanged();
+		this.#stopExecutors = deps.executors?.onChanged(() => this.#executorsChanged()) ?? (() => {});
+		this.#executorsChanged();
 	}
 
 	executorIdFor(terminalId: string): string {
@@ -145,11 +145,11 @@ export class TerminalRegistry {
 				label: 'Local',
 				enabled: true,
 				availability: 'ready',
-				machineServices: { terminals: true },
+				executorServices: { terminals: true },
 			},
 		];
 		return executors
-			.filter((executor) => executor.id === 'local' || executor.machineServices.terminals)
+			.filter((executor) => executor.id === 'local' || executor.executorServices.terminals)
 			.toSorted((left, right) => {
 				if (left.id === 'local') return -1;
 				if (right.id === 'local') return 1;
@@ -158,7 +158,7 @@ export class TerminalRegistry {
 			.map((executor) => ({
 				id: executor.id,
 				label: executor.label,
-				available: executor.enabled && executor.availability === 'ready' && executor.machineServices.terminals,
+				available: executor.enabled && executor.availability === 'ready' && executor.executorServices.terminals,
 				full:
 					this.orderedSessions.filter(
 						(session) => this.executorIdFor(session.metadata.terminalId) === executor.id,
@@ -908,7 +908,7 @@ export class TerminalRegistry {
 		session.runtimeError = 'Terminal output interrupted. Reattach to resume.';
 	}
 
-	#nodesChanged(): void {
+	#executorsChanged(): void {
 		const hosts = this.hosts;
 		const known = new Set((this.#deps.executors?.executors ?? hosts).map((executor) => executor.id));
 		for (const executorId of known) {

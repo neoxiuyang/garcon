@@ -100,6 +100,7 @@ async function runAmpCommand(
 ): Promise<string> {
   const ampBinary = config.binary();
   const proc = Bun.spawn([ampBinary, ...args], {
+    env: { ...process.env },
     cwd: cwd || process.cwd(),
     stdin: input == null ? 'ignore' : 'pipe',
     stdout: 'pipe',
@@ -149,8 +150,9 @@ async function exportThread(
 
   try {
     return JSON.parse(raw) as AmpThreadExport;
-  } catch (error) {
-    throw new Error(`Failed to parse Amp thread export JSON: ${(error as Error).message}`);
+  } catch {
+    // A parse error's message can echo the thread, so the error names the export instead.
+    throw new Error('Amp thread export is not valid JSON');
   }
 }
 
@@ -177,6 +179,7 @@ async function runAmpCommandToTempFile(
 
   try {
     const proc = Bun.spawn([ampBinary, ...args], {
+      env: { ...process.env },
       cwd: cwd || process.cwd(),
       stdin: 'ignore',
       stdout: handle.fd,
@@ -573,6 +576,7 @@ class AmpCliRuntime {
     this.#logger.info('Spawning Amp.', { binary: ampBinary, arguments: args });
 
     const proc = Bun.spawn([ampBinary, ...args], {
+      env: { ...process.env },
       cwd: cwd || process.cwd(),
       stdin: 'pipe',
       stdout: 'pipe',
@@ -726,6 +730,7 @@ class AmpCliRuntime {
     }
     this.#retireSupersededChatSessions(session);
     this.#runningSessions.set(threadId, session);
+    this.#publishTurnEvent(session, turn, { type: 'steerable' });
 
     return started;
   }
@@ -777,6 +782,7 @@ class AmpCliRuntime {
       }
       throw err;
     }
+    this.#publishTurnEvent(session, turn, { type: 'steerable' });
 
     await this.#waitForTurnComplete(turn);
   }

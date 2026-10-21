@@ -11,7 +11,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-export const PINNED_OPENCODE_VERSION = '1.18.31';
+export const PINNED_OPENCODE_VERSION = '1.19.3';
 const PROVIDER_OWNER_ENV = 'GARCON_TEST_OPENCODE_OWNER_GENERATION';
 
 export interface OpenCodeProcessIdentity {
@@ -498,7 +498,7 @@ export async function runOpenCodeProcessSupervisor(argv: string[]): Promise<numb
     state.status = 'stopping';
     state.reason = reason;
     shutdownPromise = (async () => {
-      await writeState().catch(() => undefined);
+      // Diagnostics IO must not consume Garcon's wrapper SIGKILL budget before child cleanup.
       if (provider) {
         exitCode = await stopProviderProcesses({
           provider,

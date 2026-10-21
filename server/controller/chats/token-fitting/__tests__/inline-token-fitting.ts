@@ -3,6 +3,10 @@ import { runTokenFittingTask } from '../tasks.ts';
 
 // Runs fitting tasks in-process on structured clones, matching what the Worker receives.
 export const inlineTokenFitting = {
+  async projectCompactedCarryover(messages, summary, signal) {
+    signal?.throwIfAborted();
+    return runTokenFittingTask({ kind: 'project-compacted-carryover', summary }, structuredClone(messages));
+  },
   async assessCarryover(messages, signal) {
     signal?.throwIfAborted();
     return runTokenFittingTask({ kind: 'assess-carryover' }, structuredClone(messages));
@@ -14,11 +18,11 @@ export const inlineTokenFitting = {
       structuredClone(messages),
     );
   },
-  async renderHandoffArtifact({ entries, ...parameters }, signal) {
+  async renderHandoffArtifact({ rows, ...parameters }, signal) {
     signal?.throwIfAborted();
     return runTokenFittingTask(
       { kind: 'render-handoff-artifact', ...parameters },
-      structuredClone(entries),
+      structuredClone(rows),
     );
   },
 } satisfies TokenFitting;

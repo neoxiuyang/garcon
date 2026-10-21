@@ -16,7 +16,6 @@ const mockAgents = {
   getAgentReadinessMap: getAgentReadinessMapMock,
   getAgentCatalogEntries: getAgentCatalogEntriesMock,
   getModels: getModelsMock,
-  getAgentCatalog: mock(() => Promise.resolve({ agents: [], apiProviders: [] })),
 };
 
 const setSessionNameMock = mock(() => Promise.resolve(undefined));
@@ -38,7 +37,7 @@ const recentTitleIcons = {
 const allMocks = [
   runSingleQueryMock, setSessionNameMock, setSessionNameIfAbsentMock,
   getChatNameMock, getUiSettingsMock, getAgentAuthStatusMapMock,
-  getAgentReadinessMapMock, getAgentCatalogEntriesMock, getModelsMock, mockAgents.getAgentCatalog,
+  getAgentReadinessMapMock, getAgentCatalogEntriesMock, getModelsMock,
 ];
 
 describe('maybeGenerateChatTitle', () => {
@@ -204,6 +203,8 @@ describe('maybeGenerateChatTitle', () => {
     getAgentCatalogEntriesMock.mockImplementation(() => Promise.resolve([
       {
         id: 'opencode',
+        executionPolicy: 'conversation',
+        selectionLabel: 'Model', inputFormatByModel: {},
         kind: 'agent',
         models: [
           { value: 'deepseek-r1', label: 'DeepSeek R1' },
@@ -235,7 +236,7 @@ describe('maybeGenerateChatTitle', () => {
       opencode: { authenticated: true },
     }));
     getAgentCatalogEntriesMock.mockImplementation(() => Promise.resolve([
-      { id: 'opencode', kind: 'agent', models: [] },
+      { id: 'opencode', executionPolicy: 'conversation', selectionLabel: 'Model', inputFormatByModel: {}, kind: 'agent', models: [] },
     ]));
 
     await maybeGenerateChatTitle({

@@ -43,7 +43,13 @@ for (const dialer of ['controller', 'worker'] as const) {
       const executorId = '22222222-2222-4222-8222-222222222222';
       const scheduler = new ScheduledPromptScheduler({
         store, cron, runLog: new ScheduledPromptRunLog(), chats: { getChat: () => null },
-        agents: { hasAgent: () => true, assertExecutorReady() {}, assertExecutionModeSelectionSupported() {} },
+        agents: {
+          hasAgent: () => true,
+          executionPolicy: () => 'conversation',
+          chatExecutionPolicy: () => 'conversation',
+          assertExecutorReady() {},
+          assertExecutionModeSelectionSupported() {},
+        },
         preambles: { snapshot: () => ({ revision: 0, preambles: [] }) },
         inspectProject: async (projectPath, selectedExecutor) => {
           expect(selectedExecutor).toBe(executorId);
@@ -68,7 +74,7 @@ for (const dialer of ['controller', 'worker'] as const) {
         setSystemTime(new Date(due - 30_000));
         await store.init();
         const local = {
-          id: 'local-due', schedule: { type: 'once', nextRunAt: new Date(due).toISOString() },
+          id: 'local-due', enabled: true, schedule: { type: 'once', nextRunAt: new Date(due).toISOString() },
           target: { type: 'existing-chat', chatId: '1111111111111111', busyBehavior: 'queue' },
           prompt: 'Synthetic scheduled prompt', createdAt: '2029-01-01T00:00:00.000Z', updatedAt: '2029-01-01T00:00:00.000Z',
         } satisfies ScheduledPrompt;

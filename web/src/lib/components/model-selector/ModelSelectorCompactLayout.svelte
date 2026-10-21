@@ -3,7 +3,7 @@
 	import Check from '@lucide/svelte/icons/check';
 	import { cn } from '$lib/utils/cn.js';
 	import * as m from '$lib/paraglide/messages.js';
-	import type { SessionAgentId } from '$lib/types/app';
+	import type { SessionAgentId } from '$lib/chat/sessions/chat-session-types';
 	import ModelSelectorSearchInput from './ModelSelectorSearchInput.svelte';
 	import type { ModelSelectorState } from './model-selector-state.svelte';
 	import type { ModelSelectorRecentOption } from './model-selector-types';
@@ -54,7 +54,7 @@
 	});
 	const headerTitle = $derived.by(() => {
 		if (pane === 'executor') return 'Executor';
-		if (pane === 'menu') return m.model_selector_model();
+		if (pane === 'menu') return selector.selectionLabel;
 		if (pane === 'recent') return m.model_selector_recent_models();
 		if (pane === 'agent') return m.model_selector_agent();
 		if (pane === 'source') return m.model_selector_provider_title({ agent: selector.agentLabel });
@@ -63,7 +63,7 @@
 			showCurrentSource ? selector.source?.label : '',
 			pane === 'effort' ? selector.selectedModelLabel : '',
 		].filter(Boolean);
-		return parts.length > 0 ? parts.join(' / ') : m.model_selector_model();
+		return parts.length > 0 ? parts.join(' / ') : selector.selectionLabel;
 	});
 	const headerSubtitle = $derived.by(() => {
 		if (pane === 'executor') return '';
@@ -71,14 +71,16 @@
 		if (pane === 'recent') return '';
 		if (pane === 'agent') return '';
 		if (pane === 'source') return '';
-		return pane === 'effort' ? m.model_selector_effort() : m.model_selector_model();
+		return pane === 'effort' ? m.model_selector_effort() : selector.selectionLabel;
 	});
 
 	$effect(() => {
 		const openNow = selector.open;
 		const executorId = selector.executorId;
+		const executorChanged = executorId !== previousExecutorId;
+		const executorPaneUnavailable = pane === 'executor' && !selector.showExecutorPicker;
 		if (openNow && !wasOpen) pane = firstPane();
-		else if (openNow && executorId !== previousExecutorId) pane = firstModelPane();
+		else if (openNow && (executorChanged || executorPaneUnavailable)) pane = firstModelPane();
 		wasOpen = openNow;
 		previousExecutorId = executorId;
 	});
@@ -342,7 +344,7 @@
 			{:else}
 				<VirtualModelList
 					listId={modelListId}
-					ariaLabel={m.model_selector_model()}
+					ariaLabel={selector.selectionLabel}
 					rows={selector.filteredModelRows.items}
 					selectedValue={selector.committedModelValueForVisibleRows}
 					activeIndex={selector.activeModelIndex}

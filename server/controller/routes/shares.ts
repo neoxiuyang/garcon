@@ -3,25 +3,27 @@
 
 import { markRouteNoAuth } from '../lib/http-route.js';
 import { withJsonBody } from '../lib/json-route.js';
-import type { IShareStore } from '../chats/share-store.js';
+import type { IShareStore } from '../chats/shares/store.js';
 import type { IChatRegistry } from '../chats/store.js';
 import type {
-  GetSharedChatResponse,
   RevokeShareResponse,
   ShareChatResponse,
-  SharedChatSnapshot,
+  SharedChatMessagePage,
   ShareStatusResponse,
 } from '../../../common/share-types.ts';
-import { renderSharedChatText } from '../chats/share-transcript.ts';
+import type { SharedChatMessages } from '../chats/shares/store.js';
+import type { TranscriptViewReader } from '../ledger/view-reader.js';
 import {
   injectSharedChatContext,
   renderStandaloneSharedHtml,
-} from '../chats/share-page.ts';
-import { loadStaticText } from './static.js';
+} from '../chats/shares/page.ts';
+import { loadSpaShell } from './static.js';
+import { getBasePath, getPublicUrl } from '../config.js';
 import { extractFirstLine } from '../lib/text.js';
-import type { RouteMap } from '../lib/http-route-types.js';
+import type { RouteHandler, RouteMap } from '../lib/http-route-types.js';
 import type { ChatMetadata } from '../chats/metadata-store.js';
 import { isDomainError } from '../../common/domain-error.js';
+import { jsonError, jsonErrorFromUnknown } from '../../common/http-error.js';
 import {
   injectAppTitleIntoShell,
   resolvePublicAppTitle,
@@ -37,13 +39,7 @@ interface MetadataDep {
   getChatMetadata(chatId: string): ChatMetadata | null;
 }
 
-export interface ShareTranscriptSnapshotPort {
-  renderingSnapshot(chatId: string): Promise<{
-    readonly transcriptViewId: string;
-    readonly lastOrdinal: number;
-    readonly messages: readonly unknown[];
-  }>;
-}
+export type ShareTranscriptSnapshotPort = Pick<TranscriptViewReader, 'withStoredSnapshot'>;
 
 
 function extractLlmTokenFromPath(pathname: string): string | null {
@@ -176,8 +172,9 @@ function negotiateSharedRepresentation(
   return candidates[0]?.representation ?? null;
 }
 
-function plainTextResponse(snapshot: SharedChatSnapshot): Response {
-  return new Response(renderSharedChatText(snapshot), {
+// Streams the transcript rendered when the share was published.
+function plainTextResponse(textPath: string): Response {
+  return new Response(Bun.file(textPath), {
     headers: {
       'Content-Type': 'text/plain; charset=utf-8',
       'Cache-Control': NO_STORE,
@@ -186,11 +183,38 @@ function plainTextResponse(snapshot: SharedChatSnapshot): Response {
   });
 }
 
-function publicJsonResponse(body: unknown, status = 200): Response {
-  return Response.json(body, {
-    status,
-    headers: { 'Cache-Control': NO_STORE },
-  });
+function publicJsonError(message: string, status: number): Response {
+  const response = jsonError(message, status);
+  response.headers.set('Cache-Control', NO_STORE);
+  return response;
+}
+
+function withShareStorageErrors(handler: RouteHandler): RouteHandler {
+  return async (...args) => {
+    try {
+      return await handler(...args);
+    } catch (error) {
+      if (!isDomainError(error)) throw error;
+      const response = jsonErrorFromUnknown(error);
+      response.headers.set('Cache-Control', NO_STORE);
+      return response;
+    }
+  };
+}
+
+// Builds a GetSharedChatResponse around the page's messages as stored, so serving a page
+// never parses or re-encodes them.
+function sharedChatPageResponse(
+  shared: SharedChatMessages,
+  page: SharedChatMessagePage,
+): Response {
+  const { messageCount: _messageCount, ...snapshot } = shared.header;
+  const snapshotFields = JSON.stringify(snapshot).slice(0, -1);
+  const messages = shared.messages.join(',');
+  return new Response(
+    `{"snapshot":${snapshotFields},"messages":[${messages}]},"page":${JSON.stringify(page)}}`,
+    { headers: { 'Content-Type': 'application/json;charset=utf-8', 'Cache-Control': NO_STORE } },
+  );
 }
 
 export default function createShareRoutes(
@@ -203,69 +227,49 @@ export default function createShareRoutes(
   // POST /api/v1/chats/share - Creates or returns existing share.
   async function postShareChat(
     body: Record<string, unknown>,
+    request: Request,
   ): Promise<Response> {
     try {
       const chatId = String(body.chatId || '').trim();
       if (!chatId) {
-        return Response.json(
-          { success: false, error: 'chatId is required' },
-          { status: 400 },
-        );
+        return jsonError('chatId is required', 400);
       }
 
       const session = registry.getChat(chatId);
       if (!session) {
-        return Response.json(
-          { success: false, error: 'Session not found' },
-          { status: 404 },
-        );
+        return jsonError('Session not found', 404);
       }
 
-      const capture = await transcripts.renderingSnapshot(chatId);
+      const snapshot = await transcripts.withStoredSnapshot(chatId, (capture) => {
+        const meta = metadata.getChatMetadata(chatId);
+        const overrideTitle = settings.getChatName(chatId);
+        const title = extractFirstLine(
+          (overrideTitle || meta?.firstMessage || 'Untitled Chat') as string,
+        );
 
-      const meta = metadata.getChatMetadata(chatId);
-      const overrideTitle = settings.getChatName(chatId);
-      const title = extractFirstLine(
-        (overrideTitle || meta?.firstMessage || 'Untitled Chat') as string,
-      );
-
-      const partial = {
-        chatId,
-        title,
-        agentId: session.agentId as string,
-        model: session.model as string,
-        projectPath: session.projectPath as string,
-        sharedAt: new Date().toISOString(),
-        origin: {
-          transcriptViewId: capture.transcriptViewId,
-          lastOrdinal: capture.lastOrdinal,
-        },
-        messages: [...capture.messages],
-      };
-
-      // Update existing share with latest messages, or create a new one.
-      const existing = await shareStore.getShareByChatId(chatId);
-      const snapshot = existing
-        ? await shareStore.updateShare(chatId, partial)
-        : await shareStore.createShare(chatId, partial);
+        // Republishing keeps the chat's existing token and replaces its snapshot.
+        return shareStore.publish(chatId, {
+          chatId,
+          title,
+          agentId: session.agentId as string,
+          model: session.model as string,
+          projectPath: session.projectPath as string,
+          sharedAt: new Date().toISOString(),
+          origin: {
+            transcriptViewId: capture.transcriptViewId,
+            lastOrdinal: capture.lastOrdinal,
+          },
+        }, capture.rows, request.signal);
+      }, request.signal);
 
       const resp: ShareChatResponse = {
         success: true,
         shareToken: snapshot.shareToken,
-        shareUrl: `/shared/${snapshot.shareToken}`,
+        shareUrl: `${getBasePath()}/shared/${snapshot.shareToken}`,
       };
       return Response.json(resp);
     } catch (error: unknown) {
-      if (isDomainError(error)) {
-        return Response.json(
-          { success: false, error: error.message },
-          { status: error.status },
-        );
-      }
-      return Response.json(
-        { success: false, error: (error as Error).message },
-        { status: 500 },
-      );
+      return jsonErrorFromUnknown(error);
     }
   }
 
@@ -276,21 +280,16 @@ export default function createShareRoutes(
   ): Promise<Response> {
     const chatId = url.searchParams.get('chatId');
     if (!chatId) {
-      return Response.json(
-        { success: false, error: 'chatId query parameter is required' },
-        { status: 400 },
-      );
+      return jsonError('chatId query parameter is required', 400);
     }
 
     try {
       const revoked = await shareStore.revokeShareByChatId(chatId);
-      const resp: RevokeShareResponse = { success: revoked };
-      return Response.json(resp, { status: revoked ? 200 : 404 });
+      if (!revoked) return jsonError('Share not found', 404);
+      const resp: RevokeShareResponse = { success: true };
+      return Response.json(resp);
     } catch (error: unknown) {
-      return Response.json(
-        { success: false, error: (error as Error).message },
-        { status: 500 },
-      );
+      return jsonErrorFromUnknown(error);
     }
   }
 
@@ -301,18 +300,15 @@ export default function createShareRoutes(
   ): Promise<Response> {
     const chatId = url.searchParams.get('chatId');
     if (!chatId) {
-      return Response.json(
-        { success: false, error: 'chatId query parameter is required' },
-        { status: 400 },
-      );
+      return jsonError('chatId query parameter is required', 400);
     }
 
-    const existing = await shareStore.getShareByChatId(chatId);
+    const existing = shareStore.getEntryByChatId(chatId);
     const resp: ShareStatusResponse = existing
       ? {
           isShared: true,
           shareToken: existing.shareToken,
-          shareUrl: `/shared/${existing.shareToken}`,
+          shareUrl: `${getBasePath()}/shared/${existing.shareToken}`,
           sharedAt: existing.sharedAt,
         }
       : { isShared: false };
@@ -320,80 +316,69 @@ export default function createShareRoutes(
   }
 
   // GET /api/v1/shared - Public endpoint, returns snapshot by token.
-  const getSharedChat = markRouteNoAuth(async function getSharedChat(
+  const getSharedChat: RouteHandler = async function getSharedChat(
     _request: Request,
     url: URL,
   ): Promise<Response> {
     const token = url.searchParams.get('token');
     if (!token) {
-      return publicJsonResponse(
-        { error: 'token query parameter is required' },
-        400,
-      );
+      return publicJsonError('token query parameter is required', 400);
     }
 
-    const snapshot = await shareStore.getShare(token);
-    if (!snapshot) {
-      return publicJsonResponse({ error: 'Share not found' }, 404);
-    }
-
-    const totalMessages = snapshot.messages.length;
-    const requestedBefore = url.searchParams.get('before');
-    const requestedVersion = url.searchParams.get('version');
-    const cursorIsStale =
-      requestedBefore !== null &&
-      requestedVersion !== null &&
-      requestedVersion !== snapshot.sharedAt;
-    const end = parseMessageCursor(
-      cursorIsStale ? null : requestedBefore,
-      totalMessages,
-    );
-    const pageSize = parsePageSize(
-      url.searchParams.get('limit'),
-      totalMessages,
-    );
-    const start = Math.max(0, end - pageSize);
-    const resp: GetSharedChatResponse = {
-      snapshot: { ...snapshot, messages: snapshot.messages.slice(start, end) },
-      page: {
-        snapshotVersion: snapshot.sharedAt,
+    let page: SharedChatMessagePage | undefined;
+    const shared = await shareStore.getMessages(token, header => {
+      const totalMessages = header.messageCount;
+      const requestedBefore = url.searchParams.get('before');
+      const requestedVersion = url.searchParams.get('version');
+      const cursorIsStale = requestedBefore !== null && requestedVersion !== null
+        && requestedVersion !== header.sharedAt;
+      const end = parseMessageCursor(cursorIsStale ? null : requestedBefore, totalMessages);
+      const pageSize = parsePageSize(url.searchParams.get('limit'), totalMessages);
+      const start = Math.max(0, end - pageSize);
+      page = {
+        snapshotVersion: header.sharedAt,
         totalMessages,
         start,
         end,
         nextBefore: start > 0 ? start : null,
         ...(cursorIsStale ? { reset: true } : {}),
-      },
-    };
-    return publicJsonResponse(resp);
-  });
+      };
+      return { start, end };
+    });
+    if (!shared) {
+      return publicJsonError('Share not found', 404);
+    }
+
+    return sharedChatPageResponse(shared, page!);
+  };
 
   // Serves a plain text transcript at /shared/llm/:token for LLM consumption.
-  const getLlmTranscript = markRouteNoAuth(async function getLlmTranscript(
+  const getLlmTranscript: RouteHandler = async function getLlmTranscript(
     _request: Request,
     url: URL,
   ): Promise<Response> {
     const token = extractLlmTokenFromPath(url.pathname);
     if (!token) {
-      return publicJsonResponse({ error: 'Share token is required' }, 400);
+      return publicJsonError('Share token is required', 400);
     }
 
-    const snapshot = await shareStore.getShare(token);
-    if (!snapshot) {
-      return publicJsonResponse({ error: 'Share not found' }, 404);
+    const textPath = await shareStore.getTextPath(token);
+    if (!textPath) {
+      return publicJsonError('Share not found', 404);
     }
 
-    return plainTextResponse(snapshot);
-  });
+    return plainTextResponse(textPath);
+  };
 
   // Serves the shared chat page at /shared/:token. Enriches the SPA shell with
   // share metadata and bounded transcript discovery so large chats stay fast.
-  const getSharedChatPage = markRouteNoAuth(async function getSharedChatPage(
+  const getSharedChatPage: RouteHandler = async function getSharedChatPage(
     request: Request,
     url: URL,
   ): Promise<Response> {
-    const shell = await loadStaticText('/index.html');
+    const shell = await loadSpaShell();
     const token = extractShareTokenFromPath(url.pathname);
-    const snapshot = token ? await shareStore.getShare(token) : null;
+    const snapshot = token ? await shareStore.getHeader(token) : null;
     const appTitle = resolvePublicAppTitle(
       settings.getUiSettings(),
       settings.getRemoteSettingsVersion(),
@@ -408,7 +393,10 @@ export default function createShareRoutes(
     }
 
     const representation = negotiateSharedRepresentation(request);
-    if (representation === 'text') return plainTextResponse(snapshot);
+    if (representation === 'text') {
+      const textPath = await shareStore.getTextPath(token);
+      return textPath ? plainTextResponse(textPath) : new Response('Not found', { status: 404 });
+    }
     if (!representation) {
       return new Response('Not acceptable', {
         status: 406,
@@ -416,22 +404,24 @@ export default function createShareRoutes(
       });
     }
 
-    const canonicalUrl = `${url.origin}/shared/${encodeURIComponent(token)}`;
-    const llmPath = `/shared/llm/${encodeURIComponent(token)}`;
+    const basePath = getBasePath();
+    const publicBase = getPublicUrl() ?? `${url.origin}${basePath}/`;
+    const canonicalUrl = new URL(`shared/${encodeURIComponent(token)}`, publicBase).href;
+    const llmPath = `${basePath}/shared/llm/${encodeURIComponent(token)}`;
     const html = shell
-      ? injectSharedChatContext(shell, snapshot, token, canonicalUrl, appTitle)
-      : renderStandaloneSharedHtml(snapshot, token, canonicalUrl, appTitle);
+      ? injectSharedChatContext(shell, snapshot, token, canonicalUrl, appTitle, basePath)
+      : renderStandaloneSharedHtml(snapshot, token, canonicalUrl, appTitle, basePath);
     return htmlResponse(html, llmPath);
-  });
+  };
 
   return {
     '/api/v1/chats/share': {
       POST: withJsonBody(postShareChat),
       DELETE: deleteShareChat,
     },
-    '/api/v1/chats/share/status': { GET: getShareStatus },
-    '/api/v1/shared': { GET: getSharedChat },
-    '/shared/:token': { GET: getSharedChatPage },
-    '/shared/llm/:token': { GET: getLlmTranscript },
+    '/api/v1/chats/share/status': { GET: withShareStorageErrors(getShareStatus) },
+    '/api/v1/shared': { GET: markRouteNoAuth(withShareStorageErrors(getSharedChat)) },
+    '/shared/:token': { GET: markRouteNoAuth(withShareStorageErrors(getSharedChatPage)) },
+    '/shared/llm/:token': { GET: markRouteNoAuth(withShareStorageErrors(getLlmTranscript)) },
   };
 }

@@ -11,17 +11,17 @@ import { AgentEventBus } from '../../../server/controller/agents/event-bus.js';
 import { IntegrationRegistry } from '../../../server/runtime/agents/integration-registry.js';
 import { AgentRuntimeRouter } from '../../../server/controller/agents/runtime-router.js';
 import { integrationFixture, linkOptions } from '../../../server/remote/__tests__/integration-fixture.js';
-import { serveExecutionRuntime } from '../../../server/remote/server/executor-rpc-server.js';
 import { ProducerRelay, type ProducerRelayOptions } from '../../../server/remote/server/producer-relay.js';
 import type { RemoteExecutorClientOptions } from '../../../server/remote/client/executor-client.js';
-import { ExecutorRpc } from '../../../server/remote/transport/rpc.js';
-import { connectRemoteExecutor } from '../../../server/remote/__tests__/runtime-adapter.js';
+import { connectRemoteExecutor, servePairedRuntime } from '../../../server/remote/__tests__/runtime-adapter.js';
 import { WebSocketLink } from '../../../server/remote/transport/websocket-link.js';
 import { TranscriptAdoptionService } from '../../../server/controller/ledger/adoption.js';
 import { TranscriptLedgerService } from '../../../server/controller/ledger/service.js';
 import { TranscriptLedgerStore } from '../../../server/controller/ledger/store.js';
 import { PermissionNotActionableError } from '../../../server/controller/ledger/errors.js';
 import { DomainError } from '../../../server/common/domain-error.js';
+import { interactiveDeadline } from '../../../server/common/interactive-deadline.js';
+import { rejectionOf, throwingRejectionOf } from '../../support/promise-assertions.js';
 
 const EXECUTOR = '22222222-2222-4222-8222-222222222222';
 const CHAT = '1783725900000400';
@@ -43,8 +43,8 @@ async function withPendingPermission(
   const worker = new WebSocketLink({ ...linkOptions, executorId: EXECUTOR, role: 'worker' });
   const native = integrationFixture(root, EXECUTOR);
   const relay = new ProducerRelay(resumption.relay);
-  const serving: ReturnType<typeof serveExecutionRuntime>[] = [];
-  worker.onSession(session => serving.push(serveExecutionRuntime(native.executor, new ExecutorRpc(session), relay)));
+  const serving: ReturnType<typeof servePairedRuntime>[] = [];
+  worker.onSession(session => serving.push(servePairedRuntime(worker, session, native.executor, relay)));
   const connected = connectRemoteExecutor(controller, undefined, resumption.client);
   if (dialer === 'controller') controller.dial(worker.listen());
   else worker.dial(controller.listen());
@@ -70,7 +70,7 @@ async function pendingPermission({ root, chats, ledger, controller, native, remo
   readonly controller: WebSocketLink;
   readonly native: ReturnType<typeof integrationFixture>;
   readonly remote: Awaited<ReturnType<typeof connectRemoteExecutor>>;
-  readonly serving: readonly ReturnType<typeof serveExecutionRuntime>[];
+  readonly serving: readonly ReturnType<typeof servePairedRuntime>[];
   readonly respond: (decision: { readonly allow: boolean }) => Promise<void>;
 }) {
   const feed = new ChatTransientFeedStore('synthetic-server');
@@ -136,14 +136,12 @@ for (const dialer of ['controller', 'worker'] as const) {
       throw new Error('Synthetic uncertain permission response');
     }, async ({ router, control, remote, controller, ledger, feed, runId, native, integration }) => {
       const original = controller.current;
-      await expect(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control))
-        .rejects.toThrow('Synthetic uncertain permission response');
+      expect(await throwingRejectionOf(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control, interactiveDeadline()))).toThrow('Synthetic uncertain permission response');
       expect(controller.current).toBe(original);
       expect(remote.availability).toBe('ready');
       expect(ledger.isRunActive(CHAT, runId)).toBe(true);
       expect(feed.currentSnapshot(CHAT)?.rows).toEqual([]);
-      await expect(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control))
-        .rejects.toBeInstanceOf(PermissionNotActionableError);
+      expect(await rejectionOf(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control, interactiveDeadline()))).toBeInstanceOf(PermissionNotActionableError);
       expect(decisions).toEqual([true]);
       expect(permissionRows(ledger)).toEqual(['permission-requested']);
       native.nativePublishers[0]!({ type: 'permission', runId,
@@ -164,19 +162,17 @@ for (const dialer of ['controller', 'worker'] as const) {
       disconnect();
       expect(remote.availability).toBe('reconnecting');
       // A decision cannot reach the worker yet; it stays actionable instead of being consumed.
-      await expect(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control))
-        .rejects.toMatchObject({ code: 'EXECUTOR_UNAVAILABLE' });
+      expect(await rejectionOf(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control, interactiveDeadline()))).toMatchObject({ code: 'EXECUTOR_UNAVAILABLE' });
       expect(feed.validateAction(control).permissionOccurrenceId).toBe(OCCURRENCE);
       await reconnected;
       expect(controller.current).not.toBe(original);
       expect(serving).toHaveLength(2);
       expect(ledger.isRunActive(CHAT, runId)).toBe(true);
 
-      await router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control);
+      await router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control, interactiveDeadline());
       expect(decisions).toEqual([true]);
       expect(permissionRows(ledger)).toEqual(['permission-requested', 'permission-resolved']);
-      await expect(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control))
-        .rejects.toBeInstanceOf(PermissionNotActionableError);
+      expect(await rejectionOf(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control, interactiveDeadline()))).toBeInstanceOf(PermissionNotActionableError);
       expect(decisions).toEqual([true]);
     });
   }, 30_000);
@@ -235,8 +231,7 @@ for (const dialer of ['controller', 'worker'] as const) {
       await reconnected;
       await Bun.sleep(10);
 
-      await expect(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control))
-        .rejects.toBeInstanceOf(PermissionNotActionableError);
+      expect(await rejectionOf(router.resolvePermission(CHAT, OCCURRENCE, { allow: true }, control, interactiveDeadline()))).toBeInstanceOf(PermissionNotActionableError);
       expect(decisions).toEqual([false]);
       expect(ledger.currentRows(CHAT).filter(row => row.kind === 'permission-resolved')).toHaveLength(0);
       expect(ledger.currentRows(CHAT).find(row => row.kind === 'run-ended')).toMatchObject({

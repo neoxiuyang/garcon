@@ -15,6 +15,7 @@ const webBuildIgnoredInputPaths = new Set([
 ]);
 
 export const webBuildInputs = [
+  path.join(repoRoot, 'scripts', 'runtime-shell.ts'),
   path.join(repoRoot, 'common'),
   path.join(repoRoot, 'web', '.env'),
   path.join(repoRoot, 'web', '.env.local'),
@@ -25,10 +26,12 @@ export const webBuildInputs = [
   path.join(repoRoot, 'web', 'static'),
   path.join(repoRoot, 'bun.lock'),
   path.join(repoRoot, 'patches'),
+  path.join(repoRoot, 'web', 'codemirror-chunks.ts'),
   path.join(repoRoot, 'web', 'codemirror-packages.ts'),
   path.join(repoRoot, 'web', 'package.json'),
   path.join(repoRoot, 'web', 'project.inlang', 'settings.json'),
-  path.join(repoRoot, 'web', 'svelte.config.js'),
+  path.join(repoRoot, 'web', 'scripts', 'eager-assets.ts'),
+  path.join(repoRoot, 'web', 'scripts', 'report-eager-assets.ts'),
   path.join(repoRoot, 'web', 'tsconfig.json'),
   path.join(repoRoot, 'web', 'vite.config.ts'),
 ];

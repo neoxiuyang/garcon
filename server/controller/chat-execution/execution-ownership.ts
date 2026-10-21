@@ -285,6 +285,11 @@ export class ExecutionOwnership {
     return this.#chats.get(chatId)?.turn?.attempt ?? undefined;
   }
 
+  markRunTerminalCommitted(chatId: string, runId: string): void {
+    const attempt = this.attempt(chatId);
+    if (attempt?.identity().turnId === runId) attempt.markTerminalCommitted();
+  }
+
   hasAttempt(chatId: string): boolean {
     return this.#chats.get(chatId)?.turn != null;
   }
@@ -332,10 +337,6 @@ export class ExecutionOwnership {
     }
     this.#gc(chatId);
     return true;
-  }
-
-  isAttemptRetired(chatId: string, attempt: QueueExecutionAttempt | undefined): boolean {
-    return !attempt || (attempt.isSettled && !this.isCurrentAttempt(chatId, attempt));
   }
 
   requestDrain(chatId: string): void {

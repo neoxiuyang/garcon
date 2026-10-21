@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { ExecutorConnection, ExecutorSnapshot } from '../../../common/executors.js';
 import { withIntegrationFixture } from '../../support/integration-fixture.js';
+import { rejectionOf } from '../../support/promise-assertions.js';
 
 test.each(['remote-controller-dials', 'remote-executor-dials'] as const)(
   'unchanged connection updates preserve busy work while disabling is rejected (%s)', async executionBackend => {
@@ -20,7 +21,7 @@ test.each(['remote-controller-dials', 'remote-executor-dials'] as const)(
       await held.received;
       const cursor = client.markEvents();
       await client.patch(route, { enabled: true, connection: { ...connection, direction: before.direction } });
-      await expect(client.patch(route, { enabled: false })).rejects.toMatchObject({
+      expect(await rejectionOf(client.patch(route, { enabled: false }))).toMatchObject({
         status: 409, body: { errorCode: 'EXECUTOR_IN_USE' },
       });
       expect(await snapshot()).toEqual(before);
@@ -52,7 +53,7 @@ test('advertised URL edits preserve a busy executor and its running turn', async
     const afterIndex = client.markEvents();
     await client.patch(route, { enabled: true, connection: {
       direction: 'executor-connects', connectionUrl: advertised.href,
-      allowInsecureDevelopment: connection.allowInsecureDevelopment,
+      noTls: connection.noTls,
     } });
     const after = await client.get<{ executors: ExecutorSnapshot[] }>('/api/v1/executors');
     expect(after.executors.find((executor) => executor.id === id)).toEqual(before.executors.find((executor) => executor.id === id));

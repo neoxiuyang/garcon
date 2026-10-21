@@ -15,6 +15,8 @@ import { KeyedPromiseLock } from '../../../common/keyed-lock.ts';
 import { TranscriptLedgerService } from '../../ledger/service.ts';
 import { TranscriptLedgerStore } from '../../ledger/store.ts';
 import { AgentRegistry } from '../registry.ts';
+import { MetadataIndex } from '../../chats/metadata-store.ts';
+import { resolveChatTitle } from '../../chats/chat-title.ts';
 import createAgentRoutes from '../../routes/agents.ts';
 
 const CHAT_ID = '1783725900000200';
@@ -60,8 +62,8 @@ describe('AgentRegistry session cache', () => {
     adoption = { ensure: () => Promise.reject(new Error('unused')) },
     preambles = { snapshot: () => ({ revision: 0, preambles: [] }) },
     integrations = {
-      has: () => false,
-      get: () => null,
+      has: (agentId) => agentId === 'test',
+      get: (agentId) => agentId === 'test' ? { literalExecution: null } : null,
       require: () => { throw new Error('unused'); },
       list: () => [],
     },
@@ -89,6 +91,47 @@ describe('AgentRegistry session cache', () => {
     });
   }
 
+  it.each([
+    ['notes', 'plain'], ['notes-markdown', 'markdown'], ['sh', 'plain'],
+  ])('assigns literal input format from the effective %s selection, not caller metadata', (model, format) => {
+    const integration = { literalExecution: { selectionLabel: 'Mode', inputFormatByModel: { 'notes-markdown': 'markdown' } } };
+    const registry = createRegistry(undefined, undefined, {
+      get: () => integration, require: () => integration, list: () => [integration],
+    });
+    chats.updateChat(CHAT_ID, { model: 'notes' });
+    registry.admitQueuedInput(CHAT_ID, new UserMessage(AT, '# synthetic source', undefined, {
+      contentMode: 'literal', contentFormat: format === 'plain' ? 'markdown' : 'plain',
+    }), { model, clientRequestId: 'format-request', clientMessageId: 'format-message', turnId: 'format-turn' });
+    const message = ledger.currentRows(CHAT_ID).find(row => row.kind === 'user-input').detail.message;
+    expect(message.metadata).toMatchObject({ contentMode: 'literal', contentFormat: format });
+    expect(message.content).toBe('# synthetic source');
+  });
+
+  it('strips forged literal policy and formatting on conversational input', () => {
+    const registry = createRegistry();
+    registry.admitQueuedInput(CHAT_ID, new UserMessage(AT, 'synthetic source', undefined, {
+      contentMode: 'literal', contentFormat: 'plain',
+    }), { clientRequestId: 'format-request', clientMessageId: 'format-message', turnId: 'format-turn' });
+    const message = ledger.currentRows(CHAT_ID).find(row => row.kind === 'user-input').detail.message;
+    expect(message.metadata?.contentMode).toBeUndefined();
+    expect(message.metadata?.contentFormat).toBeUndefined();
+  });
+
+  it('reports steering support only for integrations the executor has reported', () => {
+    const known = { steerable: { steering: {} }, plain: { steering: null } };
+    const registry = createRegistry(undefined, undefined, {
+      has: (agentId) => agentId in known,
+      get: (agentId) => known[agentId] ?? null,
+      require: () => { throw new Error('unused'); },
+      list: () => [],
+    });
+
+    expect(registry.steeringSupport('steerable')).toBe('supported');
+    expect(registry.steeringSupport('plain')).toBe('unsupported');
+    expect(registry.steeringSupport('missing')).toBe('unknown');
+    expect(registry.steeringSupport('steerable', '22222222-2222-4222-8222-222222222222')).toBe('unknown');
+  });
+
   it('previews existing ledgers without resolving a provider or adopting history', async () => {
     const adoption = { ensure: mock(() => { throw new Error('Unexpected adoption'); }) };
     const registry = createRegistry(adoption);
@@ -99,7 +142,7 @@ describe('AgentRegistry session cache', () => {
     const before = ledger.currentRows(CHAT_ID);
     expect(registry.getExistingTranscriptPreview(chats.getChat(CHAT_ID), CHAT_ID))
       .toEqual({ preview: {
-        firstMessage: 'Stored conversation', lastMessage: 'Stored conversation',
+        firstMessage: '', lastMessage: 'Stored conversation',
         createdAt: AT, lastActivity: AT,
       } });
     expect(adoption.ensure).not.toHaveBeenCalled();
@@ -116,13 +159,111 @@ describe('AgentRegistry session cache', () => {
       .rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('keeps the first user preview empty when rebuilding an assistant-only cleared view after restart', async () => {
+    const registry = createRegistry();
+    const options = { metadataPath: path.join(root, 'chat-metadata.json') };
+    const carryover = { revision: () => 'carry-1' };
+    let metadata = new MetadataIndex(chats, registry, carryover, options);
+    metadata.addNewChatMetadata(CHAT_ID, 'Synthetic old prompt');
+    await metadata.flush();
+    await metadata.close();
+    const original = ledger.currentView(CHAT_ID);
+    const staged = await ledger.stageView(CHAT_ID, [], 1);
+    ledger.replaceCurrentView(CHAT_ID, original.viewId, staged.viewId);
+    const lease = ledger.openProducer(CHAT_ID, 'test');
+    lease.sink.publish({ type: 'rows', rows: [{ message: new AssistantMessage(AT, 'Synthetic continuation') }] });
+    metadata = new MetadataIndex(chats, registry, carryover, options);
+    try {
+      await metadata.init();
+      await metadata.repair();
+      expect(metadata.getChatMetadata(CHAT_ID)).toMatchObject({ firstMessage: '', lastMessage: 'Synthetic continuation' });
+      const input = new UserMessage(AT, 'Synthetic first post-clear input');
+      lease.sink.publish({ type: 'rows', rows: [{ message: input }] });
+      metadata.updateFromAppendedMessages(CHAT_ID, staged.viewId, [input]);
+      expect(metadata.getChatMetadata(CHAT_ID).firstMessage).toBe(input.content);
+    } finally {
+      await metadata.close();
+      await metadata.flush();
+    }
+  });
+
+  it.each(['before-repair', 'after-repair'])('reconstructs the first post-Clear input with a live append %s', async timing => {
+    const registry = createRegistry();
+    const options = { metadataPath: path.join(root, 'chat-metadata.json') };
+    const carryover = { revision: () => 'carry-1' };
+    const before = new MetadataIndex(chats, registry, carryover, options);
+    await before.replaceFromTranscriptView(CHAT_ID, ledger.currentView(CHAT_ID).viewId, ledger.conversationMessagePages(CHAT_ID));
+    await before.flush();
+    await before.close();
+    const lease = ledger.openProducer(CHAT_ID, 'test');
+    lease.sink.publish({ type: 'rows', rows: [{ message: new UserMessage(AT, 'Synthetic first input') }] });
+    let restarted = new MetadataIndex(chats, registry, carryover, options);
+    try {
+      await restarted.init();
+      if (timing === 'after-repair') await restarted.repair();
+      const continuation = new AssistantMessage(AT, 'Synthetic continuation');
+      lease.sink.publish({ type: 'rows', rows: [{ message: continuation }] });
+      restarted.updateFromAppendedMessages(CHAT_ID, ledger.currentView(CHAT_ID).viewId, [continuation]);
+      const later = new UserMessage(AT, 'Synthetic later input');
+      lease.sink.publish({ type: 'rows', rows: [{ message: later }] });
+      restarted.updateFromAppendedMessages(CHAT_ID, ledger.currentView(CHAT_ID).viewId, [later]);
+      await restarted.repair();
+      expect(restarted.getChatMetadata(CHAT_ID).firstMessage).toBe('Synthetic first input');
+      expect(resolveChatTitle(null, restarted.getChatMetadata(CHAT_ID).firstMessage)).toBe('Synthetic first input');
+      await restarted.close();
+      await restarted.flush();
+      restarted = new MetadataIndex(chats, registry, carryover, options);
+      await restarted.init();
+      await restarted.repair();
+      expect(restarted.getChatMetadata(CHAT_ID)).toMatchObject({
+        firstMessage: 'Synthetic first input', lastMessage: 'Synthetic later input',
+      });
+    } finally {
+      await restarted.close();
+      await restarted.flush();
+    }
+  });
+
+  it('distinguishes empty and session-only views from an unavailable oversized preview', () => {
+    const registry = createRegistry();
+    expect(registry.getExistingTranscriptPreview(chats.getChat(CHAT_ID), CHAT_ID))
+      .toMatchObject({ preview: { firstMessage: '', lastMessage: '' } });
+    const lease = ledger.openProducer(CHAT_ID, 'test');
+    lease.sink.publish({ type: 'session', session: {
+      agentSessionId: 'synthetic-session', nativeSession: null, nativeSeedReceipt: null,
+    } });
+    expect(registry.getExistingTranscriptPreview(chats.getChat(CHAT_ID), CHAT_ID))
+      .toMatchObject({ preview: { firstMessage: '', lastMessage: '' } });
+    lease.sink.publish({ type: 'rows', rows: [{ message: new UserMessage(AT, 'x'.repeat(80 * 1024)) }] });
+    expect(registry.getExistingTranscriptPreview(chats.getChat(CHAT_ID), CHAT_ID)).toBeNull();
+  });
+
+  it('returns the same no-auth status for known agents in individual and catalog requests', async () => {
+    const integration = { descriptor: { id: 'test', label: 'Synthetic agent' }, auth: null };
+    const registry = createRegistry(undefined, undefined, {
+      list: () => [integration],
+      get: (id) => id === 'test' ? integration : null,
+    });
+    const routes = createAgentRoutes({ agents: registry });
+    const expected = { test: { authenticated: false, canReauth: false, label: 'Synthetic agent', source: 'none' } };
+    for (const query of ['', '?agent=test']) {
+      const url = new URL(`http://localhost/api/v1/agents/auth${query}`);
+      const response = await routes['/api/v1/agents/auth'].GET(new Request(url), url);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(expected);
+    }
+    expect(registry.supportsAuthLogin('test')).toBe(false);
+  });
+
   it('returns a client error for unknown-agent auth and an empty command catalog', async () => {
     const registry = createRegistry();
     const routes = createAgentRoutes({ agents: registry });
     const url = new URL('http://localhost/api/v1/agents/auth?agent=unknown-agent');
     const response = await routes['/api/v1/agents/auth'].GET(new Request(url), url);
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'Unknown agent: unknown-agent' });
+    expect(await response.json()).toEqual({
+      success: false, error: 'Unknown agent: unknown-agent', errorCode: 'VALIDATION_FAILED', retryable: false,
+    });
     await expect(registry.getSlashCommands('unknown-agent', '/repo')).resolves.toEqual([]);
   });
 
@@ -181,6 +322,30 @@ describe('AgentRegistry session cache', () => {
       },
     );
   }
+
+  it.each([undefined, 'literal'])('checks input identity without executor inventory: %s', async (contentMode) => {
+    const viewId = ledger.currentView(CHAT_ID).viewId;
+    ledger.appendInputAndCompose({
+      chatId: CHAT_ID,
+      viewId,
+      message: new UserMessage(AT, 'Synthetic input', undefined, contentMode ? { contentMode } : undefined),
+      attachments: [],
+      clientMessageId: 'input-original',
+      steer: false,
+    });
+    await chats.installAgentOwnership(CHAT_ID, {
+      executorId: '22222222-2222-4222-8222-222222222222', projectPath: '/repo', patch: {},
+    });
+    const registry = createRegistry();
+    const matches = (clientMessageId, content = 'Synthetic input') => registry.hasMatchingInput(
+      CHAT_ID, new UserMessage(AT, content), { transcriptViewId: viewId, clientMessageId, commandType: 'agent-run' },
+    );
+
+    expect(matches('input-new')).toBe(false);
+    expect(matches('input-original')).toBe(true);
+    expect(() => matches('input-original', 'Different input')).toThrow();
+    expect(() => registry.chatExecutionPolicy(CHAT_ID)).toThrow('Executor is unavailable');
+  });
 
   it('applies the saved selection order, not catalog order', async () => {
     armBoundary('epoch-current');

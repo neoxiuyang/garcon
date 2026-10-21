@@ -1,10 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SidebarController, type SidebarControllerDeps } from '../sidebar-controller.svelte';
-import type { ChatSessionRecord } from '$lib/types/chat-session';
+import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types';
 
 vi.mock('$lib/api/chats.js', () => ({
 	togglePinned: vi.fn(),
-	toggleArchive: vi.fn(),
+	setChatArchived: vi.fn(),
 	deleteChat: vi.fn(),
 	reorderChat: vi.fn(),
 	sortChatOrder: vi.fn(),
@@ -14,17 +14,16 @@ vi.mock('$lib/api/chats.js', () => ({
 
 import {
 	togglePinned,
-	toggleArchive,
+	setChatArchived,
 	reorderChat,
 	sortChatOrder,
-	getChatDetails,
+
 } from '$lib/api/chats.js';
 
 const mockTogglePinned = vi.mocked(togglePinned);
-const mockToggleArchive = vi.mocked(toggleArchive);
+const mockSetChatArchived = vi.mocked(setChatArchived);
 const mockReorderChat = vi.mocked(reorderChat);
 const mockSortChatOrder = vi.mocked(sortChatOrder);
-const mockGetChatDetails = vi.mocked(getChatDetails);
 
 function makeChat(overrides: Partial<ChatSessionRecord>): ChatSessionRecord {
 	return {
@@ -64,7 +63,7 @@ describe('SidebarController', () => {
 		quietRefresh = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
 		const startArchiveMutation = (chatIds: readonly string[]) => ({
 			chatIds: [...chatIds],
-			completion: Promise.all(chatIds.map((chatId) => mockToggleArchive(chatId))).then(async () => {
+			completion: Promise.all(chatIds.map((chatId) => mockSetChatArchived({ chatId, isArchived: true }))).then(async () => {
 				await quietRefresh();
 			}),
 		});
@@ -83,23 +82,6 @@ describe('SidebarController', () => {
 			},
 		};
 		controller = new SidebarController(deps);
-	});
-
-	describe('togglePinned', () => {
-		it('calls API then refreshes', async () => {
-			mockTogglePinned.mockResolvedValue({ success: true, isPinned: true });
-
-			await controller.togglePinned('c-1');
-
-			expect(mockTogglePinned).toHaveBeenCalledWith('c-1');
-			expect(quietRefresh).toHaveBeenCalledOnce();
-		});
-
-		it('propagates API errors', async () => {
-			mockTogglePinned.mockRejectedValue(new Error('fail'));
-
-			await expect(controller.togglePinned('c-1')).rejects.toThrow('fail');
-		});
 	});
 
 	describe('reorderChat', () => {
@@ -163,30 +145,6 @@ describe('SidebarController', () => {
 		});
 	});
 
-	describe('loadDetails', () => {
-		it('returns chat details from API', async () => {
-			const details = {
-				chatId: 'c-1',
-				firstMessage: 'Hello',
-				createdAt: '2025-01-01',
-				lastActivityAt: '2025-01-02',
-				agentSessionId: 'agent-session-1',
-				transcriptSource: null,
-				carryOver: {
-					revision: 'carry-v1:0',
-					archivedMessageCount: 0,
-					segments: [],
-				},
-			};
-			mockGetChatDetails.mockResolvedValue(details);
-
-			const result = await controller.loadDetails('c-1');
-
-			expect(mockGetChatDetails).toHaveBeenCalledWith('c-1');
-			expect(result).toEqual(details);
-		});
-	});
-
 	describe('bulk operations', () => {
 		it('pins only unpinned selected chats', async () => {
 			mockTogglePinned.mockResolvedValue({ success: true, isPinned: true });
@@ -215,7 +173,7 @@ describe('SidebarController', () => {
 		});
 
 		it('plans the next visible chat before archiving the selected chat', async () => {
-			mockToggleArchive.mockResolvedValue({ success: true, isArchived: true });
+			mockSetChatArchived.mockResolvedValue({ success: true, chatId: 'c-1', isArchived: true, isPinned: false, orderGroup: 'archived', changed: true });
 			const operation = controller.startBulkOperation('archive', {
 				selectedChats: [makeChat({ id: 'c-1', isArchived: false })],
 				allChats: [
@@ -233,7 +191,7 @@ describe('SidebarController', () => {
 			});
 			await operation.completion;
 
-			expect(mockToggleArchive).toHaveBeenCalledWith('c-1');
+			expect(mockSetChatArchived).toHaveBeenCalledWith({ chatId: 'c-1', isArchived: true });
 		});
 
 		it('plans a new chat when bulk archive removes the last visible chat', () => {
@@ -252,7 +210,7 @@ describe('SidebarController', () => {
 		});
 
 		it('plans an adjacent survivor from the displayed recent-activity order', async () => {
-			mockToggleArchive.mockResolvedValue({ success: true, isArchived: true });
+			mockSetChatArchived.mockResolvedValue({ success: true, chatId: 'c-1', isArchived: true, isPinned: false, orderGroup: 'archived', changed: true });
 			const operation = controller.startBulkOperation('archive', {
 				selectedChats: [makeChat({ id: 'selected', isArchived: false })],
 				allChats: [

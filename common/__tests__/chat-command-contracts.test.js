@@ -11,6 +11,7 @@ import {
   parseForkChatCommandRequest,
   parseForkRunCommandRequest,
   parsePermissionDecisionCommandRequest,
+  parseQueueEntryCreateCommandRequest,
   parseQueueEntryMoveCommandRequest,
   parseQueueEntrySteerCommandRequest,
   parseQueueEntryReplaceCommandRequest,
@@ -35,19 +36,20 @@ function agentSettings(ownerId = 'claude') {
 describe('chat command request parsers', () => {
   it('requires the captured executor, ownership epoch and path for folder changes', () => {
     const input = {
-      chatId: CHAT_ID, projectPath: '/next', expectedExecutorId: 'local',
-      expectedAgentOwnershipEpoch: 'epoch-1', expectedProjectPath: '/previous',
+      chatId: CHAT_ID, projectPath: '/next ', expectedExecutorId: 'local',
+      expectedAgentOwnershipEpoch: 'epoch-1', expectedProjectPath: '/previous ',
     };
     expect(parseProjectPathPatchRequest(input)).toEqual(input);
     for (const key of ['expectedExecutorId', 'expectedAgentOwnershipEpoch', 'expectedProjectPath']) {
       expect(() => parseProjectPathPatchRequest({ ...input, [key]: undefined })).toThrow();
       expect(() => parseProjectPathPatchRequest({ ...input, [key]: '' })).toThrow();
+      expect(() => parseProjectPathPatchRequest({ ...input, [key]: '   ' })).toThrow();
     }
     expect(() => parseProjectPathPatchRequest({ ...input, expectedExecutorId: 'not-an-executor' })).toThrow();
   });
   it('parses a promptless handoff with explicit ownership and bounded request identity', () => {
     const input = { chatId: CHAT_ID, clientRequestId: 'request-handoff', handoff: {
-      expectedAgentOwnershipEpoch: 'epoch-source', target: { executorId: 'local', agentId: 'codex', model: 'synthetic-model' },
+      expectedAgentOwnershipEpoch: 'epoch-source', target: { executorId: 'local', projectPath: '/destination ', agentId: 'codex', model: 'synthetic-model' },
     } };
     expect(parseAgentHandoffCommandRequest(input)).toMatchObject(input);
     expect(() => parseAgentHandoffCommandRequest({ ...input, handoff: undefined })).toThrow('handoff is required');
@@ -87,15 +89,27 @@ describe('chat command request parsers', () => {
     expect(parsed).toMatchObject({
       clientRequestId: 'request-1',
       clientMessageId: 'message-1',
-      projectPath: '/repo',
+      projectPath: ' /repo ',
       model: 'opus',
       permissionMode: 'default',
       thinkingMode: 'none',
-      command: 'hello',
+      command: ' hello ',
       tags: ['qa', 'review-needed'],
       origin: 'interactive',
       parentChatId: SOURCE_CHAT_ID,
     });
+  });
+
+  it('rejects blank start project paths without normalizing valid paths', () => {
+    const input = {
+      origin: 'cli', clientRequestId: 'request-path', clientMessageId: 'message-path',
+      chatId: CHAT_ID, agentId: 'claude', projectPath: '/repo ', model: 'opus',
+      agentSettings: agentSettings(), command: 'hello',
+    };
+    expect(parseStartChatCommandRequest(input).projectPath).toBe('/repo ');
+    for (const projectPath of [undefined, null, '', ' \t ', 42]) {
+      expect(() => parseStartChatCommandRequest({ ...input, projectPath })).toThrow('projectPath is required');
+    }
   });
 
   it('rejects storage-shaped parentage on start requests', () => {
@@ -309,6 +323,28 @@ describe('chat command request parsers', () => {
     })).toThrow(CommandRequestValidationError);
   });
 
+  it('parses what a steer does when the turn cannot take it', () => {
+    const steer = {
+      clientRequestId: 'request-steer-policy',
+      clientMessageId: 'message-steer-policy',
+      chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
+      content: 'focus here',
+    };
+    expect(parseSteerCommandRequest({ ...steer, whenTurnUnavailable: 'queue' }).whenTurnUnavailable)
+      .toBe('queue');
+    expect(parseSteerCommandRequest({ ...steer, whenTurnUnavailable: 'reject' }).whenTurnUnavailable)
+      .toBe('reject');
+    expect(parseSteerCommandRequest(steer)).not.toHaveProperty('whenTurnUnavailable');
+    expect(() => parseSteerCommandRequest({ ...steer, whenTurnUnavailable: 'wait' }))
+      .toThrow('whenTurnUnavailable must be reject or queue');
+    expect(() => parseSteerCommandRequest({
+      ...steer,
+      whenTurnUnavailable: 'queue',
+      userMessagePresentation: { origin: 'cli', style: 'info' },
+    })).toThrow('cannot set userMessagePresentation');
+  });
+
   it('validates presentation on run and steer requests', () => {
     const run = parseAgentRunCommandRequest({
       clientRequestId: 'request-presentation',
@@ -476,6 +512,52 @@ describe('chat command request parsers', () => {
       .toThrow('clientRequestId is required');
     expect(() => parseForkChatCommandRequest({ ...fork, clientRequestId: 'x'.repeat(257) }))
       .toThrow('clientRequestId must be at most 256 bytes');
+  });
+
+  it('accepts queued attachments with or without text and requires one of them', () => {
+    const base = {
+      clientRequestId: 'request-queue-image',
+      clientMessageId: 'message-queue-image',
+      chatId: CHAT_ID,
+      transcriptViewId: TRANSCRIPT_VIEW_ID,
+    };
+    const images = [{ data: 'data:image/png;base64,AAAA', name: 'screen.png', mimeType: 'image/png' }];
+
+    expect(parseQueueEntryCreateCommandRequest({ ...base, content: '', images })).toEqual({
+      ...base,
+      content: '',
+      images,
+    });
+    const expectations = { expectedModel: 'notes', expectedAgentId: 'shell', expectedAgentOwnershipEpoch: 'owner-1' };
+    expect(parseQueueEntryCreateCommandRequest({ ...base, content: 'note', ...expectations }))
+      .toEqual({ ...base, content: 'note', ...expectations });
+    for (const field of Object.keys(expectations)) {
+      expect(() => parseQueueEntryCreateCommandRequest({ ...base, content: 'note', [field]: 42 })).toThrow();
+    }
+    expect(parseQueueEntryCreateCommandRequest({ ...base, content: 'caption', images }).images)
+      .toEqual(images);
+    expect(parseQueueEntryCreateCommandRequest({ ...base, content: 'text only' }))
+      .not.toHaveProperty('images');
+    expect(() => parseQueueEntryCreateCommandRequest({ ...base, content: '  ' }))
+      .toThrow('content or images are required');
+    expect(() => parseQueueEntryCreateCommandRequest({ ...base, content: '', images: [{}] }))
+      .toThrow('attachment data is required');
+    expect(() => parseQueueEntryCreateCommandRequest({ ...base, images }))
+      .toThrow('content must be a string');
+    expect(() => parseQueueEntryCreateCommandRequest({ ...base, content: 42, images }))
+      .toThrow('content must be a string');
+  });
+
+  it('defers empty replacement text to the queued entry it edits', () => {
+    const base = {
+      clientRequestId: 'request-replace',
+      chatId: CHAT_ID,
+      entryId: 'entry-1',
+      expectedRevision: 1,
+    };
+
+    expect(parseQueueEntryReplaceCommandRequest({ ...base, content: '' }).content).toBe('');
+    expect(() => parseQueueEntryReplaceCommandRequest({ ...base })).toThrow('content must be a string');
   });
 
   it('rejects malformed structured command fields', () => {

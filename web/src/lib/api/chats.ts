@@ -11,7 +11,7 @@ import {
 	apiPut,
 	type ApiFetchOptions,
 } from './client.js';
-import type { SessionAgentId } from '$lib/types/app.js';
+import type { SessionAgentId } from '$lib/chat/sessions/chat-session-types.js';
 import {
 	normalizePermissionMode,
 	normalizeThinkingMode,
@@ -58,6 +58,7 @@ import type {
 	ProjectPathPatchResponse,
 	SteerCommandRequest,
 	SteerCommandResponse,
+	QueuedSteerCommandResponse,
 	QueueEntryCommandResponse,
 	QueueEntryCreateCommandRequest,
 	QueueEntryDeleteCommandRequest,
@@ -66,6 +67,7 @@ import type {
 	QueueEntryReplaceCommandRequest,
 	QueueEntrySteerCommandRequest,
 	QueueEntrySteerCommandResponse,
+	QueuedQueueEntrySteerCommandResponse,
 	QueueMutationResponse,
 	QueuePauseRequest,
 	QueueResumeRequest,
@@ -108,6 +110,9 @@ import { AGENT_HANDOFF_HTTP_TIMEOUT_MS } from '$shared/handoff-timeouts';
 import {
 	parseReorderChatResponse,
 	parseSortChatOrderResponse,
+	parseSetChatOrderStateResponse,
+	type SetChatArchivedRequest,
+	type SetChatOrderStateResponse,
 	type ReorderChatRequest,
 	type ReorderChatResponse,
 	type SortChatOrderRequest,
@@ -298,20 +303,27 @@ export async function moveQueuedInput(
 	);
 }
 
-export async function steerChat(params: SteerCommandRequest): Promise<SteerCommandResponse> {
-	return apiPost<SteerCommandResponse>('/api/v1/chats/steer', params);
+export async function steerChat(
+	params: SteerCommandRequest,
+): Promise<SteerCommandResponse | QueuedSteerCommandResponse> {
+	const response = await apiPost<SteerCommandResponse | QueuedSteerCommandResponse>(
+		'/api/v1/chats/steer',
+		params,
+	);
+	return response.delivery === 'queued' ? withParsedControl(response) : response;
 }
 
 export async function steerQueuedEntry(
 	params: QueueEntrySteerCommandRequest,
-): Promise<QueueEntrySteerCommandResponse> {
-	const response = await apiPost<QueueEntrySteerCommandResponse>(
-		'/api/v1/chats/queue/entries/steer',
-		params,
-	);
+): Promise<QueueEntrySteerCommandResponse | QueuedQueueEntrySteerCommandResponse> {
+	const response = await apiPost<
+		QueueEntrySteerCommandResponse | QueuedQueueEntrySteerCommandResponse
+	>('/api/v1/chats/queue/entries/steer', params);
 	const serverInstanceId = parseExecutionControlServerInstanceId(response.serverInstanceId);
 	if (!serverInstanceId) throw new Error('Invalid queued steer server instance response');
-	if (!response.control) return { ...response, serverInstanceId };
+	if (!response.control && response.delivery !== 'queued') {
+		return { ...response, serverInstanceId };
+	}
 	const control = parseChatExecutionControlState(response.control);
 	if (!control) throw new Error('Invalid queued steer execution control response');
 	if (control.serverInstanceId !== serverInstanceId) {
@@ -329,12 +341,6 @@ export async function getChatExecutionControl(
 			chatId: string;
 			control: ChatExecutionControlState;
 		}>(`/api/v1/chats/queue?chatId=${encodeURIComponent(chatId)}`),
-	);
-}
-
-export async function clearChatQueue(chatId: string): Promise<QueueMutationResponse> {
-	return withParsedControl(
-		await apiPost<QueueMutationResponse>('/api/v1/chats/queue/clear', { chatId }),
 	);
 }
 
@@ -459,14 +465,16 @@ export async function togglePinned(
 	return apiPost('/api/v1/chats/pin', { chatId });
 }
 
-export interface ToggleArchiveResponse {
-	success: boolean;
-	isArchived: boolean;
-}
-
-/** Toggles the archived state of a chat session. */
-export async function toggleArchive(chatId: string): Promise<ToggleArchiveResponse> {
-	return apiPost<ToggleArchiveResponse>('/api/v1/chats/archive', { chatId });
+/** Sets the archived state without reversing a concurrent restore. */
+export async function setChatArchived(
+	request: SetChatArchivedRequest,
+): Promise<SetChatOrderStateResponse> {
+	const response = await apiPut<unknown>('/api/v1/chats/archive', request);
+	const parsed = parseSetChatOrderStateResponse(response);
+	if (!parsed || parsed.chatId !== request.chatId || parsed.isArchived !== request.isArchived) {
+		throw new ApiMutationOutcomeUnknownError('The archived state could not be confirmed.');
+	}
+	return parsed;
 }
 
 /** Marks chats as read in a single batched request. */

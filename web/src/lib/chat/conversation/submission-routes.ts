@@ -1,5 +1,5 @@
 import type { ChatImage } from '$shared/chat-types';
-import type { ChatSessionRecord, ChatStartupConfig } from '$lib/types/chat-session';
+import type { ChatSessionRecord, ChatStartupConfig } from '$lib/chat/sessions/chat-session-types';
 import type { SessionControllerDeps } from './conversation-session-controller.svelte.js';
 import type { AcceptedInputSubmissionService } from './accepted-input-submission-service.js';
 import type { ConversationQueueController } from './conversation-queue-controller.svelte.js';
@@ -35,6 +35,11 @@ export interface SubmissionContext {
 	startup: ChatStartupConfig | undefined;
 	text: string;
 	content: string;
+	contentMode: 'literal' | undefined;
+	contentFormat?: 'plain' | 'markdown';
+	model?: string;
+	expectedAgentId?: string;
+	expectedAgentOwnershipEpoch?: string;
 	images: ChatImage[];
 	previousText: string;
 	previousImages: File[];
@@ -104,6 +109,10 @@ export async function submitQueueRoute(
 		chatId: context.chatId,
 		transcriptViewId: requireTranscriptView(deps, context.chatId),
 		content: context.content,
+		expectedModel: context.model,
+		expectedAgentId: context.expectedAgentId,
+		expectedAgentOwnershipEpoch: context.expectedAgentOwnershipEpoch,
+		images: context.images.length > 0 ? context.images : undefined,
 		excludedResendOrdinals: [...deps.chatState.excludedResendOrdinals],
 	});
 	try {
@@ -112,7 +121,8 @@ export async function submitQueueRoute(
 		deps.chatState.clearResendExclusions();
 		return 'accepted';
 	} catch (error) {
-		return settleSubmissionFailure(deps, context, error, {
+		// Awaited so the failure is recorded before finishSubmission decides on restoration.
+		return await settleSubmissionFailure(deps, context, error, {
 			unknownNotice: m.chat_notice_queue_outcome_unconfirmed(),
 			rejectedNotice: (failure) =>
 				m.chat_notice_failed_queue_message({
@@ -142,15 +152,22 @@ export async function submitSteerRoute(
 		chatId: context.chatId,
 		transcriptViewId: requireTranscriptView(deps, context.chatId),
 		content: context.content,
+		whenTurnUnavailable: 'queue',
 	});
 	deps.chatState.upsertOptimisticUserInput(
-		optimisticUserInput(context.chatId, context.content, [], submission.clientMessageId),
+		optimisticUserInput(context.chatId, context.content, [], submission.clientMessageId, context.contentMode, context.contentFormat),
 	);
 	if (deps.sessions.selectedChatId === context.chatId) deps.scrollToBottom();
 	const clearedComposerRevision = clearOwnedComposer(deps, context);
 	try {
-		await submission.submit();
-		deps.chatState.markOptimisticUserInputDelivered(submission.clientMessageId);
+		const response = await submission.submit();
+		if (response.delivery === 'queued') {
+			// The queue shows the steer until it is delivered with the same client message ID.
+			deps.chatState.clearOptimisticUserInput(submission.clientMessageId);
+			deps.conversationUi.setExecutionControlFromLiveUpdate(context.chatId, response.control);
+		} else {
+			deps.chatState.markOptimisticUserInputDelivered(submission.clientMessageId);
+		}
 		return 'accepted';
 	} catch (error) {
 		const outcomeUnknown = error instanceof CommandOutcomeUnknownError;
@@ -175,6 +192,8 @@ export function submitSteerPreferenceRoute(
 		chat: ChatSessionRecord;
 		text: string;
 		supportsSteering: boolean;
+		contentMode: 'literal' | undefined;
+		contentFormat?: 'plain' | 'markdown';
 	},
 ): Promise<ConversationSubmissionOutcome> {
 	const rejection = steerSubmissionRejection({
@@ -197,6 +216,8 @@ export function submitSteerPreferenceRoute(
 		startup: deps.sessions.startupByChatId[input.chatId],
 		text: input.text,
 		content: input.text,
+		contentMode: input.contentMode,
+		contentFormat: input.contentFormat,
 		images: [],
 		previousText: deps.composerState.inputText,
 		previousImages: [...deps.composerState.images],
@@ -269,6 +290,9 @@ export async function submitRunRoute(
 		chatId: context.chatId,
 		transcriptViewId: requireTranscriptView(deps, context.chatId),
 		command: context.text,
+		...(context.model === undefined ? {} : { model: context.model }),
+		expectedAgentId: context.expectedAgentId,
+		expectedAgentOwnershipEpoch: context.expectedAgentOwnershipEpoch,
 		images: context.images.length > 0 ? context.images : undefined,
 		excludedResendOrdinals: [...deps.chatState.excludedResendOrdinals],
 	});
@@ -330,7 +354,7 @@ function beginOptimisticInput(
 	clientMessageId: string,
 ): number | null {
 	deps.chatState.upsertOptimisticUserInput(
-		optimisticUserInput(context.chatId, context.text, context.images, clientMessageId),
+		optimisticUserInput(context.chatId, context.text, context.images, clientMessageId, context.contentMode, context.contentFormat),
 	);
 	if (deps.sessions.selectedChatId === context.chatId) deps.scrollToBottom();
 	const composerRevisionAfterClear = clearOwnedComposer(deps, context);

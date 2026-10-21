@@ -1,5 +1,6 @@
-import { describe, expect, it, mock } from 'bun:test';
+import { describe, expect, it, mock, spyOn } from 'bun:test';
 
+import { INTERACTIVE_EXECUTOR_WAIT_MS, SENT_READ_GRACE_MS } from '../../../common/interactive-deadline.ts';
 import { AgentSessionSettingsService } from '../session-settings-service.ts';
 
 function makeService(thinkingMode = 'high') {
@@ -42,7 +43,15 @@ function makeService(thinkingMode = 'high') {
     resolveEndpointReference: () => null,
   };
   const onCommitted = mock(() => undefined);
+  const control = { entries: [], controlEntries: [], pause: null };
+  const execution = {
+    reserveTranscriptSnapshot: mock(chatId => ({ chatId, reservationId: 'settings-reservation' })),
+    releaseTranscriptSnapshot: mock(async () => {}),
+    readChatExecutionControl: mock(async () => control),
+    withChatExecutionControl: mock(async (_chatId, operation) => operation(control)),
+  };
   const service = new AgentSessionSettingsService({
+    execution,
     onCommitted,
     registry: {
       getChat: () => entry,
@@ -51,10 +60,83 @@ function makeService(thinkingMode = 'high') {
     directory: { require: () => integration },
     endpointResolver,
   });
-  return { service, updateChat, entry, integration, endpointResolver, onCommitted };
+  return { service, updateChat, entry, integration, endpointResolver, onCommitted, execution, control };
 }
 
 describe('AgentSessionSettingsService', () => {
+  it.each(['entries', 'controlEntries'])('rejects literal mode changes with pending %s', async lane => {
+    const f = makeService('none');
+    f.integration.literalExecution = { selectionLabel: 'Mode', inputFormatByModel: {} };
+    f.control[lane].push({ id: 'pending-input' });
+    await expect(f.service.updateSessionSettings('chat-1', { model: 'next-mode' }))
+      .rejects.toMatchObject({ code: 'SESSION_BUSY', status: 409 });
+    expect(f.updateChat).not.toHaveBeenCalled();
+    expect(f.execution.releaseTranscriptSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects late control input before live application and releases outside the queue lock', async () => {
+    const f = makeService('none');
+    f.entry.agentSessionId = 'native-1';
+    f.integration.literalExecution = { selectionLabel: 'Mode', inputFormatByModel: {} };
+    f.integration.configurationValidation = { validate: mock(async () => { f.control.controlEntries.push({ id: 'late' }); }) };
+    f.integration.sessionConfiguration = { apply: mock(async () => {}) };
+    let locked = false;
+    f.execution.withChatExecutionControl.mockImplementation(async (_chatId, operation) => {
+      locked = true;
+      try { return await operation(f.control); } finally { locked = false; }
+    });
+    f.execution.releaseTranscriptSnapshot.mockImplementation(async () => { expect(locked).toBe(false); });
+    await expect(f.service.updateSessionSettings('chat-1', { model: 'next-mode' }))
+      .rejects.toMatchObject({ code: 'SESSION_BUSY' });
+    expect(f.integration.sessionConfiguration.apply).not.toHaveBeenCalled();
+    expect(f.updateChat).not.toHaveBeenCalled();
+    expect(f.execution.releaseTranscriptSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds exclusive ownership and queue control through literal settings persistence', async () => {
+    const f = makeService('none');
+    f.integration.literalExecution = { selectionLabel: 'Mode', inputFormatByModel: {} };
+    f.control.pause = { id: 'pause-1' };
+    let locked = false;
+    f.execution.withChatExecutionControl.mockImplementation(async (_chatId, operation) => {
+      locked = true;
+      try { return await operation(f.control); } finally { locked = false; }
+    });
+    f.integration.configurationValidation = { validate: mock(async () => {
+      expect(f.execution.reserveTranscriptSnapshot).toHaveBeenCalledTimes(1);
+    }) };
+    f.updateChat.mockImplementation(async (_chatId, patch) => {
+      expect(locked).toBe(true);
+      expect(f.execution.releaseTranscriptSnapshot).not.toHaveBeenCalled();
+      return { ...f.entry, ...patch };
+    });
+    await f.service.updateSessionSettings('chat-1', { model: 'next-mode' });
+    expect(f.execution.releaseTranscriptSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['validation', 'application', 'persistence'])('releases a mode reservation after %s failure', async phase => {
+    const f = makeService('none');
+    f.integration.literalExecution = { selectionLabel: 'Mode', inputFormatByModel: {} };
+    const fail = mock(async () => { throw new Error('synthetic failure'); });
+    if (phase === 'validation') f.integration.configurationValidation = { validate: fail };
+    if (phase === 'application') {
+      f.entry.agentSessionId = 'native-1';
+      f.integration.sessionConfiguration = { apply: fail };
+    }
+    if (phase === 'persistence') f.updateChat.mockImplementation(fail);
+    await expect(f.service.updateSessionSettings('chat-1', { model: 'next-mode' })).rejects.toThrow('synthetic failure');
+    expect(f.execution.releaseTranscriptSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not reserve unchanged literal modes or conversational settings', async () => {
+    const f = makeService('none');
+    await f.service.updateSessionSettings('chat-1', { model: 'other' });
+    f.integration.literalExecution = { selectionLabel: 'Mode', inputFormatByModel: {} };
+    f.control.entries.push({ id: 'pending' });
+    await f.service.updateSessionSettings('chat-1', { model: f.entry.model });
+    expect(f.execution.reserveTranscriptSnapshot).not.toHaveBeenCalled();
+  });
+
   it('publishes settings only after their durable write succeeds', async () => {
     const { service, updateChat, entry, onCommitted } = makeService('none');
     const saved = Promise.withResolvers();
@@ -99,15 +181,16 @@ describe('AgentSessionSettingsService', () => {
     integration.sessionConfiguration = { apply };
     const agentSettings = { ownerId: 'amp', schemaVersion: 2, values: {} };
 
+    const options = { timeoutMs: 5_000 };
     await service.validateConfiguration({
       agentId: 'amp', model: 'next-model', permissionMode: 'default',
       thinkingMode: 'none', agentSettings,
-    });
+    }, options);
 
     expect(validate).toHaveBeenCalledWith({
       model: 'next-model', permissionMode: 'default', thinkingMode: 'none',
       settings: agentSettings, endpoint: null,
-    });
+    }, options);
     expect(apply).not.toHaveBeenCalled();
     expect(updateChat).not.toHaveBeenCalled();
   });
@@ -128,7 +211,7 @@ describe('AgentSessionSettingsService', () => {
       thinkingMode: 'none',
       settings: { ownerId: 'amp', schemaVersion: 2, values: {} },
       endpoint: null,
-    });
+    }, expect.objectContaining({ timeoutMs: expect.any(Number) }));
     expect(apply).not.toHaveBeenCalled();
     expect(updateChat).not.toHaveBeenCalled();
   });
@@ -196,10 +279,65 @@ describe('AgentSessionSettingsService', () => {
         settings: { ownerId: 'amp', schemaVersion: 2, values: {} },
         endpoint: null,
       },
+      { dispatchDeadline: expect.any(Number) },
     );
     expect(apply.mock.invocationCallOrder[0]).toBeLessThan(
       updateChat.mock.invocationCallOrder[0],
     );
+  });
+
+  // A change queued behind another keeps the deadline it arrived with, so a Stop
+  // queued behind both is not held for two budgets.
+  it('starts each change\'s interactive deadline when it asks for the chat lock', async () => {
+    let now = 1_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const { service, integration } = makeService('none');
+      const first = Promise.withResolvers();
+      const validate = mock(async () => {
+        if (validate.mock.calls.length === 1) await first.promise;
+      });
+      integration.configurationValidation = { validate };
+
+      const changing = service.updateSessionSettings('chat-1', { model: 'large' });
+      now = 5_000;
+      const queued = service.updateSessionSettings('chat-1', { model: 'larger' });
+      now = 30_000;
+      first.resolve();
+      await Promise.all([changing, queued]);
+
+      expect(validate.mock.calls.map((call) => call[1].dispatchDeadline)).toEqual([
+        1_000 + INTERACTIVE_EXECUTOR_WAIT_MS, 5_000 + INTERACTIVE_EXECUTOR_WAIT_MS,
+      ]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  // Holding the chat lock, the update waits for a reconnecting executor within one
+  // deadline: validation waits until it and ends by 5 s past it, and the live
+  // update may wait until it to be sent but then keeps its own deadline.
+  it('bounds its executor calls by one interactive deadline', async () => {
+    let now = 1_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const { service, entry, integration } = makeService('none');
+      entry.agentSessionId = 'session-1';
+      const request = new AbortController();
+      const validate = mock(async () => { now += 5_000; });
+      const apply = mock(async () => undefined);
+      integration.configurationValidation = { validate };
+      integration.sessionConfiguration = { apply };
+
+      await service.updateSessionSettings('chat-1', { model: 'large' }, undefined, request.signal);
+
+      expect(validate.mock.calls[0][1]).toEqual({
+        signal: request.signal, dispatchDeadline: 1_000 + INTERACTIVE_EXECUTOR_WAIT_MS, timeoutMs: INTERACTIVE_EXECUTOR_WAIT_MS + SENT_READ_GRACE_MS,
+      });
+      expect(apply.mock.calls[0][3]).toEqual({ dispatchDeadline: 1_000 + INTERACTIVE_EXECUTOR_WAIT_MS });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('does not persist when the live configuration update rejects', async () => {

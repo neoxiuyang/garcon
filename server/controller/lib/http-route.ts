@@ -11,7 +11,9 @@ import {
   type RouteMap,
 } from './http-route-types.js';
 import { createLogger } from '../../common/log.js';
+import { trackActivity } from '../../common/event-loop-stalls.js';
 import { CLI_SERVER_INSTANCE_HEADER } from '@garcon/common/server-runtime';
+import { stripBasePath } from '@garcon/common/base-path';
 
 const logger = createLogger('lib:http-route');
 
@@ -23,6 +25,7 @@ type WrappedRouteHandler = (request: Request, server?: unknown) => Promise<Respo
 type WrappedRouteMap = Record<string, Record<string, WrappedRouteHandler>>;
 
 export interface HttpRouteAuthOptions {
+  basePath?: string;
   localCapability?: string;
   serverInstanceId?: string;
   isShuttingDown?: () => boolean;
@@ -82,8 +85,12 @@ export async function invokeRawRouteHandler(
   req: Request,
   server: unknown,
   context: HttpRouteContext,
+  basePath = '',
 ): Promise<Response> {
   const url = new URL(req.url);
+  const pathname = stripBasePath(url.pathname, basePath);
+  if (pathname === null) return new Response('Not found', { status: 404 });
+  url.pathname = pathname;
   try {
     const response = (await handler(req, url, server, context)) || new Response('Not found', { status: 404 });
     return response;
@@ -95,8 +102,21 @@ export async function invokeRawRouteHandler(
   }
 }
 
-async function invokeRouteHandler(handler: RouteHandler, req: Request, server: unknown, context: HttpRouteContext): Promise<Response> {
-  return compressHttpResponse(req, await invokeRawRouteHandler(handler, req, server, context));
+// The activity names the route pattern, never the URL, which can carry share tokens.
+async function invokeRouteHandler(
+  handler: RouteHandler,
+  req: Request,
+  server: unknown,
+  context: HttpRouteContext,
+  activity: string,
+  basePath: string,
+): Promise<Response> {
+  const finish = trackActivity(activity);
+  try {
+    return compressHttpResponse(req, await invokeRawRouteHandler(handler, req, server, context, basePath));
+  } finally {
+    finish();
+  }
 }
 
 export function unhandledRouteErrorResponse(error: unknown): Response {
@@ -112,12 +132,13 @@ export function wrapRoute(
   method: string,
   authOptions: HttpRouteAuthOptions = {},
 ): WrappedRouteHandler {
+  const activity = `${method} ${routePath}`;
   if (isAuthDisabled()) {
     return async (req: Request, server?: unknown): Promise<Response> => {
       if (authOptions.isShuttingDown?.()) return serverShuttingDownResponse();
       const mismatch = cliInstanceMismatch(req, authOptions.serverInstanceId);
       if (mismatch) return mismatch;
-      return invokeRouteHandler(handler, req, server, { principal: LOCAL_SERVER_PRINCIPAL });
+      return invokeRouteHandler(handler, req, server, { principal: LOCAL_SERVER_PRINCIPAL }, activity, authOptions.basePath ?? '');
     };
   }
 
@@ -125,7 +146,7 @@ export function wrapRoute(
     logger.debug(`Skipping auth wrapping for ${method} ${routePath}`);
     return async (req: Request, server?: unknown): Promise<Response> => {
       if (authOptions.isShuttingDown?.()) return serverShuttingDownResponse();
-      return invokeRouteHandler(handler, req, server, { principal: null });
+      return invokeRouteHandler(handler, req, server, { principal: null }, activity, authOptions.basePath ?? '');
     };
   }
 
@@ -139,7 +160,7 @@ export function wrapRoute(
     }
     const mismatch = cliInstanceMismatch(req, authOptions.serverInstanceId);
     if (mismatch) return mismatch;
-    return invokeRouteHandler(handler, req, server, { principal });
+    return invokeRouteHandler(handler, req, server, { principal }, activity, authOptions.basePath ?? '');
   };
 }
 
@@ -148,15 +169,28 @@ export function wrapRoutes(
   rawRoutes: RouteMap,
   authOptions: HttpRouteAuthOptions = {},
 ): WrappedRouteMap {
-  return Object.fromEntries(
-    Object.entries(rawRoutes).map(([routePath, methods]) => [
-      routePath,
-      Object.fromEntries(
+  const basePath = authOptions.basePath ?? '';
+  const mountedRoutes: WrappedRouteMap = Object.fromEntries(
+    Object.entries(rawRoutes).map(([routePath, methods]) => {
+      const wrappedMethods = Object.fromEntries(
         Object.entries(methods).map(([method, handler]) => [
           method,
           wrapRoute(handler, routePath, method, authOptions),
-        ])
-      ),
-    ])
+        ]),
+      );
+      return [`${basePath}${routePath}`, wrappedMethods];
+    }),
   );
+  if (basePath) {
+    mountedRoutes[basePath] = {
+      GET: async request => {
+        if (authOptions.isShuttingDown?.()) return serverShuttingDownResponse();
+        return new Response(null, {
+          status: 308,
+          headers: { Location: `${basePath}/${new URL(request.url).search}` },
+        });
+      },
+    };
+  }
+  return mountedRoutes;
 }

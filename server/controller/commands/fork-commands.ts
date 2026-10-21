@@ -4,8 +4,8 @@ import type {
   ForkChatResponse,
   ForkRunCommandResponse,
 } from '../../../common/chat-command-contracts.js';
-import type { ChatRegistryEntry } from '../chats/store.js';
-import { rollbackForkTarget, type ForkChatFileCopyResult } from '../chats/fork-chat.js';
+import type { ChatRegistryEntry } from '../chats/registry-contracts.js';
+import { ForkCreationCleanupError, rollbackForkTarget, type ForkedChatResult } from '../chats/fork-chat.js';
 import { commandLedgerKey, PRE_SCHEDULE_FAILURE_ERROR_CODE } from './command-ledger.js';
 import {
   CommandSupport,
@@ -16,6 +16,7 @@ import {
 } from './command-support.js';
 import { runOptionsForCommand } from '../agents/agent-run-command-input.js';
 import type { ThinkingMode } from '../../../common/chat-modes.js';
+import type { NativeForkCleanup } from '../agents/session-types.js';
 
 interface ForkContext {
   sourceChatId: string;
@@ -96,11 +97,11 @@ export class ForkCommands {
     };
     return this.support.withChatMutationLocks(
       [normalized.sourceChatId, normalized.chatId],
-      () => this.submitHttpForkRun(normalized),
+      (deadline) => this.submitHttpForkRun(normalized, deadline),
     );
   }
 
-  private async submitHttpForkRun(input: NormalizedSubmitForkRunInput): Promise<ForkRunCommandResponse> {
+  private async submitHttpForkRun(input: NormalizedSubmitForkRunInput, deadline: number): Promise<ForkRunCommandResponse> {
     const clientRequestId = this.support.requireClientRequestId(input.clientRequestId);
     const clientMessageId = this.support.requireClientRequestId(input.clientMessageId, 'clientMessageId');
     const turnId = crypto.randomUUID();
@@ -140,7 +141,7 @@ export class ForkCommands {
       thinkingMode: input.options.thinkingMode,
     });
     const source = forkContext.sourceSession;
-    await this.support.assertAttachmentsSupported({
+    this.support.assertAttachmentsSupported({
       agentId: source.agentId,
       executorId: source.executorId,
       model: input.options?.model ?? source.model,
@@ -169,12 +170,13 @@ export class ForkCommands {
         };
       }
 
-      let forkResult: ForkChatFileCopyResult | null = null;
+      let forkResult: ForkedChatResult | null = null;
+      let nativeCleanup = preparedFork?.nativeCleanup ?? null;
       const result = await this.support.scheduleAcceptedHttpRun(ledger, input, {
         clientRequestId,
         clientMessageId,
         turnId,
-      }, 'fork-run', {
+      }, 'fork-run', deadline, {
         operation: 'fork-run',
         prepare: async ({ signal }) => {
           if (forkAlreadyCreated) return;
@@ -184,11 +186,22 @@ export class ForkCommands {
               sourceChatId: forkContext.sourceChatId,
             },
           });
-          forkResult = await this.forkChatFromContext(forkContext, signal);
+          try {
+            forkResult = await this.forkChatFromContext(forkContext, signal);
+          } catch (error) {
+            if (error instanceof ForkCreationCleanupError) {
+              nativeCleanup = error.nativeCleanup;
+              await this.deps.ledger.update(ledger.record.key, {
+                forkPreparation: { phase: 'creating', sourceChatId: forkContext.sourceChatId, nativeCleanup },
+              });
+            }
+            throw error;
+          }
           await this.deps.ledger.update(ledger.record.key, {
             forkPreparation: {
               phase: 'created',
               sourceChatId: forkContext.sourceChatId,
+              nativeCleanup: forkResult.nativeCleanup,
             },
           });
         },
@@ -196,9 +209,10 @@ export class ForkCommands {
           if (forkResult) {
             await forkResult.rollback();
           } else {
-            await this.rollbackPreparedFork(forkContext);
+            await this.rollbackPreparedFork(forkContext, nativeCleanup);
           }
           forkResult = null;
+          nativeCleanup = null;
         },
       });
       return { ...result, chat: await this.support.projectCommandChat(input.chatId) };
@@ -240,7 +254,7 @@ export class ForkCommands {
     if (sourceChatId === targetChatId) {
       throw new CommandValidationError('VALIDATION_FAILED', 'sourceChatId and chatId must differ');
     }
-    if (!this.deps.forkChatFileCopy) {
+    if (!this.deps.createForkedChat) {
       throw new CommandValidationError('UNSUPPORTED_AGENT', 'Forking is not configured on this server', 503, true);
     }
 
@@ -270,7 +284,7 @@ export class ForkCommands {
       );
     }
     if (!options.allowExistingTarget && this.deps.chats.getChat(targetChatId)) {
-      throw new CommandValidationError('IDEMPOTENCY_CONFLICT', `Session already exists: ${targetChatId}`, 409);
+      throw new CommandValidationError('CHAT_ID_COLLISION', `Session already exists: ${targetChatId}`, 409);
     }
     const viewId = await this.deps.agents.currentTranscriptViewId(sourceChatId, options.signal);
     options.signal?.throwIfAborted();
@@ -303,8 +317,7 @@ export class ForkCommands {
     };
   }
 
-  private async rollbackPreparedFork(context: ForkContext): Promise<void> {
-    const target = this.deps.chats.getChat(context.targetChatId);
+  private async rollbackPreparedFork(context: ForkContext, cleanup: NativeForkCleanup | null): Promise<void> {
     const failures: unknown[] = [];
     try {
       await rollbackForkTarget({
@@ -315,13 +328,9 @@ export class ForkCommands {
     } catch (error) {
       failures.push(error);
     }
-    if (target?.agentSessionId) {
+    if (cleanup) {
       try {
-        await this.deps.agents.discardForkedAgentSession(target.agentId, {
-          agentSessionId: target.agentSessionId,
-          nativeSession: target.nativeSession,
-          nativeSeedReceipt: target.nativeSeedReceipt,
-        }, target.executorId);
+        await this.deps.agents.discardForkedAgentSession(cleanup);
       } catch (error) {
         failures.push(error);
       }
@@ -334,12 +343,12 @@ export class ForkCommands {
   private async forkChatFromContext(
     context: ForkContext,
     signal: AbortSignal,
-  ): Promise<ForkChatFileCopyResult> {
-    if (!this.deps.forkChatFileCopy) {
+  ): Promise<ForkedChatResult> {
+    if (!this.deps.createForkedChat) {
       throw new CommandValidationError('UNSUPPORTED_AGENT', 'Forking is not configured on this server', 503, true);
     }
 
-    return this.deps.forkChatFileCopy({
+    return this.deps.createForkedChat({
       sourceSession: context.sourceSession,
       sourceChatId: context.sourceChatId,
       targetChatId: context.targetChatId,
@@ -352,9 +361,7 @@ export class ForkCommands {
       ledger: this.deps.transcripts,
       ownership: this.deps.ownership,
       forkAgentSession: this.deps.agents.forkAgentSession.bind(this.deps.agents),
-      discardForkedAgentSession: (agentId, session) => this.deps.agents.discardForkedAgentSession(
-        agentId, session, context.sourceSession.executorId,
-      ),
+      discardForkedAgentSession: this.deps.agents.discardForkedAgentSession.bind(this.deps.agents),
       readForkedNativeHistory: this.deps.readForkedNativeHistory,
     });
   }

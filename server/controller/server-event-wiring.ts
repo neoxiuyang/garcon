@@ -3,8 +3,10 @@ import type { ExecutorManager } from './executors/manager.js';
 import { effectiveExecutorId } from '../../common/executors.js';
 import type { TranscriptSearchStatusV1 } from '../../common/chat-search.js';
 import { isChatListInvalidationReason } from '../../common/ws-events.ts';
+import { PullRequestReviewsInvalidatedMessage, TicketsInvalidatedMessage } from '../../common/ws-revision-invalidations.ts';
 import { isErrorCode } from '../../common/error-codes.ts';
-import { hasPendingTurnInput, toClientChatExecutionControlState } from './chat-execution/control-state.ts';
+import { toClientChatExecutionControlState } from './chat-execution/control-state.ts';
+import { wireExecutorAvailability } from './executors/availability-wiring.js';
 import { createTranscriptEventFanout } from './ledger/event-fanout.js';
 import { isLedgerPreambleSelectionChangedNoticeDetail } from './ledger/contracts.js';
 import type { TurnEventMetadata } from './agents/event-bus.js';
@@ -13,9 +15,10 @@ import type { ChatRegistry } from './chats/store.js';
 import type { AgentOwnershipJournal } from './chats/agent-ownership-journal.js';
 import type { AppliedTransientFeedEvent, ChatTransientFeedStore } from './chats/chat-transient-feed.js';
 import type { MetadataIndex } from './chats/metadata-store.js';
-import type { ShareStore } from './chats/share-store.js';
+import type { ShareStore } from './chats/shares/store.js';
 import type { SettingsStore } from './settings/store.js';
 import type { ChatExecutionCoordinator } from './chat-execution/chat-execution-coordinator.js';
+import type { WorkingDirectorySettlement } from './projects/working-directory-settlement.js';
 import type { ChatProcessingActivity } from './chats/chat-processing-activity.js';
 import { commandLedgerKey, type CommandLedger } from './commands/command-ledger.js';
 import type { TelegramNotifier } from './notifications/telegram.js';
@@ -24,9 +27,11 @@ import type { ScheduledPromptScheduler } from './scheduled-prompts/scheduler.js'
 import type { SnippetService } from './snippets/service.js';
 import type { PreambleService } from './preambles/service.js';
 import type { ChatBoardService } from './chat-boards/service.js';
+import type { PullRequestReviewsRuntime } from './pull-request-reviews/setup.js';
 import { createLogger } from '../common/log.js';
 import { errorMessage } from '../common/errors.js';
-import { buildRemoteSettingsSnapshot } from './routes/workspace.js';
+import { withActivity } from '../common/event-loop-stalls.js';
+import { buildRemoteSettingsSnapshot } from './settings/remote-snapshot.js';
 import {
   AgentRunFinishedMessage,
   AgentRunFailedMessage,
@@ -50,7 +55,6 @@ import {
   PreamblesInvalidatedMessage,
   ChatPreamblesInvalidatedMessage,
   ChatBoardsInvalidatedMessage,
-  TicketsInvalidatedMessage,
 } from '../../common/ws-events.ts';
 
 const logger = createLogger('server-events');
@@ -93,7 +97,7 @@ export interface ServerEventWiringDeps {
   queue: ChatExecutionCoordinator;
   processing: ChatProcessingActivity;
   metadata: MetadataIndex;
-  currentTranscriptMessages(chatId: string): Promise<readonly ChatMessage[]>;
+  currentTranscriptMessagePages(chatId: string): AsyncIterable<readonly ChatMessage[]>;
   transientFeeds: ChatTransientFeedStore;
   commandLedger: CommandLedger;
   shareStore: ShareStore;
@@ -103,10 +107,12 @@ export interface ServerEventWiringDeps {
   snippets: SnippetService;
   preambles: PreambleService;
   chatBoards: ChatBoardService;
+  pullRequestReviews: Pick<PullRequestReviewsRuntime, 'handleChatRemoved'>;
   searchIndex?: ChatSearchEventIndex;
 }
 
 export interface ServerEventWiring {
+  repairChatMetadata(): Promise<void>;
   notifyAgentHandoff(chatId: string): void;
   notifyChatSettingsUpdated(chatId: string): void;
   notifyTranscriptCompositionChanged(chatId: string): void;
@@ -121,6 +127,7 @@ export interface ServerEventWiring {
   notifyChatPreamblesInvalidated(chatId: string, revision: number): void;
   broadcastTranscriptSearchStatus(status: TranscriptSearchStatusV1): void;
   broadcastTicketsInvalidated(revision: number): void;
+  broadcastPullRequestReviewsInvalidated(revision: number): void;
   broadcastApiProvidersInvalidated(): void;
   waitForIdle(): Promise<void>;
 }
@@ -136,7 +143,7 @@ export function wireServerEvents({
   queue,
   processing,
   metadata,
-  currentTranscriptMessages,
+  currentTranscriptMessagePages,
   transientFeeds,
   commandLedger,
   shareStore,
@@ -146,6 +153,7 @@ export function wireServerEvents({
   snippets,
   preambles,
   chatBoards,
+  pullRequestReviews,
   searchIndex,
 }: ServerEventWiringDeps): ServerEventWiring {
   const broadcast = (payload: unknown) =>
@@ -167,12 +175,12 @@ export function wireServerEvents({
   // broadcasts would reintroduce the spinner-before-message race.
   function scheduleChatTask(
     chatId: string,
-    label: string,
+    activity: string,
     task: () => Promise<void> | void,
   ): Promise<void> {
     const previous = chatTaskTails.get(chatId) ?? Promise.resolve();
-    const current = previous.then(task).catch((error) => {
-      logger.warn(`${label}:`, errorMessage(error));
+    const current = previous.then(() => withActivity(`chat task ${activity}`, task)).catch((error) => {
+      logger.warn(`server-events: ${activity} failed:`, errorMessage(error));
       if (!hasChatTaskError) {
         hasChatTaskError = true;
         firstChatTaskError = error;
@@ -200,7 +208,7 @@ export function wireServerEvents({
   }
 
   function notifyAgentHandoff(chatId: string): void {
-    scheduleChatTask(chatId, 'server-events: agent handoff invalidation failed', () => {
+    scheduleChatTask(chatId, 'agent handoff invalidation', () => {
       const entry = chatRegistry.getChat(chatId);
       if (!entry) return;
       markSearchCatalogDirty(chatId);
@@ -214,7 +222,7 @@ export function wireServerEvents({
   }
 
   function notifyChatSettingsUpdated(chatId: string): void {
-    scheduleChatTask(chatId, 'server-events: chat settings invalidation failed', () => {
+    scheduleChatTask(chatId, 'chat settings invalidation', () => {
       if (!chatExists(chatId)) return;
       markSearchCatalogDirty(chatId);
       broadcast(new ChatListRefreshRequestedMessage('execution-settings-updated', chatId));
@@ -243,7 +251,7 @@ export function wireServerEvents({
   // reconnect refresh of the already-loaded selection.
   function notifyChatPreamblesInvalidated(chatId: string, revision: number): void {
     if (!chatExists(chatId)) return;
-    scheduleChatTask(chatId, 'server-events: chat preambles invalidation failed', () => {
+    scheduleChatTask(chatId, 'chat preambles invalidation', () => {
       if (!chatExists(chatId)) return;
       broadcast(new ChatPreamblesInvalidatedMessage(chatId, revision));
     });
@@ -346,6 +354,7 @@ export function wireServerEvents({
     agentErrorCode: string,
     turnMetadata?: TurnEventMetadata,
   ): Promise<void> {
+    if (!chatExists(chatId)) return;
     if (!markTurnFailure(chatId, turnMetadata)) return;
     await settleExecutionCommand(
       chatId,
@@ -354,7 +363,7 @@ export function wireServerEvents({
       agentErrorMessage,
       agentErrorCode,
     );
-    broadcastAgentFailure(chatId, agentErrorMessage, turnMetadata);
+    if (chatExists(chatId)) broadcastAgentFailure(chatId, agentErrorMessage, turnMetadata);
     await markPublicTurnTerminal(chatId, turnMetadata);
   }
 
@@ -375,14 +384,14 @@ export function wireServerEvents({
   const transcriptFanout = createTranscriptEventFanout({
     chatExists,
     schedule: (chatId, task) => {
-      void scheduleChatTask(chatId, 'server-events: transcript commit fanout failed', task);
+      void scheduleChatTask(chatId, 'transcript commit fanout', task);
     },
     broadcast,
-    updateMetadata: (chatId, messages) => {
-      metadata.updateFromAppendedMessages(chatId, [...messages]);
+    updateMetadata: (chatId, viewId, messages) => {
+      metadata.updateFromAppendedMessages(chatId, viewId, [...messages]);
     },
-    replaceMetadata: async (chatId) => {
-      metadata.replaceFromTranscriptView(chatId, await currentTranscriptMessages(chatId));
+    replaceMetadata: async (chatId, viewId) => {
+      await metadata.replaceFromTranscriptView(chatId, viewId, currentTranscriptMessagePages(chatId));
     },
     resendCandidates: (chatId) => processing.phase(chatId) === null
       ? agentRegistry.resendCandidates(chatId)
@@ -391,7 +400,7 @@ export function wireServerEvents({
   const publishTransientFeedMutation = (applied: AppliedTransientFeedEvent) => {
     if (applied.kind === 'unchanged') return;
     const mutation = applied.value;
-    void scheduleChatTask(mutation.chatId, 'server-events: transient feed mutation failed', () => {
+    void scheduleChatTask(mutation.chatId, 'transient feed mutation', () => {
       broadcast(new ChatTransientFeedMutationMessage(
         mutation.serverInstanceId,
         mutation.chatId,
@@ -405,6 +414,7 @@ export function wireServerEvents({
     publishTransientFeedMutation(transientFeeds.retirePermission(control));
   });
   agentRegistry.onTranscriptCommitted(async (event) => {
+    if (event.type === 'view-replaced') metadata.invalidateTranscriptView(event.chatId);
     transcriptFanout(event);
     // A committed Preambles-updated notice invalidates the per-chat selection
     // cache. Scheduling here, immediately after the fanout has enqueued the
@@ -418,7 +428,7 @@ export function wireServerEvents({
           && row.detail.selectionRevision >= 0
         ) {
           const revision = row.detail.selectionRevision;
-          scheduleChatTask(event.chatId, 'server-events: chat preambles invalidation failed', () => {
+          scheduleChatTask(event.chatId, 'chat preambles invalidation', () => {
             if (!chatExists(event.chatId)) return;
             broadcast(new ChatPreamblesInvalidatedMessage(event.chatId, revision));
           });
@@ -434,7 +444,7 @@ export function wireServerEvents({
     // Captures the phase before scheduling so rapid stop and terminal transitions
     // preserve the intermediate stopping state.
     const phase = processing.phase(chatId);
-    scheduleChatTask(chatId, 'server-events: processing broadcast failed', () => {
+    scheduleChatTask(chatId, 'processing broadcast', () => {
       if (!chatExists(chatId)) return;
       broadcast(new ChatProcessingUpdatedMessage(chatId, phase));
     });
@@ -449,7 +459,7 @@ export function wireServerEvents({
     intent: ChatStopIntent,
     interruptedTurn?: { readonly turnId?: string },
   ) => {
-    scheduleChatTask(chatId, 'server-events: session-stopped broadcast failed', async () => {
+    scheduleChatTask(chatId, 'session-stopped broadcast', async () => {
       if (outcome === 'interrupt-requested' && interruptedTurn?.turnId) {
         await commandLedger.markInterruptedWithoutRunTerminal(chatId, interruptedTurn.turnId,
           intent === 'chat-deletion' ? 'chat-deleted' : 'user-stop');
@@ -462,20 +472,24 @@ export function wireServerEvents({
     chatId: string,
     turnMetadata: TurnEventMetadata | undefined,
     outcome: 'finished' | 'failed',
-  ): Promise<void> => {
+  ): Promise<WorkingDirectorySettlement> => {
     inlineTerminalReleases.add(chatId);
+    let result: WorkingDirectorySettlement;
     try {
-      await queue.onAgentTurnTerminal(chatId, turnMetadata, outcome);
+      result = await queue.onAgentTurnTerminal(chatId, turnMetadata, outcome);
     } finally {
       inlineTerminalReleases.delete(chatId);
     }
     if (chatExists(chatId)) {
-      broadcast(new ChatProcessingUpdatedMessage(chatId, processing.phase(chatId)));
+      if (result.kind === 'failed') publishProcessing(chatId);
+      else broadcast(new ChatProcessingUpdatedMessage(chatId, processing.phase(chatId)));
     }
+    return result;
   };
+  agentRegistry.onRunSteerable((chatId) => { queue.retryQueuedSteers(chatId); });
   agentRegistry.onSessionCreated((chatId) => {
     if (!chatExists(chatId)) return;
-    return scheduleChatTask(chatId, 'server-events: session publication failed', () => {
+    return scheduleChatTask(chatId, 'session publication', () => {
       markSearchCatalogDirty(chatId);
       broadcast(new ChatSessionCreatedMessage(chatId));
     });
@@ -483,13 +497,20 @@ export function wireServerEvents({
   agentRegistry.onFinished((chatId, exitCode, turnMetadata, outcome) => {
     if (!chatExists(chatId)) return;
     const queuedFinalization = queue.getQueuedTurnFinalization(chatId, turnMetadata?.turnId);
-    return scheduleChatTask(chatId, 'server-events: turn completion failed', async () => {
+    // Settlement notices enqueue their fanout here; failure delivery waits outside this task.
+    let failurePublication: Promise<void> | undefined;
+    return scheduleChatTask(chatId, 'turn completion', async () => {
       let released = false;
       try {
         if (!chatExists(chatId)) return;
         if (queuedFinalization && await queuedFinalization !== 'committed') return;
-        await releaseTerminalOwnership(chatId, turnMetadata, 'finished');
+        const settlement = await releaseTerminalOwnership(chatId, turnMetadata, 'finished');
         released = true;
+        if (settlement.kind === 'failed') {
+          failurePublication = scheduleChatTask(chatId, 'settlement failure', () =>
+            handleAgentFailure(chatId, settlement.message, 'PROJECT_PATH_DESTINATION_REJECTED', turnMetadata));
+          return;
+        }
         await settleExecutionCommand(chatId, turnMetadata, 'finished');
         if (!chatExists(chatId)) return;
         broadcast(
@@ -508,31 +529,43 @@ export function wireServerEvents({
           outcome === 'interrupted' ? 'user-stop' : undefined,
         );
       } finally {
-        if (!released) await releaseTerminalOwnership(chatId, turnMetadata, 'finished');
+        if (!released) {
+          const settlement = await releaseTerminalOwnership(chatId, turnMetadata, 'failed');
+          if (settlement.kind === 'failed') {
+            failurePublication = scheduleChatTask(chatId, 'settlement failure', () =>
+              handleAgentFailure(chatId, settlement.message, 'PROJECT_PATH_DESTINATION_REJECTED', turnMetadata));
+          }
+        }
         void queue.checkChatIdle(chatId).catch((err) => {
           logger.warn('queue: checkChatIdle error:', errorMessage(err));
         });
       }
-    });
+    }).then(() => failurePublication);
   });
   agentRegistry.onFailed(async (chatId, agentErrorMessage, agentErrorCode, turnMetadata) => {
     if (!chatExists(chatId)) return;
     const queuedFinalization = queue.getQueuedTurnFinalization(chatId, turnMetadata?.turnId);
-    return scheduleChatTask(chatId, 'server-events: turn failure handling failed', async () => {
+    let failurePublication: Promise<void> | undefined;
+    return scheduleChatTask(chatId, 'turn failure handling', async () => {
       let released = false;
       try {
         if (!chatExists(chatId)) return;
         if (queuedFinalization && await queuedFinalization !== 'committed') return;
-        await releaseTerminalOwnership(chatId, turnMetadata, 'failed');
+        const settlement = await releaseTerminalOwnership(chatId, turnMetadata, 'failed');
         released = true;
-        await handleAgentFailure(chatId, agentErrorMessage, agentErrorCode, turnMetadata);
+        if (settlement.kind === 'failed') {
+          failurePublication = scheduleChatTask(chatId, 'settlement failure', () =>
+            handleAgentFailure(chatId, `${agentErrorMessage}\n${settlement.message}`, agentErrorCode, turnMetadata));
+        } else {
+          await handleAgentFailure(chatId, agentErrorMessage, agentErrorCode, turnMetadata);
+        }
       } finally {
         if (!released) await releaseTerminalOwnership(chatId, turnMetadata, 'failed');
         void queue.checkChatIdle(chatId).catch((err) => {
           logger.warn('queue: checkChatIdle error:', errorMessage(err));
         });
       }
-    });
+    }).then(() => failurePublication);
   });
 
   settings.onSessionNameChanged((chatId, title) => {
@@ -580,11 +613,12 @@ export function wireServerEvents({
     agentRegistry.discardTurn(chatId);
     transientFeeds.deleteChat(chatId);
     deleteSearchChat(chatId);
-    scheduleChatTask(chatId, 'server-events: chat removal settlement failed', async () => {
+    scheduleChatTask(chatId, 'chat removal settlement', async () => {
       broadcast(new ChatSessionDeletedWsMessage(chatId));
       if (removalReason === 'user-deletion') {
         await commandLedger.markChatInterrupted(chatId, 'chat-deleted');
       }
+      pullRequestReviews.handleChatRemoved(chatId);
     });
     shareStore.revokeShareByChatId(chatId).catch((err) => {
       logger.warn(
@@ -609,7 +643,7 @@ export function wireServerEvents({
     );
   });
   chatRegistry.onChatTagsUpdated((chatId) => {
-    scheduleChatTask(chatId, 'server-events: chat tag invalidation failed', () => {
+    scheduleChatTask(chatId, 'chat tag invalidation', () => {
       if (!chatExists(chatId)) return;
       broadcast(new ChatListRefreshRequestedMessage('tags-updated', chatId));
     });
@@ -639,11 +673,11 @@ export function wireServerEvents({
     publishProcessing(chatId);
   });
   queue.onTurnFailed((chatId, queueErrorMessage, options = {}) => {
-    scheduleChatTask(chatId, 'server-events: queued turn failure handling failed', () =>
+    scheduleChatTask(chatId, 'queued turn failure handling', () =>
       handleQueueFailure(chatId, queueErrorMessage, options));
   });
   queue.onProjectUnavailable((chatId, error) => {
-    scheduleChatTask(chatId, 'server-events: project unavailable notice failed', () => {
+    scheduleChatTask(chatId, 'project unavailable notice', () => {
       notifyOperationalNotice(chatId, 'warning', error.message, {
         type: 'project-unavailable',
         projectPath: error.projectPath,
@@ -654,23 +688,6 @@ export function wireServerEvents({
   queue.onTurnSettled((chatId, turn) => {
     if (turn) agentRegistry.settleTurn(chatId, turn);
   });
-  const retryProviderCleanup = (executorId: string) => {
-    void ownershipJournal.retryProviderCleanup(executorId).catch((error) => {
-      logger.warn('Executor native cleanup failed', { executorId, error });
-    });
-  };
-  const executorReady = (executorId: string) => {
-    retryProviderCleanup(executorId);
-    for (const chatId of chatRegistry.listChatIds()) {
-      if (effectiveExecutorId(chatRegistry.getChat(chatId)?.executorId) !== executorId) continue;
-      void queue.readChatExecutionControl(chatId).then(async (control) => {
-        const chat = chatRegistry.getChat(chatId);
-        if (chat && effectiveExecutorId(chat.executorId) === executorId && hasPendingTurnInput(control)) {
-          await queue.triggerDrain(chatId);
-        }
-      }).catch((error) => logger.warn('Executor queue drain failed', error));
-    }
-  };
   executors.onChanged(() => broadcast(new ExecutorsChangedMessage(executors.list())));
   // Running turns on an executor show whether its link is reconnecting.
   const publishExecutorProcessing = (executorId: string) => {
@@ -678,20 +695,16 @@ export function wireServerEvents({
       if (effectiveExecutorId(chatRegistry.getChat(chatId)?.executorId) === executorId) publishProcessing(chatId);
     }
   };
-  executors.onAvailabilityChanged((executorId, availability) => {
-    if (availability === 'reconnecting' || availability === 'ready') publishExecutorProcessing(executorId);
-    if (availability === 'offline') agentRegistry.executionSessionLost(executorId);
-    if (availability === 'ready') {
-      logger.info('Executor ready', { executorId });
-      agentRegistry.executionSessionResumed(executorId);
-      executorReady(executorId);
-    }
+  wireExecutorAvailability({
+    executors, agentRegistry, chatRegistry, ownershipJournal, queue,
+    publishProcessing: publishExecutorProcessing,
   });
-  for (const executor of executors.list()) {
-    if (executor.availability === 'ready') retryProviderCleanup(executor.id);
-  }
 
   return {
+    async repairChatMetadata(): Promise<void> {
+      await metadata.repair();
+      broadcast(new ChatListRefreshRequestedMessage('metadata-repaired', null));
+    },
     notifyAgentHandoff,
     notifyChatSettingsUpdated,
     notifyTranscriptCompositionChanged,
@@ -702,6 +715,9 @@ export function wireServerEvents({
     },
     broadcastTicketsInvalidated(revision: number): void {
       broadcast(new TicketsInvalidatedMessage(revision));
+    },
+    broadcastPullRequestReviewsInvalidated(revision: number): void {
+      broadcast(new PullRequestReviewsInvalidatedMessage(revision));
     },
     broadcastApiProvidersInvalidated(): void {
       broadcast(new ApiProvidersInvalidatedMessage());

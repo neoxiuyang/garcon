@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { AgentIntegrationError } from '@garcon/server-agent-interface';
 import { parseChatRowTitle } from '../../../common/chat-row-contracts.js';
+import { normalizeScheduledChatTitle } from '../../../common/scheduled-prompts.js';
 import {
   recordsStartupPreferences,
   type StartChatCommandResponse,
@@ -13,6 +14,7 @@ import type { AcceptedDirectInput } from '../chat-execution/types.js';
 import { resolveStartProjectPath } from '../lib/command-project-path.js';
 import { effectiveExecutorId, parseExecutorId } from '../../../common/executors.js';
 import { createLogger } from '../../common/log.js';
+import { readBefore } from '../../common/interactive-deadline.js';
 import { createPreambleBoundaryBinding } from '../preambles/boundary.js';
 import { resolveNewChatPreambleSelection } from '../preambles/selection.js';
 import { frozenConversationDrafts } from '../ledger/projection.js';
@@ -51,21 +53,22 @@ export class StartCommands {
     const chatId = this.support.requireChatId(input.chatId);
     return this.support.withChatMutationLock(
       chatId,
-      () => this.submitStartLocked(input, chatId),
+      (deadline) => this.submitStartLocked(input, chatId, deadline),
     );
   }
 
   private async submitStartLocked(
     input: ChatStartInput,
     chatId: NormalizedChatStart['chatId'],
+    deadline: number,
     signal?: AbortSignal,
   ): Promise<StartChatCommandResponse> {
     signal?.throwIfAborted();
     const replay = await this.replayStart(input, chatId);
     if (replay) return replay;
-    const normalized = await this.normalizeStart(input, chatId);
+    const normalized = await this.normalizeStart(input, chatId, deadline);
     signal?.throwIfAborted();
-    const record = await this.admitStart(normalized, signal);
+    const record = await this.admitStart(normalized, deadline, signal);
     return {
       ...agentTurnResultFromRecord(record),
       chat: await this.support.projectCommandChat(chatId),
@@ -81,9 +84,12 @@ export class StartCommands {
     });
   }
 
+  // The caller holds the requesting chat's lock and passes the deadline it took
+  // when asking for it.
   async submitAgentCommandStartLocked(
     input: AgentCommandStartInput,
     signal: AbortSignal,
+    deadline: number,
   ): Promise<AgentCommandStartAdmission> {
     signal.throwIfAborted();
     this.support.requireChat(input.parentChatId);
@@ -102,11 +108,11 @@ export class StartCommands {
       if (!replay.turnId) throw new Error('Accepted start has no turn identity');
       return { turnId: replay.turnId, status: 'duplicate', start() {} };
     }
-    const normalized = await this.normalizeStart(request, chatId);
+    const normalized = await this.normalizeStart(request, chatId, deadline);
     signal.throwIfAborted();
     const startupGate = Promise.withResolvers<void>();
     try {
-      const record = await this.admitStart(normalized, signal, startupGate.promise);
+      const record = await this.admitStart(normalized, deadline, signal, startupGate.promise);
       if (!record.turnId) throw new Error('Accepted start has no turn identity');
       return { turnId: record.turnId, status: 'accepted', start: startupGate.resolve };
     } catch (error) {
@@ -118,9 +124,10 @@ export class StartCommands {
   private async normalizeStart(
     input: ChatStartInput,
     chatId: NormalizedChatStart['chatId'],
+    deadline: number,
   ): Promise<NormalizedChatStart> {
     const images = input.images ?? [];
-    const idempotencyProjectPath = String(input.projectPath || '').trim();
+    const idempotencyProjectPath = String(input.projectPath || '');
     const executorId = parseExecutorId(input.executorId);
     if (!executorId) throw new CommandValidationError('VALIDATION_FAILED', 'Invalid executor ID');
 
@@ -128,6 +135,7 @@ export class StartCommands {
     if (!this.deps.agents.hasAgent(input.agentId, executorId)) {
       throw new CommandValidationError('UNSUPPORTED_AGENT', `Unsupported agent: ${input.agentId}`);
     }
+    const literal = this.deps.agents.executionPolicy(input.agentId, executorId) === 'literal';
     this.deps.agents.assertExecutionModeSelectionSupported(input.agentId, {
       executorId,
       thinkingMode: input.thinkingMode,
@@ -142,7 +150,7 @@ export class StartCommands {
         404,
       );
     }
-    const title = input.origin === 'agent-command' ? parseChatRowTitle(input.title) ?? null : null;
+    const title = requestedStartTitle(input);
     const transcriptSnapshot = input.origin === 'agent-command' ? input.transcriptSnapshot ?? null : null;
     if (transcriptSnapshot) {
       if (parentChatId === null || !Number.isSafeInteger(transcriptSnapshot.ordinal) || transcriptSnapshot.ordinal < 1) {
@@ -154,7 +162,7 @@ export class StartCommands {
       }
     }
     this.support.assertContent(input.command, images);
-    await this.support.assertAttachmentsSupported({
+    this.support.assertAttachmentsSupported({
       executorId,
       agentId: input.agentId,
       model: input.model,
@@ -169,7 +177,7 @@ export class StartCommands {
 
     // Rejected configuration must not reserve a request identity or publish a partial chat.
     try {
-      await this.deps.agents.validateConfiguration(input);
+      await this.deps.agents.validateConfiguration(input, readBefore(deadline));
     } catch (error) {
       if (error instanceof AgentIntegrationError && error.code === 'INVALID_SETTINGS') {
         throw new CommandValidationError('VALIDATION_FAILED', error.message, 422, error.retryable);
@@ -177,11 +185,11 @@ export class StartCommands {
       throw error;
     }
 
-    const projectPath = await resolveStartProjectPath(input.projectPath, this.deps.inspectProject, executorId);
+    const projectPath = await resolveStartProjectPath(input.projectPath, this.deps.inspectProject, executorId, readBefore(deadline));
 
     // Omitted IDs resolve the newest defaults here, at actual creation; an
     // explicit list is proven safe against this same catalog snapshot.
-    const preambleSelection = resolveNewChatPreambleSelection({
+    const preambleSelection = literal ? { revision: 0, orderedPreambleIds: [] } : resolveNewChatPreambleSelection({
       catalog: this.deps.preambles.snapshot(),
       canonicalProjectPath: projectPath,
       executorId,
@@ -205,7 +213,9 @@ export class StartCommands {
       agentId: input.agentId,
       projectPath,
       idempotencyProjectPath,
-      command: input.command,
+      // Exact retries must remain independent of executor inventory and prompt normalization.
+      idempotencyCommand: input.command,
+      command: literal ? input.command : input.command.trim(),
       images,
       model: input.model,
       apiProviderId: input.apiProviderId ?? null,
@@ -223,7 +233,9 @@ export class StartCommands {
     };
   }
 
-  private async admitStart(input: NormalizedChatStart, signal?: AbortSignal, dispatchReady?: Promise<void>): Promise<CommandLedgerRecord> {
+  private async admitStart(
+    input: NormalizedChatStart, deadline: number, signal?: AbortSignal, dispatchReady?: Promise<void>,
+  ): Promise<CommandLedgerRecord> {
     const existing = this.deps.chats.getChat(input.chatId);
     if (existing || input.transcriptSnapshot && this.deps.transcripts.existingCurrentView(input.chatId)) {
       throw new CommandValidationError(
@@ -267,6 +279,7 @@ export class StartCommands {
       },
       userMessagePresentation: input.userMessagePresentation,
       settlement: this.support.settlement,
+      admissionDeadline: deadline,
       preparation: {
         operation: 'chat-start',
         prepare: async () => {
@@ -354,6 +367,8 @@ export class StartCommands {
             } : executionAdmission,
             agentSettings: input.agentSettings,
             ...(progress ? { onContextPreparation: (phase) => progress.report(phase) } : {}),
+            // Only an agent-command start dispatches after releasing the chat lock.
+            ...(input.origin === 'agent-command' ? {} : { dispatchDeadline: deadline }),
           });
         } catch (error) {
           progress?.fail(error);
@@ -450,7 +465,7 @@ function startPayload(input: NormalizedChatStart): Record<string, unknown> {
     clientMessageId: input.clientMessageId,
     agentId: input.agentId,
     projectPath: input.idempotencyProjectPath,
-    command: input.command,
+    command: input.idempotencyCommand,
     model: input.model,
     images: input.images,
     apiProviderId: input.apiProviderId,
@@ -473,14 +488,14 @@ function startReplayPayload(
 ): Record<string, unknown> {
   return {
     executorId: effectiveExecutorId(input.executorId),
-    title: input.origin === 'agent-command' ? parseChatRowTitle(input.title) ?? null : null,
+    title: requestedStartTitle(input),
     transcriptSnapshot: input.origin === 'agent-command' ? input.transcriptSnapshot ?? null : null,
     origin: input.origin,
     chatId,
     parentChatId: input.parentChatId ?? null,
     clientMessageId: input.clientMessageId,
     agentId: input.agentId,
-    projectPath: String(input.projectPath || '').trim(),
+    projectPath: String(input.projectPath || ''),
     command: input.command,
     model: input.model,
     images: input.images ?? [],
@@ -494,4 +509,12 @@ function startReplayPayload(
     orderedPreambleIds: input.orderedPreambleIds ?? null,
     userMessagePresentation: input.userMessagePresentation ?? null,
   };
+}
+
+function requestedStartTitle(input: ChatStartInput): string | null {
+  if (input.origin === 'agent-command') return parseChatRowTitle(input.title) ?? null;
+  if (input.origin !== 'scheduled' || input.title === undefined) return null;
+  const title = normalizeScheduledChatTitle(input.title);
+  if (title === null) throw new CommandValidationError('VALIDATION_FAILED', 'Invalid scheduled chat title');
+  return title;
 }

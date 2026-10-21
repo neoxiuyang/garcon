@@ -3,6 +3,7 @@
 	import PencilIcon from '@lucide/svelte/icons/pencil';
 	import CopyIcon from '@lucide/svelte/icons/copy';
 	import TrashIcon from '@lucide/svelte/icons/trash';
+	import ExecutorPill from '$lib/components/shared/ExecutorPill.svelte';
 	import { getApiProviders, getExecutors } from '$lib/context';
 	import * as m from '$lib/paraglide/messages.js';
 	import type {
@@ -24,13 +25,12 @@
 	const providers = getApiProviders();
 	const executors = getExecutors();
 	let confirmingDelete = $state(false);
-
-	function changeAssignment(input: HTMLInputElement, executorId: string): void {
-		const assigned = input.checked;
-		// Keeps the DOM authoritative even when reconciliation returns the unchanged value.
-		input.checked = providers.isAssigned(executorId, profile.id);
-		void providers.setAssignment(executorId, profile.id, assigned);
-	}
+	const assignedExecutors = $derived(
+		providers.executorIdsFor(profile.id).map((id) => ({
+			id,
+			label: executors.get(id)?.label ?? id,
+		})),
+	);
 </script>
 
 <div data-api-provider-id={profile.id} class="rounded-lg border border-border px-4 py-3">
@@ -39,67 +39,59 @@
 			<h3 class="break-words text-sm font-medium text-foreground">{profile.label}</h3>
 			<div class="break-all text-xs text-muted-foreground">{endpoint.baseUrl}</div>
 			<div class="break-words text-xs text-muted-foreground">
-				{endpoint.models.length} models · {endpoint.defaultModel}
+				{m.settings_provider_model_summary({ count: endpoint.models.length, defaultModel: endpoint.defaultModel })}
 			</div>
 			<div class="text-xs text-muted-foreground">
-				{endpoint.hasApiKey ? m.settings_api_providers_key_configured() : m.settings_api_providers_no_key()}
+				{endpoint.hasApiKey
+					? m.settings_api_providers_key_configured()
+					: m.settings_api_providers_no_key()}
 			</div>
 		</div>
 		<div class="flex shrink-0 gap-1">
 			<Button
 				variant="ghost"
 				size="icon-sm"
-				title="Edit shared profile"
-				aria-label={`Edit ${profile.label}`}
+				title={m.settings_provider_edit_shared()}
+				aria-label={m.settings_provider_edit_named({ label: profile.label })}
 				onclick={onEdit}><PencilIcon class="size-4" /></Button
 			>
 			<Button
 				variant="ghost"
 				size="icon-sm"
-				title="Duplicate profile"
-				aria-label={`Duplicate ${profile.label}`}
+				title={m.settings_provider_duplicate()}
+				aria-label={m.settings_provider_duplicate_named({ label: profile.label })}
 				onclick={onDuplicate}><CopyIcon class="size-4" /></Button
 			>
 			<Button
 				variant="ghost"
 				size="icon-sm"
-				title="Delete shared profile"
-				aria-label={`Delete ${profile.label}`}
+				title={m.settings_provider_delete_shared()}
+				aria-label={m.settings_provider_delete_named({ label: profile.label })}
 				onclick={() => (confirmingDelete = true)}><TrashIcon class="size-4" /></Button
 			>
 		</div>
 	</div>
-	<fieldset class="mt-3" disabled={providers.mutating}>
-		<legend class="mb-2 text-xs text-muted-foreground">Available on - this workspace</legend>
-		<div class="flex flex-wrap gap-x-4 gap-y-2">
-			{#each executors.executors as executor (executor.id)}
-				<label class="flex min-w-0 items-center gap-2 text-sm">
-					<input
-						type="checkbox"
-						class="size-4 shrink-0 accent-primary"
-						checked={providers.isAssigned(executor.id, profile.id)}
-						onchange={(event) => changeAssignment(event.currentTarget, executor.id)}
-					/>
-					<span class="break-words">{executor.label}</span>
-				</label>
-			{/each}
-		</div>
-	</fieldset>
+	<div class="mt-3 flex min-w-0 flex-wrap gap-1.5">
+		{#each assignedExecutors as executor (executor.id)}
+			<ExecutorPill label={executor.label} data-slot="api-provider-executor" />
+		{:else}
+			<span class="text-xs text-muted-foreground">{m.settings_provider_unassigned()}</span>
+		{/each}
+	</div>
 	{#if confirmingDelete}
 		<div class="mt-3 space-y-2 text-sm">
 			<p class="text-destructive">
-				Delete this shared profile from all workspaces? Selections in other workspaces may stop
-				working.
+				{m.settings_provider_delete_warning()}
 			</p>
 			<div class="flex gap-2">
 				<Button
 					variant="destructive"
 					size="sm"
 					disabled={providers.mutating}
-					onclick={() => providers.deleteProfile(profile.id)}>Delete shared profile</Button
+					onclick={() => providers.deleteProfile(profile.id)}>{m.settings_provider_delete_shared()}</Button
 				>
 				<Button variant="outline" size="sm" onclick={() => (confirmingDelete = false)}
-					>Cancel</Button
+					>{m.common_cancel()}</Button
 				>
 			</div>
 		</div>

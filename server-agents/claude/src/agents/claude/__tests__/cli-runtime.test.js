@@ -351,6 +351,14 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
       });
       enqueueCliMessage(fake, {
         type: 'user',
+        parent_tool_use_id: 'toolu_child_agent',
+        message: {
+          role: 'user',
+          content: 'This session is being continued from a previous conversation.\n\nSummary:\nChild context.',
+        },
+      });
+      enqueueCliMessage(fake, {
+        type: 'user',
         uuid: 'compaction-summary-uuid',
         message: {
           role: 'user',
@@ -389,6 +397,40 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
     }
   });
 
+  it.each(['Synthetic parent result', ''])('does not count child output as parent output with result %j', async (result) => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    Bun.spawn = mock(() => fake.proc);
+    const runtime = createRuntime();
+    const published = collectOperation('run-parent-only');
+    try {
+      const start = runtime.startClaudeCliSession(startOptions({ operation: published.operation }));
+      const input = await enqueueInputStarted(fake);
+      enqueueCliMessage(fake, {
+        type: 'assistant', parent_tool_use_id: 'toolu_child_agent',
+        message: { content: [{ type: 'text', text: 'Synthetic child answer' }] },
+      });
+      enqueueCliMessage(fake, {
+        type: 'user', parent_tool_use_id: 'toolu_child_agent',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_child', content: 'Synthetic child output' }] },
+      });
+      enqueueCliMessage(fake, {
+        type: 'result', subtype: 'success', is_error: false, result, user_message_uuid: input.uuid,
+      });
+      enqueueProviderState(fake, 'idle');
+      await start;
+      expect(publishedMessages(published.events).map((message) => message.content))
+        .toEqual(result ? [result] : []);
+      expect(terminalEvents(published.events)).toMatchObject([
+        { outcome: result ? 'finished' : 'failed' },
+      ]);
+      if (!result) expect(failureMessages(published.events)[0]).toContain('without producing a response');
+    } finally {
+      await runtime.shutdown();
+      Bun.spawn = originalSpawn;
+    }
+  });
+
   it('[TLV5-L07.03-CLAUDE-UNIT-01] publishes two turns on one native session through their concrete operations', async () => {
     const originalSpawn = Bun.spawn;
     const fake = createFakeClaudeProcess();
@@ -415,10 +457,41 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
       enqueueProviderState(fake, 'idle');
       await second;
 
-      expect(firstEvents.map((event) => event.type)).toEqual(['rows', 'run-ended']);
-      expect(secondEvents.map((event) => event.type)).toEqual(['rows', 'run-ended']);
+      expect(firstEvents.map((event) => event.type)).toEqual(['steerable', 'rows', 'run-ended']);
+      expect(secondEvents.map((event) => event.type)).toEqual(['steerable', 'rows', 'run-ended']);
       expect(firstEvents.at(-1)).toMatchObject({ runId: 'run-a', outcome: 'finished' });
       expect(secondEvents.at(-1)).toMatchObject({ runId: 'run-b', outcome: 'finished' });
+      await runtime.shutdown();
+    } finally {
+      Bun.spawn = originalSpawn;
+    }
+  });
+
+  it('reports the turn steerable once the CLI starts its input', async () => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    Bun.spawn = mock(() => fake.proc);
+    const events = [];
+
+    try {
+      const runtime = createRuntime();
+      const turn = runtime.startClaudeCliSession(startOptions({
+        operation: { runId: 'run-a', publish: (event) => events.push(event) },
+      }));
+      await waitForWrittenUserMessage(fake);
+      expect(events).toEqual([]);
+
+      const input = await enqueueInputStarted(fake);
+      for (let attempt = 0; attempt < 100 && events.length === 0; attempt += 1) {
+        await Promise.resolve();
+      }
+      expect(events).toEqual([{ type: 'steerable' }]);
+      expect(runtime.captureSteerTarget('expected-session')).not.toBeNull();
+
+      enqueueAssistantAndResult(fake, input.uuid, 'answer');
+      enqueueProviderState(fake, 'idle');
+      await turn;
+      expect(events.filter((event) => event.type === 'steerable')).toHaveLength(1);
       await runtime.shutdown();
     } finally {
       Bun.spawn = originalSpawn;
@@ -1761,6 +1834,61 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
     }
   });
 
+  it('publishes the reason Claude Code gives for a permission it raises in bypass mode', async () => {
+    const originalSpawn = Bun.spawn;
+    const fake = createFakeClaudeProcess();
+    Bun.spawn = mock(() => fake.proc);
+
+    try {
+      const runtime = createRuntime();
+      const published = collectOperation('run-permission-reason');
+      const start = runtime.startClaudeCliSession(startOptions({
+        permissionMode: 'bypassPermissions',
+        operation: published.operation,
+      }));
+      await enqueueInputStarted(fake);
+      const request = (requestId, decisionReason) => fake.stdout.enqueue(encoder.encode(`${JSON.stringify({
+        type: 'control_request',
+        request_id: requestId,
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'Bash',
+          input: { command: 'rm -rf $D/*' },
+          tool_use_id: `tool-${requestId}`,
+          ...(decisionReason === undefined ? {} : { decision_reason: decisionReason }),
+        },
+      })}\n`));
+
+      request('with-reason', '  Dangerous rm operation on possibly-empty variable path: $D/*  ');
+      request('blank-reason', '   ');
+      request('non-string-reason', { reason: 'not text' });
+      request('no-reason', undefined);
+      for (let attempt = 0; attempt < 100 && permissionEvents(published.events).length < 4; attempt += 1) {
+        await Promise.resolve();
+      }
+      const lifecycles = permissionEvents(published.events).map((event) => event.lifecycle);
+      expect(lifecycles.map((lifecycle) => lifecycle.kind)).toEqual([
+        'requested', 'requested', 'requested', 'requested',
+      ]);
+      expect(lifecycles[0].reason).toBe('Dangerous rm operation on possibly-empty variable path: $D/*');
+      for (const lifecycle of lifecycles.slice(1)) expect('reason' in lifecycle).toBe(false);
+
+      for (const event of permissionEvents(published.events)) {
+        await event.decision.respond({ allow: false });
+      }
+      fake.stdout.enqueue(encoder.encode(`${JSON.stringify({
+        type: 'result',
+        is_error: false,
+        result: 'done',
+      })}\n`));
+      enqueueProviderState(fake, 'idle');
+      await start;
+      await runtime.shutdown();
+    } finally {
+      Bun.spawn = originalSpawn;
+    }
+  });
+
   it('[TLV5-PERM.01-CLAUDE-UNIT-01] [TLV5-PERM.04-CLAUDE-UNIT-01] keeps reused CLI permission ids bound to separate decision capabilities', async () => {
     const originalSpawn = Bun.spawn;
     const fake = createFakeClaudeProcess();
@@ -1785,7 +1913,11 @@ describe('ClaudeCliRuntime stdout protocol handling', () => {
       })}\n`));
 
       request();
-      for (let attempt = 0; attempt < 100 && events.length === 0; attempt += 1) {
+      for (
+        let attempt = 0;
+        attempt < 100 && !events.some((event) => event.type === 'permission');
+        attempt += 1
+      ) {
         await Promise.resolve();
       }
       const first = events.find((event) => event.type === 'permission');

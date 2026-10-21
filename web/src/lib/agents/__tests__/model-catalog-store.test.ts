@@ -25,6 +25,8 @@ function agentEntry(id: string, overrides: Record<string, unknown> = {}): Record
 		id,
 		label: id,
 		kind: 'agent',
+		executionPolicy: 'conversation',
+		selectionLabel: 'Model', inputFormatByModel: {},
 		supportsFork: false,
 		supportsForkAtMessage: false,
 		supportsForkWhileRunning: false,
@@ -48,9 +50,30 @@ function catalogBody(agents: unknown[], apiProviders: unknown[] = []): unknown {
 }
 
 describe('ModelCatalogStore', () => {
+	it('retains selection-specific input formats through cold hydration', async () => {
+		localStorage.clear();
+		vi.mocked(clientApi.apiFetch).mockResolvedValue(mockResponse(catalogBody([agentEntry('shell', {
+			executionPolicy: 'literal', inputFormatByModel: { 'notes-markdown': 'markdown' },
+		})])));
+		await createModelCatalogStore().forceRefresh();
+		expect(createModelCatalogStore().getAgent('shell')?.inputFormatByModel).toEqual({ 'notes-markdown': 'markdown' });
+	});
 	beforeEach(() => {
 		localStorage.clear();
 		vi.mocked(clientApi.apiFetch).mockReset();
+	});
+
+	it.each(['local', remoteExecutor.id])('invalidates a recent cache without execution policy on %s', (executorId) => {
+		const cached = {
+			agentModels: { shell: [{ value: 'sh', label: 'Sh' }] },
+			agentMetadata: { shell: agentEntry('shell') }, apiProviderCatalog: [],
+			lastFetchedAt: Date.now(), lastValidatedAt: Date.now(),
+		};
+		localStorage.setItem(executorId === 'local' ? STORAGE_KEY : LOCAL_STORAGE_KEYS.modelCatalogExecutors,
+			JSON.stringify(executorId === 'local' ? cached : { [executorId]: cached }));
+		const catalog = createModelCatalogStore().forExecutor(executorId);
+		expect(catalog.getAgent('shell')).toBeNull();
+		expect(catalog.isStale()).toBe(true);
 	});
 
 	it('isolates identical agent/model identities by executor in requests and persisted catalogs', async () => {
@@ -74,6 +97,41 @@ describe('ModelCatalogStore', () => {
 		expect(restored.forExecutor(remoteExecutor.id).getModels('sample')[0]?.label).toBe('Worker model');
 	});
 
+	describe.each(['local', remoteExecutor.id])('execution metadata on %s', executorId => {
+		it.each(['conversation', 'literal'])('retains %s policy and label across cold hydration', async executionPolicy => {
+			const selectionLabel = executionPolicy === 'literal' ? 'Shell' : 'Model';
+			const entry = agentEntry('sample', { executionPolicy, selectionLabel });
+			vi.mocked(clientApi.apiFetch).mockResolvedValue(mockResponse(catalogBody([entry])));
+			await createModelCatalogStore().forExecutor(executorId).forceRefresh();
+			const restored = createModelCatalogStore().forExecutor(executorId);
+			expect(restored.getAgent('sample')).toMatchObject({ executionPolicy, selectionLabel });
+			expect(restored.isValidated).toBe(true);
+		});
+
+		it.each([
+			{ executionPolicy: undefined }, { executionPolicy: 'unknown' },
+			{ selectionLabel: undefined }, { selectionLabel: '', inputFormatByModel: {} },
+		])('rejects incomplete HTTP and persisted metadata: %j', async missing => {
+			const entry = agentEntry('sample', missing);
+			const cached = { schemaVersion: 2, agentMetadata: { sample: entry },
+				agentModels: { sample: [{ value: 'cached', label: 'Cached' }] }, apiProviderCatalog: [],
+				etag: 'old-etag', lastFetchedAt: Date.now(), lastValidatedAt: Date.now() };
+			localStorage.setItem(executorId === 'local' ? STORAGE_KEY : LOCAL_STORAGE_KEYS.modelCatalogExecutors,
+				JSON.stringify(executorId === 'local' ? cached : { [executorId]: cached }));
+			const catalog = createModelCatalogStore().forExecutor(executorId);
+			expect(catalog.getAgent('sample')).toBeNull();
+			expect(catalog.getModels('sample')).toEqual([]);
+			expect(catalog.isValidated).toBe(false);
+			vi.mocked(clientApi.apiFetch).mockResolvedValue(mockResponse(catalogBody([entry])));
+			await catalog.forceRefresh();
+			expect(catalog.getAgent('sample')).toBeNull();
+			expect(catalog.error).toBe('Model catalog response is invalid');
+			expect(catalog.isValidated).toBe(false);
+			expect(clientApi.apiFetch).toHaveBeenLastCalledWith(executorId === 'local'
+				? '/api/v1/models' : `/api/v1/models?executorId=${executorId}`);
+		});
+	});
+
 	it('fences a pending catalog request when its executor disconnects or is deleted', async () => {
 		const store = createModelCatalogStore();
 		const remote = store.forExecutor(remoteExecutor.id);
@@ -95,7 +153,7 @@ describe('ModelCatalogStore', () => {
 	it('starts empty instead of embedding integration-specific fallbacks', () => {
 		const store = createModelCatalogStore();
 
-		expect(store.getAgents()).toEqual([]);
+		expect(store.getSelectableAgents()).toEqual([]);
 		expect(store.getModels('claude')).toEqual([]);
 		expect(store.supportsFork('claude')).toBe(false);
 		expect(store.supportsSteering('claude')).toBe(false);
@@ -170,10 +228,23 @@ describe('ModelCatalogStore', () => {
 		expect(createModelCatalogStore().forExecutor(remoteExecutor.id).isStale()).toBe(true);
 	});
 
+	it('retains the remote schema and literal policy through reconciliation and cold hydration', async () => {
+		const store = createModelCatalogStore();
+		vi.mocked(clientApi.apiFetch).mockResolvedValue(mockResponse(catalogBody([agentEntry('sample', {
+			executionPolicy: 'literal',
+		})])));
+		await store.forExecutor(remoteExecutor.id).forceRefresh();
+		store.reconcileExecutors([localExecutor, remoteExecutor]);
+		const restored = createModelCatalogStore().forExecutor(remoteExecutor.id);
+		expect(restored.isValidated).toBe(true);
+		expect(restored.getAgent('sample')?.executionPolicy).toBe('literal');
+	});
+
 	it('hydrates models, capabilities, modes, and settings from storage', () => {
 		localStorage.setItem(
 			STORAGE_KEY,
 			JSON.stringify({
+				schemaVersion: 2,
 				agentModels: { sample: [{ value: 'sample-model', label: 'Sample Model' }] },
 				agentMetadata: {
 					sample: agentEntry('sample', {
@@ -241,7 +312,7 @@ describe('ModelCatalogStore', () => {
 		});
 	});
 
-	it('loads the previous catalog schema and validates it against the server', async () => {
+	it('discards the previous catalog schema and validates it against the server', async () => {
 		localStorage.setItem(
 			LEGACY_STORAGE_KEY,
 			JSON.stringify({
@@ -267,7 +338,7 @@ describe('ModelCatalogStore', () => {
 		);
 
 		const store = createModelCatalogStore();
-		expect(store.getDefaultModel('sample')).toBe('old-model');
+		expect(store.getDefaultModel('sample')).toBe('');
 
 		await store.refreshIfStale();
 
@@ -328,6 +399,7 @@ describe('ModelCatalogStore', () => {
 		localStorage.setItem(
 			STORAGE_KEY,
 			JSON.stringify({
+				schemaVersion: 2,
 				agentModels: { sample: [{ value: 'cached', label: 'Cached' }] },
 				agentMetadata: { sample: agentEntry('sample', { defaultModel: 'cached' }) },
 				apiProviderCatalog: [],
@@ -371,6 +443,7 @@ describe('ModelCatalogStore', () => {
 		localStorage.setItem(
 			STORAGE_KEY,
 			JSON.stringify({
+				schemaVersion: 2,
 				agentModels: { sample: [{ value: 'cached', label: 'Cached' }] },
 				agentMetadata: { sample: agentEntry('sample', { defaultModel: 'cached' }) },
 				apiProviderCatalog: [],
@@ -393,6 +466,7 @@ describe('ModelCatalogStore', () => {
 		localStorage.setItem(
 			STORAGE_KEY,
 			JSON.stringify({
+				schemaVersion: 2,
 				agentModels: { stale: [{ value: 'stale', label: 'Stale' }] },
 				agentMetadata: { stale: agentEntry('stale', { defaultModel: 'stale' }) },
 				apiProviderCatalog: [],
@@ -432,7 +506,7 @@ describe('ModelCatalogStore', () => {
 		const store = createModelCatalogStore();
 		await store.forceRefresh();
 
-		expect(store.getAgents()).toEqual(['sample-agent']);
+		expect(store.getSelectableAgents()).toEqual(['sample-agent']);
 		expect(store.getAgent('stale')).toBeNull();
 		expect(store.supportsFork('sample-agent')).toBe(true);
 		expect(store.supportsForkAtMessage('sample-agent')).toBe(true);
@@ -465,6 +539,7 @@ describe('ModelCatalogStore', () => {
 		localStorage.setItem(
 			STORAGE_KEY,
 			JSON.stringify({
+				schemaVersion: 2,
 				agentModels: { sample: [{ value: 'cached', label: 'Cached' }] },
 				agentMetadata: { sample: agentEntry('sample', { defaultModel: 'cached' }) },
 				apiProviderCatalog: [],
@@ -575,6 +650,7 @@ describe('ModelCatalogStore', () => {
 		localStorage.setItem(
 			STORAGE_KEY,
 			JSON.stringify({
+				schemaVersion: 2,
 				agentModels: {
 					sample: [
 						{ value: 'sol', label: 'Sol' },
@@ -636,6 +712,7 @@ describe('ModelCatalogStore', () => {
 		localStorage.setItem(
 			STORAGE_KEY,
 			JSON.stringify({
+				schemaVersion: 2,
 				agentModels: { 'Bad Id': [{ value: 'bad', label: 'Bad' }] },
 				agentMetadata: { 'Bad Id': agentEntry('Bad Id', { defaultModel: 'bad' }) },
 				apiProviderCatalog: [],
@@ -644,7 +721,7 @@ describe('ModelCatalogStore', () => {
 
 		const store = createModelCatalogStore();
 
-		expect(store.getAgents()).toEqual([]);
+		expect(store.getSelectableAgents()).toEqual([]);
 		expect(store.getModels('Bad Id')).toEqual([]);
 	});
 });

@@ -64,6 +64,7 @@ import {
   requiredContent,
   requiredQueueEntryId,
   requiredString,
+  requiredStringContent,
 } from './command-request-validation.js';
 
 export {
@@ -87,6 +88,7 @@ export type CommandErrorCode = Extract<
   | 'QUEUE_ENTRY_IN_FLIGHT'
   | 'QUEUE_ENTRY_REVISION_CONFLICT'
   | 'QUEUE_ENTRY_REORDER_CONFLICT'
+  | 'QUEUE_ATTACHMENTS_FULL'
   | 'QUEUE_PAUSE_CHANGED'
   | 'STEER_NOT_DELIVERED'
   | 'STEER_OUTCOME_UNKNOWN'
@@ -136,6 +138,7 @@ export type CommandErrorCode = Extract<
   | 'SESSION_BUSY'
   | 'REQUEST_NOT_FOUND'
   | 'SERVER_SHUTTING_DOWN'
+  | 'EXECUTOR_UNAVAILABLE'
   | 'INTERNAL_ERROR'
 >;
 
@@ -307,8 +310,14 @@ export interface QueueEntryCreateCommandRequest {
   transcriptViewId: string;
   excludedResendOrdinals?: number[];
   content: string;
+  images?: AgentCommandImage[];
+  expectedModel?: string;
+  expectedAgentId?: string;
+  expectedAgentOwnershipEpoch?: string;
 }
 
+// Replacement edits text only; the entry keeps its attachments, so empty
+// content is valid for an entry that has any.
 export interface QueueEntryReplaceCommandRequest {
   clientRequestId: string;
   chatId: string;
@@ -346,6 +355,12 @@ export interface QueueEntryDeleteResponse extends CommandAcceptedResponse {
   control: ChatExecutionControlState;
 }
 
+// What a steer does when the active turn cannot take it now: `reject` answers
+// STEER_TURN_UNAVAILABLE, and `queue` holds it at the front of the queue until the turn can
+// take it, or runs it as the next turn if no turn does. `queue` keeps earlier queued steers
+// first even when the turn could take a steer now.
+export type SteerUnavailableTurnPolicy = 'reject' | 'queue';
+
 export interface SteerCommandRequest {
   clientRequestId: string;
   clientMessageId: string;
@@ -353,6 +368,7 @@ export interface SteerCommandRequest {
   transcriptViewId: string;
   content: string;
   userMessagePresentation?: UserMessagePresentation;
+  whenTurnUnavailable?: SteerUnavailableTurnPolicy;
 }
 
 export interface SteerCommandResponse extends CommandAcceptedResponse {
@@ -360,8 +376,18 @@ export interface SteerCommandResponse extends CommandAcceptedResponse {
   chatId: string;
   turnId: string;
   parentChat?: ParentChatRef | null;
+  delivery?: never;
 }
 
+export interface QueuedSteerCommandResponse extends CommandAcceptedResponse {
+  commandType: 'steer';
+  chatId: string;
+  delivery: 'queued';
+  entryId: string;
+  control: ChatExecutionControlState;
+}
+
+// Selects any queued text message; content and order revisions fence stale selections.
 export interface QueueEntrySteerCommandRequest {
   clientRequestId: string;
   chatId: string;
@@ -374,6 +400,16 @@ export interface QueueEntrySteerCommandRequest {
 export interface QueueEntrySteerCommandResponse extends SteerCommandResponse {
   serverInstanceId: string;
   control?: ChatExecutionControlState;
+}
+
+// The queued message became a steer entry because the active turn could not take it yet.
+export interface QueuedQueueEntrySteerCommandResponse extends CommandAcceptedResponse {
+  commandType: 'steer';
+  chatId: string;
+  delivery: 'queued';
+  entryId: string;
+  serverInstanceId: string;
+  control: ChatExecutionControlState;
 }
 
 export type SteerDeliveryOutcome = 'not-sent' | 'unknown' | 'accepted';
@@ -517,7 +553,7 @@ export function parseStartChatCommandRequest(value: unknown): StartChatCommandRe
   const parentChatId = optionalChatId(body, 'parentChatId');
   const agentId = requiredString(body, 'agentId');
   const images = optionalImages(body.images);
-  const command = contentOrImages(body, 'command', images).trim();
+  const command = contentOrImages(body, 'command', images);
   const agentSettings = requiredAgentSettings(body.agentSettings, 'agentSettings');
   const userMessagePresentation = parseCommandUserMessagePresentation(body.userMessagePresentation);
   const orderedPreambleIds = optionalOrderedPreambleIds(body.orderedPreambleIds);
@@ -531,7 +567,7 @@ export function parseStartChatCommandRequest(value: unknown): StartChatCommandRe
     chatId,
     ...(parentChatId === undefined ? {} : { parentChatId }),
     agentId,
-    projectPath: requiredString(body, 'projectPath'),
+    projectPath: requiredContent(body, 'projectPath'),
     ...(executorId === undefined ? {} : { executorId }),
     model: requiredString(body, 'model'),
     apiProviderId: optionalNullableString(body, 'apiProviderId'),
@@ -682,13 +718,25 @@ export function parseForkRunCommandRequest(value: unknown): ForkRunCommandReques
 
 export function parseQueueEntryCreateCommandRequest(value: unknown): QueueEntryCreateCommandRequest {
   const body = requestRecord(value);
+  const images = optionalImages(body.images);
+  const content = requiredStringContent(body, 'content');
+  const expectedModel = optionalString(body, 'expectedModel');
+  const expectedAgentId = optionalNonEmptyString(body, 'expectedAgentId');
+  const expectedAgentOwnershipEpoch = optionalNonEmptyString(body, 'expectedAgentOwnershipEpoch');
+  if (!content.trim() && !images?.length) {
+    throw new CommandRequestValidationError('content or images are required');
+  }
   return {
     clientRequestId: requiredCommandCorrelationId(body, 'clientRequestId'),
     clientMessageId: requiredCommandCorrelationId(body, 'clientMessageId'),
     chatId: requiredChatId(body, 'chatId'),
     transcriptViewId: requiredString(body, 'transcriptViewId'),
     ...(optionalResendOrdinals(body.excludedResendOrdinals) ?? {}),
-    content: requiredContent(body, 'content'),
+    content,
+    ...(images === undefined ? {} : { images }),
+    ...(expectedModel === undefined ? {} : { expectedModel }),
+    ...(expectedAgentId === undefined ? {} : { expectedAgentId }),
+    ...(expectedAgentOwnershipEpoch === undefined ? {} : { expectedAgentOwnershipEpoch }),
   };
 }
 
@@ -717,7 +765,7 @@ export function parseQueueEntryReplaceCommandRequest(value: unknown): QueueEntry
     clientRequestId: requiredCommandCorrelationId(body, 'clientRequestId'),
     chatId: requiredChatId(body, 'chatId'),
     entryId: requiredQueueEntryId(body, 'entryId'),
-    content: requiredContent(body, 'content'),
+    content: requiredStringContent(body, 'content'),
     expectedRevision: Number(body.expectedRevision),
   };
 }
@@ -774,6 +822,17 @@ export function parseQueueEntryMoveCommandRequest(value: unknown): QueueEntryMov
 export function parseSteerCommandRequest(value: unknown): SteerCommandRequest {
   const body = requestRecord(value);
   const userMessagePresentation = parseCommandUserMessagePresentation(body.userMessagePresentation);
+  if (
+    body.whenTurnUnavailable !== undefined
+    && body.whenTurnUnavailable !== 'reject'
+    && body.whenTurnUnavailable !== 'queue'
+  ) {
+    throw new CommandRequestValidationError('whenTurnUnavailable must be reject or queue');
+  }
+  // Queued inputs carry no presentation, so a steer that may be queued cannot have one.
+  if (body.whenTurnUnavailable === 'queue' && userMessagePresentation !== undefined) {
+    throw new CommandRequestValidationError('A steer that may be queued cannot set userMessagePresentation');
+  }
   return {
     clientRequestId: requiredCommandCorrelationId(body, 'clientRequestId'),
     clientMessageId: requiredCommandCorrelationId(body, 'clientMessageId'),
@@ -781,6 +840,7 @@ export function parseSteerCommandRequest(value: unknown): SteerCommandRequest {
     transcriptViewId: requiredString(body, 'transcriptViewId'),
     content: requiredContent(body, 'content'),
     ...(userMessagePresentation === undefined ? {} : { userMessagePresentation }),
+    ...(body.whenTurnUnavailable === undefined ? {} : { whenTurnUnavailable: body.whenTurnUnavailable }),
   };
 }
 
@@ -892,10 +952,10 @@ export function parseProjectPathPatchRequest(value: unknown): ProjectPathPatchRe
   if (!isExecutorId(expectedExecutorId)) throw new CommandRequestValidationError('expectedExecutorId is invalid');
   return {
     chatId: requiredChatId(body, 'chatId'),
-    projectPath: requiredString(body, 'projectPath'),
+    projectPath: requiredContent(body, 'projectPath'),
     expectedExecutorId,
     expectedAgentOwnershipEpoch: requiredString(body, 'expectedAgentOwnershipEpoch'),
-    expectedProjectPath: requiredString(body, 'expectedProjectPath'),
+    expectedProjectPath: requiredContent(body, 'expectedProjectPath'),
   };
 }
 

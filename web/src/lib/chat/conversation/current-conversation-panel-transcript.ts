@@ -113,6 +113,13 @@ export class CurrentConversationPanelTranscript implements ActiveTranscriptPort 
 		};
 	}
 
+	getKnownHeadForChat(chatId: string): ChatCursor {
+		const transcript = this.#panelForChat(chatId)?.transcript;
+		if (transcript) return { transcriptViewId: transcript.transcriptViewId, lastOrdinal: transcript.lastOrdinal };
+		const cached = this.transcriptCache.get(chatId);
+		return { transcriptViewId: cached?.transcriptViewId ?? '', lastOrdinal: cached?.lastOrdinal ?? 0 };
+	}
+
 	applyMessages(
 		chatId: string,
 		transcriptViewId: string,
@@ -158,7 +165,13 @@ export class CurrentConversationPanelTranscript implements ActiveTranscriptPort 
 
 	async loadMessages(chatId: string, options?: ChatLoadMessagesOptions): Promise<ChatMessage[]> {
 		const panel = this.#panelForChat(chatId);
-		if (!panel) return this.#fallback.loadMessages(chatId, options);
+		if (!panel) {
+			const messages = await this.#fallback.loadMessages(chatId, options);
+			for (const mounted of this.options.panels.panelsForChat(chatId)) {
+				if (!mounted.transcript.isLoadingMessages) mounted.transcript.installCachedSnapshot(chatId);
+			}
+			return this.#panelForChat(chatId)?.transcript.chatMessages ?? messages;
+		}
 		await this.options.panels.loadChatSnapshot(chatId, options);
 		return this.#panelForChat(chatId)?.transcript.chatMessages ?? panel.transcript.chatMessages;
 	}
@@ -166,6 +179,21 @@ export class CurrentConversationPanelTranscript implements ActiveTranscriptPort 
 	appendLocalNotice(noticeType: LocalNoticeType, content: string): void {
 		const chatId = this.options.getSelectedChatId();
 		if (chatId) this.options.panels.appendLocalNotice(chatId, noticeType, content);
+	}
+
+	async recoverViewReplacement(chatId: string, previousViewId: string): Promise<void> {
+		const currentViewId = this.transcriptCache.get(chatId)?.transcriptViewId;
+		// A delivered replacement or a later view already owns the presentation.
+		if (currentViewId && currentViewId !== previousViewId) return;
+		this.discardChat(chatId);
+		this.options.panels.handleViewReplacement(chatId);
+		this.transcriptCache.remove(chatId);
+		for (const panel of this.options.panels.panelsForChat(chatId)) panel.transcript.clearMessages();
+		if (!this.hasMountedPresentation(chatId)) {
+			if (this.options.getSelectedChatId() !== chatId) return;
+			this.#fallback.activateChat(chatId);
+		}
+		await this.loadMessages(chatId, { purpose: 'activation' });
 	}
 
 	appendLocalNoticeForChat(chatId: string, noticeType: LocalNoticeType, content: string): void {

@@ -1,6 +1,7 @@
 import { isRecord } from './json.js';
 
 export const LOCAL_EXECUTOR_ID = 'local';
+export const LOCAL_EXECUTOR_LABEL = 'Local';
 export type ExecutorId = string;
 export type ExecutorDirection = 'executor-connects' | 'controller-connects';
 
@@ -17,6 +18,11 @@ export function isRemoteExecutorId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value);
 }
 
+export function isExecutorSecret(value: unknown): value is string {
+  // A canonical 32-byte base64url value ends with two zero padding bits.
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u.test(value);
+}
+
 export function isExecutorId(value: unknown): value is string {
   return value === LOCAL_EXECUTOR_ID || isRemoteExecutorId(value);
 }
@@ -27,32 +33,42 @@ export function parseExecutorId(value: unknown): ExecutorId | null {
 
 export type ExecutorSnapshotAvailability = 'ready' | 'reconnecting' | 'offline';
 
+export interface ExecutorBulkStatus {
+  readonly availability: 'connecting' | 'ready' | 'reconnecting' | 'offline';
+  readonly lastError: { readonly code: string; readonly message: string } | null;
+}
+
 export interface ExecutorSnapshot {
   readonly id: string;
   readonly label: string;
   readonly kind: 'local' | 'remote';
   readonly enabled: boolean;
   readonly allowControllerCli: boolean;
+  readonly allowExecutorManagement: boolean;
   readonly direction: ExecutorDirection | null;
   readonly availability: ExecutorSnapshotAvailability;
+  readonly bulk: ExecutorBulkStatus | null;
   readonly instanceId: string | null;
   readonly projectBasePath: string | null;
   readonly lastError: { readonly code: string; readonly message: string } | null;
-  readonly machineServices: {
+  readonly executorServices: {
     readonly files: boolean;
     readonly git: boolean;
     readonly gh: boolean;
     readonly terminals: boolean;
+    /** Whether the executor's file service can create directories. */
+    readonly directoryCreation: boolean;
   };
 }
 
 export type CreateExecutorRequest = {
   readonly label: string;
   readonly allowControllerCli?: boolean;
-  readonly allowInsecureDevelopment?: boolean;
+  readonly allowExecutorManagement?: boolean;
+  readonly noTls?: boolean;
   readonly allowUnverifiedTls?: boolean;
 } & (
-  | { readonly direction: 'executor-connects' }
+  | { readonly direction: 'executor-connects'; readonly advertisedUrl?: string }
   | { readonly direction: 'controller-connects'; readonly connectionUrl: string }
 );
 
@@ -60,17 +76,18 @@ export interface UpdateExecutorRequest {
   readonly label?: string;
   readonly enabled?: boolean;
   readonly allowControllerCli?: boolean;
+  readonly allowExecutorManagement?: boolean;
   readonly connection?: {
     readonly direction: ExecutorDirection;
-    readonly connectionUrl: string;
-    readonly allowInsecureDevelopment: boolean;
+    readonly connectionUrl?: string;
+    readonly noTls: boolean;
     readonly allowUnverifiedTls?: boolean;
   };
 }
 
 export interface ExecutorConnection {
   readonly connectionUrl: string;
-  readonly allowInsecureDevelopment: boolean;
+  readonly noTls: boolean;
   readonly allowUnverifiedTls: boolean;
 }
 
@@ -88,36 +105,43 @@ function isConnectionUrl(value: unknown): value is string {
 
 export function parseCreateExecutorRequest(value: unknown): CreateExecutorRequest | null {
   if (!isRecord(value) || !isLabel(value.label)
+    || value.allowExecutorManagement !== undefined && typeof value.allowExecutorManagement !== 'boolean'
     || value.allowControllerCli !== undefined && typeof value.allowControllerCli !== 'boolean'
-    || value.allowInsecureDevelopment !== undefined && typeof value.allowInsecureDevelopment !== 'boolean'
+    || value.noTls !== undefined && typeof value.noTls !== 'boolean'
     || value.allowUnverifiedTls !== undefined && typeof value.allowUnverifiedTls !== 'boolean') return null;
   const common = { label: value.label.trim(),
+    ...(value.allowExecutorManagement === undefined ? {} : { allowExecutorManagement: value.allowExecutorManagement }),
     ...(value.allowControllerCli === undefined ? {} : { allowControllerCli: value.allowControllerCli }),
-    allowInsecureDevelopment: value.allowInsecureDevelopment, allowUnverifiedTls: value.allowUnverifiedTls };
+    noTls: value.noTls, allowUnverifiedTls: value.allowUnverifiedTls };
   if (value.direction === 'executor-connects' && value.allowUnverifiedTls !== true
-    && hasOnlyKeys(value, ['label', 'direction', 'allowInsecureDevelopment', 'allowUnverifiedTls', 'allowControllerCli'])) {
-    return { ...common, direction: 'executor-connects' };
+    && (value.advertisedUrl === undefined || isConnectionUrl(value.advertisedUrl))
+    && hasOnlyKeys(value, ['label', 'direction', 'advertisedUrl', 'noTls', 'allowUnverifiedTls', 'allowControllerCli', 'allowExecutorManagement'])) {
+    return { ...common, direction: 'executor-connects',
+      ...(value.advertisedUrl === undefined ? {} : { advertisedUrl: value.advertisedUrl as string }) };
   }
   if (value.direction === 'controller-connects' && isConnectionUrl(value.connectionUrl)
-    && hasOnlyKeys(value, ['label', 'direction', 'connectionUrl', 'allowInsecureDevelopment', 'allowUnverifiedTls', 'allowControllerCli'])) {
+    && hasOnlyKeys(value, ['label', 'direction', 'connectionUrl', 'noTls', 'allowUnverifiedTls', 'allowControllerCli', 'allowExecutorManagement'])) {
     return { ...common, direction: 'controller-connects', connectionUrl: value.connectionUrl };
   }
   return null;
 }
 
 export function parseUpdateExecutorRequest(value: unknown): UpdateExecutorRequest | null {
-  if (!isRecord(value) || Object.keys(value).length === 0 || !hasOnlyKeys(value, ['label', 'enabled', 'connection', 'allowControllerCli'])
+  if (!isRecord(value) || Object.keys(value).length === 0 || !hasOnlyKeys(value, ['label', 'enabled', 'connection', 'allowControllerCli', 'allowExecutorManagement'])
+    || value.allowExecutorManagement !== undefined && typeof value.allowExecutorManagement !== 'boolean'
     || value.allowControllerCli !== undefined && typeof value.allowControllerCli !== 'boolean'
     || value.label !== undefined && !isLabel(value.label)
     || value.enabled !== undefined && typeof value.enabled !== 'boolean') return null;
   const connection = value.connection;
   if (connection !== undefined && (!isRecord(connection)
-    || !hasOnlyKeys(connection, ['direction', 'connectionUrl', 'allowInsecureDevelopment', 'allowUnverifiedTls'])
+    || !hasOnlyKeys(connection, ['direction', 'connectionUrl', 'noTls', 'allowUnverifiedTls'])
     || (connection.direction !== 'executor-connects' && connection.direction !== 'controller-connects')
     || connection.allowUnverifiedTls !== undefined && typeof connection.allowUnverifiedTls !== 'boolean'
     || connection.direction === 'executor-connects' && connection.allowUnverifiedTls === true
-    || !isConnectionUrl(connection.connectionUrl) || typeof connection.allowInsecureDevelopment !== 'boolean')) return null;
+    || connection.connectionUrl !== undefined && !isConnectionUrl(connection.connectionUrl)
+    || typeof connection.noTls !== 'boolean')) return null;
   return {
+    ...(value.allowExecutorManagement === undefined ? {} : { allowExecutorManagement: value.allowExecutorManagement as boolean }),
     ...(value.label === undefined ? {} : { label: (value.label as string).trim() }),
     ...(value.enabled === undefined ? {} : { enabled: value.enabled as boolean }),
     ...(value.allowControllerCli === undefined ? {} : { allowControllerCli: value.allowControllerCli as boolean }),
@@ -126,7 +150,8 @@ export function parseUpdateExecutorRequest(value: unknown): UpdateExecutorReques
 }
 
 export function parseExecutorSnapshot(value: unknown): ExecutorSnapshot | null {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['id', 'label', 'kind', 'enabled', 'direction', 'availability', 'instanceId', 'projectBasePath', 'lastError', 'machineServices', 'allowControllerCli'])
+  if (!isRecord(value) || !hasOnlyKeys(value, ['id', 'label', 'kind', 'enabled', 'direction', 'availability', 'bulk', 'instanceId', 'projectBasePath', 'lastError', 'executorServices', 'allowControllerCli', 'allowExecutorManagement'])
+    || typeof value.allowExecutorManagement !== 'boolean'
     || typeof value.allowControllerCli !== 'boolean'
     || !isExecutorId(value.id) || !isLabel(value.label) || typeof value.enabled !== 'boolean'
     || (value.availability !== 'ready' && value.availability !== 'reconnecting' && value.availability !== 'offline')
@@ -135,13 +160,26 @@ export function parseExecutorSnapshot(value: unknown): ExecutorSnapshot | null {
   if (value.id === LOCAL_EXECUTOR_ID
     ? value.kind !== 'local' || value.direction !== null || !value.enabled
     : value.kind !== 'remote' || (value.direction !== 'executor-connects' && value.direction !== 'controller-connects')) return null;
-  const services = value.machineServices;
-  if (!isRecord(services) || !hasOnlyKeys(services, ['files', 'git', 'gh', 'terminals'])
-    || typeof services.files !== 'boolean' || typeof services.git !== 'boolean' || typeof services.gh !== 'boolean' || typeof services.terminals !== 'boolean') return null;
-  const error = value.lastError;
-  if (error !== null && (!isRecord(error) || !hasOnlyKeys(error, ['code', 'message'])
-    || typeof error.code !== 'string' || typeof error.message !== 'string')) return null;
+  const services = value.executorServices;
+  if (!isRecord(services) || !hasOnlyKeys(services, ['files', 'git', 'gh', 'terminals', 'directoryCreation'])
+    || typeof services.files !== 'boolean' || typeof services.git !== 'boolean' || typeof services.gh !== 'boolean' || typeof services.terminals !== 'boolean'
+    || typeof services.directoryCreation !== 'boolean') return null;
+  if (!isExecutorError(value.lastError)) return null;
+  if (value.kind === 'local') {
+    if (value.bulk !== null) return null;
+  } else {
+    const bulk = value.bulk;
+    if (!isRecord(bulk) || !hasOnlyKeys(bulk, ['availability', 'lastError'])
+      || (bulk.availability !== 'connecting' && bulk.availability !== 'ready'
+        && bulk.availability !== 'reconnecting' && bulk.availability !== 'offline')
+      || !isExecutorError(bulk.lastError)) return null;
+  }
   return value as unknown as ExecutorSnapshot;
+}
+
+function isExecutorError(value: unknown): boolean {
+  return value === null || isRecord(value) && hasOnlyKeys(value, ['code', 'message'])
+    && typeof value.code === 'string' && typeof value.message === 'string';
 }
 
 export function parseExecutors(value: unknown): readonly ExecutorSnapshot[] | null {
@@ -155,4 +193,10 @@ export function parseExecutors(value: unknown): readonly ExecutorSnapshot[] | nu
     executors.push(executor);
   }
   return executors;
+}
+
+export function parseExecutorConnection(value: unknown): ExecutorConnection | null {
+  if (!isRecord(value) || !isConnectionUrl(value.connectionUrl)
+    || typeof value.noTls !== 'boolean' || typeof value.allowUnverifiedTls !== 'boolean') return null;
+  return { connectionUrl: value.connectionUrl, noTls: value.noTls, allowUnverifiedTls: value.allowUnverifiedTls };
 }

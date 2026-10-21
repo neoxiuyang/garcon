@@ -80,7 +80,9 @@
 	}
 
 	function handleAuthCodeKeydown(event: KeyboardEvent) {
-		if (event.key === 'Enter') submitAuthCode();
+		if (event.key !== 'Enter') return;
+		event.preventDefault();
+		submitAuthCode();
 	}
 
 	const borderColorClass: Record<AgentId, string> = {
@@ -216,6 +218,9 @@
 									<input
 										class="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-base pointer-fine:text-sm text-foreground"
 										placeholder={m.settings_agents_browser_auth_code_placeholder()}
+										aria-label={m.settings_agents_browser_auth_code_placeholder()}
+										autocomplete="off"
+										spellcheck={false}
 										bind:value={authCode}
 										onkeydown={handleAuthCodeKeydown}
 										disabled={pending}
@@ -227,6 +232,11 @@
 										{m.settings_agents_browser_auth_submit_button()}
 									</Button>
 								</div>
+								{#if pending}
+									<div role="status" class="text-xs text-muted-foreground">
+										{m.settings_agents_browser_auth_completing()}
+									</div>
+								{/if}
 							</div>
 						{/if}
 
@@ -240,13 +250,13 @@
 				{:else if cliOnly}
 					<div class="text-xs text-muted-foreground">
 						{#if auth.authenticated}
-							Authenticated via CLI. To switch accounts, run <code
+							{m.settings_agent_cli_switch_prefix()} <code
 								class="rounded bg-muted px-1 py-0.5 font-mono text-foreground">{loginCommand}</code
-							> in your terminal.
+							> {m.settings_agent_cli_switch_suffix()}
 						{:else}
-							Run <code class="rounded bg-muted px-1 py-0.5 font-mono text-foreground"
+							{m.settings_agent_cli_login_prefix()} <code class="rounded bg-muted px-1 py-0.5 font-mono text-foreground"
 								>{loginCommand}</code
-							> in your terminal to authenticate.
+							> {m.settings_agent_cli_login_suffix()}
 						{/if}
 					</div>
 				{:else if auth.canReauth}
@@ -282,7 +292,7 @@
 				{/if}
 
 				{#if auth.error}
-					<div class="text-sm text-destructive">
+					<div role="alert" class="text-sm text-destructive">
 						{m.settings_agents_error({ error: auth.error })}
 					</div>
 				{/if}

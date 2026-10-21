@@ -10,6 +10,7 @@ import {
 } from '$lib/virt/virtual-list-types.js';
 import {
 	DEFAULT_CHAT_ROW_OVERSCAN,
+	EXECUTOR_HEADER_ROW_HEIGHT,
 	estimateSidebarVirtualRowSize,
 	PROJECT_HEADER_ROW_HEIGHT,
 	type SidebarVirtualRow,
@@ -18,6 +19,7 @@ import {
 interface SidebarVirtualGeometryUpdate {
 	readonly rows: readonly SidebarVirtualRow[];
 	readonly chatItemLayout: ChatItemLayout;
+	readonly showProjectPath: boolean;
 	readonly rowHeight: number | undefined;
 	readonly overscan: number;
 }
@@ -35,6 +37,7 @@ export class SidebarVirtualChatListController {
 	#virt: VirtualListController;
 	#overscan = DEFAULT_CHAT_ROW_OVERSCAN;
 	#lastEstimatedLayout: ChatItemLayout | undefined;
+	#lastShowProjectPath = false;
 
 	constructor() {
 		const getOverscan = () => this.#overscan;
@@ -56,12 +59,15 @@ export class SidebarVirtualChatListController {
 	}
 
 	update(input: SidebarVirtualGeometryUpdate): void {
-		const layoutChanged =
-			this.#lastEstimatedLayout !== undefined && this.#lastEstimatedLayout !== input.chatItemLayout;
+		const sizingOptionsChanged =
+			this.#lastEstimatedLayout !== undefined &&
+			(this.#lastEstimatedLayout !== input.chatItemLayout ||
+				this.#lastShowProjectPath !== input.showProjectPath);
 		this.#lastEstimatedLayout = input.chatItemLayout;
+		this.#lastShowProjectPath = input.showProjectPath;
 		this.#overscan = input.overscan;
 		const normalizedAnchor =
-			layoutChanged && input.rowHeight === undefined ? this.#normalizedAnchor() : null;
+			sizingOptionsChanged && input.rowHeight === undefined ? this.#normalizedAnchor() : null;
 		const result = this.#virt.apply({
 			kind: 'update',
 			keys: input.rows.map((row) => row.key),
@@ -113,11 +119,14 @@ export class SidebarVirtualChatListController {
 	}
 
 	#estimateRow(row: SidebarVirtualRow, input: SidebarVirtualGeometryUpdate): number {
+		if (row.type === 'executor-header') {
+			return EXECUTOR_HEADER_ROW_HEIGHT;
+		}
 		if (row.type === 'project-header' || row.type === 'section-header') {
 			return PROJECT_HEADER_ROW_HEIGHT;
 		}
 		if (input.rowHeight !== undefined) return input.rowHeight;
-		return estimateSidebarVirtualRowSize(row, input.chatItemLayout);
+		return estimateSidebarVirtualRowSize(row, input.chatItemLayout, input.showProjectPath);
 	}
 
 	#currentAnchor(): VirtualMutationAnchor {

@@ -1,0 +1,378 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	AskUserQuestionToolUseMessage,
+	BashToolUseMessage,
+	CursorAskQuestionToolUseMessage,
+	CursorCreatePlanToolUseMessage,
+	ExitPlanModeToolUseMessage,
+	PermissionRequestMessage,
+} from '$shared/chat-types';
+import PermissionRequestRowTestHost from './PermissionRequestRowTestHost.svelte';
+import { localExecutor, remoteExecutor } from '$lib/executors/__tests__/fixtures';
+
+const TS = '2026-07-02T00:00:00.000Z';
+
+function askUserQuestionRequest(): PermissionRequestMessage {
+	return new PermissionRequestMessage(
+		TS,
+		'incarnation-question',
+		new AskUserQuestionToolUseMessage(TS, 'tool-question', undefined, [
+			{
+				id: 'Which mode?',
+				prompt: 'Which mode?',
+				header: 'Mode',
+				options: [
+					{ id: 'Fast', label: 'Fast', description: 'Quick path.' },
+					{
+						id: 'Careful',
+						label: 'Careful',
+						description: 'Detailed path.',
+						preview: '<pre>careful</pre>',
+					},
+				],
+				allowMultiple: false,
+			},
+		]),
+	);
+}
+
+function cursorAskQuestionRequest(): PermissionRequestMessage {
+	return new PermissionRequestMessage(
+		TS,
+		'incarnation-cursor-question',
+		new CursorAskQuestionToolUseMessage(TS, 'tool-cursor-question', 'Choose a mode', [
+			{
+				id: 'mode',
+				prompt: 'Which mode?',
+				options: [{ id: 'agent', label: 'Agent' }],
+			},
+		]),
+	);
+}
+
+describe('PermissionRequestRow', () => {
+	afterEach(() => {
+		cleanup();
+	});
+
+	it('submits generic ask-user-question answers as canonical permission responses', async () => {
+		const onDecision = vi.fn();
+		const request = askUserQuestionRequest();
+
+		render(PermissionRequestRowTestHost, { request, onDecision });
+
+		const submit = screen.getByRole('button', { name: /submit answer/i }) as HTMLButtonElement;
+		expect(submit.disabled).toBe(true);
+		expect(screen.getByText('Mode')).toBeTruthy();
+		expect(screen.getByText('Which mode?')).toBeTruthy();
+
+		await fireEvent.click(screen.getByRole('radio', { name: /Careful/ }));
+
+		expect(submit.disabled).toBe(false);
+		expect(screen.getByText('<pre>careful</pre>')).toBeTruthy();
+
+		await fireEvent.click(submit);
+
+		expect(onDecision).toHaveBeenCalledWith('incarnation-question', {
+			allow: true,
+			response: {
+				type: 'ask-user-question-response',
+				outcome: 'answered',
+				answers: [{ questionId: 'Which mode?', selectedOptionIds: ['Careful'] }],
+			},
+		});
+	});
+
+	it('submits Cursor question answers through the provider-neutral permission response', async () => {
+		const onDecision = vi.fn();
+		render(PermissionRequestRowTestHost, { request: cursorAskQuestionRequest(), onDecision });
+
+		await fireEvent.click(screen.getByRole('radio', { name: /Agent/ }));
+		await fireEvent.click(screen.getByRole('button', { name: /submit answer/i }));
+
+		expect(onDecision).toHaveBeenCalledWith('incarnation-cursor-question', {
+			allow: true,
+			response: {
+				type: 'ask-user-question-response',
+				outcome: 'answered',
+				answers: [{ questionId: 'mode', selectedOptionIds: ['agent'] }],
+			},
+		});
+	});
+
+	it('renders resolved generic ask-user-question answers as selected read-only options', () => {
+		const onDecision = vi.fn();
+		const request = askUserQuestionRequest();
+
+		render(PermissionRequestRowTestHost, {
+			request,
+			onDecision,
+			terminal: {
+				permissionOccurrenceId: 'incarnation-question',
+				state: 'resolved',
+				allowed: true,
+				selectedQuestionOptions: { 'Which mode?': ['Careful'] },
+			},
+		});
+
+		const fast = screen.getByRole('radio', { name: /Fast/ }) as HTMLInputElement;
+		const careful = screen.getByRole('radio', { name: /Careful/ }) as HTMLInputElement;
+
+		expect(screen.getByText('Question answered')).toBeTruthy();
+		expect(fast.checked).toBe(false);
+		expect(careful.checked).toBe(true);
+		expect(fast.disabled).toBe(true);
+		expect(careful.disabled).toBe(true);
+		expect(screen.queryByRole('button', { name: /submit answer/i })).toBeNull();
+		expect(onDecision).not.toHaveBeenCalled();
+	});
+
+	it('renders skipped generic ask-user-question history as read-only unanswered options', () => {
+		const onDecision = vi.fn();
+		const request = askUserQuestionRequest();
+
+		render(PermissionRequestRowTestHost, {
+			request,
+			onDecision,
+			terminal: {
+				permissionOccurrenceId: 'incarnation-question',
+				state: 'resolved',
+				allowed: false,
+				reason: 'The user did not answer the questions.',
+			},
+		});
+
+		const fast = screen.getByRole('radio', { name: /Fast/ }) as HTMLInputElement;
+		const careful = screen.getByRole('radio', { name: /Careful/ }) as HTMLInputElement;
+
+		expect(screen.getByText('Question skipped')).toBeTruthy();
+		expect(fast.checked).toBe(false);
+		expect(careful.checked).toBe(false);
+		expect(fast.disabled).toBe(true);
+		expect(careful.disabled).toBe(true);
+		expect(screen.queryByRole('button', { name: /skip/i })).toBeNull();
+		expect(onDecision).not.toHaveBeenCalled();
+	});
+
+	it('reports immutable controlled drafts without losing the caller-owned value', async () => {
+		const onDraftChange = vi.fn();
+		const draft = { selectedQuestionOptions: {}, rawInputOpen: false };
+		render(PermissionRequestRowTestHost, {
+			request: askUserQuestionRequest(),
+			onDecision: vi.fn(),
+			draft,
+			onDraftChange,
+		});
+
+		await fireEvent.click(screen.getByRole('radio', { name: /Careful/ }));
+		expect(onDraftChange).toHaveBeenCalledWith({
+			selectedQuestionOptions: { 'Which mode?': ['Careful'] },
+			rawInputOpen: false,
+		});
+		expect(draft).toEqual({ selectedQuestionOptions: {}, rawInputOpen: false });
+	});
+
+	it('resolves explicit chat links without autolinking bare IDs in permission plans', () => {
+		const chatId = '1788592720180699';
+		const request = new PermissionRequestMessage(
+			TS,
+			'incarnation-plan',
+			new ExitPlanModeToolUseMessage(TS, 'tool-plan', `${chatId} [Open target](/chat/${chatId})`),
+		);
+		const { container } = render(PermissionRequestRowTestHost, {
+			request,
+			onDecision: vi.fn(),
+			chatTitles: { [chatId]: 'Target chat' },
+			chatContext: { chatId: 'chat-1', projectPath: '/workspace/project' },
+		});
+
+		expect(screen.getByRole('link', { name: 'Open target' })).toBeTruthy();
+		expect(container.querySelectorAll('[data-chat-reference-id]')).toHaveLength(1);
+	});
+
+	it('reports unavailable remote plan files without opening Local', async () => {
+		const onFileOpen = vi.fn();
+		const request = new PermissionRequestMessage(
+			TS, 'permission-plan',
+			new ExitPlanModeToolUseMessage(TS, 'tool-plan', '[Plan file](plan.md)'),
+		);
+		render(PermissionRequestRowTestHost, {
+			request, onDecision: vi.fn(), onFileOpen,
+			chatContext: {
+				chatId: 'remote-chat', executorId: remoteExecutor.id, projectPath: '/worker/project',
+			},
+			executors: [localExecutor, { ...remoteExecutor, availability: 'offline' }],
+		});
+		await fireEvent.click(screen.getByRole('link', { name: 'Plan file' }));
+		expect(onFileOpen).not.toHaveBeenCalled();
+		expect(screen.getByText('Files are unavailable on this executor.')).toBeTruthy();
+	});
+
+	it('resolves plan file links on the panel executor rather than the selected Local chat', async () => {
+		const onFileOpen = vi.fn();
+		const request = new PermissionRequestMessage(
+			TS,
+			'permission-plan',
+			new ExitPlanModeToolUseMessage(TS, 'tool-plan', '[Plan file](plan.md)'),
+		);
+		render(PermissionRequestRowTestHost, {
+			request,
+			onDecision: vi.fn(),
+			onFileOpen,
+			chatContext: {
+				chatId: 'remote-chat',
+				executorId: remoteExecutor.id,
+				projectPath: '/worker/project',
+			},
+			executors: [
+				localExecutor,
+				{ ...remoteExecutor, executorServices: { files: true, git: false, gh: false, terminals: false, directoryCreation: true } },
+			],
+		});
+		await fireEvent.click(screen.getByRole('link', { name: 'Plan file' }));
+		expect(onFileOpen).toHaveBeenCalledWith(
+			expect.objectContaining({
+				executorId: remoteExecutor.id,
+				fileRootPath: '/worker',
+				relativePath: 'project/plan.md',
+			}),
+		);
+	});
+
+	it('holds answers while the chat executor reconnects', async () => {
+		const onDecision = vi.fn();
+		render(PermissionRequestRowTestHost, {
+			request: new PermissionRequestMessage(
+				TS,
+				'permission-bash',
+				new BashToolUseMessage(TS, 'tool-bash', 'pwd'),
+			),
+			onDecision,
+			chatContext: {
+				chatId: 'remote-chat',
+				executorId: remoteExecutor.id,
+				projectPath: '/worker/project',
+			},
+			executors: [localExecutor, { ...remoteExecutor, availability: 'reconnecting' }],
+		});
+
+		const allow = screen.getByRole('button', { name: /allow once/i }) as HTMLButtonElement;
+		const deny = screen.getByRole('button', { name: /deny/i }) as HTMLButtonElement;
+		expect(allow.disabled).toBe(true);
+		expect(deny.disabled).toBe(true);
+		expect(
+			screen.getByText('Waiting for the executor to reconnect before this can be answered.'),
+		).toBeTruthy();
+		await fireEvent.click(allow);
+		expect(onDecision).not.toHaveBeenCalled();
+	});
+
+	it("shows the agent's reason for a tool permission request", () => {
+		const reason =
+			'Dangerous rm operation on possibly-empty variable path: $D/* in `rm -rf $D/*` (rewrite it as "${D:?}"/* or use a literal path)';
+		render(PermissionRequestRowTestHost, {
+			request: new PermissionRequestMessage(
+				TS,
+				'permission-bash',
+				new BashToolUseMessage(TS, 'tool-bash', 'rm -rf $D/*'),
+				reason,
+			),
+			onDecision: vi.fn(),
+		});
+
+		const shown = document.querySelector('[data-permission-reason]');
+		expect(shown?.textContent).toContain("Agent's reason:");
+		expect(shown?.textContent).toContain(reason);
+		expect(screen.getByRole('button', { name: /allow once/i })).toBeTruthy();
+	});
+
+	it.each([
+		new ExitPlanModeToolUseMessage(TS, 'tool-plan', 'Proposed plan'),
+		askUserQuestionRequest().requestedTool,
+		cursorAskQuestionRequest().requestedTool,
+		new CursorCreatePlanToolUseMessage(TS, 'tool-cursor-plan', 'Proposed plan'),
+	])('shows the reason in pending and resolved $type cards as plain text', async (requestedTool) => {
+		const reason = 'Review <b>the proposed action</b> before continuing.';
+		const request = new PermissionRequestMessage(TS, 'permission-specialized', requestedTool, reason);
+		const { container, rerender } = render(PermissionRequestRowTestHost, {
+			request,
+			onDecision: vi.fn(),
+		});
+
+		const pendingReason = container.querySelector('[data-permission-reason]');
+		expect(pendingReason?.textContent).toContain(reason);
+		expect(pendingReason?.querySelector('b')).toBeNull();
+
+		await rerender({
+			terminal: {
+				permissionOccurrenceId: request.permissionOccurrenceId,
+				state: 'resolved',
+				allowed: true,
+			},
+		});
+		const historicalReason = container.querySelector('[data-permission-reason]');
+		expect(historicalReason?.textContent).toContain(reason);
+		expect(historicalReason?.querySelector('b')).toBeNull();
+	});
+
+	it('omits the reason line when the agent gives none', () => {
+		render(PermissionRequestRowTestHost, {
+			request: new PermissionRequestMessage(
+				TS,
+				'permission-bash',
+				new BashToolUseMessage(TS, 'tool-bash', 'pwd'),
+			),
+			onDecision: vi.fn(),
+		});
+
+		expect(document.querySelector('[data-permission-reason]')).toBeNull();
+	});
+
+	it('accepts answers before the executor list has loaded', () => {
+		render(PermissionRequestRowTestHost, {
+			request: new PermissionRequestMessage(
+				TS,
+				'permission-bash',
+				new BashToolUseMessage(TS, 'tool-bash', 'pwd'),
+			),
+			onDecision: vi.fn(),
+			chatContext: {
+				chatId: 'remote-chat',
+				executorId: remoteExecutor.id,
+				projectPath: '/worker/project',
+			},
+			executors: null,
+		});
+
+		expect(screen.getByRole<HTMLButtonElement>('button', { name: /allow once/i }).disabled).toBe(false);
+		expect(
+			screen.queryByText('Waiting for the executor to reconnect before this can be answered.'),
+		).toBeNull();
+	});
+
+	it('keeps moving a plan to a new chat available while the chat executor reconnects', () => {
+		render(PermissionRequestRowTestHost, {
+			request: new PermissionRequestMessage(
+				TS,
+				'permission-plan',
+				new ExitPlanModeToolUseMessage(TS, 'tool-plan', 'Synthetic plan'),
+			),
+			onDecision: vi.fn(),
+			chatContext: {
+				chatId: 'remote-chat',
+				executorId: remoteExecutor.id,
+				projectPath: '/worker/project',
+			},
+			executors: [localExecutor, { ...remoteExecutor, availability: 'reconnecting' }],
+		});
+
+		expect(
+			screen.getByRole<HTMLButtonElement>('button', { name: 'Yes, new session + bypass' }).disabled,
+		).toBe(false);
+		expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Yes, bypass permissions' }).disabled).toBe(
+			true,
+		);
+		expect(screen.getByRole<HTMLButtonElement>('button', { name: /deny/i }).disabled).toBe(true);
+	});
+});

@@ -2,6 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
 import { ChatExecutionCoordinator } from '../chat-execution-coordinator.js';
 import { InMemoryChatExecutionControlRepository } from '../chat-execution-control-repository.ts';
 import { DomainError, ProjectUnavailableError } from '../../../common/domain-error.ts';
+import { INTERACTIVE_EXECUTOR_WAIT_MS } from '../../../common/interactive-deadline.ts';
+import { KeyedPromiseLock } from '../../../common/keyed-lock.js';
+import { AgentCommandRejections } from '../../chats/agent-command-rejections.js';
+import { DEFAULT_REMOTE_FEATURE_SETTINGS } from '../../../../common/settings.js';
+import { TicketCommandController } from '../../tickets/command-controller.js';
+import { CHAT_ID, VIEW_ID, ticketFixture } from '../../tickets/__tests__/fixture.js';
 
 function deferred() {
   let resolve;
@@ -65,8 +71,10 @@ function createFixture(overrides = {}) {
   const projectAdmission = overrides.projectAdmission ?? {
     assertAvailable: mock(async () => undefined),
   };
+  const attachmentAdmission = overrides.attachmentAdmission ?? {
+    assertSupported: mock(() => undefined),
+  };
   const coordinator = new ChatExecutionCoordinator(
-    '/unused',
     turnRunner,
     projection,
     overrides.getDrainOptions ?? (() => ({
@@ -79,12 +87,23 @@ function createFixture(overrides = {}) {
       ?? new InMemoryChatExecutionControlRepository('server-instance-test'),
     {
       projectAdmission,
+      attachmentAdmission,
+      executionPolicy: overrides.executionPolicy,
+      workingDirectorySettlement: overrides.workingDirectorySettlement,
       unsettledQueueReceiptKeys: () => new Set(),
       appendControlReceipt,
       isControlInputViewCurrent: overrides.isControlInputViewCurrent ?? (() => true),
     },
   );
-  return { coordinator, events, projection, turnRunner, appendControlReceipt, projectAdmission };
+  return {
+    coordinator,
+    events,
+    projection,
+    turnRunner,
+    appendControlReceipt,
+    projectAdmission,
+    attachmentAdmission,
+  };
 }
 
 describe('ChatExecutionCoordinator', () => {
@@ -96,6 +115,93 @@ describe('ChatExecutionCoordinator', () => {
 
   afterEach(async () => {
     coordinator.beginShutdown();
+  });
+
+  it('retains a committed terminal owner across Stop and interrupt-and-send while cwd settles', async () => {
+    const inspection = deferred();
+    const fixture = createFixture({
+      executionPolicy: () => 'literal',
+      workingDirectorySettlement: { settle: mock(() => inspection.promise) },
+    });
+    coordinator = fixture.coordinator;
+    const reservation = coordinator.reserveDirectTurn('chat-1', { turnId: 'command-1' });
+    await coordinator.runReservedTurn(reservation, 'cd next', { turnId: 'command-1' });
+    coordinator.markRunTerminalCommitted('chat-1', 'command-1');
+    const settling = coordinator.onAgentTurnTerminal('chat-1', { turnId: 'command-1' });
+    await coordinator.createChatQueueEntry('chat-1', 'pwd');
+    expect(await coordinator.interruptActiveTurn('chat-1')).toBe('already-idle');
+    expect((await coordinator.stopActiveTurn('chat-1')).outcome).toBe('already-idle');
+    expect(coordinator.ownsExecution('chat-1')).toBe(true);
+    expect(fixture.turnRunner.abortSession).not.toHaveBeenCalled();
+    expect(fixture.turnRunner.runAgentTurn).toHaveBeenCalledTimes(1);
+    inspection.resolve({ kind: 'settled' });
+    await settling;
+    expect(coordinator.ownsExecution('chat-1')).toBe(false);
+    expect((await coordinator.readChatExecutionControl('chat-1')).entries).toHaveLength(1);
+  });
+
+  it.each(['failed', 'cwd-failed', 'cwd-threw'])('pauses waiting literal work after a direct %s terminal', async (failure) => {
+    const fixture = createFixture({
+      executionPolicy: () => 'literal',
+      workingDirectorySettlement: { settle: async () => {
+        if (failure === 'cwd-threw') throw new Error('Unexpected settlement failure');
+        return failure === 'cwd-failed' ? { kind: 'failed', message: 'Cwd persistence failed' } : { kind: 'settled' };
+      } },
+    });
+    coordinator = fixture.coordinator;
+    const reservation = coordinator.reserveDirectTurn('chat-1', { turnId: 'command-1' });
+    await coordinator.runReservedTurn(reservation, 'false', { turnId: 'command-1' });
+    await coordinator.createChatQueueEntry('chat-1', 'pending');
+    coordinator.markRunTerminalCommitted('chat-1', 'command-1');
+    await coordinator.onAgentTurnTerminal('chat-1', { turnId: 'command-1' }, failure === 'failed' ? 'failed' : 'finished');
+    await coordinator.checkChatIdle('chat-1');
+    const control = await coordinator.readChatExecutionControl('chat-1');
+    expect(control.pause).toMatchObject({ kind: 'turn-failed', turnId: 'command-1' });
+    expect(control.entries).toHaveLength(1);
+    expect(fixture.turnRunner.runAgentTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('pauses literal work when direct admission fails before a terminal exists', async () => {
+    const admission = deferred();
+    const fixture = createFixture({ executionPolicy: () => 'literal', turnRunner: { runAgentTurn: () => admission.promise } });
+    coordinator = fixture.coordinator;
+    const reservation = coordinator.reserveDirectTurn('chat-1', { turnId: 'command-1' });
+    const running = coordinator.runReservedTurn(reservation, 'command', { turnId: 'command-1' }).catch(error => error);
+    await coordinator.createChatQueueEntry('chat-1', 'pending');
+    admission.reject(new Error('Unavailable executable'));
+    expect(await running).toBeInstanceOf(Error);
+    expect((await coordinator.readChatExecutionControl('chat-1')).pause).toMatchObject({ kind: 'turn-failed' });
+  });
+
+  it('admits server control input on literal targets', async () => {
+    const fixture = createFixture({ executionPolicy: () => 'literal' });
+    coordinator = fixture.coordinator;
+    const signal = new AbortController().signal;
+    expect(await coordinator.offerServerControlInput('chat-1', interAgentInput('printf scheduled'), signal, null)).toEqual({ kind: 'queued' });
+    await waitFor(() => fixture.turnRunner.runAgentTurn.mock.calls.length === 1);
+    expect(fixture.appendControlReceipt).toHaveBeenCalled();
+  });
+
+  it.each([false, true])('releases direct ownership after startup compensation removes the chat (terminal committed: %s)', async (terminalCommitted) => {
+    let exists = true;
+    const fixture = createFixture({
+      chatExists: () => exists,
+      executionPolicy: () => {
+        if (!exists) throw new Error('Session not initialized');
+        return 'literal';
+      },
+      turnRunner: { runAgentTurn: async () => {
+        if (terminalCommitted) coordinator.markRunTerminalCommitted('chat-1', 'command-1');
+        exists = false;
+        throw new Error('Session limit reached');
+      } },
+    });
+    coordinator = fixture.coordinator;
+    const reservation = coordinator.reserveDirectTurn('chat-1', { turnId: 'command-1' });
+    await expect(coordinator.runReservedTurn(reservation, 'command', { turnId: 'command-1' }))
+      .rejects.toThrow('Session limit reached');
+    expect(coordinator.ownsExecution('chat-1')).toBe(false);
+    await coordinator.waitForExecutionOwners();
   });
 
   it('stops a startup before a provider run exists and fences its late completion from a successor', async () => {
@@ -187,6 +293,25 @@ describe('ChatExecutionCoordinator', () => {
     expect(fixture.projection.admitQueuedInput).toHaveBeenCalledTimes(1);
     expect(fixture.turnRunner.runAgentTurn).not.toHaveBeenCalled();
     expect((await coordinator.readChatExecutionControl('chat-1')).entries).toEqual([]);
+  });
+
+  it('admits queued schedules under the current execution policy', async () => {
+    let policy = 'conversation';
+    const fixture = createFixture({ executionPolicy: () => policy });
+    coordinator = fixture.coordinator;
+    const snapshot = coordinator.reserveTranscriptSnapshot('chat-1');
+    await coordinator.enqueueAccepted({
+      command: { key: 'schedule-command', chatId: 'chat-1', clientRequestId: 'schedule-request', entryId: 'schedule-entry' },
+      content: 'printf scheduled', images: [],
+      clientMessageId: 'schedule-input', transcriptViewId: 'view-1',
+      admissionDeadline: null, settlement: { settleQueueMutation: mock(async () => undefined) },
+    });
+    policy = 'literal';
+    await coordinator.releaseTranscriptSnapshot(snapshot);
+    await coordinator.triggerDrain('chat-1');
+    await waitFor(() => fixture.turnRunner.runAgentTurn.mock.calls.length === 1);
+    expect(fixture.projection.admitQueuedInput).toHaveBeenCalled();
+    expect(fixture.turnRunner.runAgentTurn).toHaveBeenCalled();
   });
 
   it('does not restore a committed queue input when provider dispatch fails', async () => {
@@ -384,6 +509,72 @@ describe('ChatExecutionCoordinator', () => {
     await coordinator.releaseDirectTurn(successor);
   });
 
+  it('offers server control input and returns a running turn it did not reach without waiting for it', async () => {
+    const fixture = createFixture();
+    coordinator = fixture.coordinator;
+    const reservation = coordinator.reserveDirectTurn('chat-1', { turnId: 'turn-1' });
+
+    const offer = await coordinator.offerServerControlInput('chat-1', interAgentInput(), new AbortController().signal);
+
+    expect(offer.kind).toBe('after-turn');
+    expect((await coordinator.readChatExecutionControl('chat-1')).controlEntries).toEqual([]);
+    let settled = false;
+    void offer.turnSettled.then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    await coordinator.releaseDirectTurn(reservation);
+    await offer.turnSettled;
+    const successor = coordinator.reserveDirectTurn('chat-1', { turnId: 'turn-2' });
+    await expect(coordinator.queueServerControlInput('chat-1', interAgentInput(), new AbortController().signal))
+      .resolves.toBe('queued');
+    expect((await coordinator.readChatExecutionControl('chat-1')).controlEntries).toHaveLength(1);
+    expect(fixture.turnRunner.steerInput).not.toHaveBeenCalled();
+    await coordinator.releaseDirectTurn(successor);
+  });
+
+  // A steer waits for a reconnecting executor within one interactive deadline, from
+  // capturing its target to delivering the input.
+  it('captures and steers server control input within one interactive deadline', async () => {
+    const fixture = createFixture({ turnRunner: {
+      captureSteerTarget: mock(async () => ({ providerTurnId: 'provider-turn-1' })),
+      steerInput: mock(async (_chatId, _input, _options, _target, prepareDelivery) => {
+        await prepareDelivery();
+        return { kind: 'accepted' };
+      }),
+    } });
+    coordinator = fixture.coordinator;
+    const reservation = coordinator.reserveDirectTurn('chat-1', { turnId: 'turn-1' });
+    const deadline = performance.now() + INTERACTIVE_EXECUTOR_WAIT_MS;
+
+    await expect(coordinator.offerServerControlInput('chat-1', interAgentInput(), new AbortController().signal, deadline))
+      .resolves.toEqual({ kind: 'delivered' });
+
+    expect(fixture.turnRunner.captureSteerTarget.mock.calls[0][1]).toBe(deadline);
+    expect(fixture.turnRunner.steerInput.mock.calls[0][5]).toBe(deadline);
+    await coordinator.releaseDirectTurn(reservation);
+  });
+
+  // Replies to agent commands hold no chat lock, so their steers keep the calls'
+  // own deadlines instead of the interactive one.
+  it('steers background server control input without an interactive deadline', async () => {
+    const fixture = createFixture({ turnRunner: {
+      captureSteerTarget: mock(async () => ({ providerTurnId: 'provider-turn-1' })),
+      steerInput: mock(async (_chatId, _input, _options, _target, prepareDelivery) => {
+        await prepareDelivery();
+        return { kind: 'accepted' };
+      }),
+    } });
+    coordinator = fixture.coordinator;
+    const reservation = coordinator.reserveDirectTurn('chat-1', { turnId: 'turn-1' });
+
+    await expect(coordinator.deliverServerControlInput('chat-1', interAgentInput(), new AbortController().signal))
+      .resolves.toBe('delivered');
+
+    expect(fixture.turnRunner.captureSteerTarget).toHaveBeenCalledWith('chat-1', null);
+    expect(fixture.turnRunner.steerInput.mock.calls[0][5]).toBeNull();
+    await coordinator.releaseDirectTurn(reservation);
+  });
+
   for (const failureAt of ['capture', 'dispatch']) {
     it(`queues server control after unavailable ${failureAt} and exact-attempt settlement`, async () => {
       const unavailable = new DomainError('EXECUTOR_UNAVAILABLE', 'Node reconnecting', 503);
@@ -510,6 +701,85 @@ describe('ChatExecutionCoordinator', () => {
 
     expect(fixture.turnRunner.runAgentTurn).not.toHaveBeenCalled();
     await coordinator.releaseDirectTurn(reservation);
+  });
+
+  it.each(['rejection', 'result'])('queues ticket %s even when the active turn would acknowledge but not sample a steer', async (kind) => {
+    const tickets = ticketFixture();
+    const sourceTurn = deferred();
+    const controlTurn = deferred();
+    const repository = new InMemoryChatExecutionControlRepository('server-instance-test');
+    const fixture = createFixture({
+      controlRepository: repository,
+      turnRunner: {
+        runAgentTurn: mock((_chatId, content) => content === 'original input' ? sourceTurn.promise : controlTurn.promise),
+        captureSteerTarget: mock(() => ({ providerTurnId: 'provider-turn-1' })),
+        steerInput: mock(async (_chatId, _content, _options, _target, prepare) => {
+          await prepare();
+          return { kind: 'accepted' };
+        }),
+      },
+    });
+    coordinator = fixture.coordinator;
+    const context = {
+      execution: coordinator,
+      registry: { getChat: () => ({}) },
+      notices: { existingCurrentView: () => ({ viewId: VIEW_ID }), appendNotice: mock(() => {}) },
+      chatMutationLock: new KeyedPromiseLock(),
+      isEnabled: () => true,
+    };
+    const rejections = new AgentCommandRejections({
+      ...context,
+      getSettings: () => DEFAULT_REMOTE_FEATURE_SETTINGS.agentCommands,
+    });
+    const commands = new TicketCommandController({
+      ...context, tickets,
+      resolveProject: async () => ({ project: 'Synthetic project', kind: 'folder' }),
+    });
+    try {
+      const reservation = coordinator.reserveDirectTurn(CHAT_ID, { turnId: 'source-turn' });
+      const running = coordinator.runReservedTurn(reservation, 'original input', { turnId: 'source-turn' });
+      if (kind === 'rejection') {
+        rejections.reject({ chatId: CHAT_ID, viewId: VIEW_ID, noticeOrdinal: 2 },
+          [{ command: 'ticket-create', reason: 'malformed', edge: 'leading' }]);
+      } else {
+        commands.request({ chatId: CHAT_ID, viewId: VIEW_ID, requestOrdinal: 1,
+          runId: 'source-turn', at: '2026-01-01T00:00:00.000Z' }, { payload: { action: 'list', query: {} } });
+      }
+      await waitFor(() => repository.load(CHAT_ID).controlEntries.length > 0
+        || fixture.turnRunner.steerInput.mock.calls.length > 0);
+      expect(fixture.turnRunner.steerInput).not.toHaveBeenCalled();
+      const pending = repository.load(CHAT_ID).controlEntries;
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({ transcriptViewId: VIEW_ID, receipt: null });
+      expect(pending[0].content).toContain(kind === 'rejection' ? '<garcon-command-rejected' : '<garcon-ticket-list-result');
+      expect(fixture.turnRunner.runAgentTurn).toHaveBeenCalledTimes(1);
+
+      sourceTurn.resolve();
+      await running;
+      await coordinator.onAgentTurnTerminal(CHAT_ID, { turnId: 'source-turn' });
+      const drain = coordinator.checkChatIdle(CHAT_ID);
+      await waitFor(() => fixture.turnRunner.runAgentTurn.mock.calls.length === 2);
+      const [chatId, content, options] = fixture.turnRunner.runAgentTurn.mock.calls[1];
+      expect(chatId).toBe(CHAT_ID);
+      expect(content).toBe(pending[0].content);
+      expect(options.transcriptViewId).toBe(VIEW_ID);
+      expect(fixture.projection.admitInput).not.toHaveBeenCalled();
+      expect(fixture.projection.admitQueuedInput).not.toHaveBeenCalled();
+      expect(repository.load(CHAT_ID).controlEntries).toEqual([]);
+      expect(repository.load(CHAT_ID).entries).toEqual([]);
+      await coordinator.onAgentTurnTerminal(CHAT_ID, { turnId: options.turnId });
+      controlTurn.resolve();
+      await drain;
+      await coordinator.waitForDispatches();
+      expect(fixture.turnRunner.runAgentTurn).toHaveBeenCalledTimes(2);
+    } finally {
+      rejections.shutdown();
+      commands.shutdown();
+      sourceTurn.resolve();
+      controlTurn.resolve();
+      coordinator.beginShutdown();
+      tickets.cleanup();
+    }
   });
 
   it('steers inter-agent control input to the active target before queue admission', async () => {
@@ -992,6 +1262,68 @@ describe('ChatExecutionCoordinator', () => {
     expect(fixture.turnRunner.steerInput).toHaveBeenCalledTimes(1);
     expect(fixture.turnRunner.runAgentTurn).not.toHaveBeenCalled();
     expect(coordinator.ownsExecution('chat-1')).toBe(false);
+  });
+
+  it('runs a queued steer as the next turn when no turn is running', async () => {
+    const fixture = createFixture();
+    coordinator = fixture.coordinator;
+    const settlement = {
+      settleQueueMutation: mock(async () => undefined),
+      settleSteerFailure: mock(async () => undefined),
+    };
+
+    await coordinator.enqueueAcceptedSteer({
+      command: { key: 'steer-command', chatId: 'chat-1', clientRequestId: 'steer-request', entryId: 'steer-1' },
+      content: 'guidance after the turn',
+      clientMessageId: 'message-steer',
+      transcriptViewId: 'view-1',
+      settlement,
+    });
+    await waitFor(() => fixture.turnRunner.runAgentTurn.mock.calls.length === 1);
+
+    expect(fixture.turnRunner.runAgentTurn.mock.calls[0][1]).toBe('guidance after the turn');
+    expect(fixture.turnRunner.runAgentTurn.mock.calls[0][2]).toMatchObject({
+      clientMessageId: 'message-steer',
+      transcriptViewId: 'view-1',
+    });
+    expect(fixture.turnRunner.steerInput).not.toHaveBeenCalled();
+  });
+
+  it('steers a queued steer into the active turn once its run reports that it can take it', async () => {
+    let providerTarget = null;
+    const fixture = createFixture({
+      turnRunner: {
+        captureSteerTarget: mock(async () => providerTarget),
+        steerInput: mock(async (_chatId, _content, _options, _target, prepareDelivery) => {
+          await prepareDelivery();
+          return { kind: 'accepted' };
+        }),
+      },
+    });
+    coordinator = fixture.coordinator;
+    coordinator.reserveDirectTurn('chat-1', { turnId: 'turn-1' });
+    const settlement = {
+      settleQueueMutation: mock(async () => undefined),
+      settleSteerFailure: mock(async () => undefined),
+    };
+
+    await coordinator.enqueueAcceptedSteer({
+      command: { key: 'steer-command', chatId: 'chat-1', clientRequestId: 'steer-request', entryId: 'steer-1' },
+      content: 'early guidance',
+      clientMessageId: 'message-steer',
+      transcriptViewId: 'view-1',
+      settlement,
+    });
+    await coordinator.waitForDispatches();
+    expect(fixture.turnRunner.steerInput).not.toHaveBeenCalled();
+
+    providerTarget = {};
+    coordinator.retryQueuedSteers('chat-1');
+    await coordinator.waitForDispatches();
+
+    expect(fixture.turnRunner.steerInput.mock.calls[0][1]).toBe('early guidance');
+    expect((await coordinator.readChatExecutionControl('chat-1')).entries).toEqual([]);
+    expect(fixture.turnRunner.runAgentTurn).not.toHaveBeenCalled();
   });
 
   it('treats an accepted queued steer without preparation as an unknown outcome', async () => {

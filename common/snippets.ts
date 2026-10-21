@@ -1,6 +1,8 @@
 import { parseChatId } from './chat-id.js';
 import {
   CHAT_ID_TEMPLATE_TOKEN,
+  RUNTIME_TEMPLATE_VARIABLES,
+  type RuntimeTemplateVariable,
   matchTemplateTokens,
   type TemplateTokenMatch,
 } from './template-tokens.js';
@@ -15,11 +17,11 @@ export const SNIPPET_ARGUMENTS_TOKEN = '{{arguments}}';
 export const SNIPPET_PROJECT_PATH_TOKEN = '{{project_path}}';
 export const SNIPPET_CHAT_ID_TOKEN = CHAT_ID_TEMPLATE_TOKEN;
 
-export type SnippetTemplateVariable = 'arguments' | 'project_path' | 'chat_id';
+export type SnippetTemplateVariable = 'arguments' | 'project_path' | RuntimeTemplateVariable;
 export const SNIPPET_TEMPLATE_VARIABLES: readonly SnippetTemplateVariable[] = [
   'arguments',
   'project_path',
-  'chat_id',
+  ...RUNTIME_TEMPLATE_VARIABLES,
 ];
 
 export type SnippetTemplateTokenMatch = TemplateTokenMatch<SnippetTemplateVariable>;
@@ -122,9 +124,16 @@ export interface SnippetsMutationResponse {
   snapshot: SnippetsSnapshot;
 }
 
+export type ScheduledSnippetExpansionContext = {
+  type: 'scheduled-prompt';
+  target: { type: 'chat'; chatId: string } | { type: 'new-chat'; projectPath: string; executorId?: string | null };
+};
+
 export type SnippetExpansionContext =
+  | ScheduledSnippetExpansionContext
   // Registered chats resolve their authoritative project path from the server registry.
-  { type: 'chat'; chatId: string } | { type: 'new-chat'; chatId: string; projectPath: string; executorId?: string | null };
+  | { type: 'chat'; chatId: string }
+  | { type: 'new-chat'; chatId: string; projectPath: string; executorId?: string | null };
 
 export type SnippetArgumentsInput = { type: 'default' } | { type: 'value'; value: string };
 
@@ -167,6 +176,10 @@ function requiredString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed || null;
+}
+
+function requiredPath(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
 }
 
 function isoTimestamp(value: unknown): string | null {
@@ -290,6 +303,41 @@ export function normalizeExpandSnippetRequest(value: unknown): ExpandSnippetRequ
   if (!raw || !isSnippetShortName(raw.shortName) || !argumentsInput || !context) {
     return null;
   }
+  if (context.type === 'scheduled-prompt') {
+    const target = asRecord(context.target);
+    if (target?.type === 'chat') {
+      try {
+        return {
+          shortName: raw.shortName,
+          arguments: argumentsInput,
+          context: {
+            type: 'scheduled-prompt',
+            target: { type: 'chat', chatId: parseChatId(target.chatId) },
+          },
+        };
+      } catch {
+        return null;
+      }
+    }
+    if (target?.type === 'new-chat') {
+      const projectPath = requiredPath(target.projectPath);
+      const executorId = parseExecutorId(target.executorId);
+      if (!projectPath || !executorId) return null;
+      return {
+        shortName: raw.shortName,
+        arguments: argumentsInput,
+        context: {
+          type: 'scheduled-prompt',
+          target: {
+            type: 'new-chat',
+            projectPath,
+            ...(executorId === LOCAL_EXECUTOR_ID ? {} : { executorId }),
+          },
+        },
+      };
+    }
+    return null;
+  }
   if (context.type === 'chat') {
     try {
       return {
@@ -302,7 +350,7 @@ export function normalizeExpandSnippetRequest(value: unknown): ExpandSnippetRequ
     }
   }
   if (context.type === 'new-chat') {
-    const projectPath = requiredString(context.projectPath);
+    const projectPath = requiredPath(context.projectPath);
     const executorId = parseExecutorId(context.executorId);
     if (!executorId || !projectPath) return null;
     try {
@@ -327,7 +375,7 @@ export function normalizeExpandSnippetResponse(value: unknown): ExpandSnippetRes
   const raw = asRecord(value);
   const sourceId = requiredString(raw?.sourceId);
   const sourceUpdatedAt = isoTimestamp(raw?.sourceUpdatedAt);
-  const contextProjectPath = requiredString(raw?.contextProjectPath);
+  const contextProjectPath = requiredPath(raw?.contextProjectPath);
   const contextExecutorId = parseExecutorId(raw?.contextExecutorId);
   if (
     !raw ||

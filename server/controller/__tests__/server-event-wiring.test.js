@@ -3,7 +3,7 @@ import { describe, expect, it, mock } from 'bun:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { AssistantMessage, BashToolUseMessage } from '../../../common/chat-types.js';
+import { AssistantMessage, BashToolUseMessage, CommandResultMessage } from '../../../common/chat-types.js';
 import { emptyStoredChatExecutionControl } from '../chat-execution/control-state.ts';
 import { ChatTransientFeedStore } from '../chats/chat-transient-feed.js';
 import { ProjectUnavailableError } from '../../common/domain-error.ts';
@@ -19,10 +19,11 @@ import { TranscriptLedgerService } from '../ledger/service.js';
 import { TranscriptLedgerStore } from '../ledger/store.js';
 import { KeyedPromiseLock } from '../../common/keyed-lock.js';
 import { AttentionTracker } from '../notifications/attention-tracker.js';
+import { WorkingDirectorySettler } from '../projects/working-directory-settlement.js';
 import {
   attachNativeMessageSource,
   getNativeMessageRevisionSource,
-} from '../../common/native-message-source.ts';
+} from '@garcon/server-agent-interface';
 
 const at = '2026-08-12T00:00:00.000Z';
 
@@ -127,6 +128,8 @@ it.each(['empty', 'user', 'control'])('readiness wakes only pending inputs: %s',
   fixture.executor.availability('local', 'ready');
   await Promise.resolve();
   expect(fixture.queueService.triggerDrain).toHaveBeenCalledTimes(kind === 'empty' ? 0 : 1);
+  // An active turn owns execution, so only a steer retry reaches it with pending steers.
+  expect(fixture.queueService.retryQueuedSteers).toHaveBeenCalledTimes(kind === 'empty' ? 0 : 1);
 });
 
 it('observes genuine source readiness before the rest of the server is wired', async () => {
@@ -172,6 +175,7 @@ function createFixture(overrides = {}) {
     onTranscriptCommitted: mock((callback) => { agent.transcript = callback; }),
     onPermissionRetired: mock((callback) => { agent.permissionRetired = callback; }),
     onSessionCreated: mock((callback) => { agent.session = callback; }),
+    onRunSteerable: mock((callback) => { agent.steerable = callback; }),
     onFinished: mock((callback) => { agent.finished = callback; }),
     onFailed: mock((callback) => { agent.failed = callback; }),
     resendCandidates: mock(() => []),
@@ -189,9 +193,10 @@ function createFixture(overrides = {}) {
     onProjectUnavailable: mock((callback) => { queue.projectUnavailable = callback; }),
     onTurnSettled: mock((callback) => { queue.settled = callback; }),
     getQueuedTurnFinalization: mock(() => null),
-    onAgentTurnTerminal: mock(async () => undefined),
+    onAgentTurnTerminal: mock(async () => ({ kind: 'settled' })),
     checkChatIdle: mock(async () => undefined),
     triggerDrain: mock(async () => undefined),
+    retryQueuedSteers: mock(() => undefined),
     readChatExecutionControl: mock(async () => ({
       ...emptyStoredChatExecutionControl('test'), entries: [{ id: 'pending-input' }],
     })),
@@ -215,7 +220,9 @@ function createFixture(overrides = {}) {
     ...overrides.settings,
   };
   const metadata = {
+    repair: mock(async () => {}),
     updateFromAppendedMessages: mock(() => undefined),
+    invalidateTranscriptView: mock(() => undefined),
     replaceFromTranscriptView: mock(() => undefined),
     ...overrides.metadata,
   };
@@ -272,7 +279,7 @@ function createFixture(overrides = {}) {
     queue: queueService,
     processing,
     metadata,
-    currentTranscriptMessages: overrides.currentTranscriptMessages ?? (() => []),
+    currentTranscriptMessagePages: overrides.currentTranscriptMessagePages ?? (async function* () {}),
     transientFeeds,
     commandLedger,
     shareStore,
@@ -298,6 +305,7 @@ function createFixture(overrides = {}) {
       on: mock((_event, callback) => { chatBoards.invalidated = callback; }),
       ...overrides.chatBoards,
     },
+    pullRequestReviews: overrides.pullRequestReviews ?? { handleChatRemoved: mock(() => undefined) },
     searchIndex,
   });
   return {
@@ -379,6 +387,7 @@ function createExecutionFixture(directory, ensureAdopted, beforeWiringCommitList
   let sink;
   const producer = createProducerFixture();
   const integration = {
+    literalExecution: options.literalExecution ?? null,
     descriptor: { id: 'test', supportedPermissionModes: ['default'], supportedThinkingModes: ['none'] },
     settings: { defaults: () => agentSettings, parse: (input) => input },
     producers: producer.producers,
@@ -405,12 +414,19 @@ function createExecutionFixture(directory, ensureAdopted, beforeWiringCommitList
     ledger: transcripts, adoption: { ensure: ensureAdopted ?? (async () => view) },
     hasPendingOwnershipTransfer: () => false, preambles: {}, selectionAdmissionLock: new KeyedPromiseLock(),
   });
-  const execution = new ChatExecutionCoordinator(directory, agents, options.inputTranscript?.(agents) ?? {
+  const execution = new ChatExecutionCoordinator(agents, options.inputTranscript?.(agents) ?? {
     admitInput: async () => ({ inserted: true }), hasMatchingInput: async () => false,
     admitQueuedInput: () => ({ inserted: true }), discardPreparedInput() {},
   }, () => ({}), () => true, new InMemoryChatExecutionControlRepository('synthetic-server'), {
     projectAdmission: { assertAvailable: async () => undefined }, isControlInputViewCurrent: () => true,
+    attachmentAdmission: { assertSupported: () => undefined },
     ...options.coordinator,
+    ...(options.workingDirectory ? {
+      workingDirectorySettlement: new WorkingDirectorySettler({
+        registry: { getChat: () => entry, updateObservedProjectPath: options.workingDirectory.persist },
+        ledger: transcripts, lock: new KeyedPromiseLock(), inspect: options.workingDirectory.inspect,
+      }),
+    } : {}),
   });
   const ledger = new CommandLedger();
   if (beforeWiringCommitListener) agents.onTranscriptCommitted(beforeWiringCommitListener);
@@ -440,6 +456,110 @@ function observeTelegram({ agents, execution }, directory, send, enabled = true)
 }
 
 describe('server event wiring', () => {
+  it('keeps Stop behind transcript fanout with multiple synchronous observers', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'stop-observer-wiring-'));
+    const fixture = createExecutionFixture(directory, undefined, () => undefined, {
+      beforeWiring: ({ agents }) => agents.onTranscriptCommitted(() => undefined),
+    });
+    const { execution, agents, ledger, transcripts } = fixture;
+    const startedTurn = { turnId: 'turn-1', commandType: 'chat-start', clientRequestId: 'request-1' };
+    try {
+      const accepted = await ledger.accept({ ...startedTurn, chatId: 'chat-1', payload: {} });
+      await execution.scheduleDirectInput({
+        command: { key: accepted.record.key, ...startedTurn, chatId: 'chat-1' },
+        content: 'Synthetic task', options: startedTurn, settlement: new ChatCommandSettlement(ledger),
+        dispatch: (executionAdmission) => agents.startSession('chat-1', 'Synthetic task', { ...startedTurn, executionAdmission }),
+      });
+      await execution.waitForDispatches();
+      await fixture.wiring.waitForIdle();
+      const cursor = fixture.published.length;
+      await execution.stopActiveTurn('chat-1');
+      await ledger.waitForTurnTerminal('chat-1', 'turn-1', new AbortController().signal);
+      await fixture.wiring.waitForIdle();
+      const events = fixture.published.slice(cursor);
+      const messages = events.findIndex((event) => event.type === 'chat-messages' && event.turnId === 'turn-1');
+      const stopped = events.findIndex((event) => event.type === 'chat-session-stopped');
+      const idle = events.findIndex((event) => event.type === 'chat-processing-updated' && event.phase === null);
+      expect(messages).toBeGreaterThanOrEqual(0);
+      expect(stopped).toBeGreaterThan(messages);
+      expect(idle).toBeGreaterThan(stopped);
+    } finally {
+      transcripts.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  for (const outcome of ['finished', 'failed']) {
+    it.each(['unavailable', 'write-rejected', 'write-unknown'])(
+      `retains %s cwd failure after ${outcome} and publishes its notice before terminal UI`, async failure => {
+        const directory = await mkdtemp(path.join(tmpdir(), 'cwd-diagnostic-'));
+        const fixture = createExecutionFixture(directory, undefined, undefined, {
+          literalExecution: { selectionLabel: 'Runtime', inputFormatByModel: {} },
+          inputTranscript: agents => agents,
+          coordinator: { executionPolicy: () => 'literal' },
+          workingDirectory: {
+            inspect: async projectPath => failure === 'unavailable'
+              ? { kind: 'unavailable', reason: 'outside-base' }
+              : { kind: 'available', effectiveProjectKey: projectPath },
+            persist: async () => {
+              if (failure === 'write-rejected') throw new Error('Synthetic write failure');
+              return { durability: 'unknown' };
+            },
+          },
+          beforeWiring({ execution, transcripts }) {
+            transcripts.subscribeRunEndedCommitted((chatId, runId) => execution.markRunTerminalCommitted(chatId, runId));
+          },
+        });
+        try {
+          const turn = { commandType: 'agent-run', clientRequestId: 'request-1', turnId: 'turn-1', clientMessageId: 'input-1' };
+          const accepted = await fixture.ledger.accept({ ...turn, chatId: 'chat-1', payload: {} });
+          await fixture.execution.scheduleDirectInput({
+            command: { key: accepted.record.key, ...turn, chatId: 'chat-1' },
+            content: 'cd next', options: turn, settlement: new ChatCommandSettlement(fixture.ledger),
+          });
+          await fixture.execution.waitForDispatches();
+          await fixture.execution.createChatQueueEntry('chat-1', 'printf queued');
+          const delivered = Promise.withResolvers();
+          fixture.agents.onFinished(() => delivered.resolve());
+          fixture.agents.onFailed(() => delivered.resolve());
+          const cwd = { kind: 'reported', path: path.join(directory, 'next') };
+          const result = new CommandResultMessage(at, 'command-1', {
+            outcome, exitCode: outcome === 'finished' ? 0 : 7, signal: null, cwd, capture: 'complete',
+          });
+          fixture.sink.publish({ type: 'rows', rows: [{ message: result }] });
+          fixture.sink.publish({ type: 'run-ended', runId: turn.turnId, outcome, workingDirectory: cwd,
+            ...(outcome === 'failed' ? { error: { code: 'PROVIDER_FAILURE', message: result.content } } : {}),
+          });
+          await delivered.promise;
+          await fixture.wiring.waitForIdle();
+          expect((await fixture.execution.readChatExecutionControl('chat-1')).pause).not.toBeNull();
+          const rows = fixture.transcripts.currentRows('chat-1');
+          const notice = rows.at(-1);
+          expect(notice.kind).toBe('notice');
+          expect(rows.filter(row => row.kind === 'notice')).toHaveLength(1);
+          expect(rows.find(row => row.kind === 'run-ended')).toMatchObject({ outcome, origin: 'provider' });
+          const noticeIndex = fixture.published.findIndex(message => message.type === 'chat-messages'
+            && message.messages.some(row => row.message.type === 'transcript-notice' && row.message.content === notice.message));
+          const terminalIndex = fixture.published.findIndex(message => message.type === 'agent-run-failed');
+          const idleIndex = fixture.published.findLastIndex(message => message.type === 'chat-processing-updated');
+          expect(noticeIndex).toBeGreaterThanOrEqual(0);
+          expect(terminalIndex).toBeGreaterThan(noticeIndex);
+          expect(idleIndex).toBeGreaterThan(noticeIndex);
+          expect(fixture.published.some(message => message.type === 'agent-run-finished')).toBe(false);
+          expect(fixture.published[terminalIndex].error).toContain(notice.message);
+          fixture.transcripts.close();
+          const reopened = new TranscriptLedgerService(new TranscriptLedgerStore(directory));
+          try { expect(reopened.currentRows('chat-1')).toEqual(rows); }
+          finally { reopened.close(); }
+        } finally {
+          fixture.execution.beginShutdown();
+          fixture.transcripts.close();
+          await rm(directory, { recursive: true, force: true });
+        }
+      },
+    );
+  }
+
   it.each([false, true])('startup does not drain empty queues or read transcripts for Telegram: enabled=%p', async (enabled) => {
     const directory = await mkdtemp(path.join(tmpdir(), 'startup-attention-'));
     const send = mock(async () => true);
@@ -806,7 +926,7 @@ describe('server event wiring', () => {
     const prepared = Promise.withResolvers();
     const release = Promise.withResolvers();
     const delivered = mock();
-    const execution = new ChatExecutionCoordinator(directory, {
+    const execution = new ChatExecutionCoordinator({
       runAgentTurn: mock(), captureSteerTarget: () => null,
       abortSession: async () => false, isChatRunning: () => false,
     }, {
@@ -815,6 +935,7 @@ describe('server event wiring', () => {
       admitQueuedInput: () => ({ inserted: true }), discardPreparedInput() {},
     }, () => ({}), () => true, new InMemoryChatExecutionControlRepository('synthetic-server'), {
       projectAdmission: { assertAvailable: async () => undefined },
+      attachmentAdmission: { assertSupported: () => undefined },
       isControlInputViewCurrent: () => true,
     });
     const fixture = createFixture({ queueService: execution, commandLedgerInstance: ledger });
@@ -964,6 +1085,23 @@ describe('server event wiring', () => {
     );
   });
 
+  it('fails a successful process receipt when cwd settlement fails without publishing success', async () => {
+    const fixture = createFixture({ queue: {
+      onAgentTurnTerminal: mock(async () => ({ kind: 'failed', message: 'Synthetic cwd persistence failure' })),
+    } });
+    fixture.agent.transcript(terminalCommit());
+    await fixture.agent.finished('chat-1', 0, turn, 'finished');
+    await fixture.wiring.waitForIdle();
+    expect(fixture.published.some(message => message.type === 'agent-run-finished')).toBe(false);
+    expect(fixture.published.find(message => message.type === 'agent-run-failed')).toMatchObject({
+      error: 'Synthetic cwd persistence failure',
+    });
+    expect(fixture.commandLedger.settleTerminal).toHaveBeenCalledWith(
+      'agent-run:chat-1:request-1', 'failed', { error: 'Synthetic cwd persistence failure', errorCode: 'PROJECT_PATH_DESTINATION_REJECTED' },
+    );
+    expect(fixture.queueService.onAgentTurnTerminal).toHaveBeenCalledTimes(1);
+  });
+
   it('removes a validated permission through the production registry listener chain without a terminal fact', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'garcon-permission-retirement-wiring-'));
     const attention = mock(() => undefined);
@@ -1106,6 +1244,27 @@ describe('server event wiring', () => {
     expect(fixture.published.filter(message => message.type === 'agent-run-failed')).toHaveLength(2);
   });
 
+  it('offers queued steers to a run once it can take steering input', async () => {
+    const fixture = createFixture();
+
+    fixture.agent.transcript(providerCommit());
+    await fixture.wiring.waitForIdle();
+    expect(fixture.queueService.retryQueuedSteers).not.toHaveBeenCalled();
+
+    fixture.agent.steerable('chat-1');
+    expect(fixture.queueService.retryQueuedSteers.mock.calls).toEqual([['chat-1']]);
+  });
+
+  it('invalidates the browser list once after paced startup metadata repair completes', async () => {
+    const pending = Promise.withResolvers();
+    const fixture = createFixture({ metadata: { repair: mock(() => pending.promise) } });
+    const repair = fixture.wiring.repairChatMetadata();
+    expect(fixture.published).toEqual([]);
+    pending.resolve();
+    await repair;
+    expect(fixture.published).toEqual([{ type: 'chat-list-refresh-requested', reason: 'metadata-repaired', chatId: null }]);
+  });
+
   it('updates preview without scheduling a duplicate search rebuild for transcript commits', async () => {
     const fixture = createFixture();
 
@@ -1114,7 +1273,7 @@ describe('server event wiring', () => {
     await fixture.wiring.waitForIdle();
 
     expect(fixture.metadata.updateFromAppendedMessages).toHaveBeenCalledTimes(1);
-    expect(fixture.metadata.updateFromAppendedMessages).toHaveBeenCalledWith('chat-1', [
+    expect(fixture.metadata.updateFromAppendedMessages).toHaveBeenCalledWith('chat-1', 'view-1', [
       expect.objectContaining({ content: 'answer' }),
     ]);
     expect(fixture.searchIndex.catalogMayHaveChanged).not.toHaveBeenCalled();
@@ -1139,8 +1298,8 @@ describe('server event wiring', () => {
   });
 
   it('rebuilds preview metadata from the complete replacement view', async () => {
-    const replacement = [new AssistantMessage(at, 'reloaded answer')];
-    const fixture = createFixture({ currentTranscriptMessages: () => replacement });
+    const replacement = (async function* () { yield [new AssistantMessage(at, 'reloaded answer')]; })();
+    const fixture = createFixture({ currentTranscriptMessagePages: () => replacement });
 
     fixture.agent.transcript({
       type: 'view-replaced',
@@ -1153,10 +1312,11 @@ describe('server event wiring', () => {
         contentStartOrdinal: 1,
       },
     });
+    expect(fixture.metadata.invalidateTranscriptView).toHaveBeenCalledWith('chat-1');
     await fixture.wiring.waitForIdle();
 
     expect(fixture.metadata.replaceFromTranscriptView)
-      .toHaveBeenCalledWith('chat-1', replacement);
+      .toHaveBeenCalledWith('chat-1', 'view-2', replacement);
     expect(fixture.metadata.updateFromAppendedMessages).not.toHaveBeenCalled();
     expect(fixture.published).toEqual([expect.objectContaining({
       type: 'chat-transcript-replaced',
@@ -1166,7 +1326,11 @@ describe('server event wiring', () => {
   });
 
   it('broadcasts a view replacement before rows from the replacement producer', async () => {
-    const fixture = createFixture();
+    const held = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    const fixture = createFixture({ metadata: {
+      replaceFromTranscriptView: mock(async () => { entered.resolve(); await held.promise; }),
+    } });
 
     fixture.agent.transcript({
       type: 'view-replaced',
@@ -1179,6 +1343,7 @@ describe('server event wiring', () => {
         contentStartOrdinal: 1,
       },
     });
+    await entered.promise;
     fixture.agent.transcript({
       ...providerCommit('replacement live row'),
       viewId: 'view-2',
@@ -1190,6 +1355,8 @@ describe('server event wiring', () => {
         message: new AssistantMessage(at, 'replacement live row'),
       }],
     });
+    expect(fixture.published).toEqual([]);
+    held.resolve();
     await fixture.wiring.waitForIdle();
 
     expect(fixture.published).toEqual([
@@ -1332,6 +1499,19 @@ describe('server event wiring', () => {
       'chat-1',
       'chat-deleted',
     );
+  });
+
+  it('notifies review snapshots when an idle completed review chat is removed', async () => {
+    const handleChatRemoved = mock(() => undefined);
+    const fixture = createFixture({ pullRequestReviews: { handleChatRemoved } });
+    fixture.removeChat();
+
+    fixture.chats.removed('chat-1', 'user-deletion');
+    await fixture.wiring.waitForIdle();
+
+    expect(handleChatRemoved).toHaveBeenCalledWith('chat-1');
+    expect(handleChatRemoved).toHaveBeenCalledTimes(1);
+    expect(fixture.commandLedger.markChatInterrupted).toHaveBeenCalledWith('chat-1', 'chat-deleted');
   });
 
   it('broadcasts operational notices without entering transcript sequence space', () => {

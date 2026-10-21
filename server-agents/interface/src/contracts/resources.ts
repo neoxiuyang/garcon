@@ -1,12 +1,28 @@
 export interface ExecutorCallOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  // Bounds only waits for a reconnecting executor, at this `performance.now()`
+  // time: a call not yet sent fails as not dispatched, and a sent call whose
+  // session was lost stops waiting for a replacement with an unknown outcome.
+  // Otherwise a sent call keeps its own deadline.
+  readonly dispatchDeadline?: number;
 }
 
 export interface AgentResourceScope {
   readonly executorId: string;
   readonly instanceId: string;
   readonly integrationId: string;
+}
+
+export interface AgentInstanceCallOptions {
+  readonly expectedScope: AgentResourceScope;
+}
+
+export function assertAgentResourceScope(actual: AgentResourceScope, expected: AgentResourceScope): void {
+  if (actual.executorId !== expected.executorId || actual.instanceId !== expected.instanceId
+    || actual.integrationId !== expected.integrationId) {
+    throw new AgentCallError('not-dispatched', 'The agent resource belongs to a different executor instance', 'STALE_RESOURCE');
+  }
 }
 
 export interface AgentResourceRef<K extends string> extends AgentResourceScope {
@@ -40,3 +56,4 @@ export function isAgentResourceRef<K extends string>(
       && ref.instanceId === scope.instanceId
       && ref.integrationId === scope.integrationId));
 }
+import { AgentCallError } from '../errors.js';

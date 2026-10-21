@@ -3,10 +3,12 @@
 	import * as Dialog from '$lib/components/ui/dialog';
 	import { Button } from '$lib/components/ui/button';
 	import { Switch } from '$lib/components/ui/switch';
-	import DirectoryBrowser from '$lib/components/chat/DirectoryBrowser.svelte';
+	import DirectoryBrowser from '$lib/components/project-paths/DirectoryBrowser.svelte';
 	import ExecutorSelector from '$lib/components/shared/ExecutorSelector.svelte';
 	import PromptEditorDialog from '$lib/components/prompt-editor/PromptEditorDialog.svelte';
 	import PromptTextField from '$lib/components/prompt-editor/PromptTextField.svelte';
+	import TemplateVariableMenu from '$lib/components/prompt-editor/TemplateVariableMenu.svelte';
+	import { RUNTIME_TEMPLATE_VARIABLES } from '$shared/template-tokens';
 	import { PromptEditorDialogState } from '$lib/prompt-editor/prompt-editor-dialog-state.svelte.js';
 	import {
 		promptEditorSelectionFromTextarea,
@@ -323,20 +325,24 @@
 			/>
 
 			<div class="space-y-1.5">
-				<label for="preamble-content" class="text-sm font-medium text-foreground">
-					{m.preambles_content_label()}
-				</label>
+				<div class="flex items-center justify-between gap-2">
+					<label for="preamble-content" class="text-sm font-medium text-foreground">
+						{m.preambles_content_label()}
+					</label>
+					<TemplateVariableMenu variables={RUNTIME_TEMPLATE_VARIABLES} getInput={() => contentTextarea}
+						onInsert={(value) => (form.content = value)} disabled={form.saving} />
+				</div>
 				<PromptTextField
 					id="preamble-content"
 					bind:ref={contentTextarea}
 					bind:value={form.content}
 					onkeydown={handleFormKeyDown}
-					rows={12}
+					rows={3}
 					placeholder={m.preambles_content_placeholder()}
 					invalid={Boolean(form.contentError)}
 					readOnly={false}
 					describedBy="preamble-content-help preamble-content-error"
-					textareaClass="min-h-48 font-mono"
+					textareaClass="font-mono"
 					canExpand={!form.saving}
 					expandLabel={m.preambles_expand_editor()}
 					canRefinePrompt={false}

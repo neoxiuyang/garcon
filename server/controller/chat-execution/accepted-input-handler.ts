@@ -6,7 +6,8 @@ import type {
   AgentSteerOptions,
   RunAgentTurnOptions,
 } from '../agents/session-types.ts';
-import { DomainError, QUEUE_STEER_FINALIZATION_FAILED_MESSAGE, QUEUE_STEER_RECOVERY_FAILED_MESSAGE, STEER_NOT_DELIVERED_MESSAGE, STEER_OUTCOME_UNKNOWN_MESSAGE, SteerDeliveryError } from '../../common/domain-error.js';
+import { DomainError } from '../../common/domain-error.js';
+import { QUEUE_STEER_FINALIZATION_FAILED_MESSAGE, QUEUE_STEER_RECOVERY_FAILED_MESSAGE, STEER_NOT_DELIVERED_MESSAGE, STEER_OUTCOME_UNKNOWN_MESSAGE, SteerDeliveryError } from './steering-errors.js';
 import { QueueEntrySteerError } from './queue-steer-error.js';
 import { createLogger } from '../../common/log.ts';
 import type { TurnIdentity } from '../lib/turn-identity.ts';
@@ -21,7 +22,9 @@ import type {
   AcceptedSteerInput,
   AcceptedSteerOutcome,
   AcceptedQueueEntrySteer,
+  AcceptedQueueEntrySteerMark,
   AcceptedQueueEntrySteerOutcome,
+  AcceptedQueueSteerCreate,
   CapturedSteerTarget,
   DirectInputScheduleOutcome,
   DirectTurnReservation,
@@ -92,18 +95,18 @@ export class AcceptedInputHandler {
 
   async enqueue(input: AcceptedQueueCreate): Promise<QueueCommandMutationResult> {
     try {
-      const result = await this.#controls.create(
-        input.command.chatId,
-        input.content,
-        { key: input.command.key, entryId: input.command.entryId },
-        {
+      const result = await this.#controls.create(input.command.chatId, {
+        content: input.content,
+        images: input.images,
+        command: { key: input.command.key, entryId: input.command.entryId },
+        submission: {
           clientMessageId: input.clientMessageId,
           transcriptViewId: input.transcriptViewId,
           ...(input.excludedResendOrdinals?.length
             ? { excludedResendOrdinals: [...input.excludedResendOrdinals] }
             : {}),
         },
-      );
+      }, input.admissionDeadline);
       await input.settlement.settleQueueMutation(input.command, result.entryId);
       this.#coordinator.requestDrain(input.command.chatId, 'accepted enqueue');
       return result;
@@ -209,7 +212,7 @@ export class AcceptedInputHandler {
       assertDirectControlAvailable(control);
       await this.#checkpointAfter(
         reservation,
-        this.#projectAdmission.assertAvailable(input.command.chatId),
+        this.#projectAdmission.assertAvailable(input.command.chatId, input.admissionDeadline),
       );
       await this.#checkpointAfter(
         reservation,
@@ -277,6 +280,41 @@ export class AcceptedInputHandler {
       await input.settlement.settleSteerFailure(input.command, error);
       throw error;
     }
+  }
+
+  async enqueueSteer(input: AcceptedQueueSteerCreate): Promise<QueueCommandMutationResult> {
+    try {
+      const result = await this.#controls.createSteer(
+        input.command.chatId,
+        input.content,
+        { key: input.command.key, entryId: input.command.entryId },
+        { clientMessageId: input.clientMessageId, transcriptViewId: input.transcriptViewId },
+      );
+      await input.settlement.settleQueueMutation(input.command, result.entryId);
+      this.#coordinator.requestDrain(input.command.chatId, 'accepted steer queued');
+      return result;
+    } catch (error) {
+      await input.settlement.settleSteerFailure(input.command, error);
+      throw error;
+    }
+  }
+
+  async markQueueEntrySteer(input: AcceptedQueueEntrySteerMark): Promise<StoredChatExecutionControlState> {
+    let control: StoredChatExecutionControlState;
+    try {
+      control = await this.#controls.markSteer(input.command.chatId, {
+        entryId: input.command.entryId,
+        expectedRevision: input.expectedRevision,
+        expectedReorderRevision: input.expectedReorderRevision,
+      });
+    } catch (error) {
+      const wrapped = this.#queueSteerError(error, 'not-sent');
+      await this.#settleQueueSteerFailure(input, wrapped, 'not-sent');
+      throw wrapped;
+    }
+    await input.settlement.settleQueueMutation(input.command, input.command.entryId);
+    this.#coordinator.requestDrain(input.command.chatId, 'queued message kept as a steer');
+    return control;
   }
 
   async steerQueueEntry(input: AcceptedQueueEntrySteer): Promise<AcceptedQueueEntrySteerOutcome> {
@@ -460,7 +498,7 @@ export class AcceptedInputHandler {
   }
 
   async #settleQueueSteerFailure(
-    input: AcceptedQueueEntrySteer,
+    input: Pick<AcceptedQueueEntrySteer, 'command' | 'settlement'>,
     error: unknown,
     deliveryOutcome: 'not-sent' | 'unknown' | 'accepted',
   ): Promise<void> {
@@ -533,13 +571,22 @@ export class AcceptedInputHandler {
       }
       const control = await this.#checkpointAfter(reservation, this.#controls.read(input.command.chatId));
       assertDirectControlAvailable(control);
+      const preparing = performance.now();
       await this.#checkpointAfter(reservation, Promise.resolve(input.preparation?.prepare({
           signal: reservation.executionAdmission.signal,
           assertAdmissionActive: () => this.#checkpoint(reservation),
         })));
+      // A preparation, such as a fork run's native fork or a handoff's carryover
+      // compaction, runs outside the interactive budget, so its own duration does
+      // not count against the admission check's deadline. A budget spent before the
+      // preparation began ends at once, and a read sent then still gets its grace.
+      const prepared = performance.now();
+      const admissionDeadline = input.preparation && input.admissionDeadline !== null
+        ? Math.max(prepared, input.admissionDeadline + prepared - preparing)
+        : input.admissionDeadline;
       await this.#checkpointAfter(
         reservation,
-        this.#projectAdmission.assertAvailable(input.command.chatId),
+        this.#projectAdmission.assertAvailable(input.command.chatId, admissionDeadline),
       );
       const inserted = await this.#checkpointAfter(
         reservation,

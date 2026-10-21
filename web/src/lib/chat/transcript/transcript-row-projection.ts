@@ -20,6 +20,8 @@ function optimisticInputToRow(input: OptimisticUserInput): ChatTranscriptRow {
 		id: `optimistic:${input.clientMessageId}`,
 		message: new UserMessage(input.createdAt, input.content, input.images, {
 			clientMessageId: input.clientMessageId,
+			...(input.contentMode ? { contentMode: input.contentMode } : {}),
+			...(input.contentFormat ? { contentFormat: input.contentFormat } : {}),
 		}),
 		...(input.delivery === 'pending' ? { awaitingDelivery: true } : {}),
 	};
@@ -84,15 +86,6 @@ export function echoedClientMessageOrdinals(
 		}
 	}
 	return ordinals;
-}
-
-export function visibleOptimisticTranscriptInputs(
-	hasLaterMessages: boolean,
-	inputs: readonly OptimisticUserInput[],
-	echoedIds: ReadonlySet<string>,
-): OptimisticUserInput[] {
-	if (hasLaterMessages) return [];
-	return inputs.filter((input) => !echoedIds.has(input.clientMessageId));
 }
 
 export function hasEarlierTranscriptRowsToReveal(

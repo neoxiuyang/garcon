@@ -3,6 +3,8 @@ import { EventEmitter } from 'events';
 import type { ProjectInspector } from '../../../common/project-resolution.js';
 import {
   normalizeScheduledPromptDefinitionInput,
+  hasLeadingSlashCommand,
+  scheduledPromptFitsRenderedLimit,
   isMinuteAlignedIso,
   isScheduledPromptIntervalMinutes,
   type ScheduleForChatRequest,
@@ -10,6 +12,7 @@ import {
   type NewChatScheduledPromptTarget,
   type ReorderScheduledPromptsRequest,
   type RemoveScheduledPromptRequest,
+  type SetScheduledPromptEnabledRequest,
   type ScheduleInPromptRequest,
   type ScheduledPrompt,
   type ScheduledPromptDefinitionInput,
@@ -17,6 +20,7 @@ import {
   type ScheduledPromptsSnapshot,
   type UpdateScheduledPromptRequest,
 } from '../../../common/scheduled-prompts.js';
+import { scheduledPromptLabel } from '../../../common/garcon-schedule.js';
 import { parseScheduleDuration, scheduleInRunAt, SCHEDULE_IN_MAX_DELAY_MINUTES, type ScheduleDurationError } from '../../../common/schedule-duration.js';
 import { AtomicJsonWriteError } from '../../common/json-file-store.js';
 import type { AgentRegistryServiceContract } from '../agents/registry.js';
@@ -33,7 +37,11 @@ import {
   resolveNewChatPreambleSelection,
 } from '../preambles/selection.js';
 import type { ScheduledPromptDispatcher } from './dispatcher.js';
-import { ScheduledPromptRunLog } from './run-log.js';
+import {
+  ScheduledPromptRunLog,
+  type ScheduledPromptRunRecord,
+  type ScheduledPromptRunSource,
+} from './run-log.js';
 import { ScheduledPromptDomainError, ScheduledPromptStore } from './store.js';
 
 const logger = createLogger('scheduled-prompts');
@@ -58,6 +66,13 @@ function sameUtcMinute(left: number, right: number): boolean {
 
 function nextMinute(now: Date): number {
   return Math.floor(now.getTime() / 60_000) * 60_000 + 60_000;
+}
+
+function runSource(scheduledPrompt: ScheduledPrompt): ScheduledPromptRunSource {
+  return {
+    scheduledPromptId: scheduledPrompt.id,
+    promptLabel: scheduledPromptLabel(scheduledPrompt.prompt),
+  };
 }
 
 function scheduleDurationDomainError(error: ScheduleDurationError): ScheduledPromptDomainError {
@@ -134,7 +149,7 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
       chats: Pick<IChatRegistry, 'getChat'>;
       agents: Pick<
         AgentRegistryServiceContract,
-        'hasAgent' | 'assertExecutorReady' | 'assertExecutionModeSelectionSupported'
+        'hasAgent' | 'assertExecutorReady' | 'assertExecutionModeSelectionSupported' | 'executionPolicy' | 'chatExecutionPolicy'
       >;
       preambles: Pick<PreambleService, 'snapshot'>;
       inspectProject: ProjectInspector;
@@ -164,7 +179,11 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
           });
         } catch (error) {
           logger.error('hourly reconciliation failed:', errorMessage(error));
-          scheduler.#appendLog(`Prompt reconciliation failed: ${errorMessage(error)}.`);
+          scheduler.#appendLog({
+            source: null,
+            outcome: 'failed',
+            message: `Prompt reconciliation failed: ${errorMessage(error)}.`,
+          });
         }
       });
     });
@@ -192,8 +211,8 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
     return this.#lock.runExclusive(SCHEDULER_LOCK, async () => {
       await this.#reconcileMissed(new Date(), false);
       const now = new Date();
-      this.#validateDefinition(definition, now);
-      await this.#createDefinition(definition, now, request.expectedRevision);
+      const validated = this.#validateDefinition(definition, now);
+      await this.#createDefinition(validated, now, request.expectedRevision);
       return this.#snapshot();
     });
   }
@@ -203,7 +222,7 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
       await this.#reconcileMissed(fixedNow ?? new Date(), false);
       const now = fixedNow ?? new Date();
       const chatId = typeof request?.chatId === 'string' ? request.chatId.trim() : '';
-      const prompt = typeof request?.prompt === 'string' ? request.prompt.trim() : '';
+      const prompt = typeof request?.prompt === 'string' ? request.prompt : '';
       const durationToken = typeof request?.duration === 'string' ? request.duration : '';
       const duration = parseScheduleDuration(durationToken);
       if (!duration.ok) throw scheduleDurationDomainError(duration.error);
@@ -257,8 +276,9 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
       if (!previous) {
         throw new ScheduledPromptDomainError('SCHEDULED_PROMPT_NOT_FOUND', 'Scheduled prompt not found', 404);
       }
-      this.#validateDefinition(definition);
-      const replacement = this.#promptFromDefinition(request.id, definition, new Date(), previous.createdAt);
+      const validated = this.#validateDefinition(definition);
+      const replacement = this.#promptFromDefinition(request.id, validated, new Date(), previous.createdAt);
+      replacement.enabled = previous.enabled;
       const release = this.deps.retainExecutorReferences?.(
         replacement.target.type === 'new-chat' ? [replacement.target.executorId] : [],
         previous.target.type === 'new-chat' ? [previous.target.executorId] : [],
@@ -290,6 +310,51 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
     });
   }
 
+  async setEnabled(request: SetScheduledPromptEnabledRequest): Promise<ScheduledPromptsSnapshot> {
+    return this.#lock.runExclusive(SCHEDULER_LOCK, async () => {
+      if (typeof request.enabled !== 'boolean') {
+        throw new ScheduledPromptDomainError('SCHEDULED_PROMPT_VALIDATION_FAILED', 'enabled must be a boolean', 400);
+      }
+      const previous = this.deps.store.get(request.id);
+      if (!previous) {
+        throw new ScheduledPromptDomainError('SCHEDULED_PROMPT_NOT_FOUND', 'Scheduled prompt not found', 404);
+      }
+      const now = new Date();
+      const replacement = { ...structuredClone(previous), enabled: request.enabled, updatedAt: now.toISOString() };
+      if (request.enabled && !previous.enabled) {
+        const earliest = nextMinute(now);
+        const scheduledAt = Date.parse(replacement.schedule.nextRunAt);
+        if (scheduledAt < earliest) {
+          if (replacement.schedule.type === 'once') {
+            throw new ScheduledPromptDomainError(
+              'SCHEDULED_PROMPT_VALIDATION_FAILED', 'Choose a future run time before enabling this one-off prompt.', 400,
+            );
+          }
+          const intervalMs = replacement.schedule.intervalMinutes * 60_000;
+          const nextRunAt = new Date(scheduledAt + Math.ceil((earliest - scheduledAt) / intervalMs) * intervalMs).toISOString();
+          if (replacement.schedule.endAt && nextRunAt > replacement.schedule.endAt) {
+            throw new ScheduledPromptDomainError(
+              'SCHEDULED_PROMPT_VALIDATION_FAILED', 'Update the end date before enabling this expired prompt.', 400,
+            );
+          }
+          replacement.schedule.nextRunAt = nextRunAt;
+        }
+      }
+      await this.deps.store.replace(replacement, request.expectedRevision);
+      this.#jobs.get(request.id)?.stop();
+      this.#jobs.delete(request.id);
+      try {
+        this.#register(replacement);
+      } catch (error) {
+        await this.deps.store.restore(previous);
+        this.#register(previous);
+        throw error;
+      }
+      this.#emitInvalidated('updated');
+      return this.#snapshot();
+    });
+  }
+
   async remove(request: RemoveScheduledPromptRequest): Promise<ScheduledPromptsSnapshot> {
     return this.#lock.runExclusive(SCHEDULER_LOCK, async () => {
       await this.#reconcileMissed(new Date(), false);
@@ -315,6 +380,7 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
     if (!definition) {
       throw new ScheduledPromptDomainError('SCHEDULED_PROMPT_VALIDATION_FAILED', 'Scheduled prompt is invalid', 400);
     }
+    const target = definition.target;
     const firstRunAt =
       definition.schedule.type === 'once' ? definition.schedule.runAtUtc : definition.schedule.firstRunAtUtc;
     if (Date.parse(firstRunAt) < nextMinute(now)) {
@@ -324,22 +390,32 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
         400,
       );
     }
-    if (definition.target.type === 'existing-chat') {
-      if (!this.deps.chats.getChat(definition.target.chatId)) {
+    let policy: 'literal' | 'conversation' | null = null;
+    if (target.type === 'existing-chat') {
+      const chat = this.deps.chats.getChat(target.chatId);
+      if (!chat) {
         throw new ScheduledPromptDomainError('SESSION_NOT_FOUND', 'Selected chat was not found', 404);
       }
-      return definition;
+      if (this.deps.agents.hasAgent(chat.agentId, chat.executorId)) {
+        policy = this.deps.agents.chatExecutionPolicy(target.chatId);
+      }
+    } else {
+      this.deps.agents.assertExecutorReady(target.executorId);
+      if (!this.deps.agents.hasAgent(target.agentId, target.executorId)) {
+        throw new ScheduledPromptDomainError('UNSUPPORTED_AGENT', `Unsupported agent: ${target.agentId}`, 422);
+      }
+      this.deps.agents.assertExecutionModeSelectionSupported(target.agentId, {
+        executorId: target.executorId,
+        permissionMode: target.permissionMode,
+        thinkingMode: target.thinkingMode,
+      });
+      policy = this.deps.agents.executionPolicy(target.agentId, target.executorId);
     }
-    this.deps.agents.assertExecutorReady(definition.target.executorId);
-    if (!this.deps.agents.hasAgent(definition.target.agentId, definition.target.executorId)) {
-      throw new ScheduledPromptDomainError('UNSUPPORTED_AGENT', `Unsupported agent: ${definition.target.agentId}`, 422);
+    const prompt = policy === 'conversation' ? definition.prompt.trim() : definition.prompt;
+    if ((policy === 'conversation' && hasLeadingSlashCommand(prompt)) || !scheduledPromptFitsRenderedLimit(prompt)) {
+      throw new ScheduledPromptDomainError('SCHEDULED_PROMPT_VALIDATION_FAILED', 'Scheduled prompt is invalid', 400);
     }
-    this.deps.agents.assertExecutionModeSelectionSupported(definition.target.agentId, {
-      executorId: definition.target.executorId,
-      permissionMode: definition.target.permissionMode,
-      thinkingMode: definition.target.thinkingMode,
-    });
-    return definition;
+    return { ...definition, prompt };
   }
 
   async #validateNewChatTarget(target: NewChatScheduledPromptTarget): Promise<void> {
@@ -355,7 +431,7 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
       throw new ScheduledPromptDomainError('PROJECT_PATH_NOT_FOUND', 'Project path was not found', 404);
     }
     const canonicalProjectPath = resolution.effectiveProjectKey;
-    if (target.preambleChoice.mode === 'explicit') {
+    if (this.deps.agents.executionPolicy(target.agentId, target.executorId) === 'conversation' && target.preambleChoice.mode === 'explicit') {
       try {
         resolveNewChatPreambleSelection({
           catalog: this.deps.preambles.snapshot(),
@@ -409,6 +485,7 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
   ): ScheduledPrompt {
     return {
       id,
+      enabled: true,
       schedule:
         definition.schedule.type === 'once'
           ? { type: 'once', nextRunAt: definition.schedule.runAtUtc }
@@ -419,6 +496,7 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
               endAt: definition.schedule.endAtUtc,
             },
       target: structuredClone(definition.target),
+      ...(definition.name === undefined ? {} : { name: definition.name }),
       prompt: definition.prompt,
       createdAt,
       updatedAt: now.toISOString(),
@@ -426,7 +504,7 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
   }
 
   #register(scheduledPrompt: ScheduledPrompt): void {
-    if (this.#stopped) return;
+    if (this.#stopped || scheduledPrompt.enabled === false) return;
     this.#jobs.get(scheduledPrompt.id)?.stop();
     const expectedRunAt = scheduledPrompt.schedule.nextRunAt;
     const expectedMs = Date.parse(expectedRunAt);
@@ -453,16 +531,27 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
           return claimed;
         });
         if (!claim) return;
+        // Names the run from the claimed prompt: a one-off or final occurrence is already
+        // gone from the store, and a later edit must not relabel this run.
+        const source = runSource(claim.scheduledPrompt);
         try {
           const outcome = await scheduler.deps.dispatcher.dispatch(claim.scheduledPrompt, expectedRunAt);
-          scheduler.#appendLog(outcome.message, false);
+          scheduler.#appendLog({ source, ...outcome }, false);
         } catch (error) {
-          scheduler.#appendLog(`Prompt failed: ${errorMessage(error)}.`, false);
+          scheduler.#appendLog({
+            source,
+            outcome: 'failed',
+            message: `Prompt failed: ${errorMessage(error)}.`,
+          }, false);
         }
         scheduler.#emitInvalidated('executed');
       } catch (error) {
         logger.error(`callback failed for prompt ${scheduledPrompt.id}:`, errorMessage(error));
-        scheduler.#appendLog(`Prompt scheduler failure: ${errorMessage(error)}.`);
+        scheduler.#appendLog({
+          source: runSource(scheduledPrompt),
+          outcome: 'failed',
+          message: `Prompt scheduler failure: ${errorMessage(error)}.`,
+        });
       }
     });
     this.#jobs.set(scheduledPrompt.id, job);
@@ -473,7 +562,10 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
       includeCurrentMinute,
     });
     if (!result.changed) return;
-    for (const event of result.events) this.deps.runLog.append(event.message, now);
+    for (const event of result.events) {
+      const source = { scheduledPromptId: event.scheduledPromptId, promptLabel: event.promptLabel };
+      this.deps.runLog.append({ source, outcome: 'missed', message: event.message }, now);
+    }
     this.#rebuildJobs();
     this.#emitInvalidated('missed');
   }
@@ -492,8 +584,8 @@ export class ScheduledPromptScheduler extends EventEmitter<ScheduledPromptSchedu
     };
   }
 
-  #appendLog(message: string, invalidate = true): void {
-    this.deps.runLog.append(message);
+  #appendLog(record: ScheduledPromptRunRecord, invalidate = true): void {
+    this.deps.runLog.append(record);
     if (invalidate) this.#emitInvalidated('log-appended');
   }
 

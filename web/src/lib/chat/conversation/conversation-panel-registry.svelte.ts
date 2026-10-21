@@ -7,7 +7,6 @@ import type {
 	ChatTranscriptApplyResult,
 	ChatTranscriptCache,
 } from '$lib/chat/transcript/chat-transcript-cache.svelte.js';
-import type { ConversationFeedPresentationPort } from '$lib/chat/transcript/conversation-feed-presentation-port.js';
 import type { ConversationPanelRestoreTarget } from '$lib/chat/transcript/conversation-panel-restore-target.js';
 import type { ConversationViewportPort } from '$lib/chat/transcript/conversation-viewport-port.js';
 import { ConversationScrollController } from '$lib/chat/transcript/conversation-scroll-controller.svelte.js';
@@ -427,6 +426,10 @@ export class ConversationPanelRegistry implements ChatSurfaceTransferPort {
 	#reconnectReplays = new Map<string, ActivePanelReconnectReplay>();
 	// Reconciliation updates this reactive revision after mutating the plain panel map.
 	#visible = $state.raw<readonly ConversationPanelDescriptor[]>([]);
+	// Parked transcripts must not retain the reconciliation scope and its retired panels.
+	#onSnapshotResendCandidates = (chatId: string, candidates: readonly ResendCandidate[]): void => {
+		this.replaceResendCandidates(chatId, candidates);
+	};
 
 	constructor(
 		private readonly options: {
@@ -547,9 +550,7 @@ export class ConversationPanelRegistry implements ChatSurfaceTransferPort {
 				this.options.cache,
 				this.options.lifecycle,
 				this.options.overlays,
-				(snapshotChatId, candidates) => {
-					this.replaceResendCandidates(snapshotChatId, candidates);
-				},
+				this.#onSnapshotResendCandidates,
 				{
 					load: (options) => this.loadChatSnapshot(item.chatId, options),
 					wait: (signal) => this.#waitForChatSnapshot(item.chatId, signal),
@@ -627,7 +628,7 @@ export class ConversationPanelRegistry implements ChatSurfaceTransferPort {
 		const operation: SnapshotLoad = {
 			minimumLimit,
 			purpose: options.purpose,
-			promise: this.#performChatSnapshotLoad(chatId, options).finally(() => {
+			promise: this.#performChatSnapshotLoad(chatId, options, () => this.#snapshotLoads.get(chatId) === operation).finally(() => {
 				if (this.#snapshotLoads.get(chatId) === operation) this.#snapshotLoads.delete(chatId);
 			}),
 		};
@@ -648,6 +649,7 @@ export class ConversationPanelRegistry implements ChatSurfaceTransferPort {
 	async #performChatSnapshotLoad(
 		chatId: string,
 		options: ChatLoadMessagesOptions,
+		isCurrent: () => boolean,
 		retryAfterLoaderRemoval = true,
 	): Promise<boolean> {
 		const loader = [...this.#panels.values()].find(
@@ -659,10 +661,11 @@ export class ConversationPanelRegistry implements ChatSurfaceTransferPort {
 		} else {
 			await loader.transcript.loadMessages(chatId, options);
 		}
+		if (!isCurrent()) return false;
 		const loaderWasRemoved = this.#panels.get(loader.surfaceId) !== loader;
 		if (loaderWasRemoved) {
 			return retryAfterLoaderRemoval
-				? this.#performChatSnapshotLoad(chatId, options, false)
+				? this.#performChatSnapshotLoad(chatId, options, isCurrent, false)
 				: false;
 		}
 		const cursor = this.options.cache.readAppliedCursor(chatId);
@@ -827,6 +830,8 @@ export class ConversationPanelRegistry implements ChatSurfaceTransferPort {
 	}
 
 	handleViewReplacement(chatId: string): void {
+		this.#snapshotLoads.delete(chatId);
+		for (const panel of this.panelsForChat(chatId)) panel.transcript.invalidatePendingLoads();
 		this.#inactiveWindows.removeChat(chatId);
 		this.options.cache.markStale(chatId);
 		this.#applyOverlayMutation(chatId, this.options.overlays.resetForTranscriptReplacement(chatId));
@@ -931,19 +936,4 @@ export class ConversationPanelRegistry implements ChatSurfaceTransferPort {
 		}
 		return result.outcome.status === 'view-changed' ? 'view-changed' : 'gap-detected';
 	}
-}
-
-export function feedPresentationPort(
-	port: ConversationFeedPresentationPort,
-	options: {
-		getScrollContainer(): HTMLDivElement | null;
-		getViewport(): ConversationViewportPort | null;
-		getQueueContainer(): HTMLDivElement | undefined;
-	},
-): ConversationPanelPresentationPort {
-	return {
-		...options,
-		captureRestoreTarget: () => port.captureRestoreTarget(),
-		closeTransients: () => port.closeTransients(),
-	};
 }

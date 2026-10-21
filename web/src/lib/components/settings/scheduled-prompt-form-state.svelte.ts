@@ -1,20 +1,24 @@
 import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
 import type { ExecutorsStore } from '$lib/executors/executors-store.svelte';
-import type { SessionAgentId } from '$lib/types/app';
+import type { SessionAgentId } from '$lib/chat/sessions/chat-session-types';
 import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
 import type { ChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 import { NewChatFormState } from '$lib/chat/new-chat/new-chat-form-state.svelte.js';
 import {
+	advanceRecurringAnchor,
 	localDateTimeToUtcIso,
 	localDateValue,
 	localTimeValue,
 	nextLocalTimeUtcIso,
+	recurringOccurrences,
 } from '$lib/scheduling/local-schedule';
 import {
 	SCHEDULED_PROMPT_INTERVAL_MINUTES_MAX,
 	SCHEDULED_PROMPT_INTERVAL_MINUTES_MIN,
 	SCHEDULED_PROMPT_MAX_LENGTH,
 	hasLeadingSlashCommand,
+	normalizeScheduledPromptName,
+	normalizeScheduledChatTitleTemplate,
 	scheduledPromptFitsRenderedLimit,
 	type ScheduledPrompt,
 	type ScheduledPromptDefinitionInput,
@@ -22,6 +26,26 @@ import {
 import * as m from '$lib/paraglide/messages.js';
 
 const MINUTES_BY_UNIT = { minutes: 1, hours: 60, days: 1440 } as const;
+
+export const SCHEDULE_INTERVAL_PRESET_MINUTES = [15, 60, 1440, 10080] as const;
+
+export type ScheduleIssue = 'incomplete' | 'past' | 'interval' | 'end-before-start';
+
+type ScheduleInput = ScheduledPromptDefinitionInput['schedule'];
+type ScheduleEvaluation =
+	| { schedule: ScheduleInput; issue: null }
+	| { schedule: null; issue: ScheduleIssue };
+
+export interface SchedulePreview {
+	issue: ScheduleIssue | null;
+	// Empty while `issue` is set.
+	upcomingRuns: string[];
+	endAt: string | null;
+}
+
+function invalidSchedule(issue: ScheduleIssue): ScheduleEvaluation {
+	return { schedule: null, issue };
+}
 
 export interface ScheduledPromptFormStateOptions {
 	executors?: ExecutorsStore;
@@ -43,17 +67,24 @@ export class ScheduledPromptFormState {
 	existingChatId = $state<string | null>(null);
 	busyBehavior = $state<'queue' | 'skip'>('queue');
 	prompt = $state('');
+	taskName = $state('');
+	customTitleEnabled = $state(false);
+	customTitleTemplate = $state('');
 	saving = $state(false);
+	promptTransformPending = $state(false);
 	error = $state<string | null>(null);
 	#originalNextRunAt: string | null = null;
+	#originalLocalDate: string | null = null;
 	#originalLocalTime: string | null = null;
 	#originalEndAt: string | null = null;
 	#originalEndDate: string | null = null;
 
 	constructor(
-		modelCatalog: ModelCatalogStore,
+		private readonly modelCatalog: ModelCatalogStore,
 		remoteSettings: RemoteSettingsStore,
-		private readonly sessions: Pick<ChatSessionsStore, 'hasChat' | 'isDraft'>,
+		private readonly sessions: Pick<ChatSessionsStore, 'hasChat' | 'isDraft'> & {
+			readonly byId: Record<string, Pick<ChatSessionsStore['byId'][string], 'agentId' | 'executorId'>>;
+		},
 		private readonly options: ScheduledPromptFormStateOptions,
 	) {
 		this.startup = new NewChatFormState({
@@ -67,7 +98,23 @@ export class ScheduledPromptFormState {
 	}
 
 	get canSave(): boolean {
-		return !this.saving && this.promptError === null && this.scheduleValid && this.targetValid;
+		return this.canSaveAt(new Date());
+	}
+
+	canSaveAt(now: Date): boolean {
+		return (
+			!this.saving &&
+			!this.promptTransformPending &&
+			this.promptError === null &&
+			this.nameError === null &&
+			this.titleError === null &&
+			this.scheduleIssue(now) === null &&
+			this.targetValid
+		);
+	}
+
+	get intervalMinutes(): number {
+		return this.intervalAmount * MINUTES_BY_UNIT[this.intervalUnit];
 	}
 
 	get intervalAmountMax(): number {
@@ -76,18 +123,73 @@ export class ScheduledPromptFormState {
 
 	get promptError(): string | null {
 		if (!this.prompt.trim()) return m.scheduled_prompts_prompt_required();
-		if (this.prompt.trim().length > SCHEDULED_PROMPT_MAX_LENGTH) {
+		if (this.normalizedPrompt.length > SCHEDULED_PROMPT_MAX_LENGTH) {
 			return m.scheduled_prompts_prompt_too_long();
 		}
-		if (!scheduledPromptFitsRenderedLimit(this.prompt.trim())) {
+		if (!scheduledPromptFitsRenderedLimit(this.normalizedPrompt)) {
 			return m.scheduled_prompts_prompt_rendered_too_long();
 		}
-		if (hasLeadingSlashCommand(this.prompt)) return m.scheduled_prompts_slash_command_error();
+		if (this.executionPolicy === 'conversation' && hasLeadingSlashCommand(this.prompt)) return m.scheduled_prompts_slash_command_error();
 		return null;
 	}
 
-	get scheduleValid(): boolean {
-		return this.buildSchedule(new Date()) !== null;
+	get nameError(): string | null {
+		return normalizeScheduledPromptName(this.taskName) === null ? m.scheduled_prompts_name_invalid() : null;
+	}
+
+	get titleError(): string | null {
+		if (this.targetType !== 'new-chat' || !this.customTitleEnabled) return null;
+		return normalizeScheduledChatTitleTemplate(this.customTitleTemplate) === null
+			? m.scheduled_prompts_title_invalid() : null;
+	}
+
+	get executionPolicy(): 'literal' | 'conversation' | null {
+		const selection = this.targetType === 'new-chat' ? this.startup : this.sessions.byId[this.existingChatId ?? ''];
+		if (!selection) return null;
+		const agent = this.modelCatalog.forExecutor(selection.executorId).getAgent(selection.agentId);
+		return agent?.executionPolicy ?? null;
+	}
+
+	private get normalizedPrompt(): string {
+		return this.executionPolicy === 'conversation' ? this.prompt.trim() : this.prompt;
+	}
+
+	scheduleIssue(now = new Date()): ScheduleIssue | null {
+		return this.#evaluateSchedule(now).issue;
+	}
+
+	// Describes what the current inputs would do, so the form can show the first runs
+	// or the reason the schedule cannot be saved.
+	schedulePreview(runCount: number, now = new Date()): SchedulePreview {
+		const { schedule, issue } = this.#evaluateSchedule(now);
+		if (!schedule) return { issue, upcomingRuns: [], endAt: null };
+		if (schedule.type === 'once') {
+			return { issue: null, upcomingRuns: [schedule.runAtUtc], endAt: null };
+		}
+		return {
+			issue: null,
+			upcomingRuns: recurringOccurrences(
+				schedule.firstRunAtUtc,
+				schedule.intervalMinutes,
+				schedule.endAtUtc,
+				runCount,
+			),
+			endAt: schedule.endAtUtc,
+		};
+	}
+
+	// Expresses the interval in the largest unit that divides it evenly.
+	setIntervalMinutes(intervalMinutes: number): void {
+		if (intervalMinutes % MINUTES_BY_UNIT.days === 0) {
+			this.intervalUnit = 'days';
+			this.intervalAmount = intervalMinutes / MINUTES_BY_UNIT.days;
+		} else if (intervalMinutes % MINUTES_BY_UNIT.hours === 0) {
+			this.intervalUnit = 'hours';
+			this.intervalAmount = intervalMinutes / MINUTES_BY_UNIT.hours;
+		} else {
+			this.intervalUnit = 'minutes';
+			this.intervalAmount = intervalMinutes;
+		}
 	}
 
 	get targetValid(): boolean {
@@ -99,6 +201,7 @@ export class ScheduledPromptFormState {
 			);
 		}
 		return (
+			this.executionPolicy !== null &&
 			this.startup.settingsLoaded &&
 			this.startup.executorReady &&
 			this.startup.modelCatalogValidated &&
@@ -115,33 +218,26 @@ export class ScheduledPromptFormState {
 	async initialize(scheduledPrompt: ScheduledPrompt | null): Promise<void> {
 		this.error = null;
 		this.saving = false;
-		const defaultDate = new Date();
-		defaultDate.setDate(defaultDate.getDate() + 1);
-		this.date = localDateValue(defaultDate);
-		await this.startup.loadSettingsAndModels();
-		if (!scheduledPrompt) return;
+		const defaultRunAt = nextLocalTimeUtcIso(this.time);
+		if (defaultRunAt) this.date = localDateValue(new Date(defaultRunAt));
+		if (!scheduledPrompt) {
+			await this.startup.loadSettingsAndModels();
+			return;
+		}
 
 		this.mode = 'edit';
 		this.scheduledPromptId = scheduledPrompt.id;
 		this.prompt = scheduledPrompt.prompt;
+		this.taskName = scheduledPrompt.name ?? '';
 		this.scheduleType = scheduledPrompt.schedule.type;
 		const next = new Date(scheduledPrompt.schedule.nextRunAt);
 		this.date = localDateValue(next);
 		this.time = localTimeValue(next);
 		if (scheduledPrompt.schedule.type === 'recurring') {
 			this.#originalNextRunAt = scheduledPrompt.schedule.nextRunAt;
+			this.#originalLocalDate = this.date;
 			this.#originalLocalTime = this.time;
-			const intervalMinutes = scheduledPrompt.schedule.intervalMinutes;
-			if (intervalMinutes % MINUTES_BY_UNIT.days === 0) {
-				this.intervalUnit = 'days';
-				this.intervalAmount = intervalMinutes / MINUTES_BY_UNIT.days;
-			} else if (intervalMinutes % MINUTES_BY_UNIT.hours === 0) {
-				this.intervalUnit = 'hours';
-				this.intervalAmount = intervalMinutes / MINUTES_BY_UNIT.hours;
-			} else {
-				this.intervalUnit = 'minutes';
-				this.intervalAmount = intervalMinutes;
-			}
+			this.setIntervalMinutes(scheduledPrompt.schedule.intervalMinutes);
 			this.recurrenceEnd = scheduledPrompt.schedule.endAt ? 'until' : 'forever';
 			this.endDate = scheduledPrompt.schedule.endAt
 				? localDateValue(new Date(scheduledPrompt.schedule.endAt))
@@ -154,8 +250,11 @@ export class ScheduledPromptFormState {
 		if (scheduledPrompt.target.type === 'existing-chat') {
 			this.existingChatId = scheduledPrompt.target.chatId;
 			this.busyBehavior = scheduledPrompt.target.busyBehavior;
+			await this.startup.loadSettingsAndModels();
 			return;
 		}
+		this.customTitleEnabled = scheduledPrompt.target.chatTitleTemplate !== undefined;
+		this.customTitleTemplate = scheduledPrompt.target.chatTitleTemplate ?? '';
 		this.startup.selectExecutor(scheduledPrompt.target.executorId);
 		this.startup.restoreSelection(scheduledPrompt.target.agentId, {
 			model: scheduledPrompt.target.model,
@@ -164,38 +263,47 @@ export class ScheduledPromptFormState {
 			modelProtocol: scheduledPrompt.target.modelProtocol,
 		});
 		this.startup.projectPath = scheduledPrompt.target.projectPath;
-		this.startup.restoreExecutionModes(scheduledPrompt.target.permissionMode, scheduledPrompt.target.thinkingMode);
+		this.startup.restoreExecutionModes(
+			scheduledPrompt.target.permissionMode,
+			scheduledPrompt.target.thinkingMode,
+		);
 		this.startup.replaceAgentSettingsById(scheduledPrompt.target.agentSettingsById);
 		this.startup.chatTags = [...scheduledPrompt.target.tags];
 		this.startup.showTagInput = false;
 		this.startup.preambles.restoreChoice(scheduledPrompt.target.preambleChoice);
+		await this.startup.loadSettingsAndModels();
 		this.startup.validatePath();
 	}
 
 	buildDefinition(now = new Date()): ScheduledPromptDefinitionInput | null {
-		const schedule = this.buildSchedule(now);
+		const { schedule } = this.#evaluateSchedule(now);
 		if (!schedule || !this.targetValid || this.promptError) return null;
+		const name = normalizeScheduledPromptName(this.taskName);
+		if (name === null || this.titleError) return null;
 		if (this.targetType === 'existing-chat') {
 			if (!this.existingChatId) return null;
 			return {
 				schedule,
+				...(name ? { name } : {}),
 				target: {
 					type: 'existing-chat',
 					chatId: this.existingChatId,
 					busyBehavior: this.busyBehavior,
 				},
-				prompt: this.prompt.trim(),
+				prompt: this.normalizedPrompt,
 			};
 		}
 		const selection = this.startup.resolvedModelSelection;
 		if (!selection) return null;
 		return {
 			schedule,
+			...(name ? { name } : {}),
 			target: {
 				type: 'new-chat',
+				...(this.customTitleEnabled ? { chatTitleTemplate: this.customTitleTemplate.trim() } : {}),
 				...(this.startup.executorId === 'local' ? {} : { executorId: this.startup.executorId }),
 				agentId: this.startup.agentId,
-				projectPath: this.startup.trimmedPath,
+				projectPath: this.startup.nonblankPath,
 				model: selection.model,
 				apiProviderId: selection.apiProviderId,
 				modelEndpointId: selection.modelEndpointId,
@@ -206,7 +314,7 @@ export class ScheduledPromptFormState {
 				tags: [...this.startup.chatTags],
 				preambleChoice: this.startup.preambles.choiceSnapshot,
 			},
-			prompt: this.prompt.trim(),
+			prompt: this.normalizedPrompt,
 		};
 	}
 
@@ -222,33 +330,51 @@ export class ScheduledPromptFormState {
 		return localDateTimeToUtcIso(this.endDate, this.time);
 	}
 
-	private buildSchedule(now: Date): ScheduledPromptDefinitionInput['schedule'] | null {
-		const minimum = Math.floor(now.getTime() / 60_000) * 60_000 + 60_000;
-		if (this.scheduleType === 'once') {
-			const runAtUtc = localDateTimeToUtcIso(this.date, this.time);
-			return runAtUtc && Date.parse(runAtUtc) >= minimum ? { type: 'once', runAtUtc } : null;
+	// An untouched recurring anchor keeps its exact UTC instant; one that passed while
+	// the dialog was open advances by whole intervals instead of becoming invalid.
+	#recurringFirstRunAt(
+		anchor: string | null,
+		intervalMinutes: number,
+		minimumMs: number,
+	): string | null {
+		if (
+			this.#originalNextRunAt &&
+			this.#originalLocalDate === this.date &&
+			this.#originalLocalTime === this.time
+		) {
+			return advanceRecurringAnchor(this.#originalNextRunAt, intervalMinutes, minimumMs);
 		}
-		const intervalMinutes = this.intervalAmount * MINUTES_BY_UNIT[this.intervalUnit];
+		return anchor;
+	}
+
+	#evaluateSchedule(now: Date): ScheduleEvaluation {
+		const minimumMs = Math.floor(now.getTime() / 60_000) * 60_000 + 60_000;
+		const anchor = localDateTimeToUtcIso(this.date, this.time);
+		if (this.scheduleType === 'once') {
+			if (!anchor) return invalidSchedule('incomplete');
+			if (Date.parse(anchor) < minimumMs) return invalidSchedule('past');
+			return { schedule: { type: 'once', runAtUtc: anchor }, issue: null };
+		}
+		const intervalMinutes = this.intervalMinutes;
 		if (
 			!Number.isSafeInteger(this.intervalAmount) ||
 			!Number.isSafeInteger(intervalMinutes) ||
 			intervalMinutes < SCHEDULED_PROMPT_INTERVAL_MINUTES_MIN ||
 			intervalMinutes > SCHEDULED_PROMPT_INTERVAL_MINUTES_MAX
-		)
-			return null;
-		let firstRunAtUtc: string | null;
-		if (
-			this.#originalNextRunAt &&
-			this.#originalLocalTime === this.time &&
-			Date.parse(this.#originalNextRunAt) >= minimum
 		) {
-			firstRunAtUtc = this.#originalNextRunAt;
-		} else {
-			firstRunAtUtc = nextLocalTimeUtcIso(this.time, now);
+			return invalidSchedule('interval');
 		}
-		if (!firstRunAtUtc || Date.parse(firstRunAtUtc) < minimum) return null;
+		const firstRunAtUtc = this.#recurringFirstRunAt(anchor, intervalMinutes, minimumMs);
+		if (!firstRunAtUtc) return invalidSchedule('incomplete');
+		if (Date.parse(firstRunAtUtc) < minimumMs) return invalidSchedule('past');
 		const endAtUtc = this.buildRecurringEndAtUtc();
-		if (this.recurrenceEnd === 'until' && (!endAtUtc || endAtUtc < firstRunAtUtc)) return null;
-		return { type: 'recurring', firstRunAtUtc, intervalMinutes, endAtUtc };
+		if (this.recurrenceEnd === 'until') {
+			if (!endAtUtc) return invalidSchedule('incomplete');
+			if (endAtUtc < firstRunAtUtc) return invalidSchedule('end-before-start');
+		}
+		return {
+			schedule: { type: 'recurring', firstRunAtUtc, intervalMinutes, endAtUtc },
+			issue: null,
+		};
 	}
 }

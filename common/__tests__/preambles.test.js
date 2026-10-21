@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { TEMPLATE_VALIDATION_VALUES } from '../template-tokens.js';
 import {
   PREAMBLE_AGENT_FILTER_MAX_COUNT,
   PREAMBLE_CHAT_ID_TOKEN,
@@ -111,7 +112,7 @@ describe('preamble contracts', () => {
       scope: {
         type: 'project-paths',
         rules: [
-          { projectPath: '/workspace/one', includeNested: true },
+          { projectPath: ' /workspace/one ', includeNested: true },
           { projectPath: '/workspace/two', includeNested: false },
         ],
       },
@@ -168,7 +169,7 @@ describe('preamble contracts', () => {
         type: 'project-paths',
         rules: [
           { projectPath: '/workspace/one', includeNested: false },
-          { projectPath: ' /workspace/one ', includeNested: true },
+          { projectPath: '/workspace/one', includeNested: true },
         ],
       },
     }))).toBeNull();
@@ -223,7 +224,7 @@ describe('preamble prefix contract', () => {
     const chatId = '1783725900000000';
     expect(renderPreambleContent(
       `Chat ${PREAMBLE_CHAT_ID_TOKEN}; literal \\${PREAMBLE_CHAT_ID_TOKEN}; unknown {{project_path}}`,
-      chatId,
+      { ...TEMPLATE_VALIDATION_VALUES, chat_id: chatId },
     )).toBe(`Chat ${chatId}; literal ${PREAMBLE_CHAT_ID_TOKEN}; unknown {{project_path}}`);
   });
 

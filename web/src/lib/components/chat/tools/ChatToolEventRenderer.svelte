@@ -1,11 +1,12 @@
 <script lang="ts">
+	import type { ResolveMarkdownImageFile } from '$lib/chat/file-links/file-link-resolver.js';
 	import type { ToolUseChatMessage, TodoItem } from '$shared/chat-types';
 	import {
 		TOOL_DISPLAY_REGISTRY,
 		getToolDisplayLabel,
 		getToolDisplayPayload,
 	} from '$lib/chat/tools/tool-display-registry.js';
-	import { resolveDisplayRule } from '$lib/chat/tools/tool-display-policy.js';
+	import { resolveDisplayRule, resolveToolResultDisplayRule } from '$lib/chat/tools/tool-display-policy.js';
 	import type {
 		ToolInputDisplayRule,
 		ToolResultDisplayRule,
@@ -18,12 +19,12 @@
 	import ChatToolFileListView from './content/ChatToolFileListView.svelte';
 	import ChatToolPlainTextView from './content/ChatToolPlainTextView.svelte';
 	import ChatToolTodoListView from './content/ChatToolTodoListView.svelte';
-	import CodeBlock from '../CodeBlock.svelte';
+	import CodeBlock from '$lib/components/rich-text/CodeBlock.svelte';
 	import * as m from '$lib/paraglide/messages.js';
 	import type {
 		ConversationDisclosureKind,
 		ConversationDisclosureStatePort,
-	} from '../ConversationFeedItemState.svelte.js';
+	} from '../transcript/ConversationFeedItemState.svelte.js';
 	import type { ResolveChatReference } from '$lib/chat/transcript/chat-reference.js';
 
 	interface ToolRendererProps {
@@ -35,6 +36,7 @@
 		projectBasePath?: string | null;
 		chatProjectPath?: string | null;
 		resolveChatReference?: ResolveChatReference;
+		resolveImageFile?: ResolveMarkdownImageFile;
 		autoExpandTools?: boolean;
 		disclosureState?: ConversationDisclosureStatePort;
 		acquireTransientActivity?: (close: () => void) => () => void;
@@ -49,6 +51,7 @@
 		projectBasePath,
 		chatProjectPath,
 		resolveChatReference,
+		resolveImageFile,
 		autoExpandTools = false,
 		disclosureState,
 		acquireTransientActivity,
@@ -58,7 +61,7 @@
 	const toolId = $derived(toolMessage.toolId);
 
 	let config = $derived(resolveDisplayRule(TOOL_DISPLAY_REGISTRY, toolMessage.type));
-	let displayConfig = $derived(mode === 'input' ? config.input : config.result);
+	let displayConfig = $derived(mode === 'input' ? config.input : resolveToolResultDisplayRule(config, toolResult, toolMessage));
 
 	let parsedData = $derived(
 		mode === 'input' ? getToolDisplayPayload(toolMessage) : (toolResult ?? {}),
@@ -68,7 +71,7 @@
 		const cfg = displayConfig as ToolInputDisplayRule | undefined;
 		if (cfg?.action === 'openFile' && onFileOpen) {
 			const value = cfg.getValue?.(parsedData) || '';
-			onFileOpen(value);
+			if (value) onFileOpen(value);
 		}
 	}
 
@@ -182,7 +185,7 @@
 				label={inlineLabel}
 				value={inlineValue}
 				secondary={inlineSecondary}
-				action={cfg.action}
+				action={cfg.action === 'openFile' && !inlineValue ? 'none' : cfg.action}
 				onAction={handleAction}
 				style={cfg.style}
 				wrapText={cfg.wrapText}
@@ -205,7 +208,7 @@
 			{:else}
 				<ChatToolExpandableEvent
 					{toolName}
-					{toolId}
+					toolId={displayAnchorId}
 					title={collapsibleTitle}
 					defaultOpen={collapsibleDefaultOpen}
 					open={displayOpen}
@@ -252,6 +255,7 @@
 							{chatProjectPath}
 							{onFileOpen}
 							{resolveChatReference}
+							{resolveImageFile}
 							{acquireTransientActivity}
 						/>
 					{:else if displayConfig.contentKind === 'fileList'}

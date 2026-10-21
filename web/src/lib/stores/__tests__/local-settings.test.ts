@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
 	createLocalSettingsStore,
 	HIDEABLE_TOOL_GROUPS,
+	INLINE_IMAGE_THUMBNAIL_SIZE_VALUES,
+	IMAGE_CACHE_SIZE_MIB_VALUES,
+	INLINE_MERMAID_THUMBNAIL_SIZE_VALUES,
 	SIDEBAR_INACTIVITY_DURATION_VALUES,
 } from '../local-settings.svelte.ts';
 import { LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence';
@@ -19,15 +22,21 @@ describe('LocalSettingsStore', () => {
 		expect(store.themePreference).toEqual(DEFAULT_THEME_PREFERENCE);
 		expect(store.chatListDock).toBe('left');
 		expect(store.chatListAutohide).toBe(false);
+		expect(store.fullscreenCoversSidebar).toBe(true);
 		expect(store.chatMaxWidth).toBe('none');
+		expect(store.inlineImageThumbnailSize).toBe('medium');
+		expect(store.imageCacheSizeMiB).toBe(64);
+		expect(store.inlineMermaidThumbnailSize).toBe('medium');
 		expect(store.overlayBackdropEffects).toBe(true);
+		expect(store.highlightActiveWindow).toBe(true);
 		expect(store.alwaysExpandCliMessages).toBe(false);
 		expect(store.combineToolUseMessages).toBe(true);
 		expect(store.allowDirectChats).toBe(false);
 		expect(store.sidebarGrouping).toBe('project-and-activity');
 		expect(store.sidebarInactivityDuration).toBe('3-days');
 		expect(store.sidebarGroupNestedProjectPaths).toBe(false);
-		expect(store.sidebarChatItemLayout).toBe('compact');
+		expect(store.sidebarChatItemLayout).toBe('single-line');
+		expect(store.sidebarShowProjectPath).toBe(false);
 		expect(store.selectedChatBoardId).toBeNull();
 		expect(store.chatBoardItemLayout).toBeNull();
 		expect(store.chatBoardActiveColumnByBoardId).toEqual({});
@@ -46,6 +55,85 @@ describe('LocalSettingsStore', () => {
 		store.destroy();
 	});
 
+	it.each(IMAGE_CACHE_SIZE_MIB_VALUES)('persists the %i MiB image cache budget', (size) => {
+		const store = createLocalSettingsStore();
+		store.set('imageCacheSizeMiB', size);
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ imageCacheSizeMiB: size });
+		const restored = createLocalSettingsStore();
+		expect(restored.imageCacheSizeMiB).toBe(size);
+		store.destroy();
+		restored.destroy();
+	});
+
+	it.each([0, -8, 9, 1024, '64', null, {}])('rejects invalid image cache budget %j', (size) => {
+		localStorage.setItem(
+			LOCAL_STORAGE_KEYS.localSettings,
+			JSON.stringify({ imageCacheSizeMiB: size }),
+		);
+		const store = createLocalSettingsStore();
+		expect(store.imageCacheSizeMiB).toBe(64);
+		store.destroy();
+	});
+
+	it.each(INLINE_IMAGE_THUMBNAIL_SIZE_VALUES)(
+		'persists the %s inline image thumbnail limit',
+		(size) => {
+			const store = createLocalSettingsStore();
+			store.set('inlineImageThumbnailSize', size);
+			expect(
+				JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+			).toMatchObject({ inlineImageThumbnailSize: size });
+			const restored = createLocalSettingsStore();
+			expect(restored.inlineImageThumbnailSize).toBe(size);
+			store.destroy();
+			restored.destroy();
+		},
+	);
+
+	it.each(['unbounded', '', null, 960, {}, ['large']])(
+		'rejects invalid stored thumbnail size %j',
+		(size) => {
+			localStorage.setItem(
+				LOCAL_STORAGE_KEYS.localSettings,
+				JSON.stringify({ inlineImageThumbnailSize: size }),
+			);
+			const store = createLocalSettingsStore();
+			expect(store.inlineImageThumbnailSize).toBe('medium');
+			store.destroy();
+		},
+	);
+
+	it.each(INLINE_MERMAID_THUMBNAIL_SIZE_VALUES)(
+		'persists the %s inline Mermaid thumbnail limit independently of image sizing',
+		(size) => {
+			const store = createLocalSettingsStore();
+			store.set('inlineMermaidThumbnailSize', size);
+			expect(
+				JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+			).toMatchObject({ inlineMermaidThumbnailSize: size });
+			const restored = createLocalSettingsStore();
+			expect(restored.inlineMermaidThumbnailSize).toBe(size);
+			expect(restored.inlineImageThumbnailSize).toBe('medium');
+			store.destroy();
+			restored.destroy();
+		},
+	);
+
+	it.each(['unbounded', '', null, 960, {}, ['large']])(
+		'rejects invalid stored Mermaid thumbnail size %j',
+		(size) => {
+			localStorage.setItem(
+				LOCAL_STORAGE_KEYS.localSettings,
+				JSON.stringify({ inlineMermaidThumbnailSize: size }),
+			);
+			const store = createLocalSettingsStore();
+			expect(store.inlineMermaidThumbnailSize).toBe('medium');
+			store.destroy();
+		},
+	);
+
 	it('persists the Vim toggle', () => {
 		const store = createLocalSettingsStore();
 		store.set('codeEditorVimMode', true);
@@ -54,6 +142,95 @@ describe('LocalSettingsStore', () => {
 		store.destroy();
 		restored.destroy();
 	});
+
+	it.each(['source', 'formatted'] as const)('defaults to Formatted and persists an explicit %s preference', (mode) => {
+		const store = createLocalSettingsStore();
+		expect(store.composerInputMode).toBe('formatted');
+		store.set('composerInputMode', mode);
+		const restored = createLocalSettingsStore();
+		expect(restored.composerInputMode).toBe(mode);
+		store.destroy();
+		restored.destroy();
+	});
+
+	it.each([undefined, 'automatic', '', null, true, {}])('defaults missing or invalid composer mode %j to Formatted', (mode) => {
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, JSON.stringify({ composerInputMode: mode }));
+		const store = createLocalSettingsStore();
+		expect(store.composerInputMode).toBe('formatted');
+		store.destroy();
+	});
+
+	it('ignores the unused language key in saved settings', () => {
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, JSON.stringify({ language: 'fr', codeEditorVimMode: true }));
+		const store = createLocalSettingsStore();
+		expect(store.codeEditorVimMode).toBe(true);
+		expect(store.snapshot()).not.toHaveProperty('language');
+		store.destroy();
+	});
+
+	it('persists and restores the active-window highlight toggle', () => {
+		const store = createLocalSettingsStore();
+		for (const enabled of [false, true]) {
+			store.toggle('highlightActiveWindow');
+			expect(store.highlightActiveWindow).toBe(enabled);
+			expect(store.snapshot().highlightActiveWindow).toBe(enabled);
+			const restored = createLocalSettingsStore();
+			expect(restored.highlightActiveWindow).toBe(enabled);
+			restored.destroy();
+		}
+		store.destroy();
+	});
+
+	it('enables the active-window highlight when saved settings omit the preference', () => {
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, JSON.stringify({ reduceMotion: true }));
+		const store = createLocalSettingsStore();
+		expect(store.highlightActiveWindow).toBe(true);
+		expect(store.reduceMotion).toBe(true);
+		store.destroy();
+	});
+
+	it.each(['true', 'false', 1, null, {}, []])(
+		'rejects invalid stored active-window highlight %j',
+		(value) => {
+			localStorage.setItem(
+				LOCAL_STORAGE_KEYS.localSettings,
+				JSON.stringify({ highlightActiveWindow: value }),
+			);
+			const store = createLocalSettingsStore();
+			expect(store.highlightActiveWindow).toBe(true);
+			store.destroy();
+		},
+	);
+
+	it('persists fullscreen sidebar coverage independently of auto-hide', () => {
+		const store = createLocalSettingsStore();
+		store.toggle('fullscreenCoversSidebar');
+		store.set('chatListAutohide', true);
+		expect(store.snapshot().fullscreenCoversSidebar).toBe(false);
+		const restored = createLocalSettingsStore();
+		expect(restored.fullscreenCoversSidebar).toBe(false);
+		restored.set('chatListAutohide', false);
+		expect(restored.fullscreenCoversSidebar).toBe(false);
+		restored.toggle('fullscreenCoversSidebar');
+		expect(
+			JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.localSettings) ?? '{}'),
+		).toMatchObject({ fullscreenCoversSidebar: true });
+		store.destroy();
+		restored.destroy();
+	});
+
+	it.each([undefined, 'true', 'false', 1, null, {}, []])(
+		'defaults missing or malformed fullscreen sidebar coverage %j to enabled',
+		(value) => {
+			localStorage.setItem(
+				LOCAL_STORAGE_KEYS.localSettings,
+				JSON.stringify({ fullscreenCoversSidebar: value }),
+			);
+			const store = createLocalSettingsStore();
+			expect(store.fullscreenCoversSidebar).toBe(true);
+			store.destroy();
+		},
+	);
 
 	it('defaults, clamps, and restores the workspace titlebar adjustment', () => {
 		const store = createLocalSettingsStore();
@@ -214,7 +391,7 @@ describe('LocalSettingsStore', () => {
 		restored.destroy();
 	});
 
-	it('persists every chat item layout and defaults malformed values to compact', () => {
+	it('persists every chat item layout and defaults malformed values to single-line', () => {
 		const store = createLocalSettingsStore();
 
 		store.set('sidebarChatItemLayout', 'single-line');
@@ -232,7 +409,26 @@ describe('LocalSettingsStore', () => {
 			JSON.stringify({ sidebarChatItemLayout: 'condensed' }),
 		);
 		const malformed = createLocalSettingsStore();
-		expect(malformed.sidebarChatItemLayout).toBe('compact');
+		expect(malformed.sidebarChatItemLayout).toBe('single-line');
+		malformed.destroy();
+	});
+
+	it('persists the project path toggle independently of grouping and layout', () => {
+		const store = createLocalSettingsStore();
+		store.toggle('sidebarShowProjectPath');
+		store.set('sidebarGrouping', 'project');
+		store.set('sidebarChatItemLayout', 'compact');
+		const restored = createLocalSettingsStore();
+		expect(restored.sidebarShowProjectPath).toBe(true);
+		expect(restored.sidebarChatItemLayout).toBe('compact');
+		restored.set('sidebarGrouping', 'none');
+		restored.set('sidebarChatItemLayout', 'detailed');
+		expect(restored.sidebarShowProjectPath).toBe(true);
+		store.destroy();
+		restored.destroy();
+		localStorage.setItem(LOCAL_STORAGE_KEYS.localSettings, JSON.stringify({ sidebarShowProjectPath: 'yes' }));
+		const malformed = createLocalSettingsStore();
+		expect(malformed.sidebarShowProjectPath).toBe(false);
 		malformed.destroy();
 	});
 
@@ -606,6 +802,18 @@ describe('LocalSettingsStore', () => {
 		restored.destroy();
 	});
 
+	it('hides Pi tool search with the provider tool group', () => {
+		const store = createLocalSettingsStore();
+		const provider = HIDEABLE_TOOL_GROUPS.find((group) => group.id === 'provider');
+		if (!provider) throw new Error('expected provider tool group');
+		expect(provider.toolTypes).toContain('pi-tool-search-tool-use');
+		store.setToolTypesHidden(provider.toolTypes, true);
+		expect(store.hiddenToolTypes).toContain('pi-tool-search-tool-use');
+		store.setToolTypesHidden(provider.toolTypes, false);
+		expect(store.hiddenToolTypes).not.toContain('pi-tool-search-tool-use');
+		store.destroy();
+	});
+
 	it('normalizes partial families and drops unsupported persisted tool types', () => {
 		localStorage.setItem(
 			LOCAL_STORAGE_KEYS.localSettings,
@@ -827,11 +1035,16 @@ describe('LocalSettingsStore', () => {
 			JSON.stringify({
 				...firstStore.snapshot(),
 				chatMaxWidth: 'small',
+				inlineImageThumbnailSize: 'large',
+				inlineMermaidThumbnailSize: 'full',
 				overlayBackdropEffects: false,
+				highlightActiveWindow: false,
+				fullscreenCoversSidebar: false,
 				sidebarGrouping: 'project',
 				sidebarInactivityDuration: '1-month',
 				sidebarGroupNestedProjectPaths: true,
 				sidebarChatItemLayout: 'compact',
+				sidebarShowProjectPath: true,
 				showQuickCommitTray: false,
 				allowDirectChats: true,
 				steerWithCtrlEnter: false,
@@ -852,11 +1065,16 @@ describe('LocalSettingsStore', () => {
 		);
 
 		expect(secondStore.chatMaxWidth).toBe('small');
+		expect(secondStore.inlineImageThumbnailSize).toBe('large');
+		expect(secondStore.inlineMermaidThumbnailSize).toBe('full');
 		expect(secondStore.overlayBackdropEffects).toBe(false);
+		expect(secondStore.highlightActiveWindow).toBe(false);
+		expect(secondStore.fullscreenCoversSidebar).toBe(false);
 		expect(secondStore.sidebarGrouping).toBe('project');
 		expect(secondStore.sidebarInactivityDuration).toBe('1-month');
 		expect(secondStore.sidebarGroupNestedProjectPaths).toBe(true);
 		expect(secondStore.sidebarChatItemLayout).toBe('compact');
+		expect(secondStore.sidebarShowProjectPath).toBe(true);
 		expect(secondStore.showQuickCommitTray).toBe(false);
 		expect(secondStore.allowDirectChats).toBe(true);
 		expect(secondStore.steerWithCtrlEnter).toBe(false);
@@ -875,7 +1093,10 @@ describe('LocalSettingsStore', () => {
 
 	it('restores defaults when the settings key is removed or local storage is cleared', () => {
 		const store = createLocalSettingsStore();
+		store.set('highlightActiveWindow', false);
 		store.set('themePreference', { mode: 'fixed', themeId: 'classic-dark' });
+		store.set('inlineImageThumbnailSize', 'large');
+		store.set('inlineMermaidThumbnailSize', 'full');
 
 		localStorage.removeItem(LOCAL_STORAGE_KEYS.localSettings);
 		window.dispatchEvent(
@@ -885,14 +1106,23 @@ describe('LocalSettingsStore', () => {
 				storageArea: localStorage,
 			}),
 		);
+		expect(store.highlightActiveWindow).toBe(true);
 		expect(store.themePreference).toEqual(DEFAULT_THEME_PREFERENCE);
+		expect(store.inlineImageThumbnailSize).toBe('medium');
+		expect(store.inlineMermaidThumbnailSize).toBe('medium');
 
 		store.set('themePreference', { mode: 'fixed', themeId: 'classic-dark' });
+		store.set('inlineImageThumbnailSize', 'small');
+		store.set('inlineMermaidThumbnailSize', 'small');
+		store.set('highlightActiveWindow', false);
 		localStorage.clear();
 		window.dispatchEvent(
 			new StorageEvent('storage', { key: null, newValue: null, storageArea: localStorage }),
 		);
+		expect(store.highlightActiveWindow).toBe(true);
 		expect(store.themePreference).toEqual(DEFAULT_THEME_PREFERENCE);
+		expect(store.inlineImageThumbnailSize).toBe('medium');
+		expect(store.inlineMermaidThumbnailSize).toBe('medium');
 		store.destroy();
 	});
 

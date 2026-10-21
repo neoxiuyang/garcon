@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ScheduledPromptsStore } from '../scheduled-prompts-store.svelte';
-import type { ScheduledPromptsSnapshot } from '$shared/scheduled-prompts';
+import type { ScheduledPromptsMutationResponse, ScheduledPromptsSnapshot } from '$shared/scheduled-prompts';
 
 function scheduledPrompt(id: string) {
 	return {
 		id,
+		enabled: true,
 		schedule: { type: 'once' as const, nextRunAt: '2030-01-01T09:00:00.000Z' },
 		target: { type: 'existing-chat' as const, chatId: '123', busyBehavior: 'queue' as const },
 		prompt: `Prompt ${id}`,
@@ -18,6 +19,51 @@ function snapshot(revision: number, ids: string[]): ScheduledPromptsSnapshot {
 }
 
 describe('ScheduledPromptsStore', () => {
+	it('honors queued invalidation after a failed refresh', async () => {
+		let rejectRead!: (error: Error) => void;
+		const get = vi.fn()
+			.mockImplementationOnce(() => new Promise<ScheduledPromptsSnapshot>((_, reject) => { rejectRead = reject; }))
+			.mockResolvedValueOnce(snapshot(2, ['a', 'b']));
+		const store = new ScheduledPromptsStore({ get });
+		store.applySnapshot(snapshot(1, ['a']));
+
+		const first = store.refreshIfLoaded();
+		const second = store.refreshIfLoaded();
+		rejectRead(new Error('disconnected'));
+		await Promise.all([first, second]);
+
+		expect(get).toHaveBeenCalledTimes(2);
+		expect(store.snapshot).toEqual(snapshot(2, ['a', 'b']));
+		expect(store.error).toBeNull();
+	});
+
+	it('honors invalidation after a failed initial load', async () => {
+		let rejectRead!: (error: Error) => void;
+		const get = vi.fn()
+			.mockImplementationOnce(() => new Promise<ScheduledPromptsSnapshot>((_, reject) => { rejectRead = reject; }))
+			.mockResolvedValueOnce(snapshot(2, ['a']));
+		const store = new ScheduledPromptsStore({ get });
+		const failure = new Error('disconnected');
+		const initial = expect(store.ensureLoaded()).rejects.toBe(failure);
+		const invalidated = store.refreshIfLoaded();
+		rejectRead(failure);
+		await initial;
+		await invalidated;
+
+		expect(get).toHaveBeenCalledTimes(2);
+		expect(store.snapshot).toEqual(snapshot(2, ['a']));
+	});
+
+	it('does not retry failed reads without another invalidation', async () => {
+		const get = vi.fn().mockRejectedValue(new Error('disconnected'));
+		const store = new ScheduledPromptsStore({ get });
+		store.applySnapshot(snapshot(1, ['a']));
+		await store.refreshIfLoaded();
+		expect(get).toHaveBeenCalledTimes(1);
+		expect(store.snapshot).toEqual(snapshot(1, ['a']));
+		expect(store.error).toBe('disconnected');
+	});
+
 	it('loads lazily and applies canonical mutation snapshots', async () => {
 		const get = vi.fn().mockResolvedValue(snapshot(0, []));
 		const create = vi.fn().mockResolvedValue({ success: true, snapshot: snapshot(1, ['a']) });
@@ -36,15 +82,15 @@ describe('ScheduledPromptsStore', () => {
 	});
 
 	it('optimistically reorders prompts and applies the server revision', async () => {
-		let resolveMutation!: (value: unknown) => void;
-		const reorder = vi.fn(() => new Promise((resolve) => (resolveMutation = resolve)));
-		const store = new ScheduledPromptsStore({ reorder: reorder as never });
+		const mutation = Promise.withResolvers<ScheduledPromptsMutationResponse>();
+		const reorder = vi.fn(() => mutation.promise);
+		const store = new ScheduledPromptsStore({ reorder });
 		store.applySnapshot(snapshot(2, ['a', 'b']));
 
 		const moving = store.move('b', 'up');
 		await vi.waitFor(() => expect(reorder).toHaveBeenCalledTimes(1));
 		expect(store.prompts.map((entry) => entry.id)).toEqual(['b', 'a']);
-		resolveMutation({ success: true, snapshot: snapshot(3, ['b', 'a']) });
+		mutation.resolve({ success: true, snapshot: snapshot(3, ['b', 'a']) });
 		await moving;
 
 		expect(reorder).toHaveBeenCalledWith({ expectedRevision: 2, orderedPromptIds: ['b', 'a'] });
@@ -96,4 +142,18 @@ describe('ScheduledPromptsStore', () => {
 
 		expect(store.snapshot).toEqual(snapshot(4, ['a', 'b']));
 	});
+});
+
+
+it('publishes only saved enablement and retains the previous state on failure', async () => {
+  const saved = snapshot(2, ['a']);
+  saved.prompts[0].enabled = false;
+  const setEnabled = vi.fn().mockResolvedValueOnce({ success: true, snapshot: saved }).mockRejectedValueOnce(new Error('offline'));
+  const store = new ScheduledPromptsStore({ setEnabled });
+  store.applySnapshot(snapshot(1, ['a']));
+  await store.setEnabled('a', false);
+  expect(setEnabled).toHaveBeenCalledWith({ expectedRevision: 1, id: 'a', enabled: false });
+  expect(store.prompts[0].enabled).toBe(false);
+  await expect(store.setEnabled('a', true)).rejects.toThrow('offline');
+  expect(store.prompts[0].enabled).toBe(false);
 });

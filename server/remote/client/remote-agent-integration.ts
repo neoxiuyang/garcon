@@ -1,6 +1,9 @@
 import { parseChatMessage, isToolUseMessage } from '@garcon/common/chat-types';
+import { isInputFormatByModel } from '@garcon/common/input-format';
+import { parseCommandWorkingDirectory } from '@garcon/common/command-output';
 import {
   AgentCallError,
+  assertAgentResourceScope,
   isAgentResourceRef,
   type AgentHistoryImport,
   type AgentIntegration,
@@ -70,6 +73,8 @@ export class RemoteAgentIntegration implements AgentIntegration {
   readonly lifecycle: AgentIntegration['lifecycle'];
   readonly migration: AgentIntegration['migration'];
   readonly auth: AgentIntegration['auth'];
+  readonly literalExecution: AgentIntegration['literalExecution'];
+  readonly readiness: AgentIntegration['readiness'];
   readonly commands: AgentIntegration['commands'];
   readonly compaction: AgentIntegration['compaction'];
   readonly forking: AgentIntegration['forking'];
@@ -108,16 +113,33 @@ export class RemoteAgentIntegration implements AgentIntegration {
     const launch = async <K extends 'execution.start' | 'execution.resume' | 'compaction.compact'>(
       method: K, request: ExecutorRpcMethods[K]['request'], options?: ExecutorCallOptions,
     ) => {
+      const state = this.#bindings.get(request.producerBinding.id);
+      // Cancellation waits for the binding's worker for as long as it may run the launch.
+      const cancelOnWorker = (binding: RemoteProducerBinding) => {
+        void sessions.call(this.descriptor.id, 'producers.cancelLaunch', { binding: binding.ref, runId: request.runId }, {
+          timeoutMs: null,
+          instanceId: binding.backing.info.instanceId,
+        }).catch(() => undefined);
+      };
       // Native admission may outlive the default RPC deadline; Stop still cancels it.
-      const { backing, timeoutMs } = await sessions.acquire({ signal: options?.signal, timeoutMs: options?.timeoutMs ?? null });
       const send = ({ rpc }: RemoteSessionBacking, deadline: number | null) => rpc.call(this.descriptor.id, method, request, {
         ...options,
         timeoutMs: deadline,
         onLateResult: (handle) => rpc.call(this.descriptor.id, 'execution.abort', handle),
+        // The session was lost before a cancelled launch reported its outcome. The
+        // replacement session's resume report settles it, and the router stops it.
+        onLateResultLost: () => {
+          if (!state || this.#bindings.get(state.ref.id) !== state || state.unsettledLaunches.has(request.runId)) return;
+          state.unsettledLaunches.set(request.runId, { send: null, release: () => undefined });
+          cancelOnWorker(state);
+        },
       });
-      const state = this.#bindings.get(request.producerBinding.id);
       try {
-        return await send(backing, timeoutMs);
+        return await sessions.send(
+          'primary',
+          { signal: options?.signal, timeoutMs: options?.timeoutMs ?? null, dispatchDeadline: options?.dispatchDeadline },
+          ({ backing, timeoutMs }) => send(backing, timeoutMs),
+        );
       } catch (error) {
         const signal = options?.signal;
         // A binding closed or failed meanwhile has no run left to settle or cancel.
@@ -126,8 +148,7 @@ export class RemoteAgentIntegration implements AgentIntegration {
           // A lost call no longer carries the caller's cancellation, so a later
           // Stop cancels the launch through the worker's relay instead.
           const cancel = () => {
-            if (state.unsettledLaunches.get(request.runId) !== lost) return;
-            void call('producers.cancelLaunch', { binding: state.ref, runId: request.runId }).catch(() => undefined);
+            if (state.unsettledLaunches.get(request.runId) === lost) cancelOnWorker(state);
           };
           const lost: UnsettledLaunch = {
             send: (replacement) => send(replacement, null),
@@ -149,7 +170,7 @@ export class RemoteAgentIntegration implements AgentIntegration {
       detach: (binding) => { this.#forgetBinding(binding.id); },
       get scope() { return sessions.latest().manifests.get(manifest.descriptor.id)!.scope; },
       bind: async (request, options) => {
-        const { backing, timeoutMs } = await sessions.acquire(options);
+        const { backing, timeoutMs } = await sessions.acquire('primary', options);
         if (!isAgentResourceRef(request.binding, 'producer', backing.manifests.get(this.descriptor.id)!.scope)) throw new AgentCallError('rejected', 'Producer scope mismatch', 'STALE_RESOURCE');
         const state: RemoteProducerBinding = {
           ref: request.binding, backing, receivedSeq: 0, acknowledgedSeq: 0, unsettledLaunches: new Map(), resumeReport: null,
@@ -166,10 +187,14 @@ export class RemoteAgentIntegration implements AgentIntegration {
         const holder = this.#bindings.get(binding.id)?.backing ?? this.#failedBindings.get(binding.id);
         this.#forgetBinding(binding.id);
         this.#failedBindings.delete(binding.id);
-        // The worker suspends a lost session's bindings, and the replacement session
-        // closes this one without resuming it.
-        if (!holder?.rpc.transport.connected) return call('producers.close', binding, options);
-        await holder.rpc.call(this.descriptor.id, 'producers.close', binding, options);
+        // A close waits for the worker for as long as it may hold the binding: the
+        // worker suspends a lost session's bindings, and a replacement session of
+        // the same instance closes this one without resuming it.
+        const closing = { ...options, timeoutMs: options?.timeoutMs ?? null, instanceId: holder?.info.instanceId };
+        if (holder?.rpc.transport.connected) return holder.rpc.call(this.descriptor.id, 'producers.close', binding, closing);
+        await sessions.send('primary', closing, ({ backing, timeoutMs }) => (
+          backing.rpc.call(this.descriptor.id, 'producers.close', binding, { ...closing, timeoutMs })
+        ));
       },
       subscribe: (listener) => {
         this.#listeners.add(listener);
@@ -177,9 +202,15 @@ export class RemoteAgentIntegration implements AgentIntegration {
       },
     };
     this.permissions = {
-      respond: (request, options) => call('permissions.respond', request, { timeoutMs: PERMISSION_RESPONSE_TIMEOUT_MS, ...options }),
+      respond: async (request, options) => {
+        const timeoutMs = options?.timeoutMs ?? PERMISSION_RESPONSE_TIMEOUT_MS;
+        if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new TypeError('Permission timeout must be a positive safe integer');
+        return call('permissions.respond', request, { ...options, timeoutMs: Math.min(timeoutMs, PERMISSION_RESPONSE_TIMEOUT_MS) });
+      },
     };
-    this.catalog = { snapshot: ({ signal, ...request }) => call('catalog.snapshot', request, { signal }) };
+    this.catalog = {
+      snapshot: ({ signal, timeoutMs, dispatchDeadline, ...request }) => call('catalog.snapshot', request, { signal, timeoutMs, dispatchDeadline }),
+    };
     this.settings = {
       ...createVersionedSettings({
         ownerId: this.descriptor.id, schemaVersion: manifest.settings.defaults.schemaVersion,
@@ -198,6 +229,11 @@ export class RemoteAgentIntegration implements AgentIntegration {
       translateLegacySettings: ({ signal, ...request }) => call('migration.translateLegacySettings', request, { signal }),
     };
     const cap = manifest.capabilities;
+    if (manifest.literalExecution !== null && !isInputFormatByModel(manifest.literalExecution.inputFormatByModel)) {
+      throw new Error('Invalid literal input formats in executor manifest');
+    }
+    this.literalExecution = manifest.literalExecution;
+    this.readiness = cap.readiness ? { status: (signal) => call('readiness.status', null, { signal }) } : null;
     this.auth = cap.auth ? {
       status: (signal) => call('auth.status', null, { signal }),
       ...(manifest.authMethods.launchLogin ? { launchLogin: () => call('auth.launchLogin', null) } : {}),
@@ -207,8 +243,9 @@ export class RemoteAgentIntegration implements AgentIntegration {
     this.commands = cap.commands ? { discover: (projectPath, signal) => call('commands.discover', { projectPath }, { signal }) } : null;
     this.compaction = cap.compaction ? { compact: (request, options) => launch('compaction.compact', request, options) } : null;
     this.forking = cap.forking ? {
-      fork: async ({ signal, ...request }) => {
-        const { backing: { rpc }, timeoutMs } = await sessions.acquire({ signal });
+      fork: async ({ signal, ...request }, options) => {
+        if (options) assertAgentResourceScope(this.producers.scope, options.expectedScope);
+        const { backing: { rpc }, timeoutMs } = await sessions.acquire('primary', { signal, instanceId: options?.expectedScope.instanceId });
         return rpc.call(this.descriptor.id, 'forking.fork', request, {
           signal,
           timeoutMs,
@@ -217,7 +254,10 @@ export class RemoteAgentIntegration implements AgentIntegration {
           },
         });
       },
-      discard: (request, signal) => call('forking.discard', request, { signal }),
+      discard: async (request, signal, options) => {
+        if (options) assertAgentResourceScope(this.producers.scope, options.expectedScope);
+        return sessions.call(this.descriptor.id, 'forking.discard', request, { signal, instanceId: options?.expectedScope.instanceId });
+      },
     } : null;
     this.steering = cap.steering ? {
       captureTarget: (request, options) => call('steering.captureTarget', request, options),
@@ -235,10 +275,12 @@ export class RemoteAgentIntegration implements AgentIntegration {
       },
       ...(manifest.singleQueryRunsToolsWithoutPermission ? { runsToolsWithoutPermission: true as const } : {}),
     } : null;
+    const integration = this;
     const history = (source: 'legacyHistoryImport' | 'nativeHistoryImport'): AgentHistoryImport => ({
-      async *load({ signal, ...request }) {
+      async *load({ signal, ...request }, options) {
+        if (options) assertAgentResourceScope(integration.producers.scope, options.expectedScope);
         // A reader belongs to the session that opened it.
-        const { backing: { rpc }, timeoutMs } = await sessions.acquire({ signal });
+        const { backing: { rpc }, timeoutMs } = await sessions.acquire('bulk', { signal, instanceId: options?.expectedScope.instanceId });
         const close = (ref: ExecutorRpcMethods['history.open']['result']) =>
           rpc.call(manifest.descriptor.id, 'history.close', ref, { timeoutMs: 2000 });
         const ref = await rpc.call(manifest.descriptor.id, 'history.open', { source, request }, { signal, timeoutMs, onLateResult: close });
@@ -270,11 +312,15 @@ export class RemoteAgentIntegration implements AgentIntegration {
       describeSource: ({ signal, ...request }) => call('nativeSessions.describeSource', request, { signal }),
       release: ({ signal, ...request }) => call('nativeSessions.release', request, { signal }),
     } : null;
-    this.configurationValidation = cap.configurationValidation ? { validate: (request) => call('configurationValidation.validate', request) } : null;
-    this.sessionConfiguration = cap.sessionConfiguration ? { apply: (...args) => call('sessionConfiguration.apply', { args }) } : null;
+    this.configurationValidation = cap.configurationValidation ? { validate: (request, options) => call('configurationValidation.validate', request, options) } : null;
+    this.sessionConfiguration = cap.sessionConfiguration ? {
+      apply: (agentSessionId, configuration, previousConfiguration, options) => call(
+        'sessionConfiguration.apply', { args: [agentSessionId, configuration, previousConfiguration] }, options,
+      ),
+    } : null;
     this.projectPathUpdates = cap.projectPathUpdates ? {
       prepare: async (request, options) => {
-        const { backing: { rpc }, timeoutMs } = await sessions.acquire(options);
+        const { backing: { rpc }, timeoutMs } = await sessions.acquire('primary', options);
         return rpc.call(this.descriptor.id, 'projectPathUpdates.prepare', request, {
           ...options,
           timeoutMs,
@@ -523,6 +569,11 @@ function decodeProducerEvent(
   event: AgentProducerNotification['event'],
   scope: AgentResourceScope,
 ): AgentProducerNotification['event'] {
+  if (event.type === 'run-ended' && event.workingDirectory !== undefined) {
+    const workingDirectory = parseCommandWorkingDirectory(event.workingDirectory);
+    if (!workingDirectory) throw new Error('Invalid completion working directory');
+    return { ...event, workingDirectory };
+  }
   if (event.type === 'publication-failed') {
     if (!isFailureDetail(event.error)) throw new Error('Invalid producer publication failure');
     return event;

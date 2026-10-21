@@ -1,4 +1,5 @@
 import type { ChatMessage } from '@garcon/common/chat-types';
+import { isCleanCommandSuccess } from '@garcon/common/command-output';
 import type { ChatSearchSnippetRole } from '@garcon/common/chat-search';
 import type { SearchMessageRowInput } from './rows.js';
 import { SEARCH_TIMESTAMP_MAX_BYTES } from './schema.js';
@@ -155,8 +156,11 @@ function messageText(message: ChatMessage, budget: ExtractionBudget): string {
   switch (message.type) {
     case 'user-message':
     case 'assistant-message':
+    case 'command-output':
     case 'thinking':
       return joinBounded(MAX_BODY_CHARS, [message.content], budget);
+    case 'command-result':
+      return isCleanCommandSuccess(message.result) ? '' : joinBounded(MAX_BODY_CHARS, [message.content], budget);
     case 'error':
     case 'cli-row':
       return '';
@@ -196,6 +200,7 @@ function messageText(message: ChatMessage, budget: ExtractionBudget): string {
     case 'glob-tool-use':
       return joinTool(message.pattern, message.path);
     case 'web-search-tool-use':
+    case 'pi-tool-search-tool-use':
     case 'amp-finder-tool-use':
     case 'amp-librarian-tool-use':
     case 'amp-find-thread-tool-use':
@@ -274,6 +279,7 @@ function messageText(message: ChatMessage, budget: ExtractionBudget): string {
 function roleForMessage(message: ChatMessage): ChatSearchSnippetRole {
   if (message.type === 'user-message') return 'user';
   if (message.type === 'assistant-message' || message.type === 'thinking') return 'assistant';
+  if (message.type === 'command-output') return message.channel === 'stdout' ? 'assistant' : 'system';
   if (message.type.endsWith('-tool-use')
       || message.type === 'tool-result'
       || message.type === 'permission-request') return 'tool';

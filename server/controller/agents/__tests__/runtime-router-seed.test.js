@@ -1,13 +1,16 @@
 import { resolveFileMentionsInCommand } from "../../../runtime/projects/file-mentions.ts";
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { AssistantMessage, UserMessage } from '../../../../common/chat-types.js';
 import { renderCarriedContext } from '../../../../common/transcript-seed.js';
+import { createCarriedContext } from '../../chats/carryover/context.js';
+import { PreparedCarryoverStore } from '../../chats/carryover/prepared-store.js';
 import { AgentRuntimeRouter } from '../runtime-router.ts';
 import { DomainError } from '../../../common/domain-error.ts';
+import { INTERACTIVE_EXECUTOR_WAIT_MS, SENT_READ_GRACE_MS } from '../../../common/interactive-deadline.ts';
 import { createRuntimeTranscriptFixture } from './runtime-router-test-fixture.js';
 import { createProducerFixture } from './producer-fixture.ts';
 
@@ -40,7 +43,7 @@ function makeRouter(overrides = {}) {
   const transcript = createRuntimeTranscriptFixture({
     conversation,
     composition: overrides.composition,
-    conversationMessages: overrides.conversationMessages,
+    carryoverMessages: overrides.carryoverMessages,
     appendNotice: overrides.appendNotice,
     currentView: overrides.currentView,
   });
@@ -64,6 +67,7 @@ function makeRouter(overrides = {}) {
   const providerTarget = overrides.providerTarget ?? {};
   const captureTarget = overrides.captureTarget ?? mock(async () => providerTarget);
   const integration = {
+    literalExecution: overrides.literalExecution ?? null,
     producers: producer.producers,
     descriptor: {
       id: 'test',
@@ -75,7 +79,8 @@ function makeRouter(overrides = {}) {
       resume,
       abort: overrides.abort ?? mock(async () => undefined),
     },
-    steering: { captureTarget, steer },
+    steering: overrides.steering === undefined ? { captureTarget, steer } : overrides.steering,
+    endpoints: overrides.endpoints ?? null,
     settings: { defaults: () => settings, parse: (input) => input },
   };
   const registry = {
@@ -88,6 +93,7 @@ function makeRouter(overrides = {}) {
     trackTurn: mock((_chatId, turn) => { activeTurn = turn; }),
     clearTurn: mock(() => { activeTurn = undefined; }),
     getActiveTurn: mock(() => activeTurn),
+    publishRunSteerable: mock(async () => undefined),
   };
   const endpointResolver = {
     describePrevious(input) { return this.resolveSelection(input); },
@@ -111,8 +117,8 @@ function makeRouter(overrides = {}) {
     endpointResolver,
     events,
     getCarryOverRevision: () => 'carry-1',
-    createCarriedContext: overrides.createCarriedContext ?? (async ({ messages }) => {
-      const context = renderCarriedContext(messages);
+    createCarriedContext: overrides.createCarriedContext ?? (async ({ readMessages }) => {
+      const context = renderCarriedContext(await readMessages());
       return context ? { kind: 'complete', context } : { kind: 'no-history' };
     }),
     ledger: transcript.ledger,
@@ -136,6 +142,41 @@ function makeRouter(overrides = {}) {
 }
 
 describe('AgentRuntimeRouter producer boundary', () => {
+  it('keeps a lazy literal startup override turn-local while later input uses the saved mode', async () => {
+    const launched = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const start = mock(async request => { launched.resolve(request); await finish.promise; return { id: 'handle-override' }; });
+    const f = makeRouter({ entry: { model: 'notes' }, start,
+      literalExecution: { selectionLabel: 'Mode', inputFormatByModel: { 'notes-markdown': 'markdown' } } });
+    const running = f.router.startSession('chat-1', 'synthetic command', { model: 'sh' });
+    expect((await launched.promise).model).toBe('sh');
+    expect(f.registry.getChat('chat-1').model).toBe('notes');
+    finish.resolve();
+    await running;
+    expect(f.registry.getChat('chat-1').model).toBe('notes');
+    expect(f.registry.updateChat).not.toHaveBeenCalledWith('chat-1', expect.objectContaining({ model: 'sh' }));
+  });
+
+  it.each([{ attachments: [] }, { attachments: [{ kind: 'image', data: 'synthetic', name: 'example.png', mimeType: 'image/png' }] }])(
+    'preserves literal input and admitted attachments without conversational preparation: %j', async ({ attachments }) => {
+    const forbidden = mock(() => { throw new Error('Conversational transformation invoked'); });
+    const source = '  /bin/cat @notes.txt\n  ';
+    const input = inputRow(2, source);
+    const presentation = { origin: 'cli', style: 'notice', disclosure: 'collapsed' };
+    input.detail.message.presentation = presentation;
+    input.detail.attachments = attachments;
+    const { router, start } = makeRouter({
+      literalExecution: { selectionLabel: 'Runtime', inputFormatByModel: {} },
+      composition: { inserted: true, input, prompt: [inputRow(1, 'never resend'), input], providerPrefix: 'never prepend' },
+      carryoverMessages: forbidden, createCarriedContext: forbidden, resolveFileMentions: forbidden,
+    });
+    await router.runAgentTurn('chat-1', 'fallback', { clientMessageId: 'message-2', turnId: 'turn-1' });
+    expect(start.mock.calls[0][0]).toMatchObject({
+      prompt: source, carriedContext: null, attachments,
+      submission: { clientMessageId: input.detail.clientMessageId, timestamp: input.at, presentation },
+    });
+    expect(forbidden).not.toHaveBeenCalled();
+  });
   it('forwards actual compaction and context readiness in order before provider startup', async () => {
     const observed = [];
     const f = makeRouter({
@@ -149,6 +190,42 @@ describe('AgentRuntimeRouter producer boundary', () => {
     });
     expect(observed).toEqual(['compacting-context', 'starting-agent']);
     expect(f.start).toHaveBeenCalledTimes(1);
+  });
+
+  // A new chat start holds its chat lock through dispatch: its read-only setup
+  // steps wait for a reconnecting executor until the start's deadline and end by
+  // 5 s past it, and binding and launch wait only until it.
+  it('bounds a start by its dispatch deadline', async () => {
+    let now = 1_000;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const validate = mock(async () => { now += 5_000; });
+      const resolveFileMentions = mock(async (command) => command);
+      const f = makeRouter({
+        entry: { apiProviderId: 'provider-1', modelEndpointId: 'endpoint-1' },
+        endpoints: { validate },
+        resolveFileMentions,
+      });
+      f.endpointResolver.resolveEndpointReference.mockImplementation(() => ({
+        apiProvider: { label: 'Synthetic provider', revision: 1 },
+        endpoint: { baseUrl: 'https://provider.test' },
+      }));
+      const bind = spyOn(f.producer.producers, 'bind');
+      const dispatchDeadline = now + INTERACTIVE_EXECUTOR_WAIT_MS;
+
+      await f.router.startSession('chat-1', 'Synthetic task', { turnId: 'turn-deadline', dispatchDeadline });
+
+      expect(validate.mock.calls[0][1]).toEqual({
+        signal: undefined, dispatchDeadline, timeoutMs: INTERACTIVE_EXECUTOR_WAIT_MS + SENT_READ_GRACE_MS,
+      });
+      expect(resolveFileMentions.mock.calls[0][3]).toEqual({
+        signal: undefined, dispatchDeadline, timeoutMs: INTERACTIVE_EXECUTOR_WAIT_MS - 5_000 + SENT_READ_GRACE_MS,
+      });
+      expect(bind.mock.calls[0][1]).toEqual({ signal: undefined, dispatchDeadline });
+      expect(f.start.mock.calls[0][1]).toEqual({ signal: undefined, dispatchDeadline });
+    } finally {
+      clock.mockRestore();
+    }
   });
   beforeEach(async () => {
     projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'garcon-runtime-router-'));
@@ -177,6 +254,38 @@ describe('AgentRuntimeRouter producer boundary', () => {
       producerBinding: expect.objectContaining({ kind: 'producer' }),
     }), expect.anything());
     expect(start.mock.calls[0][0]).not.toHaveProperty('priorContext');
+  });
+
+  it('starts with matching prepared handoff context without rereading the ledger', async () => {
+    const prepared = new PreparedCarryoverStore();
+    const result = { kind: 'complete', context: { prefix: 'synthetic prepared context' } };
+    prepared.deposit({
+      chatId: 'chat-1',
+      transcriptViewId: 'view-1',
+      targetAgentId: 'test',
+      targetExecutorId: 'local',
+      targetOwnershipEpoch: 'epoch-1',
+      clientRequestId: 'request-1',
+      result,
+    });
+    const carryoverMessages = mock(() => {
+      throw new Error('Prepared handoff context must not reread the ledger');
+    });
+    const { router, start } = makeRouter({
+      carryoverMessages,
+      createCarriedContext: (input) => createCarriedContext(input, prepared, null),
+    });
+
+    await router.runAgentTurn('chat-1', 'synthetic next task', {
+      clientRequestId: 'request-1',
+      turnId: 'turn-1',
+    });
+
+    expect(carryoverMessages).not.toHaveBeenCalled();
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({
+      prompt: 'synthetic next task',
+      carriedContext: result.context,
+    }), expect.anything());
   });
 
   it('keeps the private preamble out of carryover planning and prepends it to the outbound prompt', async () => {
@@ -211,7 +320,7 @@ describe('AgentRuntimeRouter producer boundary', () => {
 
   it('excludes every composed prompt row from fresh-session carried context', async () => {
     const context = [new AssistantMessage('2026-08-12T00:00:00.000Z', 'earlier answer')];
-    const conversationMessages = mock((_chatId, excluded) => {
+    const carryoverMessages = mock((_chatId, excluded) => {
       expect([...excluded]).toEqual([2, 3]);
       return context;
     });
@@ -220,14 +329,14 @@ describe('AgentRuntimeRouter producer boundary', () => {
       input: inputRow(3, 'current'),
       prompt: [inputRow(2, 'unanswered'), inputRow(3, 'current')],
     };
-    const { router, start } = makeRouter({ composition, conversationMessages });
+    const { router, start } = makeRouter({ composition, carryoverMessages });
 
     await router.runAgentTurn('chat-1', 'fallback', {
       clientMessageId: 'message-3',
       turnId: 'turn-1',
     });
 
-    expect(conversationMessages).toHaveBeenCalledWith('chat-1', expect.any(Set));
+    expect(carryoverMessages).toHaveBeenCalledWith('chat-1', expect.any(Set));
     expect(start).toHaveBeenCalledWith(expect.objectContaining({
       prompt: 'unanswered\n\ncurrent',
       carriedContext: expect.objectContaining({
@@ -237,10 +346,10 @@ describe('AgentRuntimeRouter producer boundary', () => {
   });
 
   it('derives a new session seed from the authoritative ledger context', async () => {
-    const createCarriedContext = mock(async ({ messages }) => ({
+    const createCarriedContext = mock(async ({ readMessages }) => ({
       kind: 'compacted',
       context: {
-        prefix: `compacted:${messages.map((message) => message.content).join('|')}`,
+        prefix: `compacted:${(await readMessages()).map((message) => message.content).join('|')}`,
       },
       summary: 'compacted prior context',
     }));
@@ -254,7 +363,7 @@ describe('AgentRuntimeRouter producer boundary', () => {
     expect(createCarriedContext).toHaveBeenCalledWith({
       chatId: 'chat-1',
       entry: expect.objectContaining({ agentId: 'test' }),
-      messages: conversation,
+      readMessages: expect.any(Function),
       transcriptViewId: 'view-1',
       destinationPrompt: 'continue',
       clientRequestId: null,
@@ -509,7 +618,7 @@ describe('AgentRuntimeRouter producer boundary', () => {
   });
 
   it('resumes without materializing the ledger conversation', async () => {
-    const conversationMessages = mock(() => {
+    const carryoverMessages = mock(() => {
       throw new Error('resume must not scan ledger context');
     });
     const { router, resume, transcript } = makeRouter({
@@ -517,12 +626,12 @@ describe('AgentRuntimeRouter producer boundary', () => {
         agentSessionId: 'native-1',
         nativeSession: { ownerId: 'test', schemaVersion: 1, value: { id: 'native-1' } },
       },
-      conversationMessages,
+      carryoverMessages,
     });
 
     await router.runAgentTurn('chat-1', 'resume', { turnId: 'turn-1' });
 
-    expect(conversationMessages).not.toHaveBeenCalled();
+    expect(carryoverMessages).not.toHaveBeenCalled();
     expect(resume.mock.calls[0][0]).not.toHaveProperty('priorContext');
     expect(transcript.notices).toEqual([]);
   });
@@ -682,23 +791,57 @@ describe('AgentRuntimeRouter producer boundary', () => {
     transcript.ledger.openProducer('chat-1');
     transcript.ledger.beginRun('chat-1', 'turn-active');
     const prepareDelivery = mock(async () => undefined);
-    const target = await router.captureSteerTarget('chat-1');
+    const deadline = performance.now() + INTERACTIVE_EXECUTOR_WAIT_MS;
+    const target = await router.captureSteerTarget('chat-1', deadline);
 
     await expect(router.steerInput('chat-1', 'guidance', {
       clientRequestId: 'request-steer',
       clientMessageId: 'message-steer',
-    }, target, prepareDelivery)).resolves.toEqual({ kind: 'accepted' });
+    }, target, prepareDelivery, deadline)).resolves.toEqual({ kind: 'accepted' });
 
+    // Capture and delivery share the steering request's interactive deadline.
     expect(captureTarget).toHaveBeenCalledWith(expect.objectContaining({
       chatId: 'chat-1',
       agentSessionId: 'native-1',
-    }));
+    }), expect.objectContaining({ dispatchDeadline: deadline }));
     expect(steer).toHaveBeenCalledWith(expect.objectContaining({
       target: providerTarget,
       input: 'guidance',
-    }));
+    }), { dispatchDeadline: deadline });
     expect(prepareDelivery).toHaveBeenCalledTimes(1);
     expect(events.getActiveTurn()).toEqual(activeTurn);
+  });
+
+  it('reports only the active run as steerable', async () => {
+    const producer = createProducerFixture();
+    const start = mock(async (request) => {
+      producer.emit(request.producerBinding, { type: 'steerable', runId: 'run-elsewhere' });
+      producer.emit(request.producerBinding, { type: 'steerable', runId: request.runId });
+      producer.emit(request.producerBinding, { type: 'run-ended', runId: request.runId, outcome: 'finished' });
+      producer.emit(request.producerBinding, { type: 'steerable', runId: request.runId });
+      return { id: 'start-handle' };
+    });
+    const { router, events } = makeRouter({ start, producer });
+
+    await router.runAgentTurn('chat-1', 'first', { turnId: 'turn-1' });
+
+    expect(events.publishRunSteerable.mock.calls).toEqual([['chat-1']]);
+  });
+
+  it('captures no steering target before the chat has a native session', async () => {
+    const { router, captureTarget } = makeRouter();
+
+    await expect(router.captureSteerTarget('chat-1')).resolves.toBeNull();
+    expect(captureTarget).not.toHaveBeenCalled();
+  });
+
+  it('reports an agent without steering when capturing a target', async () => {
+    const { router } = makeRouter({ entry: { agentSessionId: 'native-1' }, steering: null });
+
+    await expect(router.captureSteerTarget('chat-1')).rejects.toMatchObject({
+      code: 'OPERATION_UNSUPPORTED',
+      status: 422,
+    });
   });
 
   it('replaces the producer capability before the next run', async () => {

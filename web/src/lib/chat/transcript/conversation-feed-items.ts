@@ -14,6 +14,8 @@ import type { PendingPermissionRequest } from '$lib/types/chat';
 import { TOOL_DISPLAY_REGISTRY } from '$lib/chat/tools/tool-display-registry.js';
 import { resolveDisplayRule, shouldRenderToolResult } from '$lib/chat/tools/tool-display-policy.js';
 import { isHiddenBashToolUse, type BashCommandMatcher } from './hidden-bash-commands.js';
+import { projectCommandOutput } from '$shared/command-output-projection.js';
+import { trailingDiagnosticNoticeDuplicate, commandResultPresentation } from './command-result-presentation.js';
 
 export interface PermissionTerminalState {
 	permissionOccurrenceId: string;
@@ -41,6 +43,7 @@ export type ConversationFeedRenderItem =
 			id: string;
 			notice: LocalNoticeRow;
 			index: number;
+			duplicateOfRowId?: string;
 	  };
 
 export interface ConversationFeedRenderModel {
@@ -78,8 +81,9 @@ export function filterHiddenToolRenderItems<T extends ConversationFeedRenderItem
 export function conversationFeedItemLayout(
 	item: ConversationFeedRenderItem,
 ): ConversationFeedItemLayout {
-	if (item.kind === 'local-notice') return 'standard';
+	if (item.kind === 'local-notice') return item.duplicateOfRowId ? 'hidden' : 'standard';
 	const message = item.message;
+	if (message.type === 'command-result' && commandResultPresentation(message.result) === 'hidden') return 'hidden';
 	if (
 		message instanceof PermissionResolvedMessage ||
 		message instanceof PermissionCancelledMessage ||
@@ -98,7 +102,7 @@ export function conversationFeedItemLayout(
 		return shouldRenderToolResult(rule, {
 			content: message.content,
 			isError: message.isError,
-		})
+		}, tool)
 			? 'standard'
 			: 'hidden';
 	}
@@ -192,6 +196,7 @@ export function buildConversationFeedRenderModel(
 ): ConversationFeedRenderModel {
 	const items: ConversationFeedRenderItem[] = [];
 	const toolPairs = pairToolResults(rows);
+	const duplicate = trailingDiagnosticNoticeDuplicate(rows);
 	const permissionTerminalByOccurrence = new Map<string, PermissionTerminalState>();
 
 	for (const [index, row] of rows.entries()) {
@@ -201,6 +206,7 @@ export function buildConversationFeedRenderModel(
 				id: row.id,
 				notice: row,
 				index,
+				...(duplicate?.noticeId === row.id ? { duplicateOfRowId: duplicate.messageRowId } : {}),
 			});
 			continue;
 		}
@@ -244,11 +250,21 @@ export function buildConversationFeedRenderModel(
 	}
 
 	return {
-		items,
+		items: projectCommandOutputs(items),
 		toolResultByUseRowId: toolPairs.toolResultByUseRowId,
 		toolResultRowIdByUseRowId: toolPairs.toolResultRowIdByUseRowId,
 		permissionTerminalByOccurrence,
 	};
+}
+
+function projectCommandOutputs(items: ConversationFeedRenderItem[]): ConversationFeedRenderItem[] {
+	const output = projectCommandOutput(items.map(item => item.kind === 'message' ? item.message : null));
+	for (const [index, message] of output) {
+		const item = items[index];
+		if (item.kind !== 'message') continue;
+		item.message = message;
+	}
+	return items;
 }
 
 export function buildConversationFeedRenderItems(

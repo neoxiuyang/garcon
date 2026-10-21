@@ -4,24 +4,29 @@ import type {
   TranscriptReplayResult,
 } from '../../../common/chat-view.js';
 import { CHAT_MESSAGES_MAX_LIMIT } from '../../../common/chat-view.js';
-import type { ChatMessage } from '../../../common/chat-types.js';
 import type { TicketSource } from '../../../common/tickets.js';
 import type { TicketSourceResolution } from '../../../common/ticket-source-navigation.js';
 import { TranscriptHistoryUnavailableError } from '../chats/errors.js';
 import { DomainError } from '../../common/domain-error.js';
 import type { TranscriptAdoptionService } from './adoption.js';
-import type { LedgerRow, TranscriptViewId } from './contracts.js';
+import type { TranscriptViewId } from './contracts.js';
 import {
   InvalidTranscriptReplayRequestError,
   LedgerFencedError,
   StaleTranscriptViewError,
 } from './errors.js';
-import { ledgerRowsToMessages, ledgerRowsToTranscriptMessages } from './presentation.js';
+import { ledgerRowsToTranscriptMessages } from './presentation.js';
 import type { TranscriptLedgerService } from './service.js';
+import type { StoredLedgerRow } from './codec.js';
+
+// Admission precedes capture and remains held until its consumer releases the rows.
+const MAX_STORED_SNAPSHOTS = 4;
 
 export class TranscriptViewReader {
   readonly #ledger: TranscriptLedgerService;
   readonly #adoption: TranscriptAdoptionService;
+  readonly #snapshotShutdown = new AbortController();
+  #storedSnapshots = 0;
 
   constructor(
     ledger: TranscriptLedgerService,
@@ -29,6 +34,10 @@ export class TranscriptViewReader {
   ) {
     this.#ledger = ledger;
     this.#adoption = adoption;
+  }
+
+  close(): void {
+    this.#snapshotShutdown.abort(new DomainError('SERVER_SHUTTING_DOWN', 'Server is shutting down', 503, true));
   }
 
   async page(
@@ -160,70 +169,49 @@ export class TranscriptViewReader {
     };
   }
 
-  async renderingSnapshot(
+  // Captures the whole current view as stored rows for work that decodes them on a Worker
+  // rather than on the controller's event loop, such as export, share, and handoff
+  // rendering. A row that fails to decode there fences the chat, as it would here.
+  async withStoredSnapshot<T>(
     chatId: string,
+    work: (snapshot: StoredTranscriptSnapshot) => Promise<T>,
     signal: AbortSignal = new AbortController().signal,
-  ): Promise<{
-    readonly transcriptViewId: TranscriptViewId;
-    readonly lastOrdinal: number;
-    readonly messages: readonly ChatMessage[];
-  }> {
-    return readWithFenceTranslation(() => this.#renderingSnapshot(chatId, signal));
-  }
-
-  async exportSnapshot(
-    chatId: string,
-    signal: AbortSignal = new AbortController().signal,
-  ): Promise<{
-    readonly transcriptViewId: TranscriptViewId;
-    readonly lastOrdinal: number;
-    readonly rows: readonly LedgerRow[];
-  }> {
-    return readWithFenceTranslation(() => this.#exportSnapshot(chatId, signal));
-  }
-
-  async #renderingSnapshot(
-    chatId: string,
-    signal: AbortSignal,
-  ): Promise<{
-    readonly transcriptViewId: TranscriptViewId;
-    readonly lastOrdinal: number;
-    readonly messages: readonly ChatMessage[];
-  }> {
-    const snapshot = await this.#exportSnapshot(chatId, signal);
-    return {
-      transcriptViewId: snapshot.transcriptViewId,
-      lastOrdinal: snapshot.lastOrdinal,
-      messages: ledgerRowsToMessages(snapshot.rows),
-    };
-  }
-
-  async #exportSnapshot(
-    chatId: string,
-    signal: AbortSignal,
-  ): Promise<{
-    readonly transcriptViewId: TranscriptViewId;
-    readonly lastOrdinal: number;
-    readonly rows: readonly LedgerRow[];
-  }> {
-    const view = await this.#adoption.ensure(chatId, signal);
-    signal.throwIfAborted();
-    const watermark = this.#ledger.highWatermark(chatId);
-    if (watermark.viewId !== view.viewId) {
-      throw new DomainError(
-        'SOURCE_REVISION_CHANGED',
-        'Transcript view changed while capturing the snapshot',
-        409,
-        true,
-      );
+  ): Promise<T> {
+    const captureSignal = AbortSignal.any([signal, this.#snapshotShutdown.signal]);
+    captureSignal.throwIfAborted();
+    if (this.#storedSnapshots >= MAX_STORED_SNAPSHOTS) {
+      throw new DomainError('TRANSCRIPT_WORK_BUSY', 'Transcript snapshot capacity is full. Try again later.', 503, true);
     }
-    const rows = await this.#ledger.rowsThrough(chatId, watermark);
-    return {
-      transcriptViewId: view.viewId,
-      lastOrdinal: watermark.ordinal,
-      rows,
-    };
+    this.#storedSnapshots++;
+    try {
+      return await readWithFenceTranslation(async () => {
+        const view = await this.#adoption.ensure(chatId, captureSignal);
+        captureSignal.throwIfAborted();
+        const watermark = this.#ledger.highWatermark(chatId);
+        if (watermark.viewId !== view.viewId) {
+          throw new DomainError(
+            'SOURCE_REVISION_CHANGED',
+            'Transcript view changed while capturing the snapshot',
+            409,
+            true,
+          );
+        }
+        return this.#ledger.withStoredRowsThrough(chatId, watermark, (rows) => work({
+          transcriptViewId: view.viewId,
+          lastOrdinal: watermark.ordinal,
+          rows,
+        }), captureSignal);
+      });
+    } finally {
+      this.#storedSnapshots--;
+    }
   }
+}
+
+export interface StoredTranscriptSnapshot {
+  readonly transcriptViewId: TranscriptViewId;
+  readonly lastOrdinal: number;
+  readonly rows: readonly StoredLedgerRow[];
 }
 
 async function readWithFenceTranslation<T>(read: () => Promise<T>): Promise<T> {

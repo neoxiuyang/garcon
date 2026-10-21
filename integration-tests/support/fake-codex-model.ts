@@ -14,9 +14,31 @@ export type CodexScriptedTurn =
       request: RecordedCodexModelRequest,
     ) => CodexScriptedItem[] | Promise<CodexScriptedItem[]>);
 
+type CodexScriptedRequestMatcher = (request: RecordedCodexModelRequest) => boolean;
+
+interface RoutedCodexScriptedTurn {
+  readonly kind: 'routed';
+  readonly description: string;
+  readonly matches: CodexScriptedRequestMatcher;
+  readonly turn: CodexScriptedTurn;
+}
+
+interface HeldCodexStream {
+  readonly kind: 'held-stream';
+  readonly items: CodexScriptedItem[];
+  readonly gate: Promise<void>;
+  requested(request: RecordedCodexModelRequest): void;
+}
+
 export type CodexScriptedFault =
-  | { readonly kind: 'http-error'; readonly status: number; readonly message: string }
+  | {
+      readonly kind: 'http-error';
+      readonly status: number;
+      readonly message: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    }
   | { readonly kind: 'stream-error'; readonly message: string }
+  | { readonly kind: 'incomplete-response'; readonly reason: string; readonly items: CodexScriptedItem[] }
   | { readonly kind: 'truncated-stream' };
 
 export interface HeldCodexTurn {
@@ -41,6 +63,10 @@ export function codexAssistantMessage(text: string): CodexScriptedItem {
   };
 }
 
+export function codexFinalAnswerMessage(text: string): CodexScriptedItem {
+  return { ...codexAssistantMessage(text), phase: 'final_answer' };
+}
+
 // The pinned Codex exposes the unified exec tool as `exec_command` with a string `cmd`.
 export function codexExecCommandCall(
   callId: string,
@@ -51,6 +77,33 @@ export function codexExecCommandCall(
     type: 'function_call',
     name: 'exec_command',
     arguments: JSON.stringify({ cmd, ...extraArguments }),
+    call_id: callId,
+  };
+}
+
+export function codexWriteStdinCall(
+  callId: string,
+  sessionId: number,
+  chars: string,
+): CodexScriptedItem {
+  return {
+    type: 'function_call',
+    name: 'write_stdin',
+    arguments: JSON.stringify({ session_id: sessionId, chars, yield_time_ms: 200 }),
+    call_id: callId,
+  };
+}
+
+export function codexCollaborationCall(
+  callId: string,
+  name: string,
+  argumentsValue: Record<string, unknown>,
+): CodexScriptedItem {
+  return {
+    type: 'function_call',
+    namespace: 'collaboration',
+    name,
+    arguments: JSON.stringify(argumentsValue),
     call_id: callId,
   };
 }
@@ -120,6 +173,27 @@ function sseResponse(events: Array<Record<string, unknown>>): Response {
   });
 }
 
+function heldSseResponse(events: Array<Record<string, unknown>>, gate: Promise<void>): Response {
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      // Flushes the credential proxy's chunk buffer before the item gate.
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(events[0])}\n\n:${' '.repeat(16_384)}\n\n`));
+      void gate.then(() => {
+        if (cancelled) return;
+        for (const event of events.slice(1)) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        }
+        controller.close();
+      });
+    },
+    cancel() { cancelled = true; },
+  }), {
+    headers: { 'cache-control': 'no-cache', 'content-type': 'text/event-stream; charset=utf-8' },
+  });
+}
+
 function turnEvents(items: CodexScriptedItem[], responseId: string): Array<Record<string, unknown>> {
   // Codex keeps sampling until the model signals it is done: tool outputs queue pending input,
   // and end_turn tells the loop whether the model expects another round.
@@ -152,9 +226,24 @@ function failedEvents(message: string): Array<Record<string, unknown>> {
   ];
 }
 
+function scriptFailureMessage(error: unknown, request: RecordedCodexModelRequest): string {
+  const metadata = isRecord(request.body.client_metadata) ? request.body.client_metadata : {};
+  return JSON.stringify({
+    error: (error instanceof Error ? error.message : String(error)).slice(0, 1_000),
+    requestId: request.id,
+    threadId: typeof metadata.thread_id === 'string' ? metadata.thread_id.slice(0, 128) : null,
+    turnId: typeof metadata.turn_id === 'string' ? metadata.turn_id.slice(0, 128) : null,
+    lastUserText: request.lastUserText.slice(-1_000),
+    functionCallOutputCount: request.functionCallOutputs.length,
+    functionCallOutputs: request.functionCallOutputs.slice(-2).map(({ callId, output }) => ({
+      callId: callId.slice(0, 128), output: output.slice(0, 1_000),
+    })),
+  });
+}
+
 export class FakeCodexModel {
   readonly #server: Bun.Server<undefined>;
-  readonly #turns: Array<CodexScriptedTurn | CodexScriptedFault> = [];
+  readonly #turns: Array<CodexScriptedTurn | CodexScriptedFault | HeldCodexStream | RoutedCodexScriptedTurn> = [];
   readonly #requests: RecordedCodexModelRequest[] = [];
   readonly #issues: string[] = [];
   readonly #pendingReleases = new Set<() => void>();
@@ -186,9 +275,47 @@ export class FakeCodexModel {
     this.#turns.push(turn);
   }
 
+  scriptTurnMatching(
+    description: string,
+    matches: CodexScriptedRequestMatcher,
+    turn: CodexScriptedTurn,
+  ): void {
+    this.#turns.push({ kind: 'routed', description, matches, turn });
+  }
+
   // Holds the response before its first SSE event. Codex enforces a stream idle timeout, so
   // callers release the turn within tens of seconds.
   scriptHeldTurn(turn: CodexScriptedTurn): HeldCodexTurn {
+    return this.#scriptHeldTurn(turn);
+  }
+
+  // Starts HTTP/SSE before holding items, allowing native sampling preemption.
+  scriptHeldStreamTurn(items: CodexScriptedItem[]): HeldCodexTurn {
+    let resolveRequested!: (request: RecordedCodexModelRequest) => void;
+    const requested = new Promise<RecordedCodexModelRequest>((resolve) => { resolveRequested = resolve; });
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => { resolveGate = resolve; });
+    const release = () => {
+      this.#pendingReleases.delete(release);
+      resolveGate();
+    };
+    this.#pendingReleases.add(release);
+    this.#turns.push({ kind: 'held-stream', items, gate, requested: resolveRequested });
+    return { requested, release };
+  }
+
+  scriptHeldTurnMatching(
+    description: string,
+    matches: CodexScriptedRequestMatcher,
+    turn: CodexScriptedTurn,
+  ): HeldCodexTurn {
+    return this.#scriptHeldTurn(turn, { description, matches });
+  }
+
+  #scriptHeldTurn(
+    turn: CodexScriptedTurn,
+    route?: { description: string; matches: CodexScriptedRequestMatcher },
+  ): HeldCodexTurn {
     let resolveRequested!: (request: RecordedCodexModelRequest) => void;
     const requested = new Promise<RecordedCodexModelRequest>((resolve) => {
       resolveRequested = resolve;
@@ -205,11 +332,16 @@ export class FakeCodexModel {
       releaseGate();
     };
     this.#pendingReleases.add(release);
-    this.#turns.push(async (request) => {
+    const heldTurn: CodexScriptedTurn = async (request) => {
       resolveRequested(request);
       await gate;
       return typeof turn === 'function' ? turn(request) : turn;
-    });
+    };
+    if (route) {
+      this.scriptTurnMatching(route.description, route.matches, heldTurn);
+    } else {
+      this.#turns.push(heldTurn);
+    }
     return { requested, release };
   }
 
@@ -245,7 +377,9 @@ export class FakeCodexModel {
     const problems = [
       ...this.#issues,
       ...(this.#turns.length > 0
-        ? [`${this.#turns.length} scripted turn(s) were never requested`]
+        ? [`${this.#turns.length} scripted turn(s) were never requested: ${this.#turns
+          .map((turn) => isRoutedTurn(turn) ? turn.description : 'ordered')
+          .join(', ')}`]
         : []),
     ];
     if (problems.length > 0) {
@@ -287,7 +421,26 @@ export class FakeCodexModel {
       receivedAt: Date.now(),
     };
     this.#requests.push(recorded);
-    const turn = this.#turns.shift();
+    let turn: CodexScriptedTurn | CodexScriptedFault | HeldCodexStream | undefined;
+    try {
+      const orderedIndex = this.#turns.findIndex((entry) => !isRoutedTurn(entry));
+      const routedIndex = this.#turns.findIndex((entry, index) => (
+        (orderedIndex < 0 || index < orderedIndex)
+        && isRoutedTurn(entry)
+        && entry.matches(recorded)
+      ));
+      if (routedIndex >= 0) {
+        const [routed] = this.#turns.splice(routedIndex, 1);
+        turn = isRoutedTurn(routed) ? routed.turn : routed;
+      } else if (orderedIndex >= 0) {
+        const [ordered] = this.#turns.splice(orderedIndex, 1);
+        if (ordered && !isRoutedTurn(ordered)) turn = ordered;
+      }
+    } catch (error) {
+      const message = `Scripted Codex request matcher failed: ${scriptFailureMessage(error, recorded)}`;
+      this.#issues.push(message);
+      return Response.json({ error: { type: 'invalid_request_error', message } }, { status: 400 });
+    }
     if (!turn) {
       this.#issues.push(
         `Request ${recorded.id} arrived with no scripted turn (lastUserText: ${JSON.stringify(recorded.lastUserText)})`,
@@ -295,15 +448,49 @@ export class FakeCodexModel {
       return sseResponse(failedEvents('no scripted turn available'));
     }
     if (!Array.isArray(turn) && typeof turn !== 'function') {
+      if (turn.kind === 'held-stream') {
+        turn.requested(recorded);
+        return heldSseResponse(turnEvents(turn.items, `resp_fake_${recorded.id}`), turn.gate);
+      }
       if (turn.kind === 'http-error') {
-        return Response.json({ error: { message: turn.message } }, { status: turn.status });
+        return Response.json({ error: { message: turn.message } }, {
+          status: turn.status,
+          headers: turn.headers,
+        });
       }
       if (turn.kind === 'stream-error') {
         return sseResponse(failedEvents(turn.message));
       }
+      if (turn.kind === 'incomplete-response') {
+        const events = turnEvents(turn.items, `resp_fake_${recorded.id}`);
+        const completed = events.at(-1)!;
+        completed.type = 'response.incomplete';
+        completed.response = {
+          ...completed.response as Record<string, unknown>,
+          incomplete_details: { reason: turn.reason },
+        };
+        return sseResponse(events);
+      }
       return sseResponse([{ type: 'response.created', response: {} }]);
     }
-    const items = typeof turn === 'function' ? await turn(recorded) : turn;
-    return sseResponse(turnEvents(items, `resp_fake_${recorded.id}`));
+    try {
+      const items = typeof turn === 'function' ? await turn(recorded) : turn;
+      return sseResponse(turnEvents(items, `resp_fake_${recorded.id}`));
+    } catch (error) {
+      const message = `Scripted Codex callback failed: ${scriptFailureMessage(error, recorded)}`;
+      this.#issues.push(message);
+      // HTTP 500 and unknown Responses error codes are retryable in the pinned Codex.
+      return Response.json({ error: { type: 'invalid_request_error', message } }, { status: 400 });
+    }
   }
+}
+
+function isRoutedTurn(
+  turn: CodexScriptedTurn | CodexScriptedFault | HeldCodexStream | RoutedCodexScriptedTurn,
+): turn is RoutedCodexScriptedTurn {
+  return !Array.isArray(turn)
+    && typeof turn === 'object'
+    && turn !== null
+    && 'kind' in turn
+    && turn.kind === 'routed';
 }

@@ -9,6 +9,7 @@ const APP_SETTINGS_TABS = ['interface', 'shortcuts'] as const;
 export const SETTINGS_TABS = [
 	...APP_SETTINGS_TABS,
 	'providers',
+	'authentication',
 	'other-agents',
 	'general',
 	'automation',
@@ -156,6 +157,14 @@ export class AppShellStore {
 		const returnFocus = this.#snippetsReturnFocus;
 		this.#snippetsReturnFocus = null;
 		if (returnFocus) queueMicrotask(returnFocus);
+	}
+
+	openSnippetsOverScheduledPrompts(returnFocus?: () => void): void {
+		this.showSettings = false;
+		this.showOnboardingWizard = false;
+		this.dismissPreambles();
+		this.#snippetsReturnFocus = returnFocus ?? null;
+		this.showSnippets = true;
 	}
 
 	dismissSnippets(): void {

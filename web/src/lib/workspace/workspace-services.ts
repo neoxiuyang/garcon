@@ -10,15 +10,16 @@ import { GitMutationCoordinator } from '$lib/git/surface/git-mutations.svelte.js
 import { GitBranchSelectorState } from '$lib/git/targets/git-branch-selector-state.svelte.js';
 import { GitReviewDisplaySettingsStore } from '$lib/git/review/git-review-display-settings.svelte.js';
 import { LocalGitComparisonPreferences } from '$lib/git/review/git-comparison-preferences.js';
-import { GitViewLauncher } from '$lib/git/surface/git-view-launcher.svelte.js';
+import { GitViewLauncher } from '$lib/git/surface/git-view-launcher.js';
 import type {
 	FileOpenPlacementPreference,
 	LocalSettingsStore,
 } from '$lib/stores/local-settings.svelte.js';
 import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte.js';
-import type { NavigationStore } from '$lib/stores/navigation.svelte.js';
+import type { NavigationStore } from '$lib/stores/navigation.js';
 import type { NotificationsStore } from '$lib/stores/notifications.svelte.js';
 import { createPullRequestsStore } from '$lib/git/pull-requests/pull-requests-store.svelte.js';
+import type { PullRequestReviewsStore } from '$lib/git/pull-requests/pull-request-reviews-store.svelte.js';
 import { CommitController } from '$lib/git/commit/commit-controller.svelte.js';
 import { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
 import { ChatBoardController } from '$lib/chat-board/catalog/chat-board-controller.svelte.js';
@@ -34,7 +35,7 @@ import { createWorkspaceLayoutStore } from './workspace-layout.svelte.js';
 import { getLocalStorageItem, LOCAL_STORAGE_KEYS } from '$lib/utils/local-persistence.js';
 import { WorkspaceInteractionGate } from './workspace-interaction-gate.svelte.js';
 import { parsePersistedWorkspaceLayout } from './layout-schema.js';
-import { SurfaceFrameRegistry } from './surface-frame-registry.svelte.js';
+import { SurfaceFrameRegistry } from './surface-frame-registry.js';
 import { TransientLayerRegistry } from './transient-layers.svelte.js';
 import { createWorkspaceContextStore } from './workspace-context.svelte.js';
 import { WorkspaceCoordinator } from './workspace-coordinator.svelte.js';
@@ -92,10 +93,11 @@ export function resolveConfiguredFilePlacement(
 }
 
 export interface WorkspaceRootDependencies {
-	executors?: import('$lib/executors/executors-store.svelte.js').ExecutorsStore;
+	executors: import('$lib/executors/executors-store.svelte.js').ExecutorsStore;
 	appShell: AppShellStore;
 	chatSessions: ChatSessionsStore;
 	ghCapability: GhCapabilityStore;
+	pullRequestReviews: PullRequestReviewsStore;
 	localProjectBasePath(): string | null;
 	localSettings: LocalSettingsStore;
 	modelCatalog: ModelCatalogStore;
@@ -277,13 +279,13 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		},
 		onMutationError: (error, executorId, projectPath) => {
 			deps.notifications.error(
-				`${deps.executors?.label(executorId) ?? executorId}: ${projectPath}: ${error instanceof Error ? error.message : String(error)}`,
+				`${deps.executors.label(executorId)}: ${projectPath}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		},
 		onInvalidationError: (error, executorId, _effectiveProjectKey, projectPath) => {
 			deps.notifications.error(
 				m.git_related_refresh_failed({
-					projectPath: `${deps.executors?.label(executorId) ?? executorId}: ${projectPath}`,
+					projectPath: `${deps.executors.label(executorId)}: ${projectPath}`,
 					detail: error instanceof Error ? error.message : String(error),
 				}),
 			);
@@ -308,7 +310,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		projectResolution,
 		executors: deps.executors,
 		projectBasePath: (executorId: string) =>
-			deps.executors?.get(executorId)?.projectBasePath ??
+			deps.executors.get(executorId)?.projectBasePath ??
 			(executorId === 'local' ? deps.localProjectBasePath() : null),
 	};
 	const singletonSurfaces = new SingletonSurfaceRegistry({
@@ -361,8 +363,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 			}),
 		createPullRequests: () =>
 			createPullRequestsStore({
-				projectSelection,
-				ghCapability: deps.ghCapability,
+				reviews: deps.pullRequestReviews,
 				notifyError: (message) => deps.notifications.error(message),
 			}),
 		createGitBranchSelector,
@@ -393,7 +394,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 				}
 			}
 		},
-		isExecutorAvailable: (executorId) => deps.executors?.filesAvailable(executorId) ?? executorId === 'local',
+		isExecutorAvailable: (executorId) => deps.executors.filesAvailable(executorId),
 		getIsMobile: () => deps.appShell.isMobile,
 		getDefaultPlacement: (mode, origin) =>
 			resolveConfiguredFilePlacement(
@@ -504,9 +505,11 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		navigation: deps.navigation,
 		commands,
 		localSettings: deps.localSettings,
+		onError: (error) =>
+			deps.notifications.error(error instanceof Error ? error.message : m.workspace_open_failed()),
 	});
-	const stopGitExecutorBinding = deps.executors?.onChanged(() => {
-		const ids = new Set(deps.executors!.executors.map((executor) => executor.id));
+	const stopGitExecutorBinding = deps.executors.onChanged(() => {
+		const ids = new Set(deps.executors.executors.map((executor) => executor.id));
 		gitProjectInvalidations.pruneExecutors(ids);
 		gitQuickSummary.pruneExecutors(ids);
 		singletonSurfaces.pruneGitExecutors(ids);
@@ -534,7 +537,7 @@ export function createWorkspaceServices(deps: WorkspaceRootDependencies): Worksp
 		shortcuts,
 		commands,
 		destroy() {
-			stopGitExecutorBinding?.();
+			stopGitExecutorBinding();
 			windowDnd.endDrag();
 			unregisterWorkspaceInteraction();
 			domainBindings.destroy();

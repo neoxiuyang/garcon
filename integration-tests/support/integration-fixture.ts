@@ -10,6 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hasNodeErrorCode } from '../../server/common/errors.js';
 import {
   DIRECT_ANTHROPIC_COMPATIBLE_AGENT_ID,
   DIRECT_OPENAI_CHAT_COMPLETIONS_COMPATIBLE_AGENT_ID,
@@ -21,6 +22,7 @@ import { FakeOpenAiServer } from './fake-openai-server.js';
 import { FakeOpenAiResponsesServer } from './fake-openai-responses-server.js';
 import {
   GarconTestClient,
+  type GarconTestClientOptions,
   type ConfiguredDirectTestAgent,
   type ConfiguredTestProvider,
   type DirectTestAgents,
@@ -93,13 +95,18 @@ async function directoryContainsAnyValue(
 ): Promise<boolean> {
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      if (await directoryContainsAnyValue(path, values)) return true;
-      continue;
+    try {
+      if (entry.isDirectory()) {
+        if (await directoryContainsAnyValue(path, values)) return true;
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const contents = await readFile(path);
+      if (values.some((value) => contents.indexOf(value) >= 0)) return true;
+    } catch (error) {
+      // Provider subprocesses can retire temporary entries after enumeration.
+      if (!hasNodeErrorCode(error, 'ENOENT')) throw error;
     }
-    if (!entry.isFile()) continue;
-    const contents = await readFile(path);
-    if (values.some((value) => contents.indexOf(value) >= 0)) return true;
   }
   return false;
 }
@@ -377,7 +384,10 @@ export class IntegrationFixture {
     return this.#backend.backend === 'in-process' ? this.garcon.logs : this.#backend.logs;
   }
 
-  async connectObserver(name: string): Promise<GarconTestClient> {
+  async connectObserver(
+    name: string,
+    options: Pick<GarconTestClientOptions, 'requestTimeoutMs'> = {},
+  ): Promise<GarconTestClient> {
     const normalizedName = name.trim();
     if (!normalizedName || normalizedName === 'primary') {
       throw new Error('Observer name must be non-empty and cannot be "primary".');
@@ -389,6 +399,7 @@ export class IntegrationFixture {
       authToken: this.garcon.authToken,
       executorId: this.#backend.executorId,
       redactSensitiveDiagnostics: this.#redactSensitiveDiagnostics,
+      requestTimeoutMs: options.requestTimeoutMs,
     });
     try {
       await observer.ping();
@@ -684,11 +695,7 @@ export async function withIntegrationFixture<T>(
   options: IntegrationFixtureOptions = {},
 ): Promise<T> {
   const fixture = await createIntegrationFixture(options);
-  let failure: unknown;
-  try {
-    return await run(fixture);
-  } catch (error) {
-    failure = error;
+  const reportFailure = async (error: unknown): Promise<never> => {
     const artifact = await fixture.writeDiagnostics(testName, error).catch(() => null);
     if (options.redactSensitiveDiagnostics) {
       throw redactedFailure(error, artifact, fixture.describe());
@@ -697,11 +704,18 @@ export async function withIntegrationFixture<T>(
       error.message = `${error.message}\nIntegration diagnostics: ${artifact}\n${fixture.describe()}`;
     }
     throw error;
+  };
+  let scenarioFailed = false;
+  try {
+    return await run(fixture);
+  } catch (error) {
+    scenarioFailed = true;
+    return await reportFailure(error);
   } finally {
     try {
       await fixture.dispose();
     } catch (disposeError) {
-      if (failure === undefined) throw disposeError;
+      if (!scenarioFailed) await reportFailure(disposeError);
       console.error(disposeError);
     }
   }

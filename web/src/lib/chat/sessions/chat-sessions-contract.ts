@@ -7,10 +7,10 @@ import type {
 	replaceChatTags,
 	setLastSelectedChat,
 	transitionChatTags,
-	toggleArchive,
+	setChatArchived,
 } from '$lib/api/chats.js';
 import type { updateSessionName } from '$lib/api/settings.js';
-import type { ChatSessionRecord, ChatStartupConfig } from '$lib/types/chat-session';
+import type { ChatSessionRecord, ChatStartupConfig } from '$lib/chat/sessions/chat-session-types';
 import type { ChatListEntry } from '$shared/chat-list';
 import type { ChatOrderBoundary, ReorderChatResponse } from '$shared/chat-order-contracts';
 import type {
@@ -37,7 +37,7 @@ export interface ChatSessionsStoreDeps {
 	applyChatTagDelta?: typeof applyChatTagDelta;
 	transitionChatTags?: typeof transitionChatTags;
 	recoverChatTags?: typeof recoverChatTags;
-	toggleArchive?: typeof toggleArchive;
+	setChatArchived?: typeof setChatArchived;
 	notifyError?: (message: string) => void;
 }
 

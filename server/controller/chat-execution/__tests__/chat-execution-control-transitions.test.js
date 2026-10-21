@@ -1,20 +1,26 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, mock } from 'bun:test';
 import {
   MAX_CONTROL_INPUT_ENTRIES,
+  MAX_QUEUED_ATTACHMENT_BYTES,
   emptyStoredChatExecutionControl,
+  queuedAttachmentBytes,
 } from '../control-state.ts';
 import {
   clearQueue,
   discardPendingInput,
   consumeQueueSteer,
   createQueueEntry,
+  createQueuedSteer,
   dequeueNextTurn,
   deleteQueueEntry,
+  markQueueEntrySteer,
   moveQueueEntry,
-  pauseAfterDispatchFailure,
+  pauseAfterFailure,
   pauseQueue,
   releaseQueueSteer,
   replaceQueueEntry,
+  requeueAndPause,
+  reservePendingSteer,
   reserveQueueSteer,
   resumeQueue,
   enqueueControlInput,
@@ -43,7 +49,7 @@ function rejection(transition) {
 }
 
 function add(control, content, tick, input = {}) {
-  return createQueueEntry(control, { content, ...input }, context(tick));
+  return createQueueEntry(control, { content, images: [], ...input }, context(tick));
 }
 
 function controlInput(content, createdAt = context(1).now) {
@@ -108,6 +114,67 @@ describe('chat execution control transitions', () => {
     expect(conflict.next).toEqual(created.next);
   });
 
+  it('keeps queued attachments server-side and through dequeue', () => {
+    const images = [{ data: 'data:image/png;base64,AAAA', name: 'screen.png', mimeType: 'image/png' }];
+    const created = add(initial(), '', 1, { images });
+
+    expect(value(created).entry).toEqual(expect.objectContaining({
+      content: '',
+      attachments: [{ name: 'screen.png', mimeType: 'image/png' }],
+    }));
+    expect(value(created).entry).not.toHaveProperty('images');
+    expect(created.next.entries[0].images).toEqual(images);
+    expect(created.next.entries[0].images).not.toBe(images);
+
+    const replaced = replaceQueueEntry(created.next, {
+      entryId: value(created).entryId,
+      content: 'now with text',
+      expectedRevision: 1,
+    }, context(2));
+    expect(replaced.next.entries[0]).toMatchObject({ content: 'now with text', images });
+
+    const dequeued = dequeueNextTurn(replaced.next, context(3));
+    expect(value(dequeued)).toMatchObject({ kind: 'user', entry: { images } });
+  });
+
+  it('bounds the attachment bytes a chat may hold in its queue', () => {
+    const large = [{ data: `data:image/png;base64,${'A'.repeat(35_000_000)}`, name: 'large.png', mimeType: 'image/png' }];
+    const small = [{ data: 'data:image/png;base64,AAAA', name: 'small.png', mimeType: 'image/png' }];
+    const first = add(initial(), 'first', 1, { images: large });
+    expect(queuedAttachmentBytes(large)).toBe(26_250_000);
+
+    const full = add(first.next, 'second', 2, { images: large });
+    expect(rejection(full)).toEqual({ code: 'QUEUE_ATTACHMENTS_FULL' });
+    expect(full.next).toEqual(first.next);
+    expect(value(add(first.next, 'small', 3, { images: small })).duplicate).toBe(false);
+    expect(value(add(first.next, 'text only', 4)).duplicate).toBe(false);
+    expect(2 * queuedAttachmentBytes(large)).toBeGreaterThan(MAX_QUEUED_ATTACHMENT_BYTES);
+  });
+
+  it('rejects a queued submission retry whose attachments differ', () => {
+    const submission = { clientMessageId: 'message-1', transcriptViewId: 'view-1' };
+    const images = [{ data: 'data:image/png;base64,AAAA', name: 'screen.png', mimeType: 'image/png' }];
+    const created = add(initial(), 'same', 1, { submission, images });
+
+    const duplicate = add(created.next, 'same', 2, {
+      submission,
+      images: images.map((image) => ({ ...image })),
+    });
+    expect(value(duplicate)).toMatchObject({ entryId: value(created).entryId, duplicate: true });
+
+    const conflict = add(created.next, 'same', 3, {
+      submission,
+      images: [{ ...images[0], data: 'data:image/png;base64,BBBB' }],
+    });
+    expect(rejection(conflict)).toEqual({
+      code: 'IDEMPOTENCY_CONFLICT',
+      clientMessageId: 'message-1',
+    });
+    expect(rejection(add(created.next, 'same', 4, { submission }))).toMatchObject({
+      code: 'IDEMPOTENCY_CONFLICT',
+    });
+  });
+
   it('removes a dequeued entry immediately and records its former identity', () => {
     const first = add(initial(), 'first', 1);
     const firstId = value(first).entryId;
@@ -142,54 +209,255 @@ describe('chat execution control transitions', () => {
     expect(value(dequeueNextTurn(resumed.next, context(6))).entry.content).toBe('first');
   });
 
-  it('reserves only the queue head for steering and consumes it atomically', () => {
+  it('steers a selected later entry while preserving the other entries and rejection recovery order', () => {
     const first = add(initial(), 'first', 1);
     const firstId = value(first).entryId;
     const second = add(first.next, 'second', 2);
     const secondId = value(second).entryId;
 
-    expect(rejection(reserveQueueSteer(second.next, {
-      entryId: secondId,
-      expectedRevision: 1,
-      expectedReorderRevision: 0,
-    }, context(3))).code).toBe('QUEUE_ENTRY_REORDER_CONFLICT');
-
     const reserved = reserveQueueSteer(second.next, {
-      entryId: firstId,
+      entryId: secondId,
       expectedRevision: 1,
       expectedReorderRevision: 0,
     }, context(4));
     expect(value(reserved).entry.status).toBe('steering');
+    expect(reserved.next.entries.map((entry) => entry.id)).toEqual([firstId, secondId]);
     expect(value(dequeueNextTurn(reserved.next, context(5)))).toBeNull();
-
-    const released = releaseQueueSteer(reserved.next, firstId, context(6));
-    expect(released.next.entries[0].status).toBe('queued');
-    const reservedAgain = reserveQueueSteer(released.next, {
+    expect(rejection(reserveQueueSteer(reserved.next, {
       entryId: firstId,
       expectedRevision: 1,
       expectedReorderRevision: 0,
+    }, context(5))).code).toBe('QUEUE_ENTRY_IN_FLIGHT');
+
+    const released = releaseQueueSteer(reserved.next, secondId, context(6));
+    expect(released.next.entries.map((entry) => [entry.id, entry.status])).toEqual([
+      [firstId, 'queued'], [secondId, 'queued'],
+    ]);
+    const reservedAgain = reserveQueueSteer(released.next, {
+      entryId: secondId,
+      expectedRevision: 1,
+      expectedReorderRevision: 0,
     }, context(7));
-    const consumed = consumeQueueSteer(reservedAgain.next, firstId, context(8));
-    expect(consumed.next.entries.map((entry) => entry.id)).toEqual([secondId]);
-    expect(consumed.next.recentlyDispatched.at(-1)?.entryId).toBe(firstId);
+    const consumed = consumeQueueSteer(reservedAgain.next, secondId, context(8));
+    expect(consumed.next.entries.map((entry) => entry.id)).toEqual([firstId]);
+    expect(consumed.next.recentlyDispatched.at(-1)?.entryId).toBe(secondId);
+  });
+
+  it('reserves a steer for automatic delivery only while the queue is unpaused', () => {
+    const steer = createQueuedSteer(initial(), {
+      content: 'guidance',
+      submission: { clientMessageId: 'message-steer', transcriptViewId: 'view-1' },
+    }, context(1));
+    const paused = pauseQueue(steer.next, context(2));
+    const input = { entryId: value(steer).entryId, expectedRevision: 1, expectedReorderRevision: 0 };
+
+    expect(rejection(reservePendingSteer(paused.next, input, context(3))).code).toBe('QUEUE_PAUSE_CHANGED');
+    expect(value(reserveQueueSteer(paused.next, input, context(4))).entry.status).toBe('steering');
+    expect(value(reservePendingSteer(steer.next, input, context(5))).entry.status).toBe('steering');
+    const later = createQueuedSteer(steer.next, { content: 'later guidance' }, context(6));
+    expect(rejection(reservePendingSteer(later.next, {
+      ...input, entryId: value(later).entryId,
+    }, context(7))).code).toBe('QUEUE_ENTRY_REORDER_CONFLICT');
+  });
+
+  it('queues steers in order ahead of queued turns and behind an entry being steered', () => {
+    const turn = add(initial(), 'turn', 1);
+    const turnId = value(turn).entryId;
+    const reserved = reserveQueueSteer(turn.next, {
+      entryId: turnId,
+      expectedRevision: 1,
+      expectedReorderRevision: 0,
+    }, context(2));
+    const future = add(reserved.next, 'future turn', 3);
+    const firstSteer = createQueuedSteer(future.next, {
+      content: 'first steer',
+      submission: { clientMessageId: 'message-steer-1', transcriptViewId: 'view-1' },
+    }, context(4));
+    const secondSteer = createQueuedSteer(firstSteer.next, {
+      content: 'second steer',
+      submission: { clientMessageId: 'message-steer-2', transcriptViewId: 'view-1' },
+    }, context(5));
+
+    expect(secondSteer.next.entries.map(({ content, kind, status }) => [content, kind, status])).toEqual([
+      ['turn', 'turn', 'steering'],
+      ['first steer', 'steer', 'queued'],
+      ['second steer', 'steer', 'queued'],
+      ['future turn', 'turn', 'queued'],
+    ]);
+    expect(value(secondSteer).entry).toMatchObject({ content: 'second steer', kind: 'steer' });
+    const retried = createQueuedSteer(secondSteer.next, {
+      content: 'second steer',
+      submission: { clientMessageId: 'message-steer-2', transcriptViewId: 'view-1' },
+    }, context(6));
+    expect(value(retried)).toMatchObject({ entryId: value(secondSteer).entryId, duplicate: true });
+    expect(retried.changed).toBe(false);
+    expect(rejection(createQueuedSteer(secondSteer.next, {
+      content: 'changed steer',
+      submission: { clientMessageId: 'message-steer-2', transcriptViewId: 'view-1' },
+    }, context(7))).code).toBe('IDEMPOTENCY_CONFLICT');
+  });
+
+  it('promotes a selected later entry to a pending steer with revision guards', () => {
+    const first = add(initial(), 'first', 1);
+    const firstId = value(first).entryId;
+    const second = add(first.next, 'second', 2);
+    const secondId = value(second).entryId;
+    const request = (entryId, overrides = {}) => ({
+      entryId,
+      expectedRevision: 1,
+      expectedReorderRevision: 0,
+      ...overrides,
+    });
+
+    expect(rejection(markQueueEntrySteer(second.next, request(secondId, { expectedReorderRevision: 2 }), context(3))).code)
+      .toBe('QUEUE_ENTRY_REORDER_CONFLICT');
+    expect(rejection(markQueueEntrySteer(
+      second.next,
+      request(firstId, { expectedRevision: 2 }),
+      context(4),
+    )).code).toBe('QUEUE_ENTRY_REVISION_CONFLICT');
+
+    const marked = markQueueEntrySteer(second.next, request(secondId), context(5));
+    expect(marked.changed).toBe(true);
+    expect(marked.next.entries.map(({ id, kind, revision }) => [id, kind, revision])).toEqual([
+      [secondId, 'steer', 1],
+      [firstId, 'turn', 1],
+    ]);
+    expect(marked.next.version).toBe(second.next.version + 1);
+    expect(marked.next.reorderRevision).toBe(1);
+    expect(markQueueEntrySteer(marked.next, request(secondId, { expectedReorderRevision: 1 }), context(6)).changed).toBe(false);
+  });
+
+  it('promotes selected guidance behind existing pending steers without reordering other follow-ups', () => {
+    const pending = createQueuedSteer(initial(), { content: 'earlier guidance' }, context(1));
+    const first = add(pending.next, 'first follow-up', 2);
+    const selected = add(first.next, 'selected guidance', 3);
+    const last = add(selected.next, 'last follow-up', 4);
+    const marked = markQueueEntrySteer(last.next, {
+      entryId: value(selected).entryId,
+      expectedRevision: 1,
+      expectedReorderRevision: 0,
+    }, context(5));
+
+    expect(marked.next.entries.map(({ content, kind }) => [content, kind])).toEqual([
+      ['earlier guidance', 'steer'],
+      ['selected guidance', 'steer'],
+      ['first follow-up', 'turn'],
+      ['last follow-up', 'turn'],
+    ]);
+    expect(marked.next.reorderRevision).toBe(1);
+    expect(last.next.entries.map((entry) => entry.content)).toEqual([
+      'earlier guidance', 'first follow-up', 'selected guidance', 'last follow-up',
+    ]);
+  });
+
+  it('keeps the entry kind through replace, move, and requeue', () => {
+    const turn = add(initial(), 'turn', 1);
+    const steer = createQueuedSteer(turn.next, { content: 'steer' }, context(2));
+    const steerId = value(steer).entryId;
+    const replaced = replaceQueueEntry(steer.next, {
+      entryId: steerId,
+      content: 'edited steer',
+      expectedRevision: 1,
+    }, context(3));
+    const moved = moveQueueEntry(replaced.next, {
+      entryId: steerId,
+      targetEntryId: value(turn).entryId,
+      placement: 'after',
+      expectedReorderRevision: 0,
+      expectedSourceRevision: 2,
+      expectedTargetRevision: 1,
+    }, context(4));
+    const requeued = requeueAndPause(moved.next, { entryId: steerId, kind: 'completion-uncertain' }, context(5));
+
+    expect(requeued.next.entries.map(({ content, kind }) => [content, kind])).toEqual([
+      ['turn', 'turn'],
+      ['edited steer', 'steer'],
+    ]);
+  });
+
+  it.each(['create', 'promote'])('keeps %s guidance behind a pending steer dragged below a follow-up', (operation) => {
+    const first = add(initial(), 'first follow-up', 1);
+    const pending = createQueuedSteer(first.next, { content: 'earlier guidance' }, context(2));
+    const selected = add(pending.next, 'selected guidance', 3);
+    const last = add(selected.next, 'last follow-up', 4);
+    const moved = moveQueueEntry(last.next, {
+      entryId: value(pending).entryId,
+      targetEntryId: value(first).entryId,
+      placement: 'after',
+      expectedReorderRevision: 0,
+      expectedSourceRevision: 1,
+      expectedTargetRevision: 1,
+    }, context(5));
+    const paused = pauseQueue(moved.next, context(6));
+    const updated = operation === 'create'
+      ? createQueuedSteer(paused.next, { content: 'new guidance' }, context(7))
+      : markQueueEntrySteer(paused.next, {
+        entryId: value(last).entryId,
+        expectedRevision: 1,
+        expectedReorderRevision: 1,
+      }, context(7));
+
+    expect(updated.outcome.status).toBe('ok');
+    expect(updated.next.entries.map(({ content, kind }) => [content, kind])).toEqual([
+      ['first follow-up', 'turn'],
+      ['earlier guidance', 'steer'],
+      [operation === 'create' ? 'new guidance' : 'last follow-up', 'steer'],
+      ['selected guidance', 'turn'],
+      ...(operation === 'create' ? [['last follow-up', 'turn']] : []),
+    ]);
+    expect(updated.next.reorderRevision).toBe(operation === 'create' ? 1 : 2);
+    expect(updated.next.pause).toEqual(paused.next.pause);
   });
 
   it('pauses only the remaining tail after a dequeued dispatch fails', () => {
     const only = add(initial(), 'only', 1);
     const onlyId = value(only).entryId;
     const empty = dequeueNextTurn(only.next, context(2));
-    const noTail = pauseAfterDispatchFailure(empty.next, onlyId, context(3));
+    const cause = { kind: 'queued-turn-failed', entryId: onlyId };
+    const noTail = pauseAfterFailure(empty.next, cause, context(3));
     expect(noTail.changed).toBe(false);
     expect(noTail.next.pause).toBeNull();
 
     const withTail = add(only.next, 'tail', 2);
     const dequeued = dequeueNextTurn(withTail.next, context(3));
-    const failed = pauseAfterDispatchFailure(dequeued.next, onlyId, context(4));
+    const failed = pauseAfterFailure(dequeued.next, cause, context(4));
     expect(failed.next.entries.map((entry) => entry.content)).toEqual(['tail']);
     expect(failed.next.pause).toMatchObject({
       kind: 'queued-turn-failed',
       entryId: onlyId,
     });
+  });
+
+  describe.each([
+    { kind: 'queued-turn-failed', entryId: 'failed-entry' },
+    { kind: 'turn-failed', turnId: 'failed-turn' },
+  ])('failure pause: $kind', cause => {
+    for (const tail of ['empty', 'user', 'control']) {
+      it.each([false, true])(`preserves the ${tail} tail and replaces only an eligible pause (prior=%s)`, prior => {
+        let current = initial();
+        if (tail === 'user') current = add(current, 'synthetic tail', 1).next;
+        if (tail === 'control') current = enqueueControlInput(current, controlInput('synthetic control'), context(1)).next;
+        if (prior) {
+          current.pause = { id: 'old-pause', kind: 'turn-failed', turnId: 'old-turn', pausedAt: context(1).now };
+          current.resumePauses = [{ ...current.pause }];
+        }
+        const before = structuredClone(current);
+        const transitionContext = { ...context(2), newId: mock(() => 'new-pause') };
+        const result = pauseAfterFailure(current, cause, transitionContext);
+        const changed = tail !== 'empty';
+        expect(result).toMatchObject({ outcome: { status: 'ok' }, changed, publicChanged: changed });
+        expect(result.next.entries).toEqual(before.entries);
+        expect(result.next.controlEntries).toEqual(before.controlEntries);
+        expect(result.next.resumePauses).toEqual(before.resumePauses);
+        expect(result.next.version).toBe(before.version + Number(changed));
+        expect(result.next.updatedAt).toBe(changed ? transitionContext.now : before.updatedAt);
+        expect(result.next.pause).toEqual(changed
+          ? { id: 'new-pause', ...cause, pausedAt: transitionContext.now } : before.pause);
+        expect(transitionContext.newId).toHaveBeenCalledTimes(Number(changed));
+        expect(current).toEqual(before);
+      });
+    }
   });
 
   it('clears queue entries and pause state together', () => {

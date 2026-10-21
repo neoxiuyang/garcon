@@ -1,8 +1,17 @@
 import type { AgentExecutionCommandType } from './session-types.js';
+import type { CommandWorkingDirectory } from '../../../common/command-output.js';
 import { createLogger } from '../../common/log.js';
 import { matchesTurnIdentity, type TurnReceiptOwner } from '../lib/turn-identity.js';
 import type { LedgerRunEndedRow } from '../ledger/contracts.js';
 import { dispatchListenersSequentially } from './listener-dispatch.js';
+
+export interface TurnExecutionSnapshot {
+  readonly agentId: string;
+  readonly executorId: string;
+  readonly projectPath: string;
+  readonly transcriptViewId: string;
+  readonly producerLease: { readonly closed: boolean };
+}
 
 const logger = createLogger('agents:event-bus');
 
@@ -15,6 +24,8 @@ export interface TurnEventMetadata {
   agentOwnershipEpoch?: string;
   turnOwner?: TurnReceiptOwner;
   entryIds?: readonly string[];
+  executionSnapshot?: TurnExecutionSnapshot;
+  workingDirectory?: CommandWorkingDirectory;
 }
 
 export type AgentRunCompletionOutcome = 'finished' | 'interrupted';
@@ -23,6 +34,7 @@ export class AgentEventBus {
   readonly #turnMetadataByChatId = new Map<string, TurnEventMetadata>();
   readonly #settledTurnByChatId = new Map<string, TurnEventMetadata>();
   readonly #sessionListeners = new Set<(chatId: string) => void | Promise<void>>();
+  readonly #steerableListeners = new Set<(chatId: string) => void | Promise<void>>();
   readonly #finishedListeners = new Set<(
     chatId: string,
     exitCode: number,
@@ -71,6 +83,11 @@ export class AgentEventBus {
     this.#sessionListeners.add(cb);
   }
 
+  // Fires when the chat's active run can take steering input from now on.
+  onRunSteerable(cb: (chatId: string) => void | Promise<void>): void {
+    this.#steerableListeners.add(cb);
+  }
+
   onFinished(
     cb: (
       chatId: string,
@@ -97,9 +114,14 @@ export class AgentEventBus {
     await this.#dispatch('session', chatId, this.#sessionListeners, chatId);
   }
 
-  async publishRunEnded(chatId: string, runId: string, row: LedgerRunEndedRow): Promise<void> {
-    const metadata = this.#terminalMetadata(chatId, runId);
-    if (!metadata) return;
+  async publishRunSteerable(chatId: string): Promise<void> {
+    await this.#dispatch('run steerable', chatId, this.#steerableListeners, chatId);
+  }
+
+  async publishRunEnded(chatId: string, runId: string, row: LedgerRunEndedRow, workingDirectory?: CommandWorkingDirectory): Promise<void> {
+    const captured = this.#terminalMetadata(chatId, runId);
+    if (!captured) return;
+    const metadata = { ...captured, ...(workingDirectory ? { workingDirectory } : {}) };
     this.#settledTurnByChatId.delete(chatId);
     this.#turnMetadataByChatId.delete(chatId);
     if (row.outcome === 'failed') {
@@ -167,5 +189,6 @@ function turnMetadata(opts: TurnEventMetadata): TurnEventMetadata {
     ...(opts.upstreamRequestId ? { upstreamRequestId: opts.upstreamRequestId } : {}),
     ...(opts.agentOwnershipEpoch ? { agentOwnershipEpoch: opts.agentOwnershipEpoch } : {}),
     ...(opts.turnOwner ? { turnOwner: opts.turnOwner } : {}),
+    ...(opts.executionSnapshot ? { executionSnapshot: opts.executionSnapshot } : {}),
   };
 }

@@ -17,7 +17,8 @@ import {
 } from '../garcon-command-request.ts';
 import { createTranscriptEventFanout } from '../event-fanout.ts';
 import { foldRowsForExport } from '../export-fold.ts';
-import { ledgerRowsToTranscriptMessages } from '../presentation.ts';
+import { ledgerRowsToMessages, ledgerRowsToTranscriptMessages } from '../presentation.ts';
+import { decodeStoredLedgerRow } from '../codec.ts';
 import { frozenConversationDrafts } from '../projection.ts';
 import { TranscriptLedgerService } from '../service.ts';
 import { TranscriptLedgerStore } from '../store.ts';
@@ -90,16 +91,12 @@ describe('transcript ledger read-fold matrix', () => {
         },
       ]);
 
-      const conversation = await ledger.conversationRows(CHAT_ID);
-      expect(conversation.map((row) => [
-        row.ordinal,
-        conversationalText(row.kind === 'user-input' ? row.detail.message : row.message),
-      ])).toEqual([
-        [1, 'repeated payload'],
-        [2, 'repeated payload'],
-        [13, 'late provider output'],
-        [14, 'repeated payload'],
-        [15, 'repeated payload'],
+      expect((await ledger.conversationMessages(CHAT_ID)).map(conversationalText)).toEqual([
+        'repeated payload',
+        'repeated payload',
+        'late provider output',
+        'repeated payload',
+        'repeated payload',
       ]);
       expect((await ledger.conversationMessages(CHAT_ID, new Set([14]))).map(conversationalText)).toEqual([
         'repeated payload',
@@ -131,10 +128,11 @@ describe('transcript ledger read-fold matrix', () => {
       const reader = new TranscriptViewReader(ledger, {
         ensure: async () => ledger.currentView(CHAT_ID),
       });
-      const snapshot = await reader.renderingSnapshot(CHAT_ID);
+      const snapshot = await reader.withStoredSnapshot(CHAT_ID, async (captured) => captured);
       expect(snapshot.transcriptViewId).toBe(VIEW_ID);
       expect(snapshot.lastOrdinal).toBe(15);
-      expect(snapshot.messages).toEqual(rendered.map((entry) => entry.message));
+      expect(ledgerRowsToMessages(snapshot.rows.map(decodeStoredLedgerRow)))
+        .toEqual(rendered.map((entry) => entry.message));
 
       const searchRows = await initializeSearchFold(ledger, rows);
       expect(searchRows.map((row) => [row.ordinal, row.role, row.body])).toEqual([
@@ -151,7 +149,7 @@ describe('transcript ledger read-fold matrix', () => {
         chatExists: () => true,
         schedule: (_chatId, task) => task(),
         broadcast: (message) => broadcasts.push(message),
-        updateMetadata: (_chatId, messages) => metadataUpdates.push(...messages),
+        updateMetadata: (_chatId, _viewId, messages) => metadataUpdates.push(...messages),
         replaceMetadata: () => undefined,
         resendCandidates: () => [],
       });
@@ -292,7 +290,7 @@ describe('transcript ledger read-fold matrix', () => {
         chatExists: () => true,
         schedule: (_chatId, task) => task(),
         broadcast: () => undefined,
-        updateMetadata: (_chatId, messages) => metadataUpdates.push(...messages),
+        updateMetadata: (_chatId, _viewId, messages) => metadataUpdates.push(...messages),
         replaceMetadata: () => undefined,
         resendCandidates: () => [],
       });
@@ -567,7 +565,7 @@ describe('transcript ledger read-fold matrix', () => {
         chatExists: () => true,
         schedule: (_chatId, task) => task(),
         broadcast: (message) => broadcasts.push(message),
-        updateMetadata: (_chatId, messages) => metadataUpdates.push(...messages),
+        updateMetadata: (_chatId, _viewId, messages) => metadataUpdates.push(...messages),
         replaceMetadata: () => undefined,
         resendCandidates: () => [],
       });

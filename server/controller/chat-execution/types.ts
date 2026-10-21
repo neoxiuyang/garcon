@@ -4,6 +4,7 @@ import type {
   SteerDeliveryOutcome,
 } from '../../../common/chat-command-contracts.ts';
 import type { AutomaticQueuePauseKind, QueueEntry } from '../../../common/queue-state.ts';
+import type { AgentCommandImage } from '../../../common/ws-requests.ts';
 import type {
   ChatStopIntent,
   ChatStopOutcome,
@@ -20,6 +21,7 @@ import type {
   RunAgentTurnOptions,
 } from '../agents/session-types.ts';
 import {
+  MAX_QUEUED_ATTACHMENT_BYTES,
   cloneStoredChatExecutionControl,
   type StoredChatExecutionControlState,
   type StoredControlInputEntry,
@@ -28,11 +30,25 @@ import { DomainError } from '../../common/domain-error.ts';
 import type { TurnIdentity } from '../lib/turn-identity.ts';
 import type { QueuedTurnFinalizationOutcome } from './turn-finalization-tracker.ts';
 import type { QueueExecutionAttempt } from './execution-attempt.ts';
+import type { WorkingDirectorySettlementPort } from '../projects/working-directory-settlement.js';
+import type { QueuedSteerDeliveryOptions } from './queued-steer-delivery.ts';
 import type {
   QueueCommandIdentity,
   TransitionContext,
   TransitionRejection,
 } from './chat-execution-control-transitions.ts';
+
+export interface ChatExecutionCoordinatorOptions {
+  executionPolicy?: (chatId: string) => 'conversation' | 'literal';
+  workingDirectorySettlement?: WorkingDirectorySettlementPort;
+  projectAdmission: ProjectAdmissionPort;
+  attachmentAdmission: QueuedAttachmentAdmissionPort;
+  canDispatch?: (chatId: string) => boolean;
+  isControlInputViewCurrent: (chatId: string, viewId: string) => boolean;
+  unsettledQueueReceiptKeys?: (chatId: string) => ReadonlySet<string>;
+  appendControlReceipt?: (chatId: string, entry: StoredControlInputEntry) => void;
+  resolveSteerContent?: QueuedSteerDeliveryOptions['resolveContent'];
+}
 
 export type UserInputAdmissionOptions = Pick<
   RunAgentTurnOptions,
@@ -40,6 +56,7 @@ export type UserInputAdmissionOptions = Pick<
   | 'clientMessageId'
   | 'transcriptViewId'
   | 'turnId'
+  | 'model'
   | 'images'
   | 'excludedResendOrdinals'
 > & {
@@ -140,6 +157,8 @@ export interface AcceptedDirectInput {
   settlement: CommandSettlementPort;
   preparation?: DirectInputPreparation;
   dispatch?: (admission: AgentExecutionAdmission) => Promise<void>; userMessagePresentation?: UserMessagePresentation;
+  // See ProjectAdmissionPort.assertAvailable.
+  admissionDeadline: number | null;
 }
 
 export type DirectInputScheduleOutcome = 'scheduled' | 'duplicate';
@@ -148,15 +167,20 @@ export interface AcceptedDirectOperation {
   command: AcceptedExecutionCommand;
   settlement: CommandSettlementPort;
   dispatch: (admission: AgentExecutionAdmission) => Promise<void>;
+  // See ProjectAdmissionPort.assertAvailable.
+  admissionDeadline: number | null;
 }
 
 export interface AcceptedQueueCreate {
   command: AcceptedExecutionCommand & { entryId: string };
   content: string;
+  images: readonly AgentCommandImage[];
   clientMessageId: string;
   transcriptViewId: string;
   excludedResendOrdinals?: readonly number[];
   settlement: CommandSettlementPort;
+  // See ProjectAdmissionPort.assertAvailable.
+  admissionDeadline: number | null;
 }
 
 export interface AcceptedQueueReplace {
@@ -185,11 +209,22 @@ export interface CapturedSteerTarget {
   readonly attempt: QueueExecutionAttempt;
   readonly identity: Readonly<TurnIdentity> & { readonly turnId: string };
   readonly providerTarget: AgentSteerTarget | null;
+  // Capture and delivery answer one request, so they share its interactive
+  // deadline; null for background input, which holds no chat lock.
+  readonly deadline: number | null;
 }
 
 export type ServerControlInput = Omit<StoredControlInputEntry, 'id'>;
 
 export type ServerControlDisposition = 'delivered' | 'queued';
+
+// Server control input steered into the running turn or queued, or the running
+// turn that provably did not receive it and must settle before it is queued.
+export type CapturedControlOffer =
+  | { readonly kind: 'delivered' }
+  | { readonly kind: 'after-turn'; readonly turnSettled: Promise<void> };
+
+export type ServerControlOffer = CapturedControlOffer | { readonly kind: 'queued' };
 
 export interface AcceptedSteerInput {
   command: AcceptedExecutionCommand;
@@ -211,6 +246,23 @@ export interface AcceptedQueueEntrySteerOutcome extends AcceptedSteerOutcome {
   control: StoredChatExecutionControlState;
 }
 
+// A steer the active turn cannot take now, queued ahead of queued turns.
+export interface AcceptedQueueSteerCreate {
+  command: AcceptedExecutionCommand & { entryId: string };
+  content: string;
+  clientMessageId: string;
+  transcriptViewId: string;
+  settlement: CommandSettlementPort;
+}
+
+// A queued message whose Steer the active turn cannot take now, kept as a steer entry.
+export interface AcceptedQueueEntrySteerMark {
+  command: AcceptedExecutionCommand & { entryId: string };
+  expectedRevision: number;
+  expectedReorderRevision: number;
+  settlement: CommandSettlementPort;
+}
+
 export interface AcceptedSteerOutcome {
   turnId: string;
   duplicate: boolean;
@@ -229,20 +281,30 @@ export interface TranscriptSnapshotReservation {
 
 export interface AgentTurnRunnerPort {
   runAgentTurn(chatId: string, command: string, options: RunAgentTurnOptions): Promise<void>;
-  captureSteerTarget(chatId: string): Promise<AgentSteerTarget | null>;
+  captureSteerTarget(chatId: string, deadline: number | null): Promise<AgentSteerTarget | null>;
   steerInput(
     chatId: string,
     input: string,
     options: AgentSteerOptions,
     target: AgentSteerTarget | null,
     prepareDelivery: () => Promise<void>,
+    deadline: number | null,
   ): Promise<AgentSteerResult>;
   abortSession(chatId: string): Promise<boolean>;
   isChatRunning(chatId: string): boolean;
 }
 
 export interface ProjectAdmissionPort {
-  assertAvailable(chatId: string): Promise<void>;
+  // Inspects the project within the interactive deadline of an operation holding
+  // a chat or queue-control lock; background work passes null and keeps the
+  // call's own deadline.
+  assertAvailable(chatId: string, deadline: number | null): Promise<void>;
+}
+
+// Checks queued attachments against the chat's current execution selection.
+// Synchronous so dequeue can check inside the block that reads that selection.
+export interface QueuedAttachmentAdmissionPort {
+  assertSupported(chatId: string, attachments: readonly AgentCommandImage[]): void;
 }
 
 export type ExecutionControlUpdatedCallback = (
@@ -292,11 +354,13 @@ export interface ChatExecutionCommands {
   replaceAccepted(input: AcceptedQueueReplace): Promise<QueueCommandMutationResult>;
   deleteAccepted(input: AcceptedQueueDelete): Promise<QueueCommandMutationResult>;
   moveAccepted(input: AcceptedQueueMove): Promise<QueueCommandMutationResult>;
-  captureSteerTarget(chatId: string): Promise<CapturedSteerTarget | null>;
+  captureSteerTarget(chatId: string, deadline: number): Promise<CapturedSteerTarget | null>;
   deliverAcceptedSteer(input: AcceptedSteerInput): Promise<AcceptedSteerOutcome>;
   deliverAcceptedQueueEntrySteer(
     input: AcceptedQueueEntrySteer,
   ): Promise<AcceptedQueueEntrySteerOutcome>;
+  enqueueAcceptedSteer(input: AcceptedQueueSteerCreate): Promise<QueueCommandMutationResult>;
+  markAcceptedQueueEntrySteer(input: AcceptedQueueEntrySteerMark): Promise<StoredChatExecutionControlState>;
   recoverQueueEntrySteer(chatId: string, entryId: string): Promise<StoredChatExecutionControlState>;
   stopActiveTurn(chatId: string): Promise<StopActiveTurnResult>;
   interruptActiveTurn(chatId: string): Promise<ChatStopOutcome>;
@@ -420,6 +484,8 @@ export function transitionError(
   control: StoredChatExecutionControlState,
 ): DomainError {
   switch (rejection.code) {
+    case 'VALIDATION_FAILED':
+      return new DomainError('VALIDATION_FAILED', 'content or attachments are required', 400);
     case 'IDEMPOTENCY_CONFLICT':
       return new DomainError(
         'IDEMPOTENCY_CONFLICT',
@@ -462,6 +528,13 @@ export function transitionError(
       return new DomainError(
         'CONTROL_INPUT_QUEUE_FULL',
         'The inter-agent control input lane is full',
+        409,
+      );
+    case 'QUEUE_ATTACHMENTS_FULL':
+      return new DomainError(
+        'QUEUE_ATTACHMENTS_FULL',
+        `Queued attachments are limited to ${MAX_QUEUED_ATTACHMENT_BYTES / (1024 * 1024)} MB per chat. `
+          + 'Send or remove queued messages with attachments first.',
         409,
       );
   }

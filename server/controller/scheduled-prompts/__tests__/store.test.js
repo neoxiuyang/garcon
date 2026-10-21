@@ -5,6 +5,7 @@ import path from 'path';
 import crypto, { randomUUID } from 'crypto';
 import { ScheduledPromptRunLog } from '../run-log.ts';
 import { ScheduledPromptStore } from '../store.ts';
+import { withFailingDirectorySync } from '../../../common/__tests__/atomic-write-failure.ts';
 
 const createdDirs = [];
 
@@ -18,6 +19,7 @@ async function tempDir() {
 function scheduledPrompt(id, schedule) {
   return {
     id,
+    enabled: true,
     schedule,
     target: { type: 'existing-chat', chatId: '123', busyBehavior: 'queue' },
     prompt: `Prompt ${id}`,
@@ -39,6 +41,63 @@ async function scheduledPromptBackupPaths(dir, version = 1) {
 }
 
 describe('scheduled prompt persistence', () => {
+  it('retains optional names and title templates through v4 load, mutation, claim, and restart', async () => {
+    const dir = await tempDir();
+    const prompt = { ...scheduledPrompt('named', { type: 'recurring', nextRunAt: '2030-01-01T09:00:00.000Z', intervalMinutes: 60, endAt: null }),
+      name: 'Private task name',
+      target: { type: 'new-chat', agentId: 'codex', projectPath: '/workspace/project', model: 'gpt-5',
+        apiProviderId: null, modelEndpointId: null, modelProtocol: null, permissionMode: 'default', thinkingMode: 'none',
+        agentSettingsById: {}, tags: [], preambleChoice: { mode: 'defaults' }, chatTitleTemplate: 'Review {{current_date}}' },
+    };
+    const unnamed = scheduledPrompt('unnamed', { type: 'once', nextRunAt: '2030-01-02T09:00:00.000Z' });
+    await seedScheduledPrompts(dir, { version: 4, revision: 1, prompts: [prompt, unnamed] });
+    const store = new ScheduledPromptStore(dir);
+    await store.init();
+    expect(store.list()).toEqual([prompt, unnamed]);
+    await store.reorder(['unnamed', 'named'], 1);
+    const claim = await store.claimOccurrence(prompt.id, prompt.schedule.nextRunAt);
+    expect(claim.scheduledPrompt).toMatchObject({ name: prompt.name, target: prompt.target });
+    const restarted = new ScheduledPromptStore(dir);
+    await restarted.init();
+    expect(restarted.list()).toEqual(store.list());
+    expect(restarted.list()[1]).toMatchObject({ name: prompt.name, target: prompt.target });
+  });
+  it.each(['create', 'update', 'remove', 'claim', 'reorder'])('fences later mutations and occurrence claims after an uncertain %s', async operation => {
+    const dir = await fs.mkdtemp(path.join(os.homedir(), 'scheduled-durability-'));
+    createdDirs.push(dir);
+    const store = new ScheduledPromptStore(dir);
+    await store.init();
+    const first = scheduledPrompt('a', { type: 'once', nextRunAt: '2030-01-01T09:00:00.000Z' });
+    const second = scheduledPrompt('b', { type: 'once', nextRunAt: '2030-01-01T10:00:00.000Z' });
+    await store.create(first, 0);
+    await store.create(second, 1);
+    const mutate = () => {
+      switch (operation) {
+        case 'create': return store.create({ ...first, id: 'c' }, store.revision);
+        case 'update': return store.replace({ ...first, prompt: 'Updated synthetic prompt' }, store.revision);
+        case 'remove': return store.remove(first.id, store.revision);
+        case 'claim': return store.claimOccurrence(first.id, first.schedule.nextRunAt);
+        case 'reorder': return store.reorder(['b', 'a'], store.revision);
+      }
+    };
+    await expect(withFailingDirectorySync(dir, mutate)).rejects.toMatchObject({ renamed: true });
+    const filePath = path.join(dir, 'scheduled-prompts.json');
+    const candidate = await fs.readFile(filePath, 'utf8');
+    const unavailable = { code: 'SCHEDULED_PROMPT_STORAGE_UNAVAILABLE', status: 503 };
+    await expect(store.create({ ...first, id: 'd' }, store.revision)).rejects.toMatchObject(unavailable);
+    await expect(store.replace(first, store.revision)).rejects.toMatchObject(unavailable);
+    await expect(store.remove(second.id, store.revision)).rejects.toMatchObject(unavailable);
+    await expect(store.claimOccurrence(second.id, second.schedule.nextRunAt)).rejects.toMatchObject(unavailable);
+    await expect(store.restore(first)).rejects.toMatchObject(unavailable);
+    await expect(store.reconcileMissed(new Date('2040-01-01'))).rejects.toMatchObject(unavailable);
+    expect(await fs.readFile(filePath, 'utf8')).toBe(candidate);
+    const restarted = new ScheduledPromptStore(dir);
+    await restarted.init();
+    expect(restarted.revision).toBe(3);
+    expect(restarted.list()).toEqual(JSON.parse(candidate).prompts);
+    await restarted.create({ ...first, id: 'd' }, restarted.revision);
+  });
+
   afterEach(async () => {
     for (const dir of createdDirs.splice(0)) {
       await fs.rm(dir, { recursive: true, force: true });
@@ -429,6 +488,7 @@ describe('scheduled prompt persistence', () => {
       events: [
         {
           scheduledPromptId: 'weekly',
+          promptLabel: 'Prompt weekly',
           message: 'Skipped 3 missed occurrences; next run is 2030-01-22T09:00:00.000Z.',
         },
       ],
@@ -743,12 +803,30 @@ describe('scheduled prompt process-local helpers', () => {
   it('keeps a bounded, defensive run log', () => {
     const log = new ScheduledPromptRunLog();
     for (let index = 0; index < 205; index += 1) {
-      log.append(`entry\n${index}`, new Date('2030-01-01T00:00:00.000Z'));
+      log.append(
+        {
+          source: { scheduledPromptId: 'repeat', promptLabel: 'Continue the work' },
+          outcome: 'sent',
+          chatId: '123',
+          message: `entry\n${index}`,
+        },
+        new Date('2030-01-01T00:00:00.000Z'),
+      );
     }
+    log.append({ source: null, outcome: 'failed', message: ' \n ' });
     const entries = log.list();
     expect(entries).toHaveLength(200);
-    expect(entries[0]).toContain('entry 5');
-    entries.push('mutated');
+    expect(entries[0]).toEqual({
+      at: '2030-01-01T00:00:00.000Z',
+      scheduledPromptId: 'repeat',
+      promptLabel: 'Continue the work',
+      outcome: 'sent',
+      chatId: '123',
+      message: 'entry 5',
+    });
+    entries[0].message = 'mutated';
+    entries.push(entries[0]);
     expect(log.list()).toHaveLength(200);
+    expect(log.list()[0].message).toBe('entry 5');
   });
 });

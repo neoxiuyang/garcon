@@ -1,8 +1,47 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { ProducerBindings } from '../producer-bindings.ts';
 import { ProducerLease } from '../../ledger/producer-lease.ts';
 import { LedgerFencedError } from '../../ledger/errors.ts';
 import { createProducerFixture } from './producer-fixture.ts';
+
+test('deduplicates subscriptions while live integrations outlast all of their bindings', async () => {
+  const producer = createProducerFixture();
+  const subscribe = spyOn(producer.producers, 'subscribe');
+  const integration = { producers: producer.producers };
+  const manager = new ProducerBindings(() => {}, () => {}, () => {}, () => {}, () => {});
+  try {
+    for (let index = 0; index < 3; index++) {
+      const lease = new ProducerLease(() => {}, () => {});
+      await manager.bind(integration, 'chat', lease);
+      lease.close();
+    }
+    expect(subscribe).toHaveBeenCalledTimes(1);
+  } finally { subscribe.mockRestore(); }
+});
+
+test('does not retain replaced integrations after their final binding closes', async () => {
+  const manager = new ProducerBindings(() => {}, () => {}, () => {}, () => {}, () => {});
+  async function retire() {
+    const producer = createProducerFixture();
+    const integration = { producers: producer.producers };
+    const lease = new ProducerLease(() => {}, () => {});
+    await manager.bind(integration, 'chat', lease);
+    lease.close();
+    return new WeakRef(integration);
+  }
+  const references = [];
+  for (let index = 0; index < 10; index++) references.push(await retire());
+  for (let index = 0; index < 3; index++) {
+    await new Promise(resolve => setImmediate(resolve));
+    Bun.gc(true);
+  }
+  expect(references.filter(reference => reference.deref())).toHaveLength(0);
+  // Uses the manager after collection so the test cannot discard its ownership root.
+  const replacement = createProducerFixture();
+  const lease = new ProducerLease(() => {}, () => {});
+  await manager.bind({ producers: replacement.producers }, 'chat', lease);
+  lease.close();
+});
 
 test('publication failure closes only its captured lease even if terminal persistence fails', async () => {
   const producer = createProducerFixture();
@@ -12,7 +51,7 @@ test('publication failure closes only its captured lease even if terminal persis
   const manager = new ProducerBindings(error => errors.push(error), (chatId, lease, error) => {
     failures.push({ chatId, lease, error });
     throw new Error('Synthetic terminal failure');
-  }, () => {}, () => {});
+  }, () => {}, () => {}, () => {});
   const failed = new ProducerLease(event => events.push(event), () => {});
   const healthy = new ProducerLease(event => events.push(event), () => {});
   const integration = { producers: producer.producers };
@@ -41,7 +80,7 @@ test('routes events while the integration cannot report its scope', async () => 
       return producer.producers.scope;
     },
   } };
-  const manager = new ProducerBindings(error => errors.push(error), () => {}, () => {}, () => {});
+  const manager = new ProducerBindings(error => errors.push(error), () => {}, () => {}, () => {}, () => {});
   const lease = new ProducerLease(event => events.push(event), () => {});
   const binding = await manager.bind(integration, 'chat-1', lease);
   reconnecting = true;
@@ -59,7 +98,7 @@ test('sink rejection is reported without escaping into other producer routes', a
   const errors = [];
   const events = [];
   const failure = new LedgerFencedError('fenced-chat');
-  const manager = new ProducerBindings(error => errors.push(error), () => {}, () => {}, () => {});
+  const manager = new ProducerBindings(error => errors.push(error), () => {}, () => {}, () => {}, () => {});
   const fenced = new ProducerLease(() => { throw failure; }, () => {});
   const healthy = new ProducerLease(event => events.push(event), () => {});
   const fencedBinding = await manager.bind(integration, 'fenced-chat', fenced);
@@ -85,7 +124,7 @@ test('every concurrent acquisition rejects closure during worker registration', 
     close: () => workerClose.promise,
   } };
   const lease = new ProducerLease(() => { throw new Error('Closed route received an event'); }, () => {});
-  const manager = new ProducerBindings(() => {}, () => {}, () => {}, () => {});
+  const manager = new ProducerBindings(() => {}, () => {}, () => {}, () => {}, () => {});
   const first = manager.bind(integration, 'chat', lease);
   const second = manager.bind(integration, 'chat', lease);
   const outcomes = Promise.allSettled([first, second]);
@@ -101,7 +140,7 @@ test('late events cannot reach a replacement while remote close is pending', asy
   const producer = createProducerFixture();
   const integration = { producers: { ...producer.producers, close: () => workerClose.promise } };
   const events = [];
-  const manager = new ProducerBindings(() => {}, () => {}, () => {}, () => {});
+  const manager = new ProducerBindings(() => {}, () => {}, () => {}, () => {}, () => {});
   const lease = new ProducerLease(event => events.push(['old', event]), () => {});
   const oldBinding = await manager.bind(integration, 'chat', lease);
   lease.close();
@@ -113,4 +152,44 @@ test('late events cannot reach a replacement while remote close is pending', asy
   await expect(manager.bind(integration, 'chat', lease)).rejects.toThrow('closed');
   replacement.close();
   workerClose.resolve();
+});
+
+test('reports a steerable run on its route without publishing it to the transcript', async () => {
+  const producer = createProducerFixture();
+  const events = [];
+  const steerable = [];
+  const manager = new ProducerBindings(() => {}, () => {}, () => {}, () => {}, (chatId, lease, runId) => {
+    steerable.push({ chatId, lease, runId });
+  });
+  const lease = new ProducerLease(event => events.push(event), () => {});
+  const binding = await manager.bind({ producers: producer.producers }, 'chat-1', lease);
+
+  producer.emit(binding, { type: 'steerable', runId: 'run-1' });
+
+  expect(steerable).toEqual([{ chatId: 'chat-1', lease, runId: 'run-1' }]);
+  expect(events).toEqual([]);
+  lease.close();
+});
+
+// A capture under a chat's lock may join the run's own registration, which can
+// still be waiting for a reconnecting executor without an interactive deadline.
+test('a caller joining a registration under way waits only within its own deadline and signal', async () => {
+  const producer = createProducerFixture();
+  const registering = Promise.withResolvers();
+  const integration = { producers: { ...producer.producers, bind: () => registering.promise } };
+  const manager = new ProducerBindings(() => {}, () => {}, () => {}, () => {}, () => {});
+  const lease = new ProducerLease(() => {}, () => {});
+  const first = manager.bind(integration, 'chat-1', lease);
+
+  await expect(manager.bind(integration, 'chat-1', lease, { dispatchDeadline: performance.now() + 20 }))
+    .rejects.toMatchObject({ outcome: 'not-dispatched', message: 'The executor did not reconnect in time.' });
+  const stop = new AbortController();
+  const stopped = manager.bind(integration, 'chat-1', lease, { signal: stop.signal });
+  stop.abort(new Error('Synthetic stop'));
+  await expect(stopped).rejects.toThrow('Synthetic stop');
+
+  // The registration itself continues for its own caller.
+  registering.resolve();
+  await expect(first).resolves.toMatchObject({ kind: 'producer' });
+  lease.close();
 });

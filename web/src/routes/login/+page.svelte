@@ -1,48 +1,10 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { appPath } from '$lib/deployment/paths';
 	import { page } from '$app/state';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
-	import { getAuth } from '$lib/context';
+	import SignInForm from '$lib/components/auth/SignInForm.svelte';
 	import * as m from '$lib/paraglide/messages.js';
-	import Eye from '@lucide/svelte/icons/eye';
-	import EyeOff from '@lucide/svelte/icons/eye-off';
 	import { safeLoginReturnTo } from './login-return-to';
-
-	const auth = getAuth();
-
-	let username = $state('');
-	let password = $state('');
-	let isSubmitting = $state(false);
-	let error = $state('');
-	let showPassword = $state(false);
-
-	function getReturnTo(): string {
-		return safeLoginReturnTo(page.url.searchParams.get('returnTo'));
-	}
-
-	async function handleSubmit(e: SubmitEvent) {
-		e.preventDefault();
-		error = '';
-
-		if (!username || !password) {
-			error = m.auth_login_errors_required_fields();
-			return;
-		}
-
-		isSubmitting = true;
-		const result = await auth.login(username, password);
-		if (!result.success) {
-			error = result.error || m.auth_login_errors_invalid_credentials();
-		} else {
-			try {
-				await goto(getReturnTo());
-			} catch {
-				error = m.auth_login_errors_navigation_failed();
-			}
-		}
-		isSubmitting = false;
-	}
 </script>
 
 <svelte:head>
@@ -74,71 +36,19 @@
 			<h1 class="mt-2 text-xl font-semibold text-foreground">{m.auth_login_title()}</h1>
 			<p class="mt-2 text-sm leading-6 text-muted-foreground">{m.auth_login_description()}</p>
 		</div>
-
-		<form action="/api/v1/auth/login" method="post" onsubmit={handleSubmit} class="space-y-4">
-			<div>
-				<label for="username" class="mb-1 block text-sm font-medium text-foreground">
-					{m.auth_login_username()}
-				</label>
-				<Input
-					type="text"
-					id="username"
-					name="username"
-					bind:value={username}
-					placeholder={m.auth_login_placeholders_username()}
-					autocomplete="username"
-					autocapitalize="none"
-					spellcheck="false"
-					required
-					disabled={isSubmitting}
-				/>
-			</div>
-
-			<div>
-				<label for="password" class="mb-1 block text-sm font-medium text-foreground">
-					{m.auth_login_password()}
-				</label>
-				<div class="relative">
-					<Input
-						type={showPassword ? 'text' : 'password'}
-						id="password"
-						name="password"
-						bind:value={password}
-						placeholder={m.auth_login_placeholders_password()}
-						autocomplete="current-password"
-						required
-						disabled={isSubmitting}
-						class="pr-10"
-					/>
-					<Button
-						type="button"
-						variant="ghost"
-						size="icon"
-						class="absolute right-0 top-0 h-full px-3 text-muted-foreground hover:text-foreground"
-						onclick={() => (showPassword = !showPassword)}
-						aria-label={showPassword ? m.auth_password_hide() : m.auth_password_show()}
-					>
-						{#if showPassword}
-							<EyeOff class="size-4" />
-						{:else}
-							<Eye class="size-4" />
-						{/if}
-					</Button>
-				</div>
-			</div>
-
-			{#if error}
-				<div class="rounded-md border border-status-error-border bg-status-error p-3">
-					<p class="text-sm text-status-error-foreground">{error}</p>
-				</div>
-			{/if}
-
-			<div class="pt-2">
-				<Button type="submit" class="w-full" disabled={isSubmitting}>
-					{isSubmitting ? m.auth_login_loading() : m.auth_login_submit()}
-				</Button>
-			</div>
-		</form>
+		{#if page.url.searchParams.get('loggedOut') === 'unconfirmed'}
+			<p role="alert" class="mb-4 text-sm text-destructive">{m.auth_logout_unconfirmed()}</p>
+		{:else if page.url.searchParams.get('loggedOut') === 'confirmed'}
+			<p role="status" class="mb-4 text-sm text-muted-foreground">{m.auth_logout_confirmed()}</p>
+		{:else if page.url.searchParams.get('loggedOut') === 'peer'}
+			<p role="status" class="mb-4 text-sm text-muted-foreground">{m.auth_logout_peer()}</p>
+		{/if}
+		{#if page.url.searchParams.get('cleanup') === 'incomplete'}
+			<p role="alert" class="mb-4 text-sm text-destructive">{m.auth_logout_cleanup_incomplete()}</p>
+		{/if}
+		<SignInForm
+			onSuccess={() => goto(appPath(safeLoginReturnTo(page.url.searchParams.get('returnTo'))))}
+		/>
 
 		<div class="mt-5 border-t border-border pt-4 text-center">
 			<p class="text-xs leading-5 text-muted-foreground">{m.auth_login_credential_notice()}</p>

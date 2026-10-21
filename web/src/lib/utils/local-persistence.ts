@@ -1,10 +1,10 @@
 import { setLocalStorageWithCacheRecovery } from './local-storage-cache-recovery';
+import { canPersistBrowserData } from './browser-data-lifetime';
 
 type ValueOf<T> = T[keyof T];
 
 export const LOCAL_STORAGE_KEYS = {
 	authToken: 'bearer-token',
-	composerHeight: 'composerHeight',
 	fileTreeFoldersFirst: 'file-tree-folders-first',
 	fileTreeColumnVisibility: 'file-tree-column-visibility-v1',
 	fileTreeColumnWidths: 'file-tree-column-widths',
@@ -74,6 +74,7 @@ export function setLocalStorageItem(key: LocalStorageKey, value: string): void {
 }
 
 export function removeLocalStorageItem(key: LocalStorageKey): void {
+	if (!canPersistBrowserData()) return;
 	try {
 		getBrowserStorage('local')?.removeItem(key);
 	} catch {
@@ -90,6 +91,7 @@ export function getSessionStorageItem(key: SessionStorageKey): string | null {
 }
 
 export function setSessionStorageItem(key: SessionStorageKey, value: string): void {
+	if (!canPersistBrowserData()) return;
 	try {
 		getBrowserStorage('session')?.setItem(key, value);
 	} catch {
@@ -98,6 +100,7 @@ export function setSessionStorageItem(key: SessionStorageKey, value: string): vo
 }
 
 export function removeSessionStorageItem(key: SessionStorageKey): void {
+	if (!canPersistBrowserData()) return;
 	try {
 		getBrowserStorage('session')?.removeItem(key);
 	} catch {

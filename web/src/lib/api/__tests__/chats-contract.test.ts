@@ -4,7 +4,7 @@ import {
 	startChat,
 	deleteChat,
 	togglePinned,
-	toggleArchive,
+	setChatArchived,
 	markChatsReadBatch,
 	reorderChat,
 	sortChatOrder,
@@ -23,7 +23,6 @@ import {
 	steerChat,
 	steerQueuedEntry,
 	getChatExecutionControl,
-	clearChatQueue,
 	pauseChatQueue,
 	resumeChatQueue,
 	updateExecutionSettings,
@@ -40,7 +39,8 @@ import { CHAT_STOP_OUTCOMES } from '$shared/chat-types';
 import { ApiError } from '../client';
 
 vi.stubGlobal('localStorage', {
-	getItem: () => 'test-token',
+	getItem: (key: string) =>
+		key === 'bearer-token' ? JSON.stringify({ token: 'test-token', epoch: null }) : null,
 	setItem: () => {},
 	removeItem: () => {},
 });
@@ -807,14 +807,12 @@ describe('chats API contract', () => {
 			content: 'steer now',
 		});
 
-		await clearChatQueue('c/1');
 		await pauseChatQueue('c/1');
 		await resumeChatQueue('c/1', 'pause/1');
 
-		expect(fetchMock.mock.calls[6][0]).toBe('/api/v1/chats/queue/clear');
-		expect(fetchMock.mock.calls[7][0]).toBe('/api/v1/chats/queue/pause');
-		expect(fetchMock.mock.calls[8][0]).toBe('/api/v1/chats/queue/resume');
-		expect(JSON.parse(fetchMock.mock.calls[8][1].body)).toEqual({
+		expect(fetchMock.mock.calls[6][0]).toBe('/api/v1/chats/queue/pause');
+		expect(fetchMock.mock.calls[7][0]).toBe('/api/v1/chats/queue/resume');
+		expect(JSON.parse(fetchMock.mock.calls[7][1].body)).toEqual({
 			chatId: 'c/1',
 			pauseId: 'pause/1',
 		});
@@ -860,6 +858,62 @@ describe('chats API contract', () => {
 			expectedRevision: 3,
 			expectedReorderRevision: 7,
 		});
+	});
+
+	it('validates the execution control of queued steer answers', async () => {
+		const queued = {
+			success: true,
+			commandType: 'steer',
+			clientRequestId: 'request-steer',
+			chatId: 'c-1',
+			status: 'accepted',
+			acceptedAt: '2026-09-30T00:00:00.000Z',
+			delivery: 'queued',
+			entryId: 'entry-1',
+		};
+		const steerRequest = {
+			clientRequestId: 'request-steer',
+			clientMessageId: 'message-steer',
+			chatId: 'c-1',
+			transcriptViewId: 'view-1',
+			content: 'steer when ready',
+			whenTurnUnavailable: 'queue' as const,
+		};
+		const queueEntryRequest = {
+			clientRequestId: 'request-steer',
+			chatId: 'c-1',
+			transcriptViewId: 'view-1',
+			entryId: 'entry-1',
+			expectedRevision: 3,
+			expectedReorderRevision: 7,
+		};
+		const control = emptyControl();
+
+		fetchMock.mockResolvedValueOnce(jsonResponse({ ...queued, control }, 202));
+		await expect(steerChat(steerRequest)).resolves.toMatchObject({ delivery: 'queued', control });
+		expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(steerRequest);
+
+		fetchMock.mockResolvedValueOnce(
+			jsonResponse({ ...queued, control: { ...control, queue: { entries: [] } } }, 202),
+		);
+		await expect(steerChat(steerRequest)).rejects.toThrow(
+			'Invalid chat execution control response',
+		);
+
+		fetchMock.mockResolvedValueOnce(
+			jsonResponse({ ...queued, serverInstanceId: control.serverInstanceId, control }, 202),
+		);
+		await expect(steerQueuedEntry(queueEntryRequest)).resolves.toMatchObject({
+			delivery: 'queued',
+			control,
+		});
+
+		fetchMock.mockResolvedValueOnce(
+			jsonResponse({ ...queued, serverInstanceId: control.serverInstanceId }, 202),
+		);
+		await expect(steerQueuedEntry(queueEntryRequest)).rejects.toThrow(
+			'Invalid queued steer execution control response',
+		);
 	});
 
 	it('rejects malformed present queue-steer control snapshots', async () => {
@@ -1441,16 +1495,20 @@ describe('chats API contract', () => {
 		expect(JSON.parse(opts.body)).toEqual({ chatId: 'c-1' });
 	});
 
-	it('toggleArchive sends chatId in the JSON body', async () => {
-		fetchMock.mockResolvedValue(jsonResponse({ success: true, isArchived: true }));
-
-		const result = await toggleArchive('c-1');
-
-		expect(result).toEqual({ success: true, isArchived: true });
+	it('sets the explicit archived state through the existing PUT contract', async () => {
+		const response = { success: true, chatId: 'c-1', isArchived: false, isPinned: false, orderGroup: 'normal', changed: false };
+		fetchMock.mockResolvedValue(jsonResponse(response));
+		expect(await setChatArchived({ chatId: 'c-1', isArchived: false })).toEqual(response);
 		const [url, opts] = fetchMock.mock.calls[0];
 		expect(url).toBe('/api/v1/chats/archive');
-		expect(opts.method).toBe('POST');
-		expect(JSON.parse(opts.body)).toEqual({ chatId: 'c-1' });
+		expect(opts.method).toBe('PUT');
+		expect(JSON.parse(opts.body)).toEqual({ chatId: 'c-1', isArchived: false });
+	});
+
+	it('rejects an archive acknowledgement for a different chat or desired state', async () => {
+		const response = { success: true, chatId: 'other', isArchived: true, isPinned: false, orderGroup: 'archived', changed: true };
+		fetchMock.mockResolvedValue(jsonResponse(response));
+		await expect(setChatArchived({ chatId: 'c-1', isArchived: false })).rejects.toThrow('could not be confirmed');
 	});
 
 	it('markChatsReadBatch sends entries array', async () => {

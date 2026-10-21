@@ -2,7 +2,7 @@
 
 Status: implemented. This document records the design and current contract. The original behavior below was inspected at [68b14cedb20e6ec54ecff012c05db3dcb007a276](https://github.com/cfal/garcon/tree/68b14cedb20e6ec54ecff012c05db3dcb007a276) on 2026-09-22 and is historical, not the current service boundary.
 
-This follows [Executor Interfaces](./interface.md), [Executors In The App](./app-integration.md), [Files](./files.md), and [Terminals](./terminal.md). Typed Git and GitHub services now use the same [validating runtime](../../server/runtime/git/runtime.ts) for Local and remote executors. The [HTTP routes](../../server/controller/routes/git.ts) select the executor; [remote adapters](../../server/remote/client/remote-git.ts) carry requests over the shared session.
+This follows [Executor Interfaces](./interface.md), [Executors In The App](./app-integration.md), [Files](./files.md), and [Terminals](./terminal.md). Typed Git and GitHub services now use the same [validating runtime](../../server/runtime/git/runtime.ts) for Local and remote executors. The [HTTP routes](../../server/controller/routes/git.ts) select the executor; [remote adapters](../../server/remote/client/remote-git.ts) carry requests over their declared Noise lane.
 
 ## Scope And Decisions
 
@@ -11,14 +11,15 @@ Make the existing Git and read-only pull-request experience work on the reposito
 - Status, workbench, staged/unstaged review, partial staging, commit, branch/ref selection, history, comparisons, blame, graph, conflict resolution, stashes, remotes, fetch/pull/push, and worktrees.
 - Remote worktree selection/creation from New Chat and the sidebar project-path dialog.
 - GitHub CLI availability/auth status and existing pull-request list/detail views, including diffs and best-effort review threads.
+- The review-target read and two comment writes that [automatic pull request review](../pull-request-reviews.md) needs: find marked comments, create a pull request comment, and minimize one.
 - Commit-message generation that reads the correct executor's repository while retaining independently selected one-shot generation settings.
 - Local uses the same service implementation and behavioral contract as remote executors.
 
-Reuse the current shared controller-to-executor Noise WebSocket; channel splitting remains a separate pending decision. Do not add priority scheduling, adaptive pacing, or other machinery solely to accommodate one channel. Bounded request/result sizes and ordinary resource admission remain necessary regardless of channel count. No generic Process service or raw shell-command RPC.
+Use the executor's paired Noise lanes: `git.getQuickSummary` stays on primary for the tray; all other Git and GitHub calls use bulk. Requests and replies never change lanes based on their eventual size. Quick summaries have a 64 KiB encoded RPC cap; other methods retain their domain limits. Both lanes share bounded admission and queues with primary reservations. This isolates socket traffic, not Git subprocess capacity: a quick summary can still return `GIT_SERVICE_BUSY`. No generic Process service or raw shell-command RPC.
 
 Reuse the existing Git implementation. Do not build a second Git engine or make the controller issue primitive subprocess commands to a worker. Multi-command operations, locks, direct filesystem reads, temporary indexes, and review documents all belong beside the repository.
 
-No repository synchronization, cloning workflow, cross-executor worktree migration, SSH-key forwarding, credential synchronization, new GitHub write operations, filesystem watchers, durable operation queue, or exactly-once mutation ledger. Existing binaries, OS permissions, Git configuration, hooks, credential helpers, SSH configuration, and `gh` login belong to the executor. Remoting is not an OS sandbox.
+No repository synchronization, cloning workflow, cross-executor worktree migration, SSH-key forwarding, credential synchronization, GitHub writes beyond review comments, filesystem watchers, durable operation queue, or exactly-once mutation ledger. Existing binaries, OS permissions, Git configuration, hooks, credential helpers, SSH configuration, and `gh` login belong to the executor. Remoting is not an OS sandbox.
 
 ## Original Behavior
 
@@ -26,7 +27,7 @@ No repository synchronization, cloning workflow, cross-executor worktree migrati
 | --- | --- |
 | [Executor contract](../../server-agents/interface/src/contracts/execution-runtime.ts) | `git: false` and `getGitService(): Promise<never>`; no `gh` accessor. Files and Terminal have typed services. |
 | Route composition at the design baseline | Git and GitHub routes were Local-only. That wrapper has since been removed; filesystem validation now runs on the selected executor. |
-| [Git service](../../server/runtime/git/git-service.ts) | Composes status, diff, history, comparisons, review documents, porcelain operations, worktrees, and quick summaries. Also contains HTTP error translation and an agent dependency; neither belongs in a machine-service contract. |
+| [Git service](../../server/runtime/git/git-service.ts) | Composes status, diff, history, comparisons, review documents, porcelain operations, worktrees, and quick summaries. Also contains HTTP error translation and an agent dependency; neither belongs in an executor-service contract. |
 | [Git runner](../../server/runtime/git/run.ts) | Spawns the real `git` executable with argv, captures bounded output, propagates abort, and retries recognized lock failures within one deadline. Defaults: 30 seconds, 64 MiB stdout, two MiB stderr prefix. These are subprocess limits, not safe RPC message sizes. |
 | [Status/commit operations](../../server/runtime/git/status.ts) | Selected-file and whole-index commit semantics differ. Selected-file commit uses a temporary index and reports `commitScope` and `indexSynchronized`. Commit coordination is keyed by canonical Git common directory. Network operations suppress terminal credential prompts and derive a timeout from controller HTTP configuration. |
 | [Review registry](../../server/runtime/git/review-document-registry.ts) | Opaque document IDs, per-source generations, leases, supersession, ten-minute idle TTL, 32 idle/64 total documents, and a 128 MiB cached patch-body budget. This is not a hard bound on every live object or in-flight computation. |
@@ -39,7 +40,7 @@ Important implementation details must not disappear behind the service extractio
 
 - [Selected-file commit](../../server/runtime/git/selected-file-commit.ts) may successfully move a ref while failing subsequent real-index synchronization. That is a successful commit with a warning, not permission to retry the commit.
 - [Partial staging](../../server/runtime/git/diff-engine.ts) currently interprets indices against a newly read diff. It does not receive the browser's review-document identity. Remoting must not turn stale line/hunk indices into a different selected change.
-- The diff engine directly spawns `git show` for a bounded binary-prefix probe. Conflict and review helpers directly access files. Moving only `runGit()` would leave machine-dependent work on the controller.
+- The diff engine directly spawns `git show` for a bounded binary-prefix probe. Conflict and review helpers directly access files. Moving only `runGit()` would leave executor-local work on the controller.
 - [Project inspection](../../server/runtime/projects/project-service.ts) already performs a bounded repository probe on the executor. It stays a narrow project-service operation, not a second Git implementation.
 - Ticket project defaults were Local-only at the design baseline. Subsequent work routes [controller resolution](../../server/controller/tickets/project-default.ts) through `ExecutionProjectService.ticketProjectDefault()` on the selected executor. The executor owns the bounded repository probe; this does not require a separate Git implementation.
 
@@ -125,9 +126,9 @@ Keep domain operations rather than exposing `git(args)` or serializing arbitrary
 | Remotes | `getRemotes`, `getRemoteStatus`, `fetch`, `pull`, `push` |
 | Worktrees | `getWorktrees`, `getTargetCandidates`, `createWorktree`, `removeWorktree` |
 | Generation input | `collectCommitMessageContext` (extracted filesystem-only work, not model invocation) |
-| GitHub CLI | `getStatus`, `listPullRequests`, `getPullRequest` on `ExecutionGhService` |
+| GitHub CLI | `getStatus`, `listPullRequests`, `getPullRequest`, `getPullRequestReviewTarget`, `createPullRequestComment`, `minimizePullRequestComment` on `ExecutionGhService` |
 
-`initialCommit` preserves today's operation on an already initialized repository; this is not a new `git init` or clone workflow. `push` preserves its current remote/branch restrictions and does not acquire force-push or upstream-setting behavior. PR operations remain read-only.
+`initialCommit` preserves today's operation on an already initialized repository; this is not a new `git init` or clone workflow. `push` preserves its current remote/branch restrictions and does not acquire force-push or upstream-setting behavior. PR operations are read-only except the two comment writes, which the controller alone calls when it posts a review; the browser has no route to them.
 
 Illustrative calls:
 
@@ -148,9 +149,17 @@ git.collectCommitMessageContext({ projectPath, files }, callOptions)
   -> bounded selected-file diff context
 
 gh.getStatus(callOptions)
-gh.listPullRequests({ projectPath }, callOptions)
-gh.getPullRequest({ projectPath, number }, callOptions)
+gh.listPullRequests({ projectPath, repository? }, callOptions)
+gh.getPullRequest({ projectPath, repository, number }, callOptions)
+gh.getPullRequestReviewTarget({ projectPath, repository, number, marker }, callOptions)
+  -> repository identity, viewer identity, head commit, state, and marked comments with their authors
+gh.createPullRequestComment({ projectPath, repository, actor, number, body, expected: { state: 'open', headRefOid } }, callOptions)
+gh.minimizePullRequestComment({ projectPath, repository, actor, commentId }, callOptions)
 ```
+
+`listPullRequests` reads the viewer's login and paginates open pull requests, labels, and review requests. Each pull request includes its head commit, fork flag, author association, and whether review is requested from the viewer directly or through a team. Incomplete pagination fails the read. Comment bodies, at most GitHub's 65,536 characters, reach `gh` on standard input. The comment writes are GitHub mutations: they take the mutation admission pool, and an interruption or unconfirmed result after dispatch is `GIT_MUTATION_OUTCOME_UNKNOWN`, never a retry. The controller resolves an unknown post by looking for its marker before posting again. Comment creation returns `GH_MUTATION_REJECTED` for proven preflight/non-dispatch failures and explicit HTTP 4xx rejections (excluding request timeout); these cannot have created the attempted comment. HTTP 5xx, timeout, cancellation, transport errors, and unusable successful replies preserve uncertainty. Executor protocol revision 31 carries the new rejection code.
+
+`repository` binds the GitHub host and owner/name; `actor` carries a stable GitHub user ID and login. Connected reads and mutations address that host/repository explicitly and reject a different live checkout identity. Comment creation rechecks the actor, then reads the PR's open state and head immediately before dispatch. A changed state or head returns `GH_STALE_PULL_REQUEST` without posting. The controller saves the posting actor before dispatch and retains it through reconciliation, so changing the executor's `gh` login cannot duplicate an uncertain post. Browser detail requests carry `repositoryHost` and `repositoryName` alongside the executor, project, and PR number.
 
 The service is already acquired from a selected executor. Validate returned executor identity against that selection rather than letting a response retarget a call. `ExecutorCallOptions` carries local abort/deadline plumbing; do not serialize `AbortSignal`, callbacks, `Response`, mutable trace arrays, Maps, or filesystem handles. Return serializable optional diagnostics if needed, and keep HTTP serialization metrics at the controller.
 
@@ -162,7 +171,7 @@ Browser endpoints stay under `/api/v1/git/*` and `/api/v1/gh/*`, adding executor
 
 The authoritative `GitReviewDocumentRegistry` moves to each executor service. It binds a snapshot to canonical project/worktree identity, context, source hashes or mutable-file tokens, and the permitted file set. Body retrieval must return content from that document or a stale/expired outcome, never silently switch to a newly generated document.
 
-Qualify browser/controller document references by stable executor and serving `instanceId`. Do not use provider integration scope for machine resources. The registry's existing numeric `generation` is source supersession within that registry, not the executor serving instance or terminal process runtime.
+Qualify browser/controller document references by stable executor and serving `instanceId`. Do not use provider integration scope for executor resources. The registry's existing numeric `generation` is source supersession within that registry, not the executor serving instance or terminal process runtime.
 
 - Documents belong to the worker process, subject to their TTL and supersession. Reconnect refreshes visible surfaces without replaying operations.
 - Worker restart changes the serving instance and invalidates document references. Obtain new documents before acting on retained UI selections.
@@ -180,21 +189,30 @@ For each loaded selectable body, compute a SHA-256 digest of the exact UTF-8 pat
 
 Under mutation coordination, validate the submitted identities against the document's permitted file and current repository before applying anything. Interpret indices against the exact patch identified by the digest. If patch bytes were evicted, reconstruct them through the same body-generation path and require the retained digest to match; different bytes return stale, not a replacement digest under the same selection. An expired document likewise requires refresh and a new selection. Preserve untracked-file intent-to-add behavior and cleanup without allowing it to bypass the identity check. External writers can still race native Git; this is a displayed-selection guard, not a general transaction protocol.
 
+Stash actions carry the same kind of guard. The stash list names each entry `stash@{N}` by reflog position, which moves whenever a stash is created or dropped; it is read without `--date`, which would make Git print one-second timestamp selectors that collide between stashes and fail Garcon's numeric-only selector validation. Apply, Pop, and Drop send the listed selector with that entry's commit as `expectedHash`. Under mutation coordination the executor lists the stashes again and rejects the action with `GIT_STALE_STASH` (409) unless the selector still holds that commit; the browser reloads the list and requires a new choice rather than retrying. An external Git process can still change the stash list between that check and the command.
+
 ## Framing, Limits, And Cancellation
 
 Git and GitHub queries return ordinary typed results inline over the authenticated executor RPC. A result may contain at most **4 MiB of serialized JSON**, including escaping, on Local and remote executors. Larger results fail explicitly with `GIT_RESULT_TOO_LARGE`; no result is silently truncated to fit transport.
 
 The browser loads one review file body per request, accepting more round trips instead of partial-batch continuation. Each body has a separate 3 MiB serialized limit, leaving room for the reply envelope. An oversized file uses the existing `file-too-many-bytes` display state without stopping other files. The document-wide 10 MB patch budget is unchanged. Other callers may still request batches, but the complete reply must fit the 4 MiB result limit.
 
-There are no retained results, transfer references, chunk readers, assembly pools, or expiry timers. Ordinary socket framing remains. The result cap leaves space for RPC envelopes and nested JSON escaping below the 16 MiB session-packet limit. Existing semantic body/row/file limits, subprocess output bounds, and eight-query admission limits remain independent safeguards.
+There are no application transfer references, chunk readers, or assembly pools. The RPC journal retains bounded replies for reconnect recovery. Ordinary socket framing remains. The result cap leaves space for RPC envelopes and nested JSON escaping below the 16 MiB session-packet limit. Existing semantic body/row/file limits, subprocess output bounds, and eight-query admission limits remain independent safeguards.
 
 Git requests are bounded to 4 MiB of encoded JSON and 100,000 paths. Oversized requests fail before mutation with HTTP 413 / `GIT_REQUEST_TOO_LARGE`; users must select fewer paths. Staging and selected-file commits each remain one request, with no client batching or partial-batch reconciliation.
 
 Mutation replies are also inline. A result that exceeds the size limit after a mutation produces `GIT_MUTATION_OUTCOME_UNKNOWN`, never a safe-to-repeat rejection. Diagnostic stdout/stderr retain their separate bounds and explicit truncation flags.
 
-Propagate the operation deadline through RPC, subprocesses, and lock waits. Cancellation stops undispatched work and requests interruption of dispatched subprocesses; it is not rollback. Temporary-index cleanup and repository locks remain executor-owned until native operations settle. Connection loss never automatically retries a mutation.
+Propagate the operation deadline through RPC, subprocesses, and lock waits. Cancellation stops undispatched work and requests interruption of dispatched subprocesses; it is not rollback. Temporary-index cleanup and repository locks remain executor-owned until native operations settle. Connection loss alone never permits mutation replay.
 
-One shared channel can delay chat and terminal traffic under load. Fixed size/admission bounds are not a traffic scheduler or a latency-isolation promise. Larger results require a separate product decision.
+`ghOperationTimeoutMs` in `common/git-execution.ts` owns the per-method GitHub
+budget. Pull request lists, details, and review posting targets each share
+60 seconds across all pages; status and GitHub mutations
+receive 30 seconds. Local admission, the remote facade, and worker envelope
+validation use that same policy, and callers may shorten it. Executor protocol
+revision 28 requires both peers to accept the paginated read budgets together.
+
+Bulk Git traffic cannot occupy primary's socket queue, but host and network resources remain shared. Fixed size/admission bounds are not a traffic scheduler or an end-to-end latency promise. Larger results require a separate product decision.
 
 ## Mutation Ordering And Uncertain Results
 
@@ -262,13 +280,13 @@ Independent path resolution uses `ProjectResolutionStore` path targets and canon
 
 Compare reconciles selection preferences after target activation settles. If activation already loaded or refreshed the comparison, the selection callback does not load it again. Pinning the current executor or folder changes preference ownership even when repository identity is unchanged, without making refocus discard unfinished comparison edits.
 
-Each surface exposes an executor selector to the left of its branch selector, with a separate folder/worktree control. Files and Git share the executor selector, its Network icon (the Executors menu icon), and the semantic folder-icon theme color. The selector is hidden when Local is the only configured executor; offline configured executors still count. A removed but retained remote selection stays visible as unavailable until the user selects another executor. The folder label contains only the path, not a redundant `Local:` prefix.
+Each surface exposes an executor selector to the left of its branch selector, with a separate folder/worktree control. Files and Git share the executor selector, its Network icon (the Executors menu icon), and the semantic folder-icon theme color. Hide the selector whenever Local is the only configured executor, including retained unavailable selections. Configured offline or disabled remotes still count; hiding never changes the selected executor or falls back to Local. The folder label contains only the path, not a redundant `Local:` prefix.
 
 Changing executors first checks the current folder on the destination. If it is missing, not a directory, or outside that executor's allowed base, start at the destination's advertised project base. Connection, permission, and other request failures remain explicit errors, not reasons to switch hosts or silently choose another repository. The project base need not be a Git repository: folder selection remains available there. A branch name is never checked out implicitly on a different executor.
 
 Keep target controls outside the content availability gate so users can recover from an absent chat, invalid folder, unsupported capability, or offline executor. Pending mutations still block retargeting. Executor and path selection invalidate old requests immediately; responses, review proofs, drafts, and mutations retain the existing identity/session fences. Reconnection revalidates the independently selected folder, not the currently selected chat. Pull-request capability checks use that surface's executor.
 
-Acceptance includes independent views on different executors, chat switching after explicit selection, return to chat following, executor-base fallback, same-path destination preservation, offline/reconnect fencing, Local-only hiding in both Files and Git, and long executor/path/branch labels on desktop and narrow mobile toolbars.
+Acceptance includes independent views on different executors, chat switching after explicit selection, return to chat following, executor-base fallback, same-path destination preservation, offline/reconnect fencing, hidden Local-only selectors in both Files and Git, and long executor/path/branch labels on desktop and narrow mobile toolbars.
 
 - [GitTarget](../../web/src/lib/git/targets/git-target.ts) and [target sessions](../../web/src/lib/git/targets/git-target-session.svelte.ts): add executor to identity, cached target selection, fallback targets, discovery, and branch-change fencing. A fallback target must retain its captured executor; it is not permission to fall back to Local.
 - Workbench, history, comparison, commit, PR, review-body, and performance registries: key by executor plus their existing project/target/document identity. Preserve existing bounded caches and stale-response generations. A matching path or commit hash on another executor is not the same view.
@@ -319,7 +337,7 @@ Required scenarios:
 - Repository executor A with generation executor B, Auto Local, explicit generation failure without fallback, target switches during generation, and user edits during generation. No repository path is accidentally resolved on B.
 - Isolated fake `gh` executable with executor-specific cwd/environment and synthetic JSON/diffs: missing binary, per-executor auth/host status, PR detail, optional-comment failure, network errors, and cancellation. No real GitHub credentials or live PR mutations are required.
 - Browser multi-panel same-path Local/remote views, worktree selection in New Chat/sidebar, disabled keyboard/action parity, rapid chat switches, retained drafts, visibility-gated polling, and reconnect while primary browser `/ws` remains connected.
-- Mixed Git/Files/terminal/chat pressure acceptance is deferred pending the channel-splitting decision. Existing per-service bounds and uncertainty tests remain required; no latency or cross-service isolation guarantee is implied.
+- Held Git/Files/history/CLI bulk traffic leaves primary summary, Stop, terminal, and producer traffic usable. Bulk-only loss preserves primary availability and drafts. Journaled mutations recover retained replies without re-execution; only positive nonreceipt proof permits a resend. Per-service admission and host resource contention still apply.
 
 Use disposable repositories and bare local remotes for real Git mutation tests. Use deterministic hooks/fake runners or held transport delivery to place failures after side effects; do not depend on live network timing. Keep fixtures synthetic and tests resource-bounded. No paid model calls, external push, live GitHub account, or new provider SACS tier is needed for this boundary.
 
@@ -329,4 +347,4 @@ For implementation changes, run `bun run check`, `bun run test`, the focused int
 
 No blocking product decision is required for this scope. The design deliberately retains current Git/gh workflows, executor-owned credentials, request-scoped commands, and best-effort reconciliation rather than adding distributed transactions.
 
-Additional transport channels, persistent jobs/idempotency, stronger external-writer isolation, interactive credential setup, richer GitHub actions, and repository synchronization remain separate work. Exact internal result/admission tuning may change from the stated starting bounds based on tests, without changing identity or mutation safety. Channel topology is an independent decision.
+Persistent jobs/idempotency, stronger external-writer isolation, interactive credential setup, richer GitHub actions, and repository synchronization remain separate work. Exact internal result/admission tuning may change based on tests, without changing identity or mutation safety. The [transport contract](./transport.md) governs paired-lane topology and recovery.

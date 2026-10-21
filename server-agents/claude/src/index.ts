@@ -1,5 +1,5 @@
 import { PERMISSION_MODE_VALUES, THINKING_MODE_VALUES } from '@garcon/common/chat-modes';
-import { CHAT_FILE_ATTACHMENT_MIME_TYPES } from '@garcon/common/attachments';
+import { ANY_FILE_ATTACHMENT_MIME_TYPE } from '@garcon/common/attachments';
 import { CLAUDE_MODELS } from '@garcon/common/models';
 import {
   AgentIntegrationError,
@@ -9,6 +9,7 @@ import {
 } from '@garcon/server-agent-interface';
 import type { AgentNativeEvidenceSource } from '@garcon/server-agent-common/native-session/evidence-source';
 import { CliLoginController } from '@garcon/server-agent-common/auth/cli-login-controller';
+import { parseClaudeAuthLoginError, validateClaudeAuthCode } from './agents/claude/claude-auth-login.js';
 import { createModelCatalog } from '@garcon/server-agent-common/catalog/model-catalog';
 import { resolveAgentEndpoint } from '@garcon/server-agent-common/execution/resolve-endpoint';
 import { createJsonlNativeForking } from '@garcon/server-agent-common/forking/jsonl-forking';
@@ -71,8 +72,11 @@ export default class ClaudeAgentIntegration implements AgentIntegration {
   static readonly integrationId = 'claude';
   static readonly apiVersion = 5 as const;
   readonly descriptor = CLAUDE_DESCRIPTOR;
+  readonly literalExecution = null;
+  readonly readiness = null;
   readonly attachments = {
-    fileMimeTypes: CHAT_FILE_ATTACHMENT_MIME_TYPES,
+    fileMimeTypes: ANY_FILE_ATTACHMENT_MIME_TYPE,
+    inlineTextMaxBytes: null,
   } as const;
   readonly execution;
   readonly producers;
@@ -111,6 +115,8 @@ export default class ClaudeAgentIntegration implements AgentIntegration {
       versionProbe,
     });
     const login = new CliLoginController({
+      validateCode: validateClaudeAuthCode,
+      parseOutputError: parseClaudeAuthLoginError,
       command: () => [config.binary(), 'auth', 'login'],
       mode: 'browser-code',
       logger,

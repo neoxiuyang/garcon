@@ -1,10 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SharedChatPageTestHost from './SharedChatPageTestHost.svelte';
-import { CollapsibleBodyLayoutHarness } from './collapsible-body-layout-harness.js';
+import { CollapsibleBodyLayoutHarness } from '../transcript/__tests__/collapsible-body-layout-harness.js';
 import * as sharesApi from '$lib/api/shares';
 import type { GetSharedChatResponse } from '$shared/share-types';
 import { ApiError } from '$lib/api/client';
+import { UserMessage, CommandOutputMessage, CommandResultMessage } from '$shared/chat-types';
 
 vi.mock('$lib/api/shares', () => ({
 	getSharedChat: vi.fn(),
@@ -63,6 +64,63 @@ describe('SharedChatPage', () => {
 	afterEach(() => {
 		cleanup();
 		vi.restoreAllMocks();
+	});
+
+	it('retains literal source, Markdown stdout, fenced stderr and command outcomes', async () => {
+		const snapshot = response([], 0, 4);
+		const at = '2026-01-01T00:00:00.000Z';
+		const context = { executorId: 'local', projectPath: '/workspace/original' };
+		snapshot.snapshot.messages = [
+			new UserMessage(at, '  **source**\n ', undefined, { contentMode: 'literal' }),
+			new CommandOutputMessage(at, 'command-1', 'stdout', 'markdown', '**stdout**', context),
+			new CommandOutputMessage(at, 'command-1', 'stderr', 'plain', '**stderr**', context),
+			new CommandResultMessage(at, 'command-1', { outcome: 'finished', exitCode: 0, signal: null,
+				capture: 'complete', cwd: { kind: 'reported', path: '/workspace/original' } }),
+		];
+		snapshot.page.end = 4;
+		vi.mocked(sharesApi.getSharedChat).mockResolvedValueOnce(snapshot);
+		const { container } = render(SharedChatPageTestHost, { token: 'share-token' });
+		await waitFor(() => expect(container.querySelector('strong')?.textContent).toBe('stdout'));
+		expect([...container.querySelectorAll('pre')].map(node => node.textContent)).toContain('  **source**\n ');
+		expect(container.querySelector('.markdown-code-block pre')?.textContent).toBe('**stderr**');
+		expect(screen.queryByText('Completed')).toBeNull();
+		expect(container.querySelectorAll('.chat-message')).toHaveLength(3);
+	});
+
+	it('renders durable failures once as errors without any lifecycle notice', async () => {
+		const snapshot = response([], 0, 2);
+		snapshot.snapshot.messages = ['command-1', 'command-2'].map(commandId =>
+			new CommandResultMessage('2026-01-01T00:00:00.000Z', commandId, {
+				outcome: 'failed', exitCode: 127, signal: null, capture: 'complete',
+				cwd: { kind: 'reported', path: '/workspace' },
+			}));
+		snapshot.page.end = 2;
+		vi.mocked(sharesApi.getSharedChat).mockResolvedValueOnce(snapshot);
+		render(SharedChatPageTestHost, { token: 'share-token' });
+		const errors = await screen.findAllByText('Exit 127');
+		expect(errors).toHaveLength(2);
+		for (const error of errors) expect(error.closest('article')?.className).toContain('border-status-error-border');
+	});
+
+	it.each(['incomplete', 'duplicate'] as const)('keeps %s command output literal and individually visible', async kind => {
+		const at = '2026-01-01T00:00:00.000Z';
+		const context = { executorId: 'local', projectPath: '/workspace/original' };
+		const messages = [new CommandOutputMessage(at, 'command-1', 'stdout', 'markdown', '**first**', context)];
+		if (kind === 'duplicate') messages.push(new CommandOutputMessage(at, 'command-1', 'stdout', 'markdown', '**second**', context, 9));
+		const snapshot = response([], 0, messages.length + 1);
+		snapshot.snapshot.messages = [...messages, new CommandResultMessage(at, 'command-1', {
+			outcome: 'finished', exitCode: 0, signal: null, capture: kind === 'incomplete' ? 'incomplete' : 'complete',
+			cwd: { kind: 'reported', path: '/workspace/original' },
+		})];
+		snapshot.page.end = snapshot.snapshot.messages.length;
+		vi.mocked(sharesApi.getSharedChat).mockResolvedValueOnce(snapshot);
+		const { container } = render(SharedChatPageTestHost, { token: 'share-token' });
+		await waitFor(() => expect(container.querySelectorAll('.markdown-code-block pre')).toHaveLength(messages.length));
+		expect([...container.querySelectorAll('.markdown-code-block pre')].map(node => node.textContent))
+			.toEqual(messages.map(message => message.content));
+		expect(container.querySelector('strong')).toBeNull();
+		if (kind === 'incomplete') expect(screen.getByText(/Output capture incomplete/).closest('article')?.className)
+			.toContain('border-status-warning-border');
 	});
 
 	it('renders a bounded newest page and prepends older messages on demand', async () => {
@@ -411,6 +469,8 @@ describe('SharedChatPage', () => {
 			'[data-user-message-presentation="custom"]',
 		);
 		expect(bubble?.classList.contains('cli-presentation-custom')).toBe(true);
+		expect(bubble?.classList.contains('selection:bg-user-bubble-foreground')).toBe(false);
+		expect(bubble?.classList.contains('selection:text-user-bubble')).toBe(false);
 		expect(bubble?.style.getPropertyValue('--cli-presentation-accent-light')).toBe('#7c3aed');
 		expect(bubble?.style.getPropertyValue('--cli-presentation-accent-dark')).toBe('#c4b5fd');
 		expect(screen.getByText('CLI custom').className).toContain('sr-only');
@@ -436,6 +496,9 @@ describe('SharedChatPage', () => {
 
 		render(SharedChatPageTestHost);
 		await screen.findByText('Long shared prompt');
+		const bubble = screen.getByText('Long shared prompt').closest('.bg-user-bubble');
+		expect(bubble?.classList.contains('selection:bg-user-bubble-foreground')).toBe(true);
+		expect(bubble?.classList.contains('selection:text-user-bubble')).toBe(true);
 		expect(document.querySelector('.collapsible-body-tall')).toBeTruthy();
 		await fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
 		expect(screen.getByRole('button', { name: 'Show less' })).toBeTruthy();

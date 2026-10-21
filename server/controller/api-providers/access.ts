@@ -64,20 +64,32 @@ export class ApiProviderAccess {
     }
   }
 
-  async assign(executorId: string, providerId: string): Promise<void> {
+  async assign(executorId: string, providerId: string, assertCurrent?: () => void): Promise<void> {
     await this.store.withLock(async () => {
       this.assertExecutor(executorId);
       if (!isApiProviderId(providerId) || !this.store.getApiProvider(providerId)) {
         throw new DomainError('API_PROVIDER_UNAVAILABLE', 'Provider not found', 404);
       }
-      await this.assignments.assign(executorId, providerId);
+      await this.assignments.assign(executorId, providerId, assertCurrent);
     });
   }
 
-  async unassign(executorId: string, providerId: string): Promise<void> {
+  async setAssignments(providerId: string, executorIds: readonly string[], revision: number): Promise<void> {
+    await this.store.withLock(async () => {
+      for (const executorId of executorIds) this.assertExecutor(executorId);
+      const profile = this.store.getApiProvider(providerId);
+      if (!profile) throw new DomainError('API_PROVIDER_UNAVAILABLE', 'Provider not found', 404);
+      if (profile.revision !== revision) {
+        throw new DomainError('API_PROVIDER_CONFIGURATION_CHANGED', 'Provider configuration changed. Reload before saving.', 409);
+      }
+      await this.assignments.setProviderExecutors(providerId, executorIds);
+    });
+  }
+
+  async unassign(executorId: string, providerId: string, assertCurrent?: () => void): Promise<void> {
     await this.store.withLock(async () => {
       this.assertExecutor(executorId);
-      await this.assignments.unassign(executorId, providerId);
+      await this.assignments.unassign(executorId, providerId, assertCurrent);
     });
   }
 }

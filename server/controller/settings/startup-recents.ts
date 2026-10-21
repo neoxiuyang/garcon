@@ -17,7 +17,7 @@ import type {
   RecentAgentSetting,
 } from './types.js';
 
-export const RECENT_AGENT_SETTINGS_LIMIT = 20;
+export const RECENT_AGENT_SETTINGS_PER_EXECUTOR_LIMIT = 20;
 export const RECENT_PROJECT_PATHS_LIMIT = 10;
 const EXECUTION_DEFAULT_KEYS = [
   'permissionMode',
@@ -35,12 +35,16 @@ function normalizeProtocol(value: unknown): ApiProtocol | null {
   return null;
 }
 
-function dedupeStrings(entries: unknown, limit: number): string[] {
+function optionalPath(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function dedupePaths(entries: unknown, limit: number): string[] {
   if (!Array.isArray(entries)) return [];
   const result: string[] = [];
   const seen = new Set<string>();
   for (const entry of entries) {
-    const value = optionalString(entry);
+    const value = optionalPath(entry);
     if (!value || seen.has(value)) continue;
     seen.add(value);
     result.push(value);
@@ -55,7 +59,7 @@ function compareStringsAlphabetically(left: string, right: string): number {
 }
 
 export function sortedPinnedProjectPaths(entries: unknown): string[] {
-  return dedupeStrings(entries, Number.MAX_SAFE_INTEGER).sort(compareStringsAlphabetically);
+  return dedupePaths(entries, Number.MAX_SAFE_INTEGER).sort(compareStringsAlphabetically);
 }
 
 function sameStringArray(left: unknown[], right: string[]): boolean {
@@ -202,12 +206,16 @@ export function sanitizeExecutionDefaultsSettings(raw: unknown): {
 export function dedupeRecentAgentSettings(entries: RecentAgentSetting[]): RecentAgentSetting[] {
   const result: RecentAgentSetting[] = [];
   const seen = new Set<string>();
+  const countsByExecutor = new Map<string, number>();
   for (const entry of entries) {
     const key = recentAgentSettingKey(entry);
     if (seen.has(key)) continue;
+    const executorId = effectiveExecutorId(entry.executorId);
+    const count = countsByExecutor.get(executorId) ?? 0;
+    if (count >= RECENT_AGENT_SETTINGS_PER_EXECUTOR_LIMIT) continue;
     seen.add(key);
+    countsByExecutor.set(executorId, count + 1);
     result.push(entry);
-    if (result.length >= RECENT_AGENT_SETTINGS_LIMIT) break;
   }
   return result;
 }
@@ -230,7 +238,7 @@ export function sanitizeRecentAgentSettings(raw: unknown): {
   }
 
   const deduped = dedupeRecentAgentSettings(valid);
-  if (deduped.length !== valid.length || raw.length > RECENT_AGENT_SETTINGS_LIMIT) {
+  if (deduped.length !== valid.length) {
     migrated = true;
   }
 
@@ -260,10 +268,10 @@ export function sanitizePathSettings(raw: Record<string, unknown>): {
   migrated: boolean;
 } {
   const rawPaths = isRecord(raw.paths) ? raw.paths : {};
-  const legacyProjectPath = optionalString(raw.lastProjectPath);
+  const legacyProjectPath = optionalPath(raw.lastProjectPath);
   const pinnedProjectPaths = sortedPinnedProjectPaths(rawPaths.pinnedProjectPaths);
-  const current = dedupeStrings(rawPaths.recentProjectPaths, RECENT_PROJECT_PATHS_LIMIT);
-  const recentProjectPaths = dedupeStrings(
+  const current = dedupePaths(rawPaths.recentProjectPaths, RECENT_PROJECT_PATHS_LIMIT);
+  const recentProjectPaths = dedupePaths(
     [...current, ...(legacyProjectPath ? [legacyProjectPath] : [])],
     RECENT_PROJECT_PATHS_LIMIT,
   );
@@ -286,7 +294,7 @@ export function sanitizePathSettings(raw: Record<string, unknown>): {
 
 export function recordRecentProjectPath(paths: PathSettings, projectPath: unknown, targetExecutor?: unknown): PathSettings {
   const normalizedPaths = normalizePathSettings(paths);
-  const value = optionalString(projectPath);
+  const value = optionalPath(projectPath);
   if (!value) return normalizedPaths;
   const executorId = parseExecutorId(targetExecutor);
   if (!executorId) throw new Error('Invalid executor ID');
@@ -294,12 +302,12 @@ export function recordRecentProjectPath(paths: PathSettings, projectPath: unknow
     const byExecutor = parseExecutorProjectPreferences(normalizedPaths.byExecutor ?? {})!;
     const previous = byExecutor[executorId] ?? { recentPaths: [], pinnedPaths: [] };
     return { ...normalizedPaths, byExecutor: { ...byExecutor, [executorId]: {
-      ...previous, recentPaths: dedupeStrings([value, ...previous.recentPaths], RECENT_PROJECT_PATHS_LIMIT),
+      ...previous, recentPaths: dedupePaths([value, ...previous.recentPaths], RECENT_PROJECT_PATHS_LIMIT),
     } } };
   }
-  const current = dedupeStrings(normalizedPaths.recentProjectPaths, RECENT_PROJECT_PATHS_LIMIT);
+  const current = dedupePaths(normalizedPaths.recentProjectPaths, RECENT_PROJECT_PATHS_LIMIT);
   return {
     ...normalizedPaths,
-    recentProjectPaths: dedupeStrings([value, ...current], RECENT_PROJECT_PATHS_LIMIT),
+    recentProjectPaths: dedupePaths([value, ...current], RECENT_PROJECT_PATHS_LIMIT),
   };
 }

@@ -8,13 +8,14 @@ import type { AuthStore } from '$lib/stores/auth.svelte';
 import type { TicketSourceNavigationController } from '$lib/tickets/navigation/ticket-source-navigation-controller.js';
 import type { LocalSettingsStore } from '$lib/stores/local-settings.svelte';
 import type { RemoteSettingsStore } from '$lib/stores/remote-settings.svelte';
-import type { NavigationStore } from '$lib/stores/navigation.svelte';
+import type { NavigationStore } from '$lib/stores/navigation';
 import type { ChatSessionsStore } from '$lib/chat/sessions/chat-sessions.svelte.js';
 import type { AppShellStore } from '$lib/stores/app-shell.svelte';
 import type { WsConnection } from '$lib/ws/connection.svelte';
 import type { ChatProcessingPresentationRegistry } from '$lib/ws/chat-processing-reconciler.svelte.js';
 import type { ComposerState } from '$lib/chat/composer/composer.svelte.js';
 import type { ChatDraftStore } from '$lib/chat/composer/chat-draft-store.svelte.js';
+import type { NewChatPromptDraftStore } from '$lib/chat/new-chat/new-chat-prompt-draft.js';
 import type { AgentState } from '$lib/chat/conversation/agent-state.svelte.js';
 import type { ConversationLifecyclePort } from '$lib/chat/conversation/conversation-lifecycle-registry.svelte.js';
 import type { ConversationPanelRegistry } from '$lib/chat/conversation/conversation-panel-registry.svelte.js';
@@ -25,10 +26,11 @@ import type { ModelCatalogStore } from '$lib/agents/model-catalog-store.svelte';
 import type { NotificationsStore } from '$lib/stores/notifications.svelte';
 import type { SidebarSearchStore } from '$lib/sidebar/search/sidebar-search-store.svelte.js';
 import type { SidebarProjectCollapseStore } from '$lib/sidebar/projects/sidebar-project-collapse.svelte.js';
-import type { AppTitleStore } from '$lib/stores/app-title.svelte';
+import type { AppTitleStore } from '$lib/stores/app-title';
 import type { MinuteClockStore } from '$lib/stores/minute-clock.svelte';
 import type { GhCapabilityContext } from '$lib/git/pull-requests/gh-capability.svelte';
 import type { ScheduledPromptsStore } from '$lib/scheduling/scheduled-prompts-store.svelte';
+import type { PullRequestReviewsStore } from '$lib/git/pull-requests/pull-request-reviews-store.svelte';
 import type { PreamblesStore } from '$lib/preambles/preambles-store.svelte';
 import type { ChatPreambleSelectionInvalidationHub } from '$lib/preambles/chat-selection-invalidation-hub.js';
 import type { SnippetsStore } from '$lib/snippets/snippets-store.svelte';
@@ -38,7 +40,7 @@ import type { ProjectResolutionStore } from '$lib/workspace/project-resolution-s
 import type { TerminalRegistry } from '$lib/terminal/sessions/terminal-registry.svelte.js';
 import type { WorkspaceCoordinator } from '$lib/workspace/workspace-coordinator.svelte';
 import type { TransientLayerRegistry } from '$lib/workspace/transient-layers.svelte';
-import type { SurfaceFrameRegistry } from '$lib/workspace/surface-frame-registry.svelte';
+import type { SurfaceFrameRegistry } from '$lib/workspace/surface-frame-registry';
 import type { WorkspaceShortcutDispatcher } from '$lib/workspace/workspace-shortcuts';
 import type { WorkbenchCommandRegistry } from '$lib/workspace/workbench-commands.svelte.js';
 import type { GitQuickSummaryStore } from '$lib/git/surface/git-quick-summary.svelte.js';
@@ -46,10 +48,10 @@ import type { GitBranchSelectorState } from '$lib/git/targets/git-branch-selecto
 import type { GitMutationCoordinator } from '$lib/git/surface/git-mutations.svelte.js';
 import type { SingletonSurfaceRegistry } from '$lib/workspace/singleton-surfaces.svelte.js';
 import type { GitReviewDisplaySettingsStore } from '$lib/git/review/git-review-display-settings.svelte.js';
-import type { GitViewLauncher } from '$lib/git/surface/git-view-launcher.svelte.js';
+import type { GitViewLauncher } from '$lib/git/surface/git-view-launcher.js';
 import type { WorkspaceWindowDndController } from '$lib/workspace/window-dnd.svelte.js';
 import type { WorkspaceHostGeometryState } from '$lib/workspace/workspace-host-geometry.svelte.js';
-import type { ChatSessionRecord } from '$lib/types/chat-session';
+import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types';
 import type { ThemeProfile } from '$lib/theme/themes.js';
 
 export interface ThemeRuntime {
@@ -79,6 +81,7 @@ export const [getSidebarProjectCollapse, setSidebarProjectCollapse] =
 export const [getAppTitle, setAppTitle] = createContext<AppTitleStore>();
 export const [getMinuteClock, setMinuteClock] = createContext<MinuteClockStore>();
 export const [getScheduledPrompts, setScheduledPrompts] = createContext<ScheduledPromptsStore>();
+export const [getPullRequestReviews, setPullRequestReviews] = createContext<PullRequestReviewsStore>();
 export const [getPreambles, setPreambles] = createContext<PreamblesStore>();
 export const [getChatPreambleSelectionInvalidationHub, setChatPreambleSelectionInvalidationHub] =
 	createContext<ChatPreambleSelectionInvalidationHub>();
@@ -146,6 +149,8 @@ export const [getRemoteSettings, setRemoteSettings] = createContext<RemoteSettin
 // Chat-level contexts (set in ConversationWorkspace.svelte)
 export const [getComposerState, setComposerState] = createContext<ComposerState>();
 export const [getChatDrafts, setChatDrafts] = createContext<ChatDraftStore>();
+export const [getNewChatPromptDrafts, setNewChatPromptDrafts] =
+	createContext<NewChatPromptDraftStore>();
 export const [getAgentState, setAgentState] = createContext<AgentState>();
 export const [getConversationUi, setConversationUi] = createContext<ConversationUiPort>();
 export const [getConversationLifecycles, setConversationLifecycles] =

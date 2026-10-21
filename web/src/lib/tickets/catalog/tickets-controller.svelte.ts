@@ -15,6 +15,7 @@ import type { PortableSingletonController } from '$lib/workspace/portable-single
 import type { WorkspaceProjectState } from '$lib/workspace/workspace-context.svelte.js';
 import { TicketDetailState } from '../detail/ticket-detail-state.svelte.js';
 import { TicketMutationFeedback } from '../commands/ticket-mutation-feedback.svelte.js';
+import { canSubmitTicketForm, submitTicketForm } from '../commands/ticket-form.js';
 import { TicketDraftStore } from '../drafts/ticket-draft-store.svelte.js';
 import { attachTicketDraftExitGuard } from '../drafts/ticket-draft-exit-guard.js';
 import {
@@ -86,6 +87,11 @@ export class TicketsController implements PortableSingletonController {
 	#request: AbortController | null = null;
 	#pageRequest: AbortController | null = null;
 	#createRequest: AbortController | null = null;
+	#createChatIntent: {
+		draft: TicketDraftState;
+		version: number;
+		open: (ticket: Ticket) => void;
+	} | null = null;
 	#collectionQuery = $state.raw<TicketListQuery | null>(null);
 
 	constructor(deps: TicketsControllerDeps) {
@@ -119,9 +125,18 @@ export class TicketsController implements PortableSingletonController {
 		this.mutations = new TicketMutationFeedback(() => this.drafts.active);
 		this.#releaseExitGuard = attachTicketDraftExitGuard(this.drafts);
 		this.#authenticated = deps.invalidations.authenticationAvailable !== false;
+		this.drafts.setAvailable(this.#authenticated);
 		this.#unsubscribe = deps.invalidations.subscribe((event) => {
+			if (event.kind === 'availability') {
+				this.#authenticated = event.authenticated;
+				this.drafts.setAvailable(event.authenticated);
+				this.#needsBootstrap = true;
+				this.#supersede();
+				return;
+			}
 			if (event.kind === 'authority') {
 				this.#authenticated = event.authenticated;
+				this.drafts.setAvailable(event.authenticated);
 				this.#needsBootstrap = true;
 				this.#knownRevision = 0;
 				this.bootstrap = null;
@@ -380,7 +395,8 @@ export class TicketsController implements PortableSingletonController {
 						this.#needsBootstrap = true;
 						continue;
 					}
-					if (error instanceof ApiError && error.errorCode === 'TICKET_COLLECTION_CHANGED') continue;
+					if (error instanceof ApiError && error.errorCode === 'TICKET_COLLECTION_CHANGED')
+						continue;
 					throw error;
 				}
 			}
@@ -395,6 +411,7 @@ export class TicketsController implements PortableSingletonController {
 	}
 
 	async page(key: TicketWindowKey, direction: 'more' | 'next' | 'previous'): Promise<void> {
+		if (!this.#authenticated) return;
 		const collection = this.collection;
 		const window = collection?.windows[key];
 		if (!collection || !window || this.pagePending || this.stale) return;
@@ -443,6 +460,7 @@ export class TicketsController implements PortableSingletonController {
 	}
 
 	async loadOlderComments(): Promise<void> {
+		if (!this.#authenticated) return;
 		const detail = this.detail.current;
 		if (!detail || detail.comments.nextBeforeSequence === null || this.pagePending) return;
 		const epoch = this.#epoch;
@@ -495,6 +513,7 @@ export class TicketsController implements PortableSingletonController {
 	}
 
 	async #loadHistory(beforeSequence?: number): Promise<void> {
+		if (!this.#authenticated) return;
 		const ticketId = this.detail.selectedId;
 		const bootstrap = this.bootstrap;
 		if (!ticketId || !bootstrap || this.pagePending) return;
@@ -559,7 +578,8 @@ export class TicketsController implements PortableSingletonController {
 	#pageError(error: unknown): void {
 		if (
 			error instanceof ApiError &&
-			(error.errorCode === 'TICKET_COLLECTION_CHANGED' || error.errorCode === 'TICKET_STORE_CHANGED')
+			(error.errorCode === 'TICKET_COLLECTION_CHANGED' ||
+				error.errorCode === 'TICKET_STORE_CHANGED')
 		) {
 			this.#needsBootstrap ||= error.errorCode === 'TICKET_STORE_CHANGED';
 			this.#supersede();
@@ -567,7 +587,7 @@ export class TicketsController implements PortableSingletonController {
 	}
 
 	async beginCreate(directory: string | null, executorId = 'local'): Promise<void> {
-		if (!this.bootstrap) return;
+		if (!this.bootstrap || !this.#authenticated) return;
 		const draft = this.drafts.open('create', null, {
 			project: this.query.project ?? '',
 			priority: '2',
@@ -591,7 +611,18 @@ export class TicketsController implements PortableSingletonController {
 		}
 	}
 
+	async createAndOpenChat(open: (ticket: Ticket) => void): Promise<void> {
+		const draft = this.createDraft;
+		if (!draft || !canSubmitTicketForm(draft)) return;
+		const intent = { draft, version: draft.current.version, open };
+		this.#createChatIntent = intent;
+		await submitTicketForm(draft);
+		// An uncertain create retains the continuation only for an explicit retry of this request.
+		if (this.#createChatIntent === intent && !draft.current.frozen) this.#createChatIntent = null;
+	}
+
 	closeCreate(): void {
+		this.#createChatIntent = null;
 		this.#createRequest?.abort();
 		this.createDraft?.flush();
 		this.createDraft = null;
@@ -611,7 +642,7 @@ export class TicketsController implements PortableSingletonController {
 		ticket: Pick<Ticket, 'id' | 'revision'>,
 		payload: TicketMutationPayload,
 	): Promise<boolean> {
-		if (!this.bootstrap || this.mutations.busy(ticket.id)) return false;
+		if (!this.bootstrap || !this.#authenticated || this.mutations.busy(ticket.id)) return false;
 		const draft = this.drafts.open('mutation', { ticket });
 		if (!draft) return false;
 		if (draft.needsExitGuard) {
@@ -698,14 +729,21 @@ export class TicketsController implements PortableSingletonController {
 			...(result.relatedTicket ? [result.relatedTicket.id] : []),
 		]);
 		if (draft.current.kind === 'create') {
+			const intent = this.#createChatIntent;
+			const openChat =
+				cleared && intent?.draft === draft && intent.version === draft.current.version
+					? intent.open
+					: null;
 			this.createdTicketId = result.ticket.id;
 			if (cleared) this.closeCreate();
 			this.detail.select(result.ticket.id);
+			openChat?.(result.ticket);
 		}
 		this.#supersede();
 	}
 
 	dispose(): void {
+		this.#createChatIntent = null;
 		this.mutations.reset();
 		this.#disposed = true;
 		this.#epoch++;

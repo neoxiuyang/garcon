@@ -1,6 +1,6 @@
 import { normalizeAgentSettings } from './agent-settings.js';
 import { parseAgentSettingsEnvelope, type AgentSettingsEnvelope } from './agent-integration.js';
-import type { AgentCatalogEntry, AgentModelOption } from './agents.js';
+import { hasAgentExecutionMetadata, type AgentCatalogEntry, type AgentModelOption } from './agents.js';
 import type { ApiProtocol, ApiProviderCatalogEntry } from './api-providers.js';
 import {
   isPermissionMode,
@@ -11,6 +11,7 @@ import {
 import {
   executionDefaultsForAgent,
   isThinkingModeSupported,
+  isPermissionModeSupported,
   normalizeSupportedPermissionMode,
   normalizeSupportedThinkingMode,
 } from './execution-defaults.js';
@@ -92,7 +93,8 @@ export function requireCatalogAgent(
   }
   const defaultSettings = parseAgentSettingsEnvelope(raw.defaultSettings);
   if (
-    !Array.isArray(raw.models)
+    !hasAgentExecutionMetadata(raw)
+    || !Array.isArray(raw.models)
     || !Array.isArray(raw.supportedPermissionModes)
     || !raw.supportedPermissionModes.every(isPermissionMode)
     || !Array.isArray(raw.supportedThinkingModes)
@@ -285,7 +287,7 @@ function strictPermissionMode(
   if (requested === undefined) {
     return normalizeSupportedPermissionMode(fallback, agent.supportedPermissionModes);
   }
-  if (!agent.supportedPermissionModes.includes(requested)) {
+  if (!isPermissionModeSupported(requested, agent.supportedPermissionModes)) {
     fail('UNSUPPORTED_PERMISSION_MODE', `permission mode ${requested} is not supported by agent ${agent.id}`);
   }
   return requested;

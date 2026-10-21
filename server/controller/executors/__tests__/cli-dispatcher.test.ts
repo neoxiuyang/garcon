@@ -1,11 +1,71 @@
 import { expect, spyOn, test } from 'bun:test';
 import { ControllerCliDispatcher, type CliDispatchAccess } from '../cli-dispatcher.js';
 import type { GuardRpcReply } from '../../../remote/transport/rpc.js';
-import { CLI_REPLY_BYTES, CLI_OPERATIONS, cliPolicy, parseControllerCliRequest, type CliOperation, type ControllerCliRequest } from '../../../remote/transport/cli-protocol.js';
+import { CLI_REPLY_BYTES, CLI_OPERATIONS, cliPolicy, cliRoute, parseControllerCliRequest, type CliOperation, type ControllerCliRequest } from '../../../remote/transport/cli-protocol.js';
 import { DomainError } from '../../../common/domain-error.js';
 import { cliPair, CLI_EXECUTOR_ID } from '../../../remote/__tests__/cli-fixture.js';
 import type { JsonValue } from '../../../../common/json.js';
 import type { RouteMap } from '../../lib/http-route-types.js';
+import { CliAdmission } from '../../../remote/transport/cli-admission.js';
+import { CommandLedger } from '../../commands/command-ledger.js';
+import { createAgentTurnReceiptRoutes } from '../../routes/agent-turn-receipt.js';
+import { parseAgentTurnReceipt } from '../../../../common/agent-turn-receipt.js';
+
+test('bulk short admission preserves per-executor and global primary reservations', () => {
+  const admission = new CliAdmission();
+  const releases: (() => void)[] = [];
+  try {
+    for (let executor = 0; executor < 6; executor++) {
+      for (let slot = 0; slot < 4; slot++) releases.push(admission.acquire(String(executor), 'short', 'bulk'));
+    }
+    expect(() => admission.acquire('0', 'short', 'bulk')).toThrow('CLI service is busy');
+    expect(() => admission.acquire('new', 'short', 'bulk')).toThrow('CLI service is busy');
+    for (let executor = 0; executor < 4; executor++) {
+      for (let slot = 0; slot < 2; slot++) releases.push(admission.acquire(String(executor), 'short', 'primary'));
+    }
+    expect(() => admission.acquire('new', 'short', 'primary')).toThrow('CLI service is busy');
+  } finally { for (const release of releases) { release(); release(); } }
+  admission.acquire('0', 'short', 'bulk')();
+});
+
+test.each([false, true])('primary CLI reply bounds preserve mutation uncertainty: mutation=%s', async (mutation) => {
+  const respond = () => Response.json({ data: 'x'.repeat(64 * 1024) });
+  const pair = cliPair(dispatcher({ '/api/v1/chats/stop': { POST: respond }, '/api/v1/chats/turn-receipt': { GET: respond } }));
+  try {
+    const operation = mutation ? 'POST /api/v1/chats/stop' : 'GET /api/v1/chats/turn-receipt';
+    await expect(pair.primary.worker.call('', 'controllerCli.request', request(operation, mutation ? {} : null)))
+      .rejects.toMatchObject({ code: mutation ? 'CLI_OUTCOME_UNKNOWN' : 'CLI_RESULT_TOO_LARGE' });
+    expect(pair.primary.worker.active).toBe(true);
+  } finally { pair.close(); }
+});
+
+test.each(['x', '\0', '\u{1f600}'])('forwarded receipts fit escaped output without losing success: %j', async (character) => {
+  const ledger = new CommandLedger();
+  const accepted = await ledger.accept({ commandType: 'agent-run', chatId: 'chat-1',
+    clientRequestId: 'request-1', turnId: 'turn-1', payload: {} });
+  const text = character.repeat(64 * 1024) + 'retained ending';
+  await ledger.setTurnResult('chat-1', 'turn-1', { type: 'literal-text', text });
+  await ledger.settleTerminal(accepted.record.key, 'finished');
+  await ledger.markPublicTerminal('chat-1', 'turn-1');
+  const routes = createAgentTurnReceiptRoutes(ledger);
+  const pair = cliPair(dispatcher(routes));
+  try {
+    const reply = await pair.primary.worker.call('', 'controllerCli.request', {
+      expectedServerInstanceId: 'controller', http: { operation: 'GET /api/v1/chats/turn-receipt',
+        query: [['chatId', 'chat-1'], ['turnId', 'turn-1']], body: null },
+    });
+    expect(reply.status).toBe(200);
+    const receipt = parseAgentTurnReceipt(reply.body);
+    if (receipt.state !== 'completed' || receipt.output.availability !== 'available') throw new Error('Missing completed output');
+    expect(receipt.output.completeness).toBe('best-effort');
+    expect(receipt.output.text).toStartWith('[CLI output truncated;');
+    expect(receipt.output.text).toEndWith('retained ending');
+    expect(receipt.output.text).not.toContain('\ufffd');
+    const url = new URL('http://localhost/api/v1/chats/turn-receipt?chatId=chat-1&turnId=turn-1');
+    const direct = await routes['/api/v1/chats/turn-receipt']!.GET!(new Request(url), url);
+    expect((await direct.json()).output.text).toBe(text);
+  } finally { pair.close(); }
+});
 
 function request(operation: CliOperation = 'GET /api/v1/chats', body: JsonValue | null = null): ControllerCliRequest {
   return { expectedServerInstanceId: 'controller', http: { operation, body, query: [] } };
@@ -50,11 +110,56 @@ test('raw route parity preserves query multiplicity, JSON errors, executor autho
   } finally { pair.close(); }
 });
 
+test('executor route parameters and provider assignment envelopes are narrowly validated', () => {
+  const route = cliRoute('PATCH', `/api/v1/executors/${CLI_EXECUTOR_ID}`);
+  const input = { ...request(), http: { ...route, query: [], body: { label: 'Worker' } } };
+  expect(parseControllerCliRequest(input).http).toEqual(input.http);
+  for (const path of ['/api/v1/executors/local', '/api/v1/executors/not-a-uuid', `/api/v1/executors/${CLI_EXECUTOR_ID}/private`]) {
+    expect(() => cliRoute('PATCH', path)).toThrow();
+  }
+  for (const http of [{ ...input.http, executorId: '../settings' }, { ...input.http, executorId: 'local' },
+    { ...input.http, query: [['principal', 'local']] }, { operation: 'GET /api/v1/executors', executorId: CLI_EXECUTOR_ID, query: [], body: null },
+    { operation: 'POST /api/v1/api-providers', query: [], body: {} },
+    { operation: 'PUT /api/v1/api-provider-assignments', query: [['apiProviderId', 'synthetic']], body: null },
+    { operation: 'PUT /api/v1/api-provider-assignments', query: [['executorId', 'local'], ['executorId', CLI_EXECUTOR_ID], ['apiProviderId', 'synthetic']], body: null },
+    { operation: 'PUT /api/v1/api-provider-assignments', query: [['executorId', 'local'], ['apiProviderId', 'synthetic']], body: { apiKey: 'secret' } },
+  ]) expect(() => parseControllerCliRequest({ ...request(), http })).toThrow();
+});
+
+test('management grants protect dispatch and secret reply publication without blocking redacted listing', async () => {
+  let allowed = false;
+  let calls = 0;
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const pair = cliPair(dispatcher({
+    '/api/v1/executors': { GET: () => Response.json({ executors: [] }) },
+    '/api/v1/executors/:executorId/connection': { GET: async (_req, url, _server, context) => {
+      expect(url.pathname).toBe(`/api/v1/executors/${CLI_EXECUTOR_ID}/connection`);
+      context?.assertCurrent?.();
+      calls++; entered.resolve(); await gate.promise;
+      return Response.json({ connectionUrl: 'secret' });
+    } },
+  }), () => {}, () => {}, () => { if (!allowed) throw new DomainError('CLI_ACCESS_DENIED', 'Management denied', 403); });
+  const input: ControllerCliRequest = { ...request(), http: { ...cliRoute('GET', `/api/v1/executors/${CLI_EXECUTOR_ID}/connection`), query: [], body: null } };
+  try {
+    expect((await pair.worker.call('', 'controllerCli.request', request('GET /api/v1/executors'))).status).toBe(200);
+    await expect(pair.worker.call('', 'controllerCli.request', input)).rejects.toMatchObject({ code: 'CLI_ACCESS_DENIED' });
+    expect(calls).toBe(0);
+    allowed = true;
+    const pending = pair.worker.call('', 'controllerCli.request', input);
+    await entered.promise;
+    allowed = false;
+    gate.resolve();
+    await expect(pending).rejects.toMatchObject({ code: 'CLI_ACCESS_DENIED' });
+    expect(calls).toBe(1);
+  } finally { gate.resolve(); pair.close(); }
+});
+
 test('nested controller-to-worker calls can finish while the reverse request is pending', async () => {
   const pair = cliPair(dispatcher({ '/api/v1/chats': { GET: async () => Response.json(
-    await pair.controller.call('', 'projects.resolveFileMentions', { command: 'Synthetic', projectPath: '/worker' }),
+    await pair.primary.controller.call('', 'projects.resolveFileMentions', { command: 'Synthetic', projectPath: '/worker' }),
   ) } }));
-  pair.worker.handle(async () => 'worker result');
+  pair.primary.worker.handle(async () => 'worker result');
   try { expect((await pair.worker.call('', 'controllerCli.request', request())).body).toBe('worker result'); }
   finally { pair.close(); }
 });
@@ -81,7 +186,7 @@ test('cancelled and retired sessions cannot release unsettled producer reservati
     first.close();
     await expect(second.worker.call('', 'controllerCli.request', request('POST /api/v1/chats/fork', {})))
       .rejects.toMatchObject({ code: 'CLI_SERVICE_BUSY' });
-    expect(await second.worker.call('', 'controllerCli.describe', null)).toMatchObject({ defaultExecutorId: CLI_EXECUTOR_ID });
+    expect(await second.primary.worker.call('', 'controllerCli.describe', null)).toMatchObject({ defaultExecutorId: CLI_EXECUTOR_ID });
     expect((await second.worker.call('', 'controllerCli.request', request())).body).toEqual([]);
   } finally { settled.resolve(); first.close(); second.close(); }
 });

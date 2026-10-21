@@ -118,6 +118,7 @@ const chatViews = {
   })),
 };
 const agents = {
+  executionPolicy: () => 'conversation',
   startSession: mock(() => Promise.resolve(undefined)),
   getModels: mock(() => Promise.resolve([])),
   isAgentSessionRunning: mock(() => false),
@@ -127,10 +128,10 @@ const agents = {
   validateConfiguration: mock(async () => undefined),
   supportsFork: mock(() => true),
   supportsImages: mock(() => false),
-  modelSupportsImages: mock(() => Promise.resolve(false)),
+  modelSupportsImages: mock(() => false),
 };
 
-const commandLedger = createRouteCommandLedger('chats-start');
+const commandLedger = createRouteCommandLedger();
 const chatListProjector = createRouteChatListProjector({ registry, settings, metadata, agents });
 
 const routes = createChatRoutes({

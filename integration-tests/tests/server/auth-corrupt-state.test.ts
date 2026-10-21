@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GarconProcess } from '../../support/garcon-process.js';
 import { prepareFixtureAuth } from '../../support/fixture-auth.js';
+import { rejectionOf } from '../../support/promise-assertions.js';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 
@@ -53,14 +54,14 @@ describe('corrupt auth state', () => {
       const [quarantineName] = (await readdir(directories.config)).filter((entry) =>
         entry.startsWith('auth.json.corrupt-'));
       expect(await readFile(join(directories.config, quarantineName), 'utf8')).toBe(corruptBytes);
-      await expect(readFile(authPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await rejectionOf(readFile(authPath))).toMatchObject({ code: 'ENOENT' });
     } finally {
       await garcon?.stop();
       await rm(directories.root, { recursive: true, force: true });
     }
   });
 
-  test('keeps registration closed after runtime auth corruption', async () => {
+  test('keeps the cached account configured after an external edit and rejects corruption on restart', async () => {
     const directories = await createDirectories();
     const authPath = join(directories.config, 'auth.json');
     const corruptBytes = '{"jwtSecret":"runtime-secret"';
@@ -76,14 +77,20 @@ describe('corrupt auth state', () => {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ username: 'attacker', password: 'password123' }),
         });
-        expect(response.status).toBe(500);
-        expect(await response.json()).toEqual({ error: 'Internal server error' });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ success: false });
       }
 
+      expect(await readFile(authPath, 'utf8')).toBe(corruptBytes);
+      await garcon.stop();
+      garcon = null;
+      expect(await rejectionOf(GarconProcess.start(processOptions(directories)))).toMatchObject({
+        message: expect.stringContaining('Garcon exited unexpectedly with code 1'),
+      });
       const [quarantineName] = (await readdir(directories.config)).filter((entry) =>
         entry.startsWith('auth.json.corrupt-'));
       expect(await readFile(join(directories.config, quarantineName), 'utf8')).toBe(corruptBytes);
-      await expect(readFile(authPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await rejectionOf(readFile(authPath))).toMatchObject({ code: 'ENOENT' });
     } finally {
       await garcon?.stop();
       await rm(directories.root, { recursive: true, force: true });

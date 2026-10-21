@@ -38,11 +38,12 @@ function executor(
 		enabled: true,
 		direction: id === 'local' ? null : 'executor-connects',
 		availability,
+		bulk: id === 'local' ? null : { availability: 'ready', lastError: null },
 		instanceId: null,
 		projectBasePath: '/project',
 		lastError: null,
-		machineServices: { terminals: true, files: true, git: false, gh: false },
-		allowControllerCli: false,
+		executorServices: { terminals: true, files: true, git: false, gh: false, directoryCreation: true },
+		allowControllerCli: false, allowExecutorManagement: false,
 	};
 }
 function terminal(executorId: string, sequence = 1, runtime = runtimeId): TerminalMetadata {
@@ -527,7 +528,7 @@ describe('executor-qualified terminal registry', () => {
 			executor('local'),
 			{
 				...executor(remoteId, 'offline'),
-				machineServices: { files: false, git: false, gh: false, terminals: false },
+				executorServices: { files: false, git: false, gh: false, terminals: false, directoryCreation: false },
 			},
 		]);
 		expect(registry.sessions[id].attachmentState).toBe('unavailable');

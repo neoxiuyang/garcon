@@ -13,6 +13,7 @@ import {
 } from '../../../common/cli-presentation.js';
 import { parseNativeSeedReceipt } from '../../../common/transcript-seed.js';
 import { isExecutorId } from '../../../common/executors.js';
+import { parseStoredJson } from '../../common/stored-json.js';
 import { normalizePendingPreambleBoundary } from '../../../common/preambles.js';
 import { parsePreamblePrefixReceipt } from '../../../common/preamble-prefix.js';
 import type {
@@ -35,6 +36,7 @@ import {
   isLedgerCliRowNoticeDetail,
   isLedgerPreambleSelectionChangedNoticeDetail,
 } from './contracts.js';
+import { UndecodableLedgerRowError } from './errors.js';
 
 export interface StoredLedgerRow {
   readonly view_id: string;
@@ -157,8 +159,18 @@ export function decodeStoredLedgerRow(row: StoredLedgerRow): LedgerRow {
   try {
     return decodeLedgerRow(row);
   } catch (error) {
-    throw new Error('Stored transcript row is invalid', { cause: error });
+    throw new UndecodableLedgerRowError({ cause: error });
   }
+}
+
+// Decodes stored rows that reached a Worker as structured clones.
+export function decodeClonedStoredRows(items: readonly unknown[]): LedgerRow[] {
+  return items.map((item) => {
+    if (!isRecord(item) || typeof item.payload_json !== 'string') {
+      throw new TypeError('Received an invalid stored transcript row');
+    }
+    return decodeStoredLedgerRow(item as unknown as StoredLedgerRow);
+  });
 }
 
 export function submissionFingerprint(detail: LedgerUserInputDetail): string {
@@ -250,7 +262,7 @@ export function parseLedgerPreambleSelectionChangedNoticeDetail(
 }
 
 function parsePayload(value: string): StoredPayload {
-  const parsed: unknown = JSON.parse(value);
+  const parsed: unknown = parseStoredJson(value, 'Ledger payload');
   const payload = record(parsed, 'ledger payload');
   return {
     providerMeta: payload.providerMeta === null
@@ -368,7 +380,15 @@ function parsePermissionLifecycle(value: unknown): AgentPermissionLifecycle {
         nonEmptyString(parsed.label, 'permission option label');
         return parsed;
       });
-      return { kind: 'requested', permissionOccurrenceId, requestedTool, options };
+      return {
+        kind: 'requested',
+        permissionOccurrenceId,
+        requestedTool,
+        options,
+        ...(lifecycle.reason === undefined
+          ? {}
+          : { reason: nonEmptyString(lifecycle.reason, 'permission request reason') }),
+      };
     }
     case 'resolved': {
       const decision = record(lifecycle.decision, 'permission decision');

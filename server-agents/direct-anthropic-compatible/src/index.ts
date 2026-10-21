@@ -1,6 +1,7 @@
 import { PERMISSION_MODE_VALUES, THINKING_MODE_VALUES } from '@garcon/common/chat-modes';
 import {
   DOCUMENT_FILE_ATTACHMENT_MIME_TYPES,
+  MAX_INLINE_TEXT_ATTACHMENT_BYTES,
   TEXT_FILE_ATTACHMENT_MIME_TYPES,
 } from '@garcon/common/attachments';
 import {
@@ -47,11 +48,14 @@ export default class DirectAnthropicCompatibleIntegration implements AgentIntegr
   static readonly integrationId = DIRECT_ANTHROPIC_COMPATIBLE_AGENT_ID;
   static readonly apiVersion = 5 as const;
   readonly descriptor = DESCRIPTOR;
+  readonly literalExecution = null;
+  readonly readiness = null;
   readonly attachments = {
     fileMimeTypes: [
       ...TEXT_FILE_ATTACHMENT_MIME_TYPES,
       ...DOCUMENT_FILE_ATTACHMENT_MIME_TYPES,
     ],
+    inlineTextMaxBytes: MAX_INLINE_TEXT_ATTACHMENT_BYTES,
   } as const;
   readonly execution;
   readonly producers;

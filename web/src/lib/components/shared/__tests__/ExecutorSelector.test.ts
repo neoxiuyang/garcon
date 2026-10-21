@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { flushSync } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ExecutorsStore } from '$lib/executors/executors-store.svelte.js';
 import {
@@ -12,7 +13,7 @@ afterEach(cleanup);
 it('selects file-capable executors and keeps unavailable executors visible but disabled', async () => {
 	const remote = {
 		...remoteExecutor,
-		machineServices: { files: true, git: false, gh: false, terminals: false },
+		executorServices: { files: true, git: false, gh: false, terminals: false, directoryCreation: true },
 	};
 	const offline = {
 		...remote,
@@ -49,15 +50,30 @@ it('selects file-capable executors and keeps unavailable executors visible but d
 	expect(onSelect).toHaveBeenLastCalledWith('local');
 });
 
-it.each(['files', 'git', 'agents'] as const)(
-	'hides the %s selector for a Local-only inventory',
-	(service) => {
-		const executors = new ExecutorsStore();
-		executors.applySnapshot([localExecutor]);
-		render(ExecutorSelector, { executors, executorId: 'local', service, onSelect: vi.fn() });
-		expect(screen.queryByRole('button', { name: /Executor:/ })).toBeNull();
-	},
-);
+for (const presentation of ['toolbar', 'composer', 'field'] as const) {
+	it.each(['files', 'git', 'agents'] as const)(
+		`hides the %s ${presentation} selector for a Local-only inventory`,
+		(service) => {
+			const executors = new ExecutorsStore();
+			executors.applySnapshot([localExecutor]);
+			render(ExecutorSelector, { executors, executorId: 'local', service, presentation, onSelect: vi.fn() });
+			expect(screen.queryByRole('button', { name: /Executor:/ })).toBeNull();
+		},
+	);
+}
+
+it('hides a retained missing selection when only Local remains configured', () => {
+	const executors = new ExecutorsStore();
+	executors.applySnapshot([localExecutor]);
+	render(ExecutorSelector, { executors, executorId: remoteExecutor.id, service: 'agents', onSelect: vi.fn() });
+	expect(screen.queryByRole('button', { name: /Executor:/ })).toBeNull();
+});
+
+it('hides the selector before executor discovery completes', () => {
+	const executors = new ExecutorsStore();
+	render(ExecutorSelector, { executors, executorId: 'local', service: 'agents', onSelect: vi.fn() });
+	expect(screen.queryByRole('button', { name: /Executor:/ })).toBeNull();
+});
 
 it.each(['files', 'git', 'agents'] as const)(
 	'shows the themed executor icon with an offline remote (%s)',
@@ -73,7 +89,7 @@ it.each(['files', 'git', 'agents'] as const)(
 it('selects Git-capable executors independently of Files capability', async () => {
 	const remote = {
 		...remoteExecutor,
-		machineServices: { files: false, git: true, gh: false, terminals: false },
+		executorServices: { files: false, git: true, gh: false, terminals: false, directoryCreation: false },
 	};
 	const snapshot = [localExecutor, remote];
 	const executors = new ExecutorsStore(async () => snapshot);
@@ -102,7 +118,7 @@ it('selects execution hosts without requiring Files or Git and retains missing s
 it('updates the selected label and open menu availability when inventory changes', async () => {
 	const remote = {
 		...remoteExecutor,
-		machineServices: { ...remoteExecutor.machineServices, git: true },
+		executorServices: { ...remoteExecutor.executorServices, git: true },
 	};
 	const snapshot = [localExecutor, remote];
 	const executors = new ExecutorsStore(async () => snapshot);
@@ -131,4 +147,17 @@ it('updates the selected label and open menu availability when inventory changes
 			screen.getByRole('menuitemradio', { name: 'Renamed worker' }).getAttribute('aria-disabled'),
 		).not.toBe('true'),
 	);
+});
+
+it('updates visibility when remote executors are removed and added', () => {
+	const executors = new ExecutorsStore();
+	executors.applySnapshot([localExecutor, remoteExecutor]);
+	render(ExecutorSelector, { executors, executorId: 'local', service: 'agents', onSelect: vi.fn() });
+	expect(screen.getByRole('button', { name: 'Executor: Local' })).toBeTruthy();
+	executors.applySnapshot([localExecutor]);
+	flushSync();
+	expect(screen.queryByRole('button', { name: /Executor:/ })).toBeNull();
+	executors.applySnapshot([localExecutor, remoteExecutor]);
+	flushSync();
+	expect(screen.getByRole('button', { name: 'Executor: Local' })).toBeTruthy();
 });

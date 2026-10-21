@@ -14,7 +14,7 @@ vi.mock('$lib/api/client', async (importOriginal) => ({
 const catalogBody = {
 	catalog: {
 		agents: [{
-			id: 'sample', label: 'Sample', kind: 'agent', defaultModel: 'cached',
+			id: 'sample', label: 'Sample', executionPolicy: 'conversation', selectionLabel: 'Model', inputFormatByModel: {}, kind: 'agent', defaultModel: 'cached',
 			models: [{ value: 'cached', label: 'Cached Model' }],
 			supportsCompact: false, supportsFork: false, supportsForkAtMessage: false,
 			supportsForkWhileRunning: false, supportsUpdateProjectPath: false,
@@ -44,7 +44,7 @@ describe.each(['local', '22222222-2222-4222-8222-222222222222'])('cached catalog
 		const options = { modelCatalog: root, remoteSettings, selectableAgentIds: ['sample'] };
 		const newChat = new NewChatFormState(options);
 		const scheduled = new ScheduledPromptFormState(root, remoteSettings, {
-			hasChat: () => false, isDraft: () => false,
+			byId: {}, hasChat: () => false, isDraft: () => false,
 		}, options);
 		for (const startup of [newChat, scheduled.startup]) {
 			startup.executorId = executorId;

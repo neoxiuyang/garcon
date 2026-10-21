@@ -1,4 +1,5 @@
 import type {
+  AgentIntegration,
   AgentNativeSessionRef,
   AgentProjectPathUpdatePreparation,
   AgentSteerResult,
@@ -6,46 +7,52 @@ import type {
   AgentTranscriptSourceLocation,
   ExecutorCallOptions,
 } from '@garcon/server-agent-interface';
+import type { AgentAuthStatus } from '../../../common/agent-execution.js';
 import type { PermissionDecisionPayload } from '../../../common/chat-command-contracts.js';
 import type { ChatMessage } from '@garcon/common/chat-types';
 import type { ChatTransientControlAction } from '../../../common/chat-transient-feed.js';
 import type { PermissionMode, ThinkingMode } from '../../../common/chat-modes.js';
-import type { AgentCommandImage } from '../../../common/ws-requests.js';
 import type { AgentCatalogEntry, AgentModelOption } from '../../../common/agents.js';
 import type { SlashCommand } from '../../../common/slash-commands.js';
+import { acceptsFileAttachmentMimeType, isTextAttachmentMimeType } from '../../../common/attachments.js';
+
+// Text over an inline-only agent's limit would reach it truncated.
+export type FileAttachmentAdmission =
+  | { readonly kind: 'accepted' }
+  | { readonly kind: 'unsupported-type' }
+  | { readonly kind: 'text-too-large'; readonly maxBytes: number };
 import type {
   AgentAuthLoginCompleteResult,
   AgentAuthLoginLaunchResult,
   AgentAuthLoginStatus,
 } from '../../../common/agent-auth.js';
 import type { IChatRegistry } from '../chats/store.js';
-import type { CarryOverOutcome } from '../chats/carryover-outcome.js';
+import type { CarryOverOutcome } from '../chats/carryover/outcome.js';
 import type { ApiProviderEndpointResolver } from '../api-providers/endpoint-resolver.js';
 import type { KeyedPromiseLock } from '../../common/keyed-lock.js';
 import type { IntegrationRegistry } from '../../runtime/agents/integration-registry.js';
 import type {
   AgentChatEntry,
   AgentExecutionAdmission,
-  AgentExecutionCommandType,
   ForkedAgentSessionOutcome,
   AgentSessionSettingsPatch,
   AgentSteerOptions,
   PrepareProjectPathUpdateRequest,
   RunAgentTurnOptions,
   StartedAgentSession,
+  NativeForkCleanup,
+  StartSessionOptions,
 } from './session-types.js';
 import { AgentCatalogService, type AgentModelQuery } from './catalog-service.js';
 import { AgentDirectory, type ExecutionIntegrationDirectory } from './directory.js';
 import { AgentEventBus, type TurnEventMetadata } from './event-bus.js';
-import {
-  AgentRuntimeRouter,
-  type CreateCarriedContextInput,
-  type RunSingleQueryOptions,
-} from './runtime-router.js';
-import { AgentSessionSettingsService, type AgentConfigurationInput } from './session-settings-service.js';
+import { AgentRuntimeRouter, type RunSingleQueryOptions } from './runtime-router.js';
+import { type CreateCarriedContextInput } from '../chats/carryover/context.js';
+import { AgentSessionSettingsService, type AgentConfigurationInput, type SettingsExecutionPort } from './session-settings-service.js';
+import { literalInputFormat } from '../../../common/input-format.js';
 import { toAgentChatReference } from './integration-chat-reference.js';
 import { createLogger } from '../../common/log.js';
-import type { UserMessage } from '@garcon/common/chat-types';
+import { UserMessage } from '@garcon/common/chat-types';
 import type { UserInputAdmissionOptions } from '../chat-execution/types.js';
 import type { TranscriptAdoptionService } from '../ledger/adoption.js';
 import { transcriptViewId } from '../ledger/contracts.js';
@@ -65,12 +72,25 @@ import { ownershipTransferPendingError } from './ownership-transfer-fence.js';
 import { dispatchListenersSequentially } from './listener-dispatch.js';
 import {
   isThinkingModeSupported,
+  isPermissionModeSupported,
   normalizeSupportedThinkingMode,
 } from '../../../common/execution-defaults.js';
 
 const logger = createLogger('agents:registry');
 
+async function getIntegrationAuthStatus(integration: AgentIntegration): Promise<AgentAuthStatus> {
+  return integration.auth
+    ? integration.auth.status(new AbortController().signal)
+    : { authenticated: false, canReauth: false, label: integration.descriptor.label, source: 'none' };
+}
+
+// Whether an agent can be steered. It is unknown while the agent's executor has not reported the
+// integration, as before a remote executor first connects after the controller starts.
+export type SteeringSupport = 'supported' | 'unsupported' | 'unknown';
+
 export interface AgentRegistryServiceContract {
+  executionPolicy(agentId: string, executorId?: string | null): 'conversation' | 'literal';
+  chatExecutionPolicy(chatId: string): 'conversation' | 'literal';
   hasAgent(agentId: string, executorId?: string | null): boolean;
   assertExecutorReady(executorId?: string | null): void;
   assertAgentAvailable(agentId: string, executorId?: string | null): void;
@@ -80,10 +100,15 @@ export interface AgentRegistryServiceContract {
   singleQueryRunsToolsWithoutPermission(agentId: string, executorId?: string | null): boolean;
   supportsForkAtMessage(agentId: string, executorId?: string | null): boolean;
   supportsForkWhileRunning(agentId: string, executorId?: string | null): boolean;
+  steeringSupport(agentId: string, executorId?: string | null): SteeringSupport;
   supportsUpdateProjectPath(agentId: string, executorId?: string | null): boolean;
   requiresNativePathForProjectPathUpdate(agentId: string, executorId?: string | null): boolean;
   supportsImages(agentId: string, executorId?: string | null): boolean;
-  supportsFileAttachmentMimeType(agentId: string, mimeType: string, executorId?: string | null): boolean;
+  fileAttachmentAdmission(
+    agentId: string,
+    attachment: { readonly mimeType: string; readonly sizeBytes: number },
+    executorId?: string | null,
+  ): FileAttachmentAdmission;
   requiresStrictModelDiscovery(agentId: string, executorId?: string | null): boolean;
   isAgentSessionRunning(agentId: string, agentSessionId: string | null | undefined, executorId?: string | null): boolean;
   currentTranscriptViewId(chatId: string, signal?: AbortSignal): Promise<string>;
@@ -94,13 +119,14 @@ export interface AgentRegistryServiceContract {
   ): boolean;
   publishSessionFact(chatId: string, session: StartedAgentSession): void;
   resendCandidates(chatId: string): readonly import('../../../common/chat-view.js').ResendCandidate[];
-  captureSteerTarget(chatId: string): Promise<AgentSteerTarget | null>;
+  captureSteerTarget(chatId: string, deadline: number | null): Promise<AgentSteerTarget | null>;
   steerInput(
     chatId: string,
     input: string,
     options: AgentSteerOptions,
     target: AgentSteerTarget | null,
     prepareDelivery: () => Promise<void>,
+    deadline: number | null,
   ): Promise<AgentSteerResult>;
   getRunningSessions(): Record<string, Array<{ id: string; [key: string]: unknown }>>;
   getRunningChatIdsSnapshot(): string[];
@@ -112,7 +138,7 @@ export interface AgentRegistryServiceContract {
     messageOrdinal?: number;
     signal: AbortSignal;
   }): Promise<ForkedAgentSessionOutcome | null>;
-  discardForkedAgentSession(agentId: string, session: StartedAgentSession, executorId?: string | null): Promise<void>;
+  discardForkedAgentSession(cleanup: NativeForkCleanup): Promise<void>;
   compactSession(chatId: string, opts?: CompactSessionOptions): Promise<void>;
   getAgentAuthStatusMap(executorId?: string | null): Promise<Record<string, unknown>>;
   getAgentReadinessMap(authByAgent?: Record<string, unknown>, executorId?: string | null): Promise<Record<string, unknown>>;
@@ -134,7 +160,7 @@ export interface AgentRegistryServiceContract {
     model: string;
     apiProviderId?: string | null;
     modelEndpointId?: string | null;
-  }): Promise<boolean>;
+  }): boolean;
   runSingleQuery(prompt: string, options: RunSingleQueryOptions): Promise<string>;
   getSlashCommands(agentId: string, projectPath: string, executorId?: string | null): Promise<SlashCommand[]>;
   resolvePermission(
@@ -142,6 +168,7 @@ export interface AgentRegistryServiceContract {
     permissionOccurrenceId: string,
     decision: PermissionDecisionPayload,
     control: ChatTransientControlAction,
+    deadline: number,
   ): Promise<void>;
   prepareProjectPathUpdate(
     agentId: string,
@@ -152,23 +179,10 @@ export interface AgentRegistryServiceContract {
     session: AgentChatEntry,
     chatId: string,
   ): Promise<AgentTranscriptSourceLocation | null>;
-  validateConfiguration(input: AgentConfigurationInput): Promise<void>;
-  updateSessionSettings(chatId: string, patch: AgentSessionSettingsPatch, expectedAgentOwnershipEpoch?: string): Promise<AgentChatEntry>;
-}
-
-interface StartSessionOptions {
-  onContextPreparation?: (phase: 'compacting-context' | 'starting-agent') => void;
-  images?: AgentCommandImage[];
-  model?: string;
-  permissionMode?: PermissionMode;
-  thinkingMode?: ThinkingMode;
-  agentSettings?: RunAgentTurnOptions['agentSettings'];
-  projectPath?: string;
-  clientRequestId?: string;
-  clientMessageId?: string;
-  turnId?: string;
-  commandType?: AgentExecutionCommandType;
-  executionAdmission?: AgentExecutionAdmission;
+  validateConfiguration(input: AgentConfigurationInput, options?: ExecutorCallOptions): Promise<void>;
+  updateSessionSettings(
+    chatId: string, patch: AgentSessionSettingsPatch, expectedAgentOwnershipEpoch?: string, signal?: AbortSignal,
+  ): Promise<AgentChatEntry>;
 }
 
 interface CompactSessionOptions {
@@ -209,6 +223,7 @@ export class AgentRegistry implements AgentRegistryServiceContract {
     onCarryOverChanged?: (chatId: string) => void | Promise<void>;
     onSettingsCommitted?: (chatId: string) => void;
     chatMutationLock?: KeyedPromiseLock;
+    settingsExecution: SettingsExecutionPort;
     ledger: TranscriptLedgerService;
     adoption: TranscriptAdoptionService;
     hasPendingOwnershipTransfer(chatId: string): boolean;
@@ -247,6 +262,7 @@ export class AgentRegistry implements AgentRegistryServiceContract {
       endpointResolver: args.endpointResolver,
       chatMutationLock: args.chatMutationLock,
       onCommitted: args.onSettingsCommitted,
+      execution: args.settingsExecution,
     });
     this.#ledger.subscribeSessionCommitted((event) => {
       this.#registry.updateChat(event.chatId, {
@@ -274,7 +290,7 @@ export class AgentRegistry implements AgentRegistryServiceContract {
     if (!descriptor) throw new DomainError('UNSUPPORTED_AGENT', `Unsupported agent: ${agentId}`, 422);
     if (
       selection.permissionMode !== undefined
-      && !descriptor.supportedPermissionModes.includes(selection.permissionMode)
+      && !isPermissionModeSupported(selection.permissionMode, descriptor.supportedPermissionModes)
     ) {
       throw new DomainError(
         'VALIDATION_FAILED',
@@ -307,13 +323,30 @@ export class AgentRegistry implements AgentRegistryServiceContract {
   }
   supportsForkAtMessage(agentId: string, executorId?: string | null): boolean { return this.#directory.has(agentId, executorId); }
   supportsForkWhileRunning(agentId: string, executorId?: string | null): boolean { return this.#directory.has(agentId, executorId); }
+  steeringSupport(agentId: string, executorId?: string | null): SteeringSupport {
+    const integration = this.#directory.get(agentId, executorId);
+    if (!integration) return 'unknown';
+    return integration.steering ? 'supported' : 'unsupported';
+  }
   supportsUpdateProjectPath(agentId: string, executorId?: string | null): boolean { return this.#directory.get(agentId, executorId)?.descriptor.supportsProjectPathUpdate ?? false; }
   requiresNativePathForProjectPathUpdate(agentId: string, executorId?: string | null): boolean {
     return this.#directory.get(agentId, executorId)?.descriptor.requiresNativePathForProjectPathUpdate ?? false;
   }
   supportsImages(agentId: string, executorId?: string | null): boolean { return this.#directory.get(agentId, executorId)?.descriptor.supportsImages ?? false; }
-  supportsFileAttachmentMimeType(agentId: string, mimeType: string, executorId?: string | null): boolean {
-    return this.#directory.get(agentId, executorId)?.attachments?.fileMimeTypes.includes(mimeType.toLowerCase()) ?? false;
+  fileAttachmentAdmission(
+    agentId: string,
+    attachment: { readonly mimeType: string; readonly sizeBytes: number },
+    executorId?: string | null,
+  ): FileAttachmentAdmission {
+    const attachments = this.#directory.get(agentId, executorId)?.attachments;
+    if (!attachments || !acceptsFileAttachmentMimeType(attachments.fileMimeTypes, attachment.mimeType)) {
+      return { kind: 'unsupported-type' };
+    }
+    const limit = attachments.inlineTextMaxBytes;
+    if (limit !== null && isTextAttachmentMimeType(attachment.mimeType) && attachment.sizeBytes > limit) {
+      return { kind: 'text-too-large', maxBytes: limit };
+    }
+    return { kind: 'accepted' };
   }
 
   requiresStrictModelDiscovery(agentId: string, executorId?: string | null): boolean {
@@ -326,8 +359,8 @@ export class AgentRegistry implements AgentRegistryServiceContract {
   runAgentTurn(chatId: string, command: string, opts: RunAgentTurnOptions = {}): Promise<void> {
     return this.#runtime.runAgentTurn(chatId, command, opts);
   }
-  captureSteerTarget(chatId: string): Promise<AgentSteerTarget | null> {
-    return this.#runtime.captureSteerTarget(chatId);
+  captureSteerTarget(chatId: string, deadline: number | null): Promise<AgentSteerTarget | null> {
+    return this.#runtime.captureSteerTarget(chatId, deadline);
   }
   steerInput(
     chatId: string,
@@ -335,8 +368,9 @@ export class AgentRegistry implements AgentRegistryServiceContract {
     options: AgentSteerOptions,
     target: AgentSteerTarget | null,
     prepareDelivery: () => Promise<void>,
+    deadline: number | null,
   ): Promise<AgentSteerResult> {
-    return this.#runtime.steerInput(chatId, input, options, target, prepareDelivery);
+    return this.#runtime.steerInput(chatId, input, options, target, prepareDelivery, deadline);
   }
   abortSession(chatId: string): Promise<boolean> { return this.#runtime.abortSession(chatId); }
 
@@ -359,8 +393,9 @@ export class AgentRegistry implements AgentRegistryServiceContract {
     permissionOccurrenceId: string,
     decision: PermissionDecisionPayload,
     control: ChatTransientControlAction,
+    deadline: number,
   ): Promise<void> {
-    return this.#runtime.resolvePermission(chatId, permissionOccurrenceId, decision, control);
+    return this.#runtime.resolvePermission(chatId, permissionOccurrenceId, decision, control, deadline);
   }
   prepareProjectPathUpdate(
     agentId: string,
@@ -377,14 +412,14 @@ export class AgentRegistry implements AgentRegistryServiceContract {
   }) {
     return this.#runtime.forkAgentSession(args);
   }
-  discardForkedAgentSession(agentId: string, session: StartedAgentSession, executorId?: string | null): Promise<void> {
-    return this.#runtime.discardForkedAgentSession(agentId, session, executorId);
+  discardForkedAgentSession(cleanup: NativeForkCleanup): Promise<void> {
+    return this.#runtime.discardForkedAgentSession(cleanup);
   }
-  validateConfiguration(input: AgentConfigurationInput): Promise<void> {
-    return this.#settings.validateConfiguration(input);
+  validateConfiguration(input: AgentConfigurationInput, options?: ExecutorCallOptions): Promise<void> {
+    return this.#settings.validateConfiguration(input, options);
   }
-  updateSessionSettings(chatId: string, patch: AgentSessionSettingsPatch, expectedAgentOwnershipEpoch?: string) {
-    return this.#settings.updateSessionSettings(chatId, patch, expectedAgentOwnershipEpoch);
+  updateSessionSettings(chatId: string, patch: AgentSessionSettingsPatch, expectedAgentOwnershipEpoch?: string, signal?: AbortSignal) {
+    return this.#settings.updateSessionSettings(chatId, patch, expectedAgentOwnershipEpoch, signal);
   }
   runSingleQuery(prompt: string, options: RunSingleQueryOptions) {
     return this.#runtime.runSingleQuery(prompt, options);
@@ -394,16 +429,28 @@ export class AgentRegistry implements AgentRegistryServiceContract {
   }
 
   // Best-effort previews never adopt legacy history or inspect native sessions.
+  getExistingTranscriptViewId(chatId: string): string | null {
+    return this.#ledger.existingCurrentView(chatId)?.viewId ?? null;
+  }
+
   getExistingTranscriptPreview(session: AgentChatEntry | null, chatId: string): {
     preview: unknown;
   } | null {
     if (!session?.agentId || !chatId) return null;
     const preview = this.#ledger.existingPreview(chatId);
-    if (!preview) return null;
+    if (!preview) {
+      if (!this.#ledger.existingCurrentView(chatId)) return null;
+      const { ordinal } = this.#ledger.highWatermark(chatId);
+      // Only an empty or session-only view proves that no preview was omitted.
+      if (ordinal === 0 || (ordinal === 1 && this.#ledger.currentSession(chatId)?.ordinal === 1)) {
+        return { preview: { firstMessage: '', lastMessage: '', createdAt: null, lastActivity: null } };
+      }
+      return null;
+    }
     const { first, last } = preview;
     return {
       preview: {
-        firstMessage: messageText(first),
+        firstMessage: first.type === 'user-message' ? messageText(first) : '',
         lastMessage: messageText(last),
         createdAt: first.timestamp || null,
         lastActivity: last.timestamp || null,
@@ -414,7 +461,7 @@ export class AgentRegistry implements AgentRegistryServiceContract {
   getModels(agentId: string, query: AgentModelQuery = {}): Promise<AgentModelOption[]> {
     return this.#catalog.getModels(agentId, query);
   }
-  modelSupportsImages(input: Parameters<AgentCatalogService['modelSupportsImages']>[0]): Promise<boolean> {
+  modelSupportsImages(input: Parameters<AgentCatalogService['modelSupportsImages']>[0]): boolean {
     return this.#catalog.modelSupportsImages(input);
   }
 
@@ -478,20 +525,22 @@ export class AgentRegistry implements AgentRegistryServiceContract {
       ?? { state: 'idle', running: false };
   }
   async getAgentAuthStatus(agentId: string, executorId?: string | null): Promise<unknown | null> {
-    const auth = this.#directory.list(executorId).find(integration => integration.descriptor.id === agentId)?.auth;
-    return auth ? auth.status(new AbortController().signal) : null;
+    const integration = this.#directory.list(executorId).find(integration => integration.descriptor.id === agentId);
+    return integration ? getIntegrationAuthStatus(integration) : null;
   }
   async getAgentAuthStatusMap(executorId?: string | null): Promise<Record<string, unknown>> {
     return Object.fromEntries(await Promise.all(this.#directory.list(executorId).map(async (integration) => [
       integration.descriptor.id,
-      integration.auth
-        ? await integration.auth.status(new AbortController().signal)
-        : { authenticated: false, canReauth: false, label: integration.descriptor.label, source: 'none' },
+      await getIntegrationAuthStatus(integration),
     ])));
   }
   async getAgentReadinessMap(authByAgent?: Record<string, unknown>, executorId?: string | null) {
     const auth = authByAgent ?? await this.getAgentAuthStatusMap(executorId);
-    return Object.fromEntries(this.#directory.list(executorId).map((integration) => {
+    return Object.fromEntries(await Promise.all(this.#directory.list(executorId).map(async (integration) => {
+      if (integration.readiness) {
+        const availability = await integration.readiness.status(new AbortController().signal);
+        return [integration.descriptor.id, { ...availability, nativeReady: availability.ready, endpointReady: false }];
+      }
       const status = auth[integration.descriptor.id] as { authenticated?: boolean } | undefined;
       const nativeReady = status?.authenticated === true;
       const endpointReady = integration.endpoints !== null
@@ -506,10 +555,11 @@ export class AgentRegistry implements AgentRegistryServiceContract {
             ? 'Native agent authentication is available.'
             : 'No native authentication or compatible API provider endpoint is configured.',
       }];
-    }));
+    })));
   }
 
   onSessionCreated(cb: (chatId: string) => void | Promise<void>): void { this.#events.onSessionCreated(cb); }
+  onRunSteerable(cb: (chatId: string) => void | Promise<void>): void { this.#events.onRunSteerable(cb); }
   onFinished(cb: Parameters<AgentEventBus['onFinished']>[0]): void { this.#events.onFinished(cb); }
   onFailed(cb: (
     chatId: string,
@@ -533,7 +583,36 @@ export class AgentRegistry implements AgentRegistryServiceContract {
   }
 
   resendCandidates(chatId: string) {
+    const chat = this.#registry.getChat(chatId);
+    const integration = chat && this.#directory.get(chat.agentId, chat.executorId);
+    if (!integration || integration.literalExecution) return [];
     return this.#ledger.resendCandidates(chatId);
+  }
+
+  executionPolicy(agentId: string, executorId?: string | null): 'conversation' | 'literal' {
+    const integration = this.#directory.get(agentId, executorId) ?? this.#directory.require(agentId, executorId);
+    return integration.literalExecution ? 'literal' : 'conversation';
+  }
+
+  chatExecutionPolicy(chatId: string): 'conversation' | 'literal' {
+    const chat = this.#registry.getChat(chatId);
+    if (!chat) throw new Error(`Session not initialized: ${chatId}`);
+    return this.executionPolicy(chat.agentId, chat.executorId);
+  }
+
+  #normalizeInput(session: AgentChatEntry, message: UserMessage, model?: string): UserMessage {
+    const integration = this.#directory.get(session.agentId, session.executorId)
+      ?? this.#directory.require(session.agentId, session.executorId);
+    const literal = integration.literalExecution;
+    if (!literal && message.metadata?.contentMode === undefined && message.metadata?.contentFormat === undefined) return message;
+    const { contentMode: _mode, contentFormat: _format, ...metadata } = message.metadata ?? {};
+    return new UserMessage(message.timestamp, message.content, message.images, {
+      ...metadata,
+      ...(literal ? {
+        contentMode: 'literal' as const,
+        contentFormat: literalInputFormat(literal.inputFormatByModel, model ?? session.model ?? ''),
+      } : {}),
+    }, message.presentation);
   }
 
   discardPreparedInput(chatId: string, clientMessageId: string | null | undefined): void {
@@ -602,7 +681,9 @@ export class AgentRegistry implements AgentRegistryServiceContract {
   ): { readonly inserted: boolean } {
     const session = this.#registry.getChat(chatId);
     if (!session) throw new Error(`Session not initialized: ${chatId}`);
-    const pending = options.commandType === 'steer'
+    message = this.#normalizeInput(session, message, options.model);
+    const literal = message.metadata?.contentMode === 'literal';
+    const pending = literal || options.commandType === 'steer'
       ? null
       : session.pendingPreambleBoundary ?? null;
     const alreadyConsumed = pending
@@ -698,7 +779,7 @@ export class AgentRegistry implements AgentRegistryServiceContract {
     if (event.type === 'session') {
       await this.#events.publishSession(event.chatId);
     } else if (event.type === 'run-ended') {
-      await this.#events.publishRunEnded(event.chatId, event.runId, event.row);
+      await this.#events.publishRunEnded(event.chatId, event.runId, event.row, event.workingDirectory);
     }
   }
 

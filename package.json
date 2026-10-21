@@ -37,6 +37,7 @@
     "build-exe:smoke:darwin-arm64": "bun scripts/smoke-exe.js --target=darwin-arm64",
     "build-exe:smoke:windows-x64": "bun scripts/smoke-exe.js --target=windows-x64",
     "build-exe": "bun run check && bun run test && bun run build && bun run build-exe:compile && bun run build-exe:smoke",
+    "docker:smoke": "bun scripts/smoke-docker.js",
     "cli": "bun cli/main.ts",
     "server": "bun server/main.ts",
     "start": "bun scripts/start.js",
@@ -46,7 +47,8 @@
     "test": "bun run test:server && bun run test:cli && bun run --cwd web test",
     "test:transcript-inventory": "bun scripts/validate-transcript-ledger-v5-cases.js",
     "test:cli": "bun run --cwd cli test",
-    "test:server": "bun test common/__tests__/*.test.js && bun test scripts/__tests__/*.test.js && bun scripts/run-test-files.js 'server-agents/**/__tests__/*.{test.js,test.ts}' && bun test server/controller/__tests__/*.test.js && bun test server/controller/chats/search/__tests__/*.test.js && bun scripts/run-test-files.js 'server/**/__tests__/*.{test.js,test.ts}'",
+    "test:server": "bun test common/__tests__/*.test.js && bun test scripts/__tests__/*.test.js && bun scripts/run-test-files.js 'server-agents/**/__tests__/*.{test.js,test.ts}' && bun scripts/run-test-files.js 'server/**/__tests__/*.{test.js,test.ts}'",
+    "test:server:no-descriptor-paths": "bun test --preload ./scripts/test-preloads/no-descriptor-paths.ts server/runtime/files/__tests__/service.test.ts server/controller/routes/__tests__/files.test.js server/remote/__tests__/files-rpc.test.ts server/remote/__tests__/integration-conformance.test.ts",
     "test:integration": "bun run --cwd integration-tests test",
     "test:integration:server": "bun run --cwd integration-tests test:server",
     "test:integration:e2e": "bun run --cwd integration-tests test:e2e",
@@ -74,19 +76,19 @@
   "author": "Alex Lau <github@alau.ca>",
   "license": "GPL-3.0",
   "overrides": {
-    "@codemirror/view": "6.43.12",
-    "cookie": "0.7.2"
+    "@codemirror/view": "6.43.14",
+    "postcss-selector-parser": "7.1.6"
   },
   "patchedDependencies": {
     "d3-drag@3.0.0": "patches/d3-drag@3.0.0.patch",
-    "@xyflow/system@0.0.82": "patches/@xyflow%2Fsystem@0.0.82.patch",
-    "@xyflow/svelte@1.6.6": "patches/@xyflow%2Fsvelte@1.6.6.patch",
+    "@xyflow/system@0.0.83": "patches/@xyflow%2Fsystem@0.0.83.patch",
+    "@xyflow/svelte@1.7.0": "patches/@xyflow%2Fsvelte@1.7.0.patch",
     "@replit/codemirror-vim@6.4.0": "patches/@replit%2Fcodemirror-vim@6.4.0.patch",
     "@replit/codemirror-vim-core@0.1.0": "patches/@replit%2Fcodemirror-vim-core@0.1.0.patch",
-    "bits-ui@2.19.2": "patches/bits-ui@2.19.2.patch"
+    "bits-ui@2.19.5": "patches/bits-ui@2.19.5.patch"
   },
   "devDependencies": {
-    "@xyflow/system": "0.0.82",
+    "@xyflow/system": "0.0.83",
     "typescript": "^6.0.3"
   }
 }

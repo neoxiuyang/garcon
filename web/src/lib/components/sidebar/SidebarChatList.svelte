@@ -12,13 +12,14 @@
 		buildSidebarChatOrderMap,
 		buildSidebarRowModel,
 		partitionSidebarChats,
+		shouldGroupSidebarByExecutor,
 	} from './sidebar-row-model';
 	import {
 		DEFAULT_SIDEBAR_DISPLAY_OPTIONS,
 		type SidebarDisplayOptions,
 	} from './sidebar-display-options';
 	import { prioritizeOptimisticArchives, sortSidebarChatsByRecency } from './chat-recency-sort';
-	import type { ChatSessionRecord } from '$lib/types/chat-session';
+	import type { ChatSessionRecord } from '$lib/chat/sessions/chat-session-types';
 	import type { WorkspaceWindowEdge } from '$lib/workspace/surface-types.js';
 	import type { WorkspaceSplitAdmissions } from '$lib/workspace/window-geometry-policy.js';
 	import type {
@@ -26,6 +27,7 @@
 		RelativeChatOrderPlacement,
 	} from '$shared/chat-order-contracts';
 	import type { ChatOrderSortKey } from '$shared/chat-order-sort';
+	import { getExecutors } from '$lib/context';
 
 	interface SidebarChatListProps {
 		viewportRef?: HTMLElement | null;
@@ -102,6 +104,11 @@
 		onQuickMove,
 		onSortChatOrder,
 	}: SidebarChatListProps = $props();
+	const executors = getExecutors();
+	const executorOrder = $derived(executors.executors.map((executor) => executor.id));
+	const groupByExecutor = $derived(
+		shouldGroupSidebarByExecutor({ allChats: chats, executorOrder }),
+	);
 
 	let isFiltered = $derived(searchFilter.trim().length > 0);
 	let sortByRecent = $derived(displayOptions.sortMode === 'recent');
@@ -126,6 +133,8 @@
 			inactivityDuration: displayOptions.inactivityDuration,
 			groupNestedProjectPaths: displayOptions.groupNestedProjectPaths,
 			collapsedProjectKeys,
+			executorOrder,
+			groupByExecutor,
 		}),
 	);
 
@@ -149,6 +158,8 @@
 			inactivityDuration: displayOptions.inactivityDuration,
 			groupNestedProjectPaths: displayOptions.groupNestedProjectPaths,
 			collapsedProjectKeys,
+			executorOrder,
+			groupByExecutor,
 		});
 	});
 

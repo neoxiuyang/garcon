@@ -2,23 +2,27 @@ import type { ExecutionBackend } from './execution-backend.js';
 
 // New server suites join all three lanes unless an explicit exception is recorded here.
 export const SINGLE_RUN_SUITES: Readonly<Record<string, string>> = Object.freeze({
+  'browser-logout': 'Owns its browser-session and Local/remote execution matrix.',
+  'runtime-base-path': 'Owns the root/nested mount and Local/remote transport matrix.',
   ...Object.fromEntries([
-    'api-provider-assignments', 'cross-executor-handoff', 'execution-worker-process', 'executor-app',
-    'executor-cli-response-limits', 'executor-cli', 'executor-config-updates',
+    'api-provider-assignments', 'cross-executor-handoff', 'execution-worker-process', 'executor-admission', 'executor-app',
+    'executor-bulk-isolation', 'executor-bulk-reconnect',
+    'executor-cli-response-limits', 'executor-cli', 'executor-cli-management', 'executor-cli-targets', 'executor-config-updates',
     'executor-delete-cleanup', 'executor-files', 'executor-generation-settings',
     'executor-gh', 'executor-git-admission', 'executor-git-cancellation',
     'executor-git-generation', 'executor-git-normalization', 'executor-git-output-limits',
-    'executor-git-prefetch-cancellation', 'executor-git-shared-channel',
+    'executor-git-prefetch-cancellation', 'executor-git-concurrency',
     'executor-git-symlinks', 'executor-git', 'executor-history-cancellation',
     'executor-isolation', 'executor-launch-cancellation', 'executor-launch-reconnect', 'executor-path-preferences',
     'executor-permission-reconnect', 'executor-project-base', 'executor-project-cancellation',
     'executor-projects', 'executor-provider-discovery', 'executor-proxy-url', 'executor-queue-reconnect',
     'executor-reference-deletion', 'executor-resource-retention', 'executor-restart', 'executor-rpc-continuity',
     'executor-retained-configuration', 'executor-scheduler-isolation',
-    'executor-scripted-permission-reconnect', 'executor-session-setup', 'executor-shutdown',
+    'executor-scripted-permission-reconnect', 'executor-scripted-steer-reconnect',
+    'executor-session-setup', 'executor-shutdown',
     'executor-terminal-pressure', 'executor-terminals', 'executor-ticket-defaults',
     'executor-unknown-agent', 'git-input-boundaries', 'lazy-native-compaction',
-    'lazy-native-sessions',
+    'lazy-native-sessions', 'pull-request-reviews', 'shell-notes',
   ].map(name => [name, 'Owns its Local/remote fixtures or explicit transport/management matrix.'])),
   ...Object.fromEntries([
     'agent-settings-migration', 'carryover-bootstrap-migration', 'scheduled-prompt-migration',
@@ -26,7 +30,7 @@ export const SINGLE_RUN_SUITES: Readonly<Record<string, string>> = Object.freeze
   ].map(name => [name, 'Seeds controller storage or tests process discovery/startup directly.'])),
   ...Object.fromEntries([
     'chat-boards', 'chat-canvases', 'chat-canvases-durability', 'chat-reorder', 'chat-sort',
-    'tickets', 'websocket-backpressure', 'websocket-payload-limit',
+    'tickets', 'websocket-backpressure', 'websocket-payload-limit', 'websocket-request-validation',
   ].map(name => [name, 'Controller persistence, ordering or browser delivery; no runtime contract under test.'])),
   ...Object.fromEntries([
     'fake-chat-completions-model', 'fixture-auth', 'git-fixture', 'support-contract',

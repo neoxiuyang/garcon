@@ -1,8 +1,19 @@
-import { describe, expect, it, mock } from 'bun:test';
+import { afterAll, describe, expect, it, mock } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { UserMessage } from '../../../../common/chat-types.ts';
 import createShareRoutes from '../shares.ts';
+import { isNoAuthHandler } from '../../lib/http-route.ts';
 import { DomainError } from '../../../common/domain-error.ts';
+import { renderSharedChatText } from '../../chats/shares/transcript.ts';
+import { decodeStoredLedgerRow } from '../../ledger/codec.ts';
 import { LedgerFencedError } from '../../ledger/errors.ts';
+import { storedProviderRows, storedSnapshotReader } from '../../ledger/__tests__/stored-rows.ts';
 import { TranscriptViewReader } from '../../ledger/view-reader.ts';
+
+const textDirectory = mkdtempSync(path.join(os.tmpdir(), 'garcon-share-routes-'));
+afterAll(() => rmSync(textDirectory, { recursive: true, force: true }));
 
 function createSnapshot(overrides = {}) {
   return {
@@ -45,35 +56,49 @@ function createSnapshot(overrides = {}) {
 
 function createCapture(overrides = {}) {
   return {
-    messages: [
-      {
-        type: 'user-message',
-        timestamp: '2025-01-02T03:04:05.000Z',
-        content: 'durable prompt',
-      },
-    ],
+    rows: storedProviderRows([new UserMessage('2025-01-02T03:04:05.000Z', 'durable prompt')]),
     transcriptViewId: 'view-1',
     lastOrdinal: 1,
     ...overrides,
   };
 }
 
-function createRoutes(snapshot = createSnapshot(), appTitle = null, overrides = {}) {
-  const shareStore = {
-    getShare: mock((token) =>
-      token === snapshot.shareToken ? snapshot : null,
-    ),
-    getShareByChatId: mock(() => null),
-    createShare: mock(() => Promise.resolve(snapshot)),
-    updateShare: mock(() => Promise.resolve(snapshot)),
+// Serves the test's snapshot the way ShareStore does: messages as stored JSON lines and the
+// plain text from a file, read from the snapshot object on each call so tests can replace it.
+function snapshotStore(snapshot) {
+  const matches = (token) => token === snapshot.shareToken;
+  const header = () => {
+    const { messages, ...fields } = snapshot;
+    return { ...fields, messageCount: messages.length };
+  };
+  return {
+    getHeader: mock(async (token) => (matches(token) ? header() : null)),
+    getMessages: mock(async (token, select) => {
+      if (!matches(token)) return null;
+      const current = header();
+      const range = select?.(current) ?? { start: 0, end: current.messageCount };
+      return { header: current, messages: snapshot.messages.slice(range.start, range.end).map(message => JSON.stringify(message)) };
+    }),
+    getTextPath: mock(async (token) => {
+      if (!matches(token)) return null;
+      const textPath = path.join(textDirectory, `${token}-${Math.random()}.txt`);
+      writeFileSync(textPath, renderSharedChatText(snapshot));
+      return textPath;
+    }),
+    getEntryByChatId: mock(() => null),
+    publish: mock(() => Promise.resolve(snapshot)),
     revokeShareByChatId: mock(() => Promise.resolve(true)),
     init: mock(() => Promise.resolve(undefined)),
+  };
+}
+
+function createRoutes(snapshot = createSnapshot(), appTitle = null, overrides = {}) {
+  const shareStore = {
+    ...snapshotStore(snapshot),
     ...overrides.shareStore,
   };
-  const transcripts = {
-    renderingSnapshot: mock(() => Promise.resolve(createCapture())),
-    ...overrides.transcripts,
-  };
+  const capture = overrides.capture ?? mock(() => Promise.resolve(createCapture()));
+  const transcripts = overrides.transcripts ?? storedSnapshotReader(capture);
   const routes = createShareRoutes(
     shareStore,
     { getChat: mock(() => overrides.session ?? null) },
@@ -87,18 +112,91 @@ function createRoutes(snapshot = createSnapshot(), appTitle = null, overrides = 
     { getChatMetadata: mock(() => null) },
     transcripts,
   );
-  return { routes, shareStore, transcripts };
+  return { routes, shareStore, capture };
 }
 
+describe('share storage error boundaries', () => {
+  it.each([
+    ['POST', 'publish'],
+    ['DELETE', 'revokeShareByChatId'],
+  ])('codes unexpected %s failures without exposing internal details', async (method, operation) => {
+    const { routes } = createRoutes(undefined, null, {
+      session: { agentId: 'codex', model: 'test', projectPath: '/synthetic' },
+      shareStore: { [operation]: () => { throw new Error('/private/synthetic-storage'); } },
+    });
+    const url = new URL('http://localhost/api/v1/chats/share?chatId=123');
+    const response = await routes[url.pathname][method](new Request(url, {
+      method, headers: { 'Content-Type': 'application/json' },
+      body: method === 'POST' ? JSON.stringify({ chatId: '123' }) : undefined,
+    }), url);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
+      success: false, error: 'Internal server error', errorCode: 'INTERNAL_ERROR', retryable: true,
+    });
+  });
+
+  it('codes a missing share on revocation', async () => {
+    const { routes } = createRoutes(undefined, null, { shareStore: { revokeShareByChatId: async () => false } });
+    const url = new URL('http://localhost/api/v1/chats/share?chatId=123');
+    const response = await routes[url.pathname].DELETE(new Request(url, { method: 'DELETE' }), url);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      success: false, error: 'Share not found', errorCode: 'VALIDATION_FAILED', retryable: false,
+    });
+  });
+
+  it.each([
+    ['/api/v1/chats/share', 'POST', '', 'publish', false],
+    ['/api/v1/chats/share', 'DELETE', '?chatId=123', 'revokeShareByChatId', false],
+    ['/api/v1/chats/share/status', 'GET', '?chatId=123', 'getEntryByChatId', false],
+    ['/api/v1/shared', 'GET', '?token=share-token&limit=10', 'getMessages', true],
+    ['/shared/:token', 'GET', '', 'getHeader', true],
+    ['/shared/llm/:token', 'GET', '', 'getTextPath', true],
+  ])('preserves unavailable status for %s %s', async (route, method, query, operation, publicRoute) => {
+    const error = new DomainError('SHARE_STORAGE_UNAVAILABLE', 'Restart the controller before accessing shares.', 503);
+    const { routes } = createRoutes(undefined, null, {
+      session: { agentId: 'codex', model: 'test', projectPath: '/synthetic' },
+      shareStore: { [operation]: () => { throw error; } },
+    });
+    const handler = routes[route][method];
+    const url = new URL(`http://localhost${route.replace(':token', 'share-token')}${query}`);
+    const response = await handler(new Request(url, {
+      method,
+      headers: { Accept: 'text/html', 'Content-Type': 'application/json' },
+      body: method === 'POST' ? JSON.stringify({ chatId: '123' }) : undefined,
+    }), url);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      success: false, error: error.message, errorCode: 'SHARE_STORAGE_UNAVAILABLE', retryable: false,
+    });
+    expect(isNoAuthHandler(handler)).toBe(publicRoute);
+    if (method === 'GET') expect(response.headers.get('Cache-Control')).toContain('no-store');
+  });
+});
+
 describe('share creation route', () => {
+  it('reports snapshot overload without starting publication', async () => {
+    const { routes, shareStore } = createRoutes(undefined, null, {
+      session: { agentId: 'codex', model: 'test', projectPath: '/synthetic' },
+      transcripts: { withStoredSnapshot: async () => { throw new DomainError('TRANSCRIPT_WORK_BUSY', 'Transcript capacity is full', 503, true); } },
+    });
+    const url = new URL('http://localhost/api/v1/chats/share');
+    const response = await routes[url.pathname].POST(new Request(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatId: '123' }),
+    }), url);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ success: false, errorCode: 'TRANSCRIPT_WORK_BUSY', retryable: true });
+    expect(shareStore.publish).not.toHaveBeenCalled();
+  });
+
   it('[TLV5-L01.03-CORE-UNIT-01] creates the share from one pinned durable snapshot and records its origin', async () => {
     const created = [];
-    const { routes, transcripts } = createRoutes(createSnapshot(), null, {
+    const { routes, capture } = createRoutes(createSnapshot(), null, {
       session: { agentId: 'codex', model: 'gpt-5', projectPath: '/workspace/garcon' },
       shareStore: {
-        createShare: mock((chatId, partial) => {
-          created.push(partial);
-          return Promise.resolve({ ...partial, shareToken: 'new-token' });
+        publish: mock((chatId, publication, rows) => {
+          created.push({ publication, rows });
+          return Promise.resolve({ ...publication, shareToken: 'new-token' });
         }),
       },
     });
@@ -119,10 +217,10 @@ describe('share creation route', () => {
       shareToken: 'new-token',
       shareUrl: '/shared/new-token',
     });
-    expect(transcripts.renderingSnapshot).toHaveBeenCalledWith('123');
+    expect(capture).toHaveBeenCalledWith('123');
     expect(created).toHaveLength(1);
-    expect(created[0].messages.map((message) => message.content)).toEqual(['durable prompt']);
-    expect(created[0].origin).toEqual({
+    expect(created[0].rows.map((row) => decodeStoredLedgerRow(row).message.content)).toEqual(['durable prompt']);
+    expect(created[0].publication.origin).toEqual({
       transcriptViewId: 'view-1',
       lastOrdinal: 1,
     });
@@ -131,11 +229,9 @@ describe('share creation route', () => {
   it('maps a still-racing capture to its domain status instead of 500', async () => {
     const { routes } = createRoutes(createSnapshot(), null, {
       session: { agentId: 'codex', model: 'gpt-5', projectPath: '/workspace/garcon' },
-      transcripts: {
-        renderingSnapshot: mock(() => Promise.reject(
-          new DomainError('SOURCE_REVISION_CHANGED', 'Chat ownership changed.', 409, true),
-        )),
-      },
+      capture: mock(() => Promise.reject(
+        new DomainError('SOURCE_REVISION_CHANGED', 'Chat ownership changed.', 409, true),
+      )),
     });
 
     const response = await routes['/api/v1/chats/share'].POST(
@@ -160,9 +256,7 @@ describe('share creation route', () => {
     });
     const { routes } = createRoutes(createSnapshot(), null, {
       session: { agentId: 'codex', model: 'gpt-5', projectPath: '/workspace/garcon' },
-      transcripts: {
-        renderingSnapshot: (chatId) => reader.renderingSnapshot(chatId),
-      },
+      transcripts: reader,
     });
 
     const response = await routes['/api/v1/chats/share'].POST(
@@ -176,7 +270,9 @@ describe('share creation route', () => {
     const body = await response.json();
 
     expect(response.status).toBe(422);
-    expect(body).toEqual({ success: false, error: 'The transcript ledger is unavailable' });
+    expect(body).toEqual({
+      success: false, error: 'The transcript ledger is unavailable', errorCode: 'TRANSCRIPT_UNAVAILABLE', retryable: false,
+    });
     expect(JSON.stringify(body)).not.toContain(sentinel);
   });
 });
