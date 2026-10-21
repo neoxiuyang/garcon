@@ -11,13 +11,14 @@ export const CLAUDE_MODELS = {
   OPTIONS: [
     { value: 'claude-fable-5-1', label: 'Fable 5.1', supportsImages: true },
     { value: 'claude-fable-5-1[1m]', label: 'Fable 5.1 (1M context)', supportsImages: true },
+    { value: 'claude-opus-5-5', label: 'Opus 5.5', supportsImages: true },
     { value: 'claude-opus-5', label: 'Opus 5', supportsImages: true },
     { value: 'fable', label: 'Fable (latest)', supportsImages: true },
     { value: 'opus', label: 'Opus', supportsImages: true },
     { value: 'sonnet', label: 'Sonnet', supportsImages: true },
     { value: 'haiku', label: 'Haiku', supportsImages: true },
   ] satisfies SharedModelOption[],
-  DEFAULT: 'claude-fable-5-1',
+  DEFAULT: 'claude-opus-5-5',
 };
 
 export const GPT_6_ASTRA_MODEL = 'gpt-6-astra';
